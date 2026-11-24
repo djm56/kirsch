@@ -1,6 +1,6 @@
 # Pre-Milestone 6 UX Notes
 
-> **Status 2026-11-19:** turned into a plan. See [milestones/ux-round-v0.1.md](milestones/ux-round-v0.1.md). Items 3 and 7 (mouse) are deferred past the round. Item 4's colour check is closed: the operator confirmed diffs show green and red.
+> **Status 2026-11-19:** turned into a plan. See [milestones/completed/ux-round-v0.1.md](milestones/completed/ux-round-v0.1.md). Items 3 and 7 (mouse) are deferred past the round. Item 4's colour check is closed: the operator confirmed diffs show green and red.
 
 > **Operator notes first captured 2026-11-19, researched against the code the same day.** Items 1–7 are the operator's observations from using kirsch after v0.1.1. Items 8–13 were found in the research round. Each item says what was checked in the code. Nothing here is built. This work sits before Milestone 6 and is separate from it.
 

@@ -12,7 +12,7 @@ This folder holds the per-milestone instruction sets for building Kirsch — one
 | 3 | Provider + agent loop | Executed | Complete. Written before Milestone 2 landed; see [`../PROGRESS.md`](../PROGRESS.md) for deliverable status. |
 | 4 | Real task loop + sessions | Executed | Complete and operator-accepted 2026-10-23 (tag `m4`). The narrow-width status-bar fallback, carried to Milestone 5 as m5-d1, was resolved on 2026-10-27 as a wrong expectation, not a code defect (see [`../PROGRESS.md`](../PROGRESS.md)). |
 | 5 | Polish + release (v0.1.0) | Executed | Complete — with one exception: GitHub CI on the tagged commit was red on its security job (GO-2026-6859). v0.1.1 fixes it. v0.1.0 tagged on commit `492bd17` and published 2026-11-17. v0.1.1 (Go 1.26.11) fixed it, tagged and published 2026-11-19. Instruction set and testing skeletons written 2026-10-23–24 (mission-20261023-06). Which deliverables are done, and what is still open, is in [`../PROGRESS.md`](../PROGRESS.md), the live status file. Complete definition is in `milestone-5.md`. (See section below.) |
-| — | UX round (v0.1.2–v0.1.5) | Executable | Written 2026-11-19 (mission-20261119-03) from [`../pre-m6-ux-notes.md`](../pre-m6-ux-notes.md). Runs before Milestone 6. Definition: [`ux-round-v0.1.md`](ux-round-v0.1.md). |
+| — | UX round (v0.1.2–v0.1.5) | Executed | Complete. v0.1.5 released 2026-11-24. Written 2026-11-19 (mission-20261119-03) from [`../pre-m6-ux-notes.md`](../pre-m6-ux-notes.md). Definition: [`completed/ux-round-v0.1.md`](completed/ux-round-v0.1.md). |
 | 6 | More than one model (v0.2.0) | Executable | Written 2026-10-30 (mission-20261030-05) from [`../build-plan-v0.2-v0.6.md`](../build-plan-v0.2-v0.6.md). Not started. Definition: [`milestone-6.md`](milestone-6.md). Start: [`milestone-6-start-here.md`](milestone-6-start-here.md). |
 | 7 | More than one wire (v0.3.0) | Executable | Written 2026-10-30 (mission-20261030-05) from [`../build-plan-v0.2-v0.6.md`](../build-plan-v0.2-v0.6.md). Not started. Definition: [`milestone-7.md`](milestone-7.md). |
 | 8 | Headless (v0.4.0) | Executable | Written 2026-10-30 (mission-20261030-05) from [`../build-plan-v0.2-v0.6.md`](../build-plan-v0.2-v0.6.md). Not started. Definition: [`milestone-8.md`](milestone-8.md). |
@@ -29,9 +29,13 @@ Live status for each milestone lives in [`../PROGRESS.md`](../PROGRESS.md).
 
 **Outline** — A scope statement rather than a detailed instruction set. Expect to do real architectural work to break it down further. No amendments needed — the whole thing may be substantially rewritten as understanding grows. M4 was at this level until its detailed rewrite on 2026-10-13.
 
-## Milestone 5
+## Milestone 5 (complete)
 
-The instruction set is written (mission-20261023-06). [`milestone-5.md`](milestone-5.md) carries the deliverables, the decisions table and the waves. Each deliverable is a seed for one mission, and the file's Deliverables table names them. Live status is in [`../PROGRESS.md`](../PROGRESS.md). Start with [`milestone-5-start-here.md`](milestone-5-start-here.md) — the plain-language front door: where Milestone 5 is, what to do next, the prompt to paste, and which piece can start.
+The instruction set is written (mission-20261023-06). [`completed/milestone-5.md`](completed/milestone-5.md) carries the deliverables, the decisions table and the waves. Each deliverable is a seed for one mission, and the file's Deliverables table names them. Live status is in [`../PROGRESS.md`](../PROGRESS.md). Start with [`completed/milestone-5-start-here.md`](completed/milestone-5-start-here.md) — the plain-language front door: where Milestone 5 is, what to do next, the prompt to paste, and which piece can start.
+
+## Milestone 6 (active)
+
+The instruction set is written (mission-20261030-05). [`milestone-6.md`](milestone-6.md) carries the goal, the scope, the operator decisions table, and the deliverables. Live status is in [`../PROGRESS.md`](../PROGRESS.md). Begin with [`milestone-6-start-here.md`](milestone-6-start-here.md) — the front door: open decisions, what starts first, and the deliverables table. Before starting, resolve O30–O32 (see the milestone document) and A1–A5 and A7 (see [`../build-plan-v0.2-v0.6.md`](../build-plan-v0.2-v0.6.md)).
 
 ## Deliverables
 

@@ -236,12 +236,12 @@ or someone using it?* Building → `plan/`. Using → `doc/`.
 | [`plan/adr/`](plan/adr/) | Architecture decision records |
 | [`plan/process/working-agreement.md`](plan/process/working-agreement.md) | Claiming, branches, commits, PRs, file ownership, and board discipline for shared work |
 | [`plan/process/code-standards.md`](plan/process/code-standards.md) | Go code standards — file layout, naming, comments, error handling, testing, and pre-PR checklist |
-| [`plan/milestones/milestone-0.md`](plan/milestones/milestone-0.md) | Instruction set — repo bootstrap + static TUI prototype |
-| [`plan/milestones/milestone-1.md`](plan/milestones/milestone-1.md) | Instruction set — workspace engine + read-only tools |
-| [`plan/milestones/milestone-2.md`](plan/milestones/milestone-2.md) | Instruction set — patches, commands, approvals |
-| [`plan/milestones/milestone-3.md`](plan/milestones/milestone-3.md) | Instruction set — provider + agent loop |
-| [`plan/milestones/milestone-4.md`](plan/milestones/milestone-4.md) | Instruction set — real task loop + sessions |
-| [`plan/milestones/milestone-5.md`](plan/milestones/milestone-5.md) | Instruction set — polish + release (v0.1.0) |
+| [`plan/milestones/completed/milestone-0.md`](plan/milestones/completed/milestone-0.md) | Instruction set — repo bootstrap + static TUI prototype |
+| [`plan/milestones/completed/milestone-1.md`](plan/milestones/completed/milestone-1.md) | Instruction set — workspace engine + read-only tools |
+| [`plan/milestones/completed/milestone-2.md`](plan/milestones/completed/milestone-2.md) | Instruction set — patches, commands, approvals |
+| [`plan/milestones/completed/milestone-3.md`](plan/milestones/completed/milestone-3.md) | Instruction set — provider + agent loop |
+| [`plan/milestones/completed/milestone-4.md`](plan/milestones/completed/milestone-4.md) | Instruction set — real task loop + sessions |
+| [`plan/milestones/completed/milestone-5.md`](plan/milestones/completed/milestone-5.md) | Instruction set — polish + release (v0.1.0) |
 | [`doc/`](doc/) | End-user documentation: install, configuration, usage, troubleshooting |
 
 ## Progress

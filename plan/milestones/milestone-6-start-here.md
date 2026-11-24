@@ -25,7 +25,6 @@ mission in PROGRESS.md (Status: done, mission id, commit) and list carried items
 
 ## Added when filed (2026-10-30, mission-20261030-05)
 
-- Do not start until Milestone 5 is closed and `v0.1.0` is tagged.
 - Amendments A1, A2, A3, A4, A5 and A7 are amendments 91, 92, 93, 94, 95 and 97 in `plan/spec/kirsch-plan.md` §11.
 - Also confirm before m6-d1: ADR 0010 is Accepted (it was filed Proposed); the ADR 0009 layout paths are settled (open item under *Carried from the build plan filing* in `plan/PROGRESS.md`); and read the "Notes for whoever executes this" in `plan/milestones/milestone-6.md`.
 - If O30 is not recorded, ask the operator; if it is still unanswered when the mission starts, the default applies (`plan/milestones/milestone-6.md`, Operator decisions).
