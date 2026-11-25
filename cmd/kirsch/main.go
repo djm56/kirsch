@@ -127,9 +127,8 @@ Flags:
 // models loads its own config and does no detection. --json without models
 // returns an error before any of these but help. Help and the version return
 // nil unless the write fails. A doctor report with a failing check returns
-// errDoctorFailed. models returns runModels' error, which is non-nil when the
-// global config does not load or validate, models.toml does not load, or the
-// write fails.
+// errDoctorFailed; an error from writing the report is returned as it is.
+// models returns runModels' error.
 func run(args []string, stdout, stderr io.Writer) error {
 	ver := buildVersion()
 

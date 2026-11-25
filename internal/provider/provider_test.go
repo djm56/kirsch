@@ -47,7 +47,7 @@ func TestFakeTextOnly(t *testing.T) {
 			}
 		case EventError:
 			t.Fatal("unexpected error event")
-		case EventThinkingDelta, EventThinkingDone, EventToolCallStart, EventToolCallDelta, EventToolCallEnd:
+		case EventThinkingDelta, EventThinkingDone, EventToolCallStart, EventToolCallDelta, EventToolCallEnd, EventRetrying:
 			t.Fatalf("unexpected event type in text-only turn: %v", e.Type)
 		}
 	}
@@ -108,7 +108,7 @@ func TestFakeSingleToolCall(t *testing.T) {
 			if e.ToolCall == nil {
 				t.Fatal("ToolCallEnd missing ToolCall")
 			}
-		case EventTextDelta, EventThinkingDelta, EventThinkingDone, EventMessageDone, EventError:
+		case EventTextDelta, EventThinkingDelta, EventThinkingDone, EventMessageDone, EventError, EventRetrying:
 			// Expected events, no action needed
 		}
 	}
@@ -932,4 +932,15 @@ func collectEvents(t *testing.T, fake *Fake, req Request) []StreamEvent {
 		t.Fatalf("Stream failed: %v", err)
 	}
 	return events
+}
+
+// TestEventRetryingValue: EventRetrying has its own name and follows EventError,
+// so the values before it keep their numbers.
+func TestEventRetryingValue(t *testing.T) {
+	if EventRetrying.String() != "EventRetrying" {
+		t.Errorf("String = %q", EventRetrying.String())
+	}
+	if EventRetrying != EventError+1 {
+		t.Errorf("EventRetrying = %d, want %d", EventRetrying, EventError+1)
+	}
 }

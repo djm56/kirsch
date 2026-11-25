@@ -663,6 +663,46 @@ gives no way to tell these apart. So check in this order:
 Doctor cannot show a `401` or `403`, because it makes no network calls and
 never sends a prompt.
 
+### When the provider is busy or rate-limited
+
+**What happens.** When the provider is busy, rate-limits you, or does not
+answer in time, Kirsch sends the request again. It sends at most three requests
+in all for one reply. It waits one second before the second request and four
+seconds before the third. If the provider sends a `Retry-After` header, Kirsch
+waits for the time that header gives instead. Kirsch honours a `Retry-After` of
+up to 60 seconds, given as a number of seconds or as a date. A longer wait ends
+the reply at once, with no further request. A `Retry-After` in any other form is
+ignored, and the one-second and four-second waits apply.
+
+**Which failures are retried.** Kirsch retries:
+
+- a rate-limit response, unless Kirsch recognises it as a lockout;
+- a request timeout;
+- a server error, any status from 500 to 599;
+- a dropped connection, such as a connection reset or a connection closed early.
+
+In this version Kirsch recognises no lockout, so every rate-limit response is
+retried.
+
+**Which failures are not retried.** A bad request, an authentication failure
+(`401` or `403`), a billing failure (`402`) and a rate-limit lockout are not
+retried. Nor is any other status. A failure after the reply has started to
+arrive is not retried either.
+
+**What you see.** Retries are not shown on the screen in this version. The reply
+waits, then either arrives or ends in an error card titled `turn_error`. When
+every attempt fails, the card's text names `rate limited` for a `429`, and
+`service unavailable` for any other failure, followed by the provider's own
+message.
+
+**Where to see the retries.** Turn on the debug log for one run with
+`KIRSCH_DEBUG=1` or `kirsch --debug`. Each retry writes a line whose `msg` is
+`provider retry`, with the fields `attempt` (the attempt that failed), `status`
+(`0` for a dropped connection) and `wait` (for example `1s`). The log goes to
+`$XDG_STATE_HOME/kirsch/debug.log`, or to `~/.local/state/kirsch/debug.log` when
+`XDG_STATE_HOME` is unset. See [Debug log](configuration.md#debug-log). To list
+the retries, run `grep 'provider retry'` on that file.
+
 ### Missing ripgrep
 
 **What happens.** Without ripgrep, `search_code` uses Kirsch's own search.

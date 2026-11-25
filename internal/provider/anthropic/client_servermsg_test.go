@@ -196,20 +196,20 @@ func TestClientServerMessageReachesUser(t *testing.T) {
 		{"404 non-JSON body", []http.HandlerFunc{status(404, "nope")}, 1, KindHTTP, "HTTP 404", nil},
 		{
 			"5xx exhausted with message",
-			[]http.HandlerFunc{s503, s503, s503, s503},
-			4, KindUnavailable,
+			[]http.HandlerFunc{s503, s503, s503},
+			3, KindUnavailable,
 			`service unavailable: server said "Upstream request failed: Endpoint is unavailable."`, nil,
 		},
 		{
 			"5xx exhausted without message",
-			[]http.HandlerFunc{status(500, "boom"), status(500, "boom"), status(500, "boom"), status(500, "boom")},
-			4, KindUnavailable,
+			[]http.HandlerFunc{status(500, "boom"), status(500, "boom"), status(500, "boom")},
+			3, KindUnavailable,
 			"service unavailable", nil,
 		},
 		// The last attempt's body is the one shown: a network error after a 503 leaves none.
-		{"5xx then network error exhausted", []http.HandlerFunc{s503, hangup, hangup, hangup}, 4, KindUnavailable, "service unavailable", nil},
-		{"429 exhausted with message", []http.HandlerFunc{s429, s429, s429, s429}, 4, KindRateLimited, `rate limited: server said "Slow down."`, nil},
-		{"429 exhausted without body", []http.HandlerFunc{status(429, ``), status(429, ``), status(429, ``), status(429, ``)}, 4, KindRateLimited, "rate limited", nil},
+		{"5xx then network error exhausted", []http.HandlerFunc{s503, hangup, hangup}, 3, KindUnavailable, "service unavailable", nil},
+		{"429 exhausted with message", []http.HandlerFunc{s429, s429, s429}, 3, KindRateLimited, `rate limited: server said "Slow down."`, nil},
+		{"429 exhausted without body", []http.HandlerFunc{status(429, ``), status(429, ``), status(429, ``)}, 3, KindRateLimited, "rate limited", nil},
 		{"429 lockout with message", []http.HandlerFunc{s429}, 1, KindLockout, `rate limit lockout: server said "Slow down."`, lockoutAll},
 		{"429 lockout without body", []http.HandlerFunc{status(429, ``)}, 1, KindLockout, "rate limit lockout", lockoutAll},
 		// Retry-After beyond the maximum fails at once, still with the attempt's server text.

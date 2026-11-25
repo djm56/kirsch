@@ -33,7 +33,9 @@ type modelRow struct {
 // Roles come from cfg.Roles(): main, compact and quick are placed through
 // model.Roles.Endpoint, which sends an unset compact or quick to the main
 // endpoint, and each Fallback entry is placed as "fallback <position>", counting
-// from 1. An error from Endpoint is returned with no rows.
+// from 1. An error from Endpoint is returned with no rows; that branch is
+// defensive, because no role in the list passed to Endpoint lacks a case there
+// today, and no test reaches it.
 func modelRows(cfg config.Config, cat *model.Catalog) ([]modelRow, error) {
 	roles := cfg.Roles()
 	assigned := make(map[string][]string)

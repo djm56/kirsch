@@ -11,7 +11,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -28,14 +27,14 @@ import (
 type ErrorKind string
 
 const (
-	KindUnavailable ErrorKind = "unavailable"  // 5xx or transient network error on every attempt, or any non-transient network error
-	KindRateLimited ErrorKind = "rate_limited" // 429 on every attempt, or Retry-After beyond maxRetryAfter
+	KindUnavailable ErrorKind = "unavailable"  // a retried failure that never succeeded, or any non-transient network error
+	KindRateLimited ErrorKind = "rate_limited" // 429 on every attempt, or a 429 Retry-After beyond maxRetryAfter
 	KindLockout     ErrorKind = "lockout"      // 429 the Lockout hook recognised
 	KindAuth        ErrorKind = "auth"         // 401 or 403
 	KindConfig      ErrorKind = "config"       // gateway policy error such as MissingSessionID
 	KindBadRequest  ErrorKind = "bad_request"  // any other 400
-	KindBilling     ErrorKind = "billing"      // 402; usage limit reached or billing not set up; never retried
-	KindRedirect    ErrorKind = "redirect"     // any 3xx; never followed
+	KindBilling     ErrorKind = "billing"      // 402; usage limit reached or billing not set up
+	KindRedirect    ErrorKind = "redirect"     // any 3xx
 	KindHTTP        ErrorKind = "http"         // any other non-2xx, or a 2xx other than 200
 	KindStream      ErrorKind = "stream"       // failure while decoding a 200 response
 )
@@ -139,14 +138,8 @@ func New(o Options) (*Client, error) {
 	}, nil
 }
 
-const (
-	maxAttempts   = 4
-	baseBackoff   = 500 * time.Millisecond
-	maxRetryAfter = 60 * time.Second
-	maxErrorBody  = 64 << 10
-)
-
-var retryAfterDigitsOnly = regexp.MustCompile(`^[0-9]+$`)
+// maxErrorBody caps how much of a non-200 response body is read.
+const maxErrorBody = 64 << 10
 
 // fail reports err as the stream's single failure: it emits one EventError
 // carrying err and returns err — unless ctx is done, in which case it emits
@@ -164,16 +157,15 @@ func (c *Client) fail(ctx context.Context, onEvent func(provider.StreamEvent), e
 // Events arrive in stream order. On success the last event is MessageDone and
 // Stream returns nil. On any failure other than cancellation, Stream emits
 // exactly one EventError whose Err is the *Error it returns, and nothing after
-// it. On cancellation Stream returns ctx.Err() unwrapped and emits nothing.
+// it; EventRetrying events may come before it. On cancellation Stream returns
+// ctx.Err() unwrapped and emits nothing more, though EventRetrying events may
+// already have been sent.
 //
-// Retries: at most maxAttempts (4) requests. A 5xx or a transient network error
-// (EOF, connection reset or refused, timeout, temporary DNS failure) waits
-// baseBackoff (500ms), doubled per retry. A 429 waits for Retry-After, given as
-// whole seconds or an HTTP-date; any other form falls back to the backoff, and
-// a wait beyond maxRetryAfter (60s) fails at once. A 429 the Lockout hook
-// recognises is not retried. Nothing is retried once a 200 response has begun
-// to stream. Any other network error, including TLS and certificate failures,
-// fails at once.
+// Retries: Stream sends at most maxAttempts requests. isRetryable says which
+// failures are retried and retryWait how long each wait lasts, including how a
+// Retry-After header is read and when it is refused. Before each wait Stream
+// sends an EventRetrying, which is not terminal. Nothing is retried once a 200
+// response has begun to stream. A cancelled ctx during a wait returns ctx.Err().
 //
 // Failures carry an ErrorKind; see its constants. A 2xx other than 200 is
 // KindHTTP. Redirects are refused through CheckRedirect on a copy of the
@@ -209,16 +201,16 @@ func (c *Client) Stream(ctx context.Context, req provider.Request, onEvent func(
 					if e.Attempts == 0 {
 						e.Attempts = attempt
 					}
-					// retryWait has no body; add this attempt's server text to a 429 it refused to wait for.
-					if e.Kind == KindRateLimited {
-						e.Message = withServerMessage(e.Message, c.serverMessage(body))
-					}
+					// retryWait has no body; add this attempt's server text to the failure it refused to wait for.
+					// Every *Error retryWait returns is a Retry-After refusal, so no Kind check is needed.
+					e.Message = withServerMessage(e.Message, c.serverMessage(body))
 				}
 				return c.fail(ctx, onEvent, waitErr)
 			}
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
+			onEvent(retryEvent(attempt, status, wait, retErr))
 			c.logRetry(attempt, status, wait)
 			if err := c.doSleep(ctx, wait); err != nil {
 				if ctx.Err() != nil {
@@ -296,60 +288,6 @@ func (c *Client) doRequest(ctx context.Context, reqBody []byte) (*http.Response,
 		httpReq.Header.Set("x-opencode-session", c.sessionID)
 	}
 	return c.httpClient.Do(httpReq)
-}
-
-// isRetryable checks if we should retry this response. For 429s, pass the
-// pre-computed lockout verdict; lockout checks are done once per attempt.
-func (c *Client) isRetryable(status int, err error, isLockout bool) bool {
-	if status >= 500 {
-		return true
-	}
-	if status == 429 {
-		return !isLockout
-	}
-	if isNetworkError(err) {
-		return true
-	}
-	return false
-}
-
-// retryWait calculates the wait time before the next attempt. A 429's Retry-After
-// is parsed as integer seconds (failing if > 60s or unparseable), then as an HTTP date
-// (waiting until that time, or failing if the wait exceeds 60s or is unparseable).
-// Other statuses get exponential backoff. A wait that fails returns KindRateLimited.
-func (c *Client) retryWait(status int, headers http.Header, attempt int) (time.Duration, error) {
-	if status == 429 {
-		if retryAfter := headers.Get("Retry-After"); retryAfter != "" {
-			// Try parsing as integer seconds (digits only).
-			if retryAfterDigitsOnly.MatchString(retryAfter) {
-				secs, err := strconv.ParseInt(retryAfter, 10, 64)
-				if err == nil && secs <= 60 {
-					return time.Duration(secs) * time.Second, nil
-				}
-				return 0, &Error{Kind: KindRateLimited, Status: status, Attempts: 0, Message: "retry-after exceeded maximum"}
-			}
-			// Try parsing as HTTP date.
-			if t, err := http.ParseTime(retryAfter); err == nil {
-				wait := time.Until(t)
-				if wait < 0 {
-					wait = 0
-				}
-				if wait > maxRetryAfter {
-					return 0, &Error{Kind: KindRateLimited, Status: status, Attempts: 0, Message: "retry-after exceeded maximum"}
-				}
-				return wait, nil
-			}
-		}
-	}
-	return baseBackoff * time.Duration(1<<(attempt-1)), nil
-}
-
-// logRetry logs a retry attempt.
-func (c *Client) logRetry(attempt int, status int, wait time.Duration) {
-	if c.log == nil {
-		return
-	}
-	c.log.Debug("provider retry", slog.Int("attempt", attempt), slog.Int("status", status), slog.String("wait", wait.String()))
 }
 
 // doSleep waits for the given duration. If Sleep returns an error, that error

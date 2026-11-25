@@ -52,6 +52,13 @@
 # and its own bookkeeping, named M6_*. m6_done unsets the M6_* variables and
 # KIRSCH_BIN, and puts XDG_CONFIG_HOME and XDG_STATE_HOME back.
 #
+# Child shells: the test XDG values stay exported until m6_done runs, so a shell
+# started from this terminal while the setup is active inherits them. Source
+# this file only in a fresh terminal, or run m6_done first. Why: the M6_*
+# variables are not exported, so a child shell has the test XDG values but no
+# saved originals; sourcing there saves the test values as the originals, and
+# its m6_done then restores the test values instead of the real ones.
+#
 # What it does not do: no network, no build, no deletion of a folder.
 # It deletes models.toml with rm -f. m6_done only prints the delete line for
 # the test folder; running it is the operator's call.
@@ -66,7 +73,7 @@
 # first one missing, and return 1. Shell builtins are not checked.
 _m6_need() {
   local t
-  for t in git mkdir rm printf cmp grep printenv; do
+  for t in git mkdir rm grep printenv; do
     command -v "$t" >/dev/null 2>&1 || {
       printf '%s\n' "Not ready: $t was not found. Install it or put it on your PATH, then type: source scripts/m6-test-env.sh"
       return 1
@@ -162,8 +169,9 @@ m6_check() {
 # m6_done: put XDG_CONFIG_HOME and XDG_STATE_HOME back as they were if they were
 # saved (unset if they were unset); if not saved, leave them alone. Unset
 # KIRSCH_BIN and the M6_* variables, print the line that deletes the test
-# folder (when it is on disk), then remove the functions this file defined.
-# Deletes nothing itself. API key variables are left as they are.
+# folder (when one is recorded and it is on disk), then remove the functions
+# this file defined. Deletes nothing itself. API key variables are left as they
+# are.
 m6_done() {
   local d="$M6_DIR"
   if [ -n "$M6_XDG_SAVED" ]; then
@@ -176,7 +184,7 @@ m6_done() {
     echo "The test folder is still on disk. To delete it, paste this line (nothing here deletes it for you):"
     printf 'rm -rf -- %q\n' "$d"
   else
-    echo "Nothing to clean up: no test folder is on disk."
+    echo "No delete line to print: this terminal has no test folder recorded, or the recorded one is gone."
   fi
   unset -f _m6_need _m6_base_config _m6_keys _m6_checks _m6_summary m6_check m6_done
 }
@@ -202,7 +210,9 @@ _m6_setup() {
   d="${HOME%/}/kirsch-m6-test"
   marker="$d/.kirsch-m6-test"
 
-  if [ -e "$d" ] && [ ! -f "$marker" ]; then
+  # -L as well as -e: -e is false for a dangling symlink, so -e alone would let
+  # a dangling symlink at the test folder path past this guard.
+  if { [ -e "$d" ] || [ -L "$d" ]; } && [ ! -f "$marker" ]; then
     printf '%s\n' "Not ready: $d already exists and has no .kirsch-m6-test marker file, so it may not be a Kirsch test folder. Nothing was changed. Move it or delete it yourself, then type: source scripts/m6-test-env.sh"
     return 1
   fi

@@ -75,7 +75,12 @@ func (pm *providerModel) Stream(ctx context.Context, req agent.Request, onEvent 
 	}
 
 	return pm.p.Stream(ctx, preq, func(ev provider.StreamEvent) {
-		onEvent(providerEventToAgent(ev))
+		// An event with no agent counterpart, such as a retry event, is dropped
+		// here. providerModel holds no logger; the Client that sends a retry event
+		// writes its own "provider retry" debug line.
+		if ae, ok := providerEventToAgent(ev); ok {
+			onEvent(ae)
+		}
 	})
 }
 
@@ -125,18 +130,23 @@ func agentBlocksToProvider(in []agent.Block) []provider.Block {
 	return out
 }
 
-// providerEventToAgent maps provider stream events back to agent events.
-func providerEventToAgent(ev provider.StreamEvent) agent.Event {
+// providerEventToAgent maps a provider stream event to its agent event. Each
+// provider.EventType is listed by name; a type with no agent counterpart
+// (EventRetrying, and any value added later without a case here) returns false
+// and the caller drops it, rather than converting it to an agent type by number.
+func providerEventToAgent(ev provider.StreamEvent) (agent.Event, bool) {
 	ae := agent.Event{
-		Type:       agent.EventType(ev.Type),
 		Text:       ev.Text,
 		StopReason: string(ev.StopReason),
 	}
 
 	switch ev.Type {
-	case provider.EventTextDelta, provider.EventThinkingDelta:
-		// Text is already copied above; nothing else to map.
+	case provider.EventTextDelta:
+		ae.Type = agent.EventTextDelta
+	case provider.EventThinkingDelta:
+		ae.Type = agent.EventThinkingDelta
 	case provider.EventThinkingDone:
+		ae.Type = agent.EventThinkingDone
 		if ev.Thinking != nil {
 			ae.Thinking = &agent.Thinking{
 				Text:      ev.Thinking.Text,
@@ -145,16 +155,17 @@ func providerEventToAgent(ev provider.StreamEvent) agent.Event {
 				Data:      ev.Thinking.Data,
 			}
 		}
-	case provider.EventToolCallStart, provider.EventToolCallEnd, provider.EventToolCallDelta:
-		if ev.ToolCall != nil {
-			ae.ToolCall = &agent.ToolCall{
-				ID:    ev.ToolCall.ID,
-				Name:  ev.ToolCall.Name,
-				Input: ev.ToolCall.Input,
-			}
-		}
+	case provider.EventToolCallStart:
+		ae.Type = agent.EventToolCallStart
+		ae.ToolCall = agentToolCall(ev.ToolCall)
+	case provider.EventToolCallDelta:
+		ae.Type = agent.EventToolCallDelta
+		ae.ToolCall = agentToolCall(ev.ToolCall)
+	case provider.EventToolCallEnd:
+		ae.Type = agent.EventToolCallEnd
+		ae.ToolCall = agentToolCall(ev.ToolCall)
 	case provider.EventMessageDone:
-		ae.StopReason = string(ev.StopReason)
+		ae.Type = agent.EventMessageDone
 		if ev.Usage != nil {
 			ae.Usage = &agent.Usage{
 				InputTokens:      ev.Usage.InputTokens,
@@ -164,10 +175,21 @@ func providerEventToAgent(ev provider.StreamEvent) agent.Event {
 			}
 		}
 	case provider.EventError:
+		ae.Type = agent.EventError
 		ae.Err = ev.Err
+	default:
+		return agent.Event{}, false
 	}
 
-	return ae
+	return ae, true
+}
+
+// agentToolCall copies a provider tool call; nil stays nil.
+func agentToolCall(tc *provider.ToolCall) *agent.ToolCall {
+	if tc == nil {
+		return nil
+	}
+	return &agent.ToolCall{ID: tc.ID, Name: tc.Name, Input: tc.Input}
 }
 
 // parseThinkingLevel converts a configuration thinking value to a provider level.

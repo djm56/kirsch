@@ -1,7 +1,9 @@
 package app
 
 import (
+	"context"
 	"testing"
+	"time"
 
 	"github.com/djm56/kirsch/internal/agent"
 	"github.com/djm56/kirsch/internal/provider"
@@ -16,7 +18,7 @@ func TestProviderEventToAgentMapsUsage(t *testing.T) {
 	u := provider.Usage{InputTokens: 11, OutputTokens: 22, CacheReadTokens: 33, CacheWriteTokens: 44}
 
 	t.Run("MessageDone carries all four counts", func(t *testing.T) {
-		ev := providerEventToAgent(provider.StreamEvent{Type: provider.EventMessageDone, Usage: &u})
+		ev, _ := providerEventToAgent(provider.StreamEvent{Type: provider.EventMessageDone, Usage: &u})
 		want := agent.Usage{InputTokens: 11, OutputTokens: 22, CacheReadTokens: 33, CacheWriteTokens: 44}
 		if ev.Usage == nil || *ev.Usage != want {
 			t.Errorf("MessageDone with usage: agent usage = %+v, want %+v", ev.Usage, want)
@@ -24,16 +26,88 @@ func TestProviderEventToAgentMapsUsage(t *testing.T) {
 	})
 
 	t.Run("MessageDone without usage stays nil", func(t *testing.T) {
-		ev := providerEventToAgent(provider.StreamEvent{Type: provider.EventMessageDone})
+		ev, _ := providerEventToAgent(provider.StreamEvent{Type: provider.EventMessageDone})
 		if ev.Usage != nil {
 			t.Errorf("MessageDone without usage: agent usage = %+v, want nil", ev.Usage)
 		}
 	})
 
 	t.Run("a text delta never carries usage", func(t *testing.T) {
-		ev := providerEventToAgent(provider.StreamEvent{Type: provider.EventTextDelta, Text: "x", Usage: &u})
+		ev, _ := providerEventToAgent(provider.StreamEvent{Type: provider.EventTextDelta, Text: "x", Usage: &u})
 		if ev.Usage != nil {
 			t.Errorf("text delta: agent usage = %+v, want nil", ev.Usage)
 		}
 	})
+}
+
+// TestProviderEventToAgentMapsEveryType calls providerEventToAgent once for each
+// provider.EventType, walking the values from zero until String reports one it
+// does not know, so a value added without a row here fails. Each mapped type must
+// land on its agent counterpart; EventRetrying must be reported unmapped.
+func TestProviderEventToAgentMapsEveryType(t *testing.T) {
+	want := map[provider.EventType]agent.EventType{
+		provider.EventTextDelta:     agent.EventTextDelta,
+		provider.EventThinkingDelta: agent.EventThinkingDelta,
+		provider.EventThinkingDone:  agent.EventThinkingDone,
+		provider.EventToolCallStart: agent.EventToolCallStart,
+		provider.EventToolCallDelta: agent.EventToolCallDelta,
+		provider.EventToolCallEnd:   agent.EventToolCallEnd,
+		provider.EventMessageDone:   agent.EventMessageDone,
+		provider.EventError:         agent.EventError,
+	}
+	seen := 0
+	for et := provider.EventTextDelta; et.String() != "EventUnknown"; et++ {
+		seen++
+		ae, ok := providerEventToAgent(provider.StreamEvent{Type: et})
+		wantType, mapped := want[et]
+		if ok != mapped {
+			t.Errorf("%v: ok = %v, want %v", et, ok, mapped)
+			continue
+		}
+		if mapped && ae.Type != wantType {
+			t.Errorf("%v: agent type = %v, want %v", et, ae.Type, wantType)
+		}
+	}
+	if seen != len(want)+1 {
+		t.Errorf("walked %d provider event types, table has %d mapped plus EventRetrying", seen, len(want))
+	}
+}
+
+// TestProviderEventToAgentRetryingUnmapped calls providerEventToAgent with a
+// retry event: it is reported unmapped, and the zero agent.Event it returns is
+// not the usage event the old numeric cast produced. The mapped cases in
+// TestProviderEventToAgentMapsEveryType are the positive control.
+func TestProviderEventToAgentRetryingUnmapped(t *testing.T) {
+	ae, ok := providerEventToAgent(provider.StreamEvent{Type: provider.EventRetrying, Retry: &provider.RetryInfo{Attempt: 1}})
+	if ok || ae.Type == agent.EventUsage {
+		t.Fatalf("ok = %v, type = %v, want unmapped", ok, ae.Type)
+	}
+}
+
+// retryingProvider is a provider.Provider that sends a retry event between two
+// ordinary events.
+type retryingProvider struct{}
+
+// Stream sends a text delta, a retry event, then MessageDone.
+func (retryingProvider) Stream(_ context.Context, _ provider.Request, onEvent func(provider.StreamEvent)) error {
+	onEvent(provider.StreamEvent{Type: provider.EventTextDelta, Text: "hi"})
+	onEvent(provider.StreamEvent{Type: provider.EventRetrying, Retry: &provider.RetryInfo{Attempt: 1, Wait: time.Second, Status: 529, Reason: "529"}})
+	onEvent(provider.StreamEvent{Type: provider.EventMessageDone, StopReason: provider.StopEndTurn})
+	return nil
+}
+
+// TestProviderModelStreamDropsRetryEvent calls providerModel.Stream, the adapter
+// the agent drives, not a whole agent turn. The retry event never reaches the
+// agent callback; the text delta and MessageDone sent through the same callback
+// do, so an empty result cannot pass for a dropped event.
+func TestProviderModelStreamDropsRetryEvent(t *testing.T) {
+	pm := &providerModel{p: retryingProvider{}, model: "m"}
+	var got []agent.Event
+	err := pm.Stream(context.Background(), agent.Request{MaxTokens: 1}, func(e agent.Event) { got = append(got, e) })
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	if len(got) != 2 || got[0].Type != agent.EventTextDelta || got[0].Text != "hi" || got[1].Type != agent.EventMessageDone {
+		t.Fatalf("agent events = %+v, want a text delta then MessageDone", got)
+	}
 }

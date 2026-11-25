@@ -518,33 +518,17 @@ the m6-d3 changes.
    The time differs from run to run. The `ok` and the package name must match.
 
 2. `npm run test:m6-test-env`
-   Expected: npm first prints a short banner, then one line per case, each
-   starting `PASS`. No line starts with `FAIL`, and the last line ends with
-   `0 failed, 0 skipped`. The run runs each case under bash and under zsh, in a
-   temporary home folder, and changes nothing in your real one.
+   Expected: npm prints a short banner, then one line per case, each starting
+   `PASS` (or one `SKIP` line in place of the zsh cases when zsh is not
+   installed). No line starts with `FAIL`. The last line reads
+   `N passed, 0 failed, 0 skipped`, where N is the number of PASS lines. The
+   run runs each case under bash and, where installed, under zsh, in a temporary
+   home folder, and changes nothing in your real one.
+
+   For example (captured 2026-11-25):
 
    ```
-   PASS bash: fresh setup makes the layout, marker, base config, repo and exports
-   PASS bash: an existing models.toml is deleted and announced, a neighbour stays
-   PASS bash: sourcing again rewrites a changed config.toml and says so
-   PASS bash: a folder without the marker gives Not ready: and nothing is created or changed
-   PASS bash: running it as a program prints the must-be-sourced message and exits non-zero
-   PASS bash: m6_done restores set XDG variables, unsets its own, prints the delete line
-   PASS bash: m6_done unsets XDG variables that were unset before sourcing
-   PASS bash: API key variables set before sourcing are unchanged after sourcing and after m6_done
-   PASS bash: summary shows the key variable name, never its value, and says not set when none is
-   PASS bash: m6_check passes on a good setup and fails when repo/.git is gone
-   PASS zsh: fresh setup makes the layout, marker, base config, repo and exports
-   PASS zsh: an existing models.toml is deleted and announced, a neighbour stays
-   PASS zsh: sourcing again rewrites a changed config.toml and says so
-   PASS zsh: a folder without the marker gives Not ready: and nothing is created or changed
-   PASS zsh: running it as a program prints the must-be-sourced message and exits non-zero
-   PASS zsh: m6_done restores set XDG variables, unsets its own, prints the delete line
-   PASS zsh: m6_done unsets XDG variables that were unset before sourcing
-   PASS zsh: API key variables set before sourcing are unchanged after sourcing and after m6_done
-   PASS zsh: summary shows the key variable name, never its value, and says not set when none is
-   PASS zsh: m6_check passes on a good setup and fails when repo/.git is gone
-   20 passed, 0 failed, 0 skipped
+   34 passed, 0 failed, 0 skipped
    ```
 
 **Your steps (operator)**
@@ -688,7 +672,233 @@ any further step. Running the `rm -rf` line is your call; the crew does not run 
 Covers: m6-d4 (retry with backoff), m6-d5 (fallback endpoint), m6-d6 (truncation guard),
 m6-d7 (doom-loop approval card).
 
-*Test steps to be added when m6-d4 through m6-d7 land.*
+### m6-d4 — Retry with backoff
+
+**Technical checks (crew)**
+
+Run these from the top folder of Kirsch. Each command names its expected result.
+The outputs were captured on 2026-11-25 with Go 1.26.11 (the toolchain in `go.mod`),
+on the working tree that holds the m6-d4 changes, before the m6-d4 commit.
+
+1. `go test -count=1 -run 'Retry' ./internal/provider/anthropic/`
+   Expected: one line starting `ok`, no line starting `FAIL`, then the prompt returns.
+
+   ```
+   ok  	github.com/djm56/kirsch/internal/provider/anthropic	0.375s
+   ```
+
+   The time differs from run to run. The `ok` and the package name must match.
+
+2. `go test -count=1 -run 'ProviderEventToAgent|ProviderModelStream' ./internal/app/`
+   Expected: one line starting `ok`, no line starting `FAIL`, then the prompt returns.
+
+   ```
+   ok  	github.com/djm56/kirsch/internal/app	0.292s
+   ```
+
+3. `npm run test:m6-fake-endpoint`
+   Expected: one `PASS` line for each case, no line starting `FAIL`, and the last
+   line reads `passed=N failed=0`, where N is the number of `PASS` lines.
+
+   For example (captured 2026-11-25):
+
+   ```
+   passed=16 failed=0
+   ```
+
+**Fake endpoint**
+
+The steps use `scripts/m6-fake-endpoint.py`, a local stand-in for the provider. It is
+a test tool, not part of Kirsch, and it needs Python 3 only. Start it in a second
+Terminal tab, from the kirsch folder, with the sequence the step names:
+
+```bash
+python3 scripts/m6-fake-endpoint.py --port 8789 --sequence 529,529,200
+```
+
+It listens on `127.0.0.1` only, so no other machine can reach it. It prints one line
+for each request it answers, giving the request number and the status. It never prints
+your key, the request headers or the request body. Stop it with Ctrl-C in its tab,
+and start it again with the next step's sequence. If it prints
+`cannot bind 127.0.0.1:8789`, another program is using that port: stop that program,
+or pick another port and change `base_url` in the config to match.
+
+**Your steps (operator)**
+
+**Execution context for this section.** Run the steps in a Terminal in which you have
+sourced `scripts/m6-test-env.sh` (the setup above), so `KIRSCH_BIN` is set. If the
+setup warns that `bin/kirsch` does not exist, run `npm run build` from the kirsch folder
+first. Sourcing the setup script rewrites `config.toml` to the base block, so write the
+config below after you source it, and do not source the script again between steps.
+Each step starts from an empty debug log, which the commands delete first. Session data
+goes to `~/kirsch-m6-test/data`, and the repository is `~/kirsch-m6-test/repo`.
+
+Before step 1, in the Kirsch tab, run:
+
+```bash
+source scripts/m6-test-env.sh
+cat > ~/kirsch-m6-test/config/kirsch/config.toml <<'EOF'
+[session]
+storage_dir = "~/kirsch-m6-test/data"
+
+[provider.fake]
+base_url = "http://127.0.0.1:8789/v1"
+auth = "x-api-key"
+api_key_env = "FAKE_ENDPOINT_KEY"
+model = "fake-model"
+
+[models]
+main = "fake"
+EOF
+export FAKE_ENDPOINT_KEY=test
+cd ~/kirsch-m6-test/repo
+```
+
+The key variable needs only a non-empty value; the fake does not check it.
+
+For each step below, the Kirsch tab runs the same three things: delete the old debug
+log, start Kirsch with the debug log on, then type the prompt, wait, and quit:
+
+```bash
+rm -f ~/kirsch-m6-test/state/kirsch/debug.log
+KIRSCH_DEBUG=1 "$KIRSCH_BIN" --new
+```
+
+Type `say hello`, press Enter, wait for the reply or the card, then type `/quit` and press
+Enter. Quitting is `/quit` (see [usage.md](../../../doc/usage.md#slash-commands)).
+
+**m6-d4 step 1 — Two busy replies, then a good one.** Start the fake with
+`--sequence 529,529,200`, then run the three things above.
+
+You should see the reply `Hello from the fake endpoint.` after a few seconds. A notice
+reads `· Unknown model: cost display unavailable; conservative budget in use.`; that
+is expected, because `fake-model` is not in the catalog.
+
+The fake's tab shows these lines:
+
+```
+base_url http://127.0.0.1:8789/v1 sequence 529,529,200
+request 1: status 529, Retry-After not sent
+request 2: status 529, Retry-After not sent
+request 3: status 200, Retry-After not sent
+```
+
+Then run `grep 'provider retry' ~/kirsch-m6-test/state/kirsch/debug.log`. You should see
+exactly these two lines:
+
+```
+{"time":"2026-11-25T23:03:01.072702+02:00","level":"DEBUG","msg":"provider retry","attempt":1,"status":529,"wait":"1s"}
+{"time":"2026-11-25T23:03:02.085835+02:00","level":"DEBUG","msg":"provider retry","attempt":2,"status":529,"wait":"4s"}
+```
+
+Your timestamps differ; the `attempt`, `status` and `wait` fields must match.
+
+- [ ] m6-d4 step 1: the reply appears; the fake shows request 1 at 529, request 2 at 529 and request 3 at 200; the debug log has exactly two `provider retry` lines, with waits `1s` and `4s`.
+
+**m6-d4 step 2 — Three busy replies, then an error card.** Start the fake with
+`--sequence 529`. The last entry repeats, so every request is a 529. Run the three things above.
+
+You should see an error card titled `turn_error`. Its text, with the card's border
+removed, is exactly this:
+
+```
+agent: model stream: provider_error: unavailable: service unavailable: server said "fake 529"
+```
+
+The fake's tab shows exactly three requests:
+
+```
+base_url http://127.0.0.1:8789/v1 sequence 529
+request 1: status 529, Retry-After not sent
+request 2: status 529, Retry-After not sent
+request 3: status 529, Retry-After not sent
+```
+
+The debug log has exactly two `provider retry` lines, and the third failure gives no retry:
+
+```
+{"time":"2026-11-25T23:03:19.882577+02:00","level":"DEBUG","msg":"provider retry","attempt":1,"status":529,"wait":"1s"}
+{"time":"2026-11-25T23:03:20.885767+02:00","level":"DEBUG","msg":"provider retry","attempt":2,"status":529,"wait":"4s"}
+```
+
+- [ ] m6-d4 step 2: the card's text matches the line above; the fake shows exactly three requests, all 529; the debug log has exactly two `provider retry` lines.
+
+**m6-d4 step 3 — A refused key, no retry.** Start the fake with `--sequence 401`. Run the three things above.
+
+You should see an error card titled `turn_error` at once. Its text is exactly this,
+joined here because the card wraps it:
+
+```
+agent: model stream: provider_error: auth: provider "fake" rejected the API key (HTTP 401); set KIRSCH_FAKE_ENDPOINT_KEY or FAKE_ENDPOINT_KEY
+```
+
+The fake's tab shows exactly one request:
+
+```
+base_url http://127.0.0.1:8789/v1 sequence 401
+request 1: status 401, Retry-After not sent
+```
+
+`grep 'provider retry' ~/kirsch-m6-test/state/kirsch/debug.log` prints nothing.
+
+- [ ] m6-d4 step 3: the card appears at once with the text above; the fake shows exactly one request; the grep prints nothing.
+
+**m6-d4 step 4 — One retry, with the provider's wait.** Start the fake with
+`--sequence 429,200 --retry-after 2`. Run the three things above.
+
+You should see the reply `Hello from the fake endpoint.`. The fake's tab shows:
+
+```
+base_url http://127.0.0.1:8789/v1 sequence 429,200
+request 1: status 429, Retry-After sent
+request 2: status 200, Retry-After not sent
+```
+
+The debug log has one `provider retry` line, and its wait is `2s`:
+
+```
+{"time":"2026-11-25T23:03:48.420799+02:00","level":"DEBUG","msg":"provider retry","attempt":1,"status":429,"wait":"2s"}
+```
+
+- [ ] m6-d4 step 4: the reply appears; the fake shows `Retry-After sent` on request 1 and 200 on request 2; the debug log's one `provider retry` line has `"wait":"2s"`.
+
+**m6-d4 step 5 — Cancel during a wait (not observed by the crew).** The intended
+check is: start the fake with `--sequence 529,529,200`, send the prompt, and press Esc
+during the wait before the next request. Esc is the cancel key (see
+[usage.md](../../../doc/usage.md#keys)). The turn should stop without an error card.
+The fake should show one request, or two if Esc lands only during the second wait.
+
+The crew could not drive this step. In the crew's runs, Kirsch processed the Esc
+about six seconds after it was sent, when the third request had already returned the
+reply. The 1-second and 4-second waits are too short for an automated Esc. The captured
+run below shows that: the cancel came after the turn had finished, not during a wait.
+
+Captured run (the fake's tab and the debug log; not a pass):
+
+```
+base_url http://127.0.0.1:8789/v1 sequence 529,529,200
+request 1: status 529, Retry-After not sent
+request 2: status 529, Retry-After not sent
+request 3: status 200, Retry-After not sent
+```
+
+```
+{"time":"2026-11-25T23:09:02.621625+02:00","level":"DEBUG","msg":"tui submitted","text":"say hello"}
+{"time":"2026-11-25T23:09:02.625508+02:00","level":"DEBUG","msg":"provider retry","attempt":1,"status":529,"wait":"1s"}
+{"time":"2026-11-25T23:09:03.637422+02:00","level":"DEBUG","msg":"provider retry","attempt":2,"status":529,"wait":"4s"}
+{"time":"2026-11-25T23:09:09.136645+02:00","level":"DEBUG","msg":"tui requested cancel"}
+```
+
+What the code says should happen (not observed): a cancel during a wait ends the
+request with a bare `context.Canceled`, after the requests already sent and with no
+further request. The test that asserts this cancels during the first 1-second wait and
+checks for one request and a bare cancel error (`internal/provider/anthropic/retry_test.go:236-265`).
+
+- [ ] m6-d4 step 5: the turn stops with no error card. Write down the number of request lines the fake printed (one, or two) and whether Esc was sent during a wait. This is not a pass until you have seen it.
+
+---
+
+*Test steps for m6-d5, m6-d6 and m6-d7 to be added when those land.*
 
 ---
 

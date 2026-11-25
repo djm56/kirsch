@@ -126,9 +126,9 @@ func TestClientRetryAfterEdges(t *testing.T) {
 		sleeps []time.Duration
 	}{
 		{"zero", "0", 2, "", []time.Duration{0}},
-		{"negative", "-5", 2, "", []time.Duration{500 * time.Millisecond}},
-		{"unit suffix", "5m", 2, "", []time.Duration{500 * time.Millisecond}},
-		{"fraction", "1.5", 2, "", []time.Duration{500 * time.Millisecond}},
+		{"negative", "-5", 2, "", []time.Duration{time.Second}},
+		{"unit suffix", "5m", 2, "", []time.Duration{time.Second}},
+		{"fraction", "1.5", 2, "", []time.Duration{time.Second}},
 		{"overflow", "99999999999999999999", 1, KindRateLimited, nil},
 		{"past date", past, 2, "", []time.Duration{0}},
 		{"far date", far, 1, KindRateLimited, nil},

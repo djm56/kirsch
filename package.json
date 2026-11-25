@@ -36,6 +36,7 @@
     "plan:status": "bash scripts/plan-status.sh",
     "test:plan-status": "bash scripts/plan-status-test.sh",
     "test:m6-test-env": "bash scripts/m6-test-env-test.sh",
+    "test:m6-fake-endpoint": "bash scripts/m6-fake-endpoint-test.sh",
 
     "tools": "bash scripts/install-tools.sh",
     "ci": "npm run check && npm run security && npm run test:race",

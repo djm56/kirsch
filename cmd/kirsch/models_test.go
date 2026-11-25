@@ -16,8 +16,8 @@ import (
 	"github.com/djm56/kirsch/internal/model"
 )
 
-// These tests call isolatedEnv first, which points the config home at a temp
-// directory.
+// These tests call isolatedEnv first, which isolates the environment as
+// isolatedEnv describes.
 
 // modelsRun calls run() with "models" ahead of args, so the subcommand
 // dispatch, the --json guard and runModels are on the path, and returns stdout,
@@ -217,9 +217,9 @@ func TestModelsJSON(t *testing.T) {
 
 // TestModelsJSONGuard runs --json with doctor, with resume and with no
 // subcommand and asserts the error text and that nothing reaches stdout.
-// Control: the same flag with
-// `models` prints, so an empty stdout comes from the guard. run is called
-// directly because the guard sits in run, ahead of every subcommand.
+// Control: the same flag with `models` prints, so an empty stdout comes from
+// the guard. run is called directly because the guard sits in run, ahead of
+// every subcommand.
 func TestModelsJSONGuard(t *testing.T) {
 	isolatedEnv(t)
 	t.Chdir(t.TempDir())

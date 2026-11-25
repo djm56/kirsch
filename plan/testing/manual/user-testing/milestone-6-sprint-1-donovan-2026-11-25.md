@@ -496,33 +496,17 @@ the m6-d3 changes.
    The time differs from run to run. The `ok` and the package name must match.
 
 2. `npm run test:m6-test-env`
-   Expected: npm first prints a short banner, then one line per case, each
-   starting `PASS`. No line starts with `FAIL`, and the last line ends with
-   `0 failed, 0 skipped`. The run runs each case under bash and under zsh, in a
-   temporary home folder, and changes nothing in your real one.
+   Expected: npm prints a short banner, then one line per case, each starting
+   `PASS` (or one `SKIP` line in place of the zsh cases when zsh is not
+   installed). No line starts with `FAIL`. The last line reads
+   `N passed, 0 failed, 0 skipped`, where N is the number of PASS lines. The
+   run runs each case under bash and, where installed, under zsh, in a temporary
+   home folder, and changes nothing in your real one.
+
+   For example (captured 2026-11-25):
 
    ```
-   PASS bash: fresh setup makes the layout, marker, base config, repo and exports
-   PASS bash: an existing models.toml is deleted and announced, a neighbour stays
-   PASS bash: sourcing again rewrites a changed config.toml and says so
-   PASS bash: a folder without the marker gives Not ready: and nothing is created or changed
-   PASS bash: running it as a program prints the must-be-sourced message and exits non-zero
-   PASS bash: m6_done restores set XDG variables, unsets its own, prints the delete line
-   PASS bash: m6_done unsets XDG variables that were unset before sourcing
-   PASS bash: API key variables set before sourcing are unchanged after sourcing and after m6_done
-   PASS bash: summary shows the key variable name, never its value, and says not set when none is
-   PASS bash: m6_check passes on a good setup and fails when repo/.git is gone
-   PASS zsh: fresh setup makes the layout, marker, base config, repo and exports
-   PASS zsh: an existing models.toml is deleted and announced, a neighbour stays
-   PASS zsh: sourcing again rewrites a changed config.toml and says so
-   PASS zsh: a folder without the marker gives Not ready: and nothing is created or changed
-   PASS zsh: running it as a program prints the must-be-sourced message and exits non-zero
-   PASS zsh: m6_done restores set XDG variables, unsets its own, prints the delete line
-   PASS zsh: m6_done unsets XDG variables that were unset before sourcing
-   PASS zsh: API key variables set before sourcing are unchanged after sourcing and after m6_done
-   PASS zsh: summary shows the key variable name, never its value, and says not set when none is
-   PASS zsh: m6_check passes on a good setup and fails when repo/.git is gone
-   20 passed, 0 failed, 0 skipped
+   34 passed, 0 failed, 0 skipped
    ```
 
 **Your steps (operator)**

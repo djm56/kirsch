@@ -9,7 +9,8 @@
 # fault.
 #
 # Every case runs the script in a fresh shell (bash, and zsh when it is on PATH)
-# with HOME set to a new folder under a mktemp -d folder, never the real home.
+# with HOME set to a folder under a mktemp -d folder (empty in the case that
+# tests an empty HOME), never the real home.
 # XDG_CONFIG_HOME, XDG_STATE_HOME, OPENCODE_API_KEY and
 # KIRSCH_OPENCODE_API_KEY are removed from the shell's environment first, and so
 # is M6_TEST_ENV_BIN (the m6_done case counts variables that start with M6_), so
@@ -17,10 +18,13 @@
 # produced by the script under test.
 #
 # Runs from the repository root, because the script finds the kirsch folder with
-# git rev-parse from the current folder. Prints PASS, FAIL or SKIP per case,
-# then one line with the passed, failed and skipped counts. Exits non-zero if
-# any case fails, or if no case ran. At the end it deletes the mktemp -d folder
-# it made, with rm -rf, after checking the name.
+# git rev-parse from the current folder. Prints PASS or FAIL per case, and when
+# zsh is not on PATH one SKIP line in place of the zsh cases (and one SKIP line
+# per shell for the empty-HOME case when / is writable or /kirsch-m6-test
+# exists), then one line with
+# the passed, failed and skipped counts. Exits non-zero if any case fails, or if
+# no case ran. At the end it deletes the mktemp -d folder it made, with rm -rf,
+# after checking the name.
 
 # The snippets passed to run_in are single-quoted on purpose: they expand in the
 # shell under test, not here.
@@ -90,6 +94,24 @@ has_line() { grep -qxF -- "$2" <<<"$1"; }
 # Assert that the output contains the text anywhere.   $1 output  $2 text
 has_text() { grep -qF -- "$2" <<<"$1"; }
 
+# Absolute path of the script under test, for the case that runs from outside
+# the repository. BIN is relative to the repository root unless it is absolute.
+case "$BIN" in
+  /*) ABS_BIN="$BIN" ;;
+  *) ABS_BIN="$REPO/$BIN" ;;
+esac
+
+# Folders of symlinks to the external programs the script needs, for the
+# missing-tool case: TOOLS_ALL holds all of them, TOOLS_NOGREP all but grep.
+TOOLS_ALL="$TMP/tools-all"
+TOOLS_NOGREP="$TMP/tools-nogrep"
+mkdir "$TOOLS_ALL" "$TOOLS_NOGREP" || { echo "FAIL could not make the tool folders"; exit 1; }
+for tool in git mkdir rm grep printenv; do
+  src=$(command -v "$tool") || { echo "FAIL $tool is not on PATH"; exit 1; }
+  ln -s "$src" "$TOOLS_ALL/$tool"
+  [ "$tool" = grep ] || ln -s "$src" "$TOOLS_NOGREP/$tool"
+done
+
 SHELLS="bash"
 if command -v zsh >/dev/null 2>&1; then SHELLS="bash zsh"; else echo "SKIP zsh cases (zsh is not on PATH)"; skipped=$((skipped + 1)); fi
 
@@ -158,7 +180,13 @@ for sh in $SHELLS; do
   # unsets KIRSCH_BIN, the M6_* variables and the functions, and prints the
   # delete line without running it.
   new_home; t="$h/kirsch-m6-test"
-  out=$(run_in "$sh" "$h" 'export XDG_CONFIG_HOME=/orig/cfg XDG_STATE_HOME=; source "$SCRIPT" >/dev/null; m6_done; echo "XCH=${XDG_CONFIG_HOME-unset}"; echo "XST=${XDG_STATE_HOME-unset}"; echo "KB=${KIRSCH_BIN-unset}"; echo "M6VARS=$(set | grep -c "^M6_")"; type m6_check >/dev/null 2>&1 && echo "FN=defined" || echo "FN=gone"')
+  # The absence checks below are paired with a presence check made just before
+  # m6_done, so "0 variables, function gone" cannot come from a setup that never
+  # made them.
+  out=$(run_in "$sh" "$h" 'export XDG_CONFIG_HOME=/orig/cfg XDG_STATE_HOME=; source "$SCRIPT" >/dev/null; echo "M6VARS_BEFORE=$(set | grep -c "^M6_")"; type m6_check >/dev/null 2>&1 && echo "FN_BEFORE=defined" || echo "FN_BEFORE=gone"; m6_done; echo "XCH=${XDG_CONFIG_HOME-unset}"; echo "XST=${XDG_STATE_HOME-unset}"; echo "KB=${KIRSCH_BIN-unset}"; echo "M6VARS=$(set | grep -c "^M6_")"; type m6_check >/dev/null 2>&1 && echo "FN=defined" || echo "FN=gone"')
+  has_line "$out" "M6VARS_BEFORE=0" && bad "no M6_ variables existed before m6_done: $out"
+  has_text "$out" "M6VARS_BEFORE=" || bad "M6_ count before m6_done missing: $out"
+  has_line "$out" "FN_BEFORE=defined" || bad "m6_check was not a function before m6_done: $out"
   has_line "$out" "XCH=/orig/cfg" || bad "XDG_CONFIG_HOME not restored: $out"
   has_line "$out" "XST=" || bad "empty XDG_STATE_HOME not restored as set-but-empty: $out"
   has_line "$out" "KB=unset" || bad "KIRSCH_BIN still set"
@@ -174,6 +202,26 @@ for sh in $SHELLS; do
   has_line "$out" "XCH=unset" || bad "XDG_CONFIG_HOME not unset: $out"
   has_line "$out" "XST=unset" || bad "XDG_STATE_HOME not unset: $out"
   finish "$sh: m6_done unsets XDG variables that were unset before sourcing"
+
+  # m6_done's else-branch message, for both ways to reach it. A second m6_done
+  # call is not possible (the first removes the functions), so (a) unsets M6_DIR,
+  # which is what a second call would have found. The with-folder case above
+  # ("restores set XDG variables ... prints the delete line") is the control: the
+  # same m6_done prints the delete line there and the else message here.
+  # (a) no folder recorded: M6_DIR is unset before m6_done runs.
+  new_home
+  out=$(run_in "$sh" "$h" 'source "$SCRIPT" >/dev/null; unset M6_DIR; m6_done')
+  has_line "$out" "No delete line to print: this terminal has no test folder recorded, or the recorded one is gone." || bad "no else message with no folder recorded: $out"
+  has_text "$out" "rm -rf --" && bad "a delete line was printed with no folder recorded: $out"
+  finish "$sh: m6_done with no folder recorded prints the else message and no delete line"
+
+  # (b) recorded folder gone.
+  new_home; t="$h/kirsch-m6-test"
+  out=$(run_in "$sh" "$h" 'source "$SCRIPT" >/dev/null; [ -d "$M6_DIR" ] && echo "DIR_BEFORE=present"; rm -rf -- "$M6_DIR"; m6_done')
+  has_line "$out" "DIR_BEFORE=present" || bad "the test folder was not there before removal: $out"
+  has_line "$out" "No delete line to print: this terminal has no test folder recorded, or the recorded one is gone." || bad "no else message with the folder gone: $out"
+  has_text "$out" "rm -rf -- $t" && bad "a delete line was printed for a folder that is gone: $out"
+  finish "$sh: m6_done with the recorded folder gone prints the else message and no delete line"
 
   # An exported key is still there, unchanged, after sourcing and after m6_done.
   new_home
@@ -202,6 +250,91 @@ for sh in $SHELLS; do
   has_line "$out" "rc2=1" || bad "m6_check passed with .git missing: $out"
   has_text "$out" "Not ready: $t/repo is not a Git repository" || bad "no Not ready: line for the missing .git: $out"
   finish "$sh: m6_check passes on a good setup and fails when repo/.git is gone"
+
+  # m6_check fails when config.toml loses its storage_dir line. Control: rc1 is
+  # a pass on the same setup before the line is removed.
+  new_home; t="$h/kirsch-m6-test"
+  out=$(run_in "$sh" "$h" 'source "$SCRIPT" >/dev/null; m6_check >/dev/null; echo "rc1=$?"; printf "[session]\n" > "$HOME/kirsch-m6-test/config/kirsch/config.toml"; m6_check; echo "rc2=$?"')
+  has_line "$out" "rc1=0" || bad "m6_check failed on a good setup: $out"
+  has_line "$out" "rc2=1" || bad "m6_check passed with the storage_dir line removed: $out"
+  has_text "$out" "lost its storage_dir line" || bad "no storage_dir message: $out"
+  finish "$sh: m6_check fails when config.toml loses its storage_dir line"
+
+  # m6_check fails when XDG_CONFIG_HOME points somewhere else. Control: rc1.
+  new_home
+  out=$(run_in "$sh" "$h" 'source "$SCRIPT" >/dev/null; m6_check >/dev/null; echo "rc1=$?"; export XDG_CONFIG_HOME=/elsewhere/cfg; m6_check; echo "rc2=$?"')
+  has_line "$out" "rc1=0" || bad "m6_check failed on a good setup: $out"
+  has_line "$out" "rc2=1" || bad "m6_check passed with XDG_CONFIG_HOME elsewhere: $out"
+  has_text "$out" "this terminal is not set up for testing" || bad "no not-set-up message: $out"
+  finish "$sh: m6_check fails when XDG_CONFIG_HOME points outside the test folder"
+
+  # An empty HOME is refused with its own message and nothing is made. The
+  # specific message is asserted because other refusals also print Not ready:.
+  # The control is the fresh-setup case above.
+  # Hazard: if the HOME guard (the -z "$HOME" test in _m6_setup) regressed, the
+  # script would build its folder, marker and repo at /kirsch-m6-test, outside
+  # the temp folder, where cleanup does not reach. So the case runs only when
+  # that path is absent (an existing one is not from this run) and / is not
+  # writable; otherwise it is skipped and counted.
+  if [ -e /kirsch-m6-test ] || [ -w / ]; then
+    echo "SKIP $sh: an empty HOME case (/kirsch-m6-test exists or / is writable)"
+    skipped=$((skipped + 1))
+  else
+    new_home
+    out=$(run_in "$sh" "" 'source "$SCRIPT"; echo "rc=$?"; echo "XCH=${XDG_CONFIG_HOME-unset}"; echo "KB=${KIRSCH_BIN-unset}"')
+    has_text "$out" "Not ready: HOME is empty" || bad "no HOME-is-empty message: $out"
+    has_line "$out" "Ready." && bad "printed Ready."
+    has_line "$out" "rc=1" || bad "source did not return 1"
+    has_line "$out" "XCH=unset" || bad "XDG_CONFIG_HOME was set"
+    has_line "$out" "KB=unset" || bad "KIRSCH_BIN was set"
+    [ ! -e "/kirsch-m6-test" ] || bad "a test folder was made at the filesystem root"
+    finish "$sh: an empty HOME gives Not ready: and nothing is created"
+  fi
+
+  # Sourcing from a folder outside any repository (script path absolute, repo
+  # search capped at $TMP) fails at git rev-parse. Control: the fresh-setup case
+  # above is the same script run from inside the repository.
+  new_home; mkdir "$h/outside"
+  out=$(run_in "$sh" "$h" "export GIT_CEILING_DIRECTORIES='$TMP'; cd '$h/outside' && source '$ABS_BIN'; echo \"rc=\$?\"")
+  has_text "$out" "Not ready: git could not find the kirsch folder" || bad "no git-failure message: $out"
+  has_line "$out" "rc=1" || bad "source did not return 1: $out"
+  [ ! -e "$h/kirsch-m6-test" ] || bad "a test folder was made"
+  finish "$sh: sourcing outside a repository gives Not ready: and nothing is created"
+
+  # A dangling symlink at the test folder path is refused like an unmarked
+  # folder. The message is asserted because mkdir -p failing on the symlink
+  # would also print Not ready:.
+  new_home; t="$h/kirsch-m6-test"
+  ln -s "$h/nowhere" "$t"
+  out=$(run_in "$sh" "$h" 'source "$SCRIPT"; echo "rc=$?"')
+  has_text "$out" "already exists and has no .kirsch-m6-test marker" || bad "no marker refusal: $out"
+  has_line "$out" "rc=1" || bad "source did not return 1: $out"
+  [ -L "$t" ] || bad "the symlink was removed or replaced"
+  [ ! -e "$h/nowhere" ] || bad "the symlink target was made"
+  finish "$sh: a dangling symlink at the test folder path gives Not ready: and is left alone"
+
+  # A HOME containing a space works end to end, and the delete line quotes it.
+  new_home; mkdir "$h/a b"; t="$h/a b/kirsch-m6-test"
+  out=$(run_in "$sh" "$h/a b" 'source "$SCRIPT"; echo "rc=$?"; echo "XCH=${XDG_CONFIG_HOME-unset}"; m6_done')
+  has_line "$out" "rc=0" || bad "source did not return 0: $out"
+  has_line "$out" "XCH=$t/config" || bad "XDG_CONFIG_HOME not exported as expected: $out"
+  [ -f "$t/.kirsch-m6-test" ] || bad "missing marker file"
+  [ -f "$t/config/kirsch/config.toml" ] || bad "missing config.toml"
+  has_line "$out" "rm -rf -- $h/a\\ b/kirsch-m6-test" || bad "delete line not quoted: $out"
+  finish "$sh: a HOME containing a space sets up and m6_done quotes the delete line"
+
+  # A required tool missing from PATH is named. PATH is narrowed inside the
+  # shell, after it has started, so the shell itself is still found. Control:
+  # the same narrow folder with grep added is Ready.
+  new_home
+  out=$(run_in "$sh" "$h" "PATH='$TOOLS_NOGREP'; source \"\$SCRIPT\"; echo \"rc=\$?\"")
+  has_text "$out" "Not ready: grep was not found" || bad "grep not named: $out"
+  has_line "$out" "rc=1" || bad "source did not return 1: $out"
+  [ ! -e "$h/kirsch-m6-test" ] || bad "a test folder was made"
+  new_home
+  out=$(run_in "$sh" "$h" "PATH='$TOOLS_ALL'; source \"\$SCRIPT\"; echo \"rc=\$?\"")
+  has_line "$out" "Ready." || bad "control did not reach Ready.: $out"
+  finish "$sh: a missing required tool is named in Not ready: and nothing is created"
 done
 
 # A run that executed no cases proves nothing.

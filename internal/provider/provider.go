@@ -8,6 +8,7 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"time"
 )
 
 // Provider is the interface that model providers must implement.
@@ -178,6 +179,11 @@ const (
 	EventMessageDone
 	// EventError is an error event.
 	EventError
+	// EventRetrying reports a failed attempt that will be retried after a wait.
+	// It is not terminal: the stream goes on after it. A stream that sent it still
+	// ends with MessageDone, with one EventError, or, if cancelled, with neither.
+	// It is the last value so the earlier ones keep their numbers.
+	EventRetrying
 )
 
 // String returns the string representation of an EventType.
@@ -199,6 +205,8 @@ func (e EventType) String() string {
 		return "EventMessageDone"
 	case EventError:
 		return "EventError"
+	case EventRetrying:
+		return "EventRetrying"
 	default:
 		return "EventUnknown"
 	}
@@ -251,4 +259,18 @@ type StreamEvent struct {
 	StopReason StopReason
 	// Err is the error for Error events.
 	Err error
+	// Retry describes the failed attempt for Retrying events.
+	Retry *RetryInfo
+}
+
+// RetryInfo describes one failed attempt that the provider will retry.
+type RetryInfo struct {
+	// Attempt is the number of the attempt that failed, counting from 1.
+	Attempt int
+	// Wait is how long the provider waits before the next attempt.
+	Wait time.Duration
+	// Status is the HTTP status of the failed attempt; 0 for a network error.
+	Status int
+	// Reason is a short label for the failure, such as "529" or "connection reset".
+	Reason string
 }

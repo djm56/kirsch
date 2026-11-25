@@ -64,7 +64,7 @@ func TestClientLockoutCalledOnce(t *testing.T) {
 // error still carries the network cause.
 func TestClientUnavailableKeepsCause(t *testing.T) {
 	rec := &recorder{}
-	srv := serve(t, rec, hangup, hangup, hangup, hangup)
+	srv := serve(t, rec, hangup, hangup, hangup)
 	evs, err := run(t, newClient(t, srv, "opencode", &sleeps{}))
 	if pe := failure(t, evs, err, KindUnavailable); pe.Err == nil {
 		t.Fatal("KindUnavailable lost the network cause")

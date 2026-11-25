@@ -296,12 +296,12 @@ func TestClientRetryMatrix(t *testing.T) {
 		sleeps []time.Duration
 		mutate func(*Options)
 	}{
-		{"5xx then ok", []http.HandlerFunc{s500, s503, ok}, 3, "", []time.Duration{500 * time.Millisecond, time.Second}, nil},
-		{"5xx exhausted", []http.HandlerFunc{s500, s500, s500, s500}, 4, KindUnavailable, []time.Duration{500 * time.Millisecond, time.Second, 2 * time.Second}, nil},
-		{"network error exhausted", []http.HandlerFunc{hangup, hangup, hangup, hangup}, 4, KindUnavailable, []time.Duration{500 * time.Millisecond, time.Second, 2 * time.Second}, nil},
+		{"5xx then ok", []http.HandlerFunc{s500, s503, ok}, 3, "", []time.Duration{time.Second, 4 * time.Second}, nil},
+		{"5xx exhausted", []http.HandlerFunc{s500, s500, s500}, 3, KindUnavailable, []time.Duration{time.Second, 4 * time.Second}, nil},
+		{"network error exhausted", []http.HandlerFunc{hangup, hangup, hangup}, 3, KindUnavailable, []time.Duration{time.Second, 4 * time.Second}, nil},
 		{"429 retry-after then ok", []http.HandlerFunc{r429("7"), ok}, 2, "", []time.Duration{7 * time.Second}, nil},
-		{"429 without retry-after", []http.HandlerFunc{status(429, "{}"), ok}, 2, "", []time.Duration{500 * time.Millisecond}, nil},
-		{"429 exhausted", []http.HandlerFunc{r429("1"), r429("1"), r429("1"), r429("1")}, 4, KindRateLimited, []time.Duration{time.Second, time.Second, time.Second}, nil},
+		{"429 without retry-after", []http.HandlerFunc{status(429, "{}"), ok}, 2, "", []time.Duration{time.Second}, nil},
+		{"429 exhausted", []http.HandlerFunc{r429("1"), r429("1"), r429("1")}, 3, KindRateLimited, []time.Duration{time.Second, time.Second}, nil},
 		{"429 retry-after too long", []http.HandlerFunc{r429("3600")}, 1, KindRateLimited, nil, nil},
 		{"429 lockout", []http.HandlerFunc{status(429, `{"error":{"type":"usage_limit"}}`, "Retry-After", "1")}, 1, KindLockout, nil, func(o *Options) {
 			o.Lockout = func(st int, _ http.Header, body []byte) bool {
@@ -330,8 +330,12 @@ func TestClientRetryMatrix(t *testing.T) {
 			if got := sl.get(); fmt.Sprint(got) != fmt.Sprint(c.sleeps) {
 				t.Errorf("sleeps = %v, want %v", got, c.sleeps)
 			}
+			// One retry event comes before each wait.
+			if n := countType(evs, provider.EventRetrying); n != len(c.sleeps) {
+				t.Errorf("retry events = %d, want %d (one per wait)", n, len(c.sleeps))
+			}
 			if c.kind == "" {
-				if err != nil || types(evs) != "EventTextDelta,EventMessageDone" {
+				if err != nil || types(withoutRetrying(evs)) != "EventTextDelta,EventMessageDone" {
 					t.Fatalf("err=%v events=%s", err, types(evs))
 				}
 				return
@@ -446,20 +450,23 @@ func TestClientStreamErrorWrapped(t *testing.T) {
 	}
 }
 
-// TestClientNetworkErrorRetried: a dropped connection is retried; four drops
-// are KindUnavailable.
+// TestClientNetworkErrorRetried: a dropped connection is retried, with a retry
+// event naming a network failure (status 0); three drops are KindUnavailable.
 func TestClientNetworkErrorRetried(t *testing.T) {
 	rec := &recorder{}
 	srv := serve(t, rec, hangup, hangup, sse(fixtureSSE(t)))
 	evs, err := run(t, newClient(t, srv, "opencode", &sleeps{}))
-	if err != nil || types(evs) != "EventTextDelta,EventMessageDone" || rec.count() != 3 {
+	if err != nil || types(withoutRetrying(evs)) != "EventTextDelta,EventMessageDone" || rec.count() != 3 {
 		t.Fatalf("err=%v events=%s requests=%d", err, types(evs), rec.count())
 	}
+	if evs[0].Type != provider.EventRetrying || evs[0].Retry.Status != 0 || evs[0].Retry.Reason == "" || evs[0].Retry.Attempt != 1 {
+		t.Fatalf("first event = %+v, retry %+v", evs[0], evs[0].Retry)
+	}
 	rec2 := &recorder{}
-	srv2 := serve(t, rec2, hangup, hangup, hangup, hangup)
+	srv2 := serve(t, rec2, hangup, hangup, hangup)
 	evs, err = run(t, newClient(t, srv2, "opencode", &sleeps{}))
 	failure(t, evs, err, KindUnavailable)
-	if rec2.count() != 4 {
+	if rec2.count() != 3 {
 		t.Fatalf("requests = %d", rec2.count())
 	}
 }
@@ -481,7 +488,7 @@ func TestClientLockoutHook(t *testing.T) {
 }
 
 // TestClientCancelledDuringBackoff: cancellation while waiting returns
-// ctx.Err() with no event and no further request.
+// ctx.Err() after the retry event, with no EventError and no further request.
 func TestClientCancelledDuringBackoff(t *testing.T) {
 	rec := &recorder{}
 	srv := serve(t, rec, status(503, "busy"), status(503, "busy"))
@@ -492,8 +499,9 @@ func TestClientCancelledDuringBackoff(t *testing.T) {
 	})
 	var evs []provider.StreamEvent
 	err := c.Stream(ctx, simpleReq(), func(e provider.StreamEvent) { evs = append(evs, e) })
-	if !errors.Is(err, context.Canceled) || len(evs) != 0 || rec.count() != 1 {
-		t.Fatalf("err=%v events=%d requests=%d", err, len(evs), rec.count())
+	var pe *Error
+	if !errors.Is(err, context.Canceled) || errors.As(err, &pe) || types(evs) != "EventRetrying" || rec.count() != 1 {
+		t.Fatalf("err=%v events=%s requests=%d", err, types(evs), rec.count())
 	}
 }
 
