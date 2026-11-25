@@ -2349,7 +2349,7 @@ func hlProseShapes() (merged, separate string) {
 // hlUnsafeLexers, so adding a lexer to the map or removing one fails this test
 // until the prose changes with it.
 //
-// Restated but not read: plan/testing/manual/ux-round-v0.1.md carries the list
+// Restated but not read: plan/testing/manual/completed/ux-round-v0.1.md carries the list
 // in its "Known gaps after v0.1.4" section. It is the manual walkthrough, whose text
 // the next mission rewrites, and this test fails when an anchor is reworded, so
 // reading it would make a rewrite of that section fail the build until the

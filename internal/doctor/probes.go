@@ -9,7 +9,7 @@ import (
 
 	"github.com/djm56/kirsch/internal/agent/prompt"
 	"github.com/djm56/kirsch/internal/config"
-	"github.com/djm56/kirsch/internal/provider"
+	"github.com/djm56/kirsch/internal/model"
 	"github.com/djm56/kirsch/internal/tool"
 	"github.com/djm56/kirsch/internal/workspace"
 )
@@ -62,6 +62,10 @@ type Options struct {
 	WorkspaceFlag string
 	// GlobalConfigPath is the global config file location; empty means none.
 	GlobalConfigPath string
+	// ModelsPath is the user's model catalog file (models.toml); empty or a
+	// missing file means the embedded catalog alone. The model line loads it with
+	// model.Load, the call main makes at start.
+	ModelsPath string
 	// HomeDir is the home directory. It has two uses: config.Load expands a
 	// leading ~ in session.storage_dir with it (the only key it expands), and
 	// the state and lock lines need it to find the state folder for every
@@ -170,7 +174,7 @@ func Run(o Options) Outcome {
 		projectPath = config.ProjectPath(ws.Root)
 	}
 	out.Results = append(out.Results, loadConfig(&out, o, projectPath)...)
-	out.Results = append(out.Results, resolvedResults(out, o.Getenv)...)
+	out.Results = append(out.Results, resolvedResults(out, o)...)
 	out.Results = append(out.Results, stateResults(out, o.HomeDir)...)
 	return out
 }
@@ -183,12 +187,14 @@ func Run(o Options) Outcome {
 // a pass, and it cannot fail the run because the config line has already failed
 // it (ConfigLoaded is false only when that line is a fail).
 //
-// Statuses follow the O5 rule against main.run's start path: none of these four
-// can stop kirsch starting (run reads no key, model or context file before the
-// TUI is built), so none is a fail. Each is a warn when kirsch starts but works
-// less well (no key; pure-Go search; a model not in the table; an unusable
-// project-context file).
-func resolvedResults(out Outcome, getenv func(string) string) []Result {
+// Statuses follow the O5 rule against main.run's start path. Only the model
+// line can stop kirsch starting: main returns the error from loading models.toml
+// before the TUI is built, so a file that does not load is a fail. The other
+// three read no file main loads, so none is a fail. Each is a warn when kirsch
+// starts but works less well (no key; pure-Go search; a model not in the table;
+// an unusable project-context file).
+func resolvedResults(out Outcome, o Options) []Result {
+	getenv := o.Getenv
 	if getenv == nil {
 		getenv = func(string) string { return "" }
 	}
@@ -207,7 +213,7 @@ func resolvedResults(out Outcome, getenv func(string) string) []Result {
 	return []Result{
 		keyResult(epName, ep, getenv),
 		backend,
-		modelResult(epName, ep),
+		modelResult(epName, ep, o.ModelsPath),
 		contextResult(out.Config.Context, out.Workspace),
 	}
 }
@@ -256,12 +262,18 @@ func backendResult() Result {
 	return Result{StatusWarn, checkBackend, "search_code uses " + b + " (rg is not on PATH)"}
 }
 
-// modelResult reports the default endpoint's model as provider.LookupModel
-// resolves it: the id, the context window and whether the table knows the model.
+// modelResult reports the default endpoint's model as the catalog resolves it:
+// the id, the context window and whether the table knows the model. The catalog
+// is model.Load(modelsPath), the one main builds at start. A Load error is a
+// fail carrying its text, because main returns it and kirsch does not start.
 // An unknown model is a warn: kirsch starts and uses the table's conservative
 // fallback window (App.CheckOnboarding shows the same notice).
-func modelResult(epName string, ep config.EndpointConfig) Result {
-	info := provider.LookupModel(ep.Model)
+func modelResult(epName string, ep config.EndpointConfig, modelsPath string) Result {
+	cat, err := model.Load(modelsPath)
+	if err != nil {
+		return Result{StatusFail, checkModel, err.Error()}
+	}
+	info := cat.Lookup(ep.Model)
 	if !info.Known {
 		return Result{
 			StatusWarn, checkModel,

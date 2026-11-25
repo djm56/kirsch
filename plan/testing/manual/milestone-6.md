@@ -36,7 +36,192 @@ steps are labelled with its ID, so a partial copy is unambiguous.
 
 Covers: m6-d1 (model catalog in data), m6-d2 (roles and resolution), m6-d3 (`kirsch models`).
 
-*Test steps to be added when m6-d1 through m6-d3 land.*
+### m6-d1 — Model catalog in data
+
+**Technical checks (crew)**
+
+Run these from the top folder of Kirsch. Each command names its expected result.
+
+1. `go test -count=1 ./internal/model/ ./internal/app/ ./internal/doctor/ ./cmd/kirsch/ ./internal/arch/`
+   Expected: one line per package named in the command, each starting `ok`, then the prompt returns. `internal/app` alone takes about 100 seconds.
+
+   ```
+   ok  	github.com/djm56/kirsch/internal/model
+   ok  	github.com/djm56/kirsch/internal/app
+   ok  	github.com/djm56/kirsch/internal/doctor
+   ok  	github.com/djm56/kirsch/cmd/kirsch
+   ok  	github.com/djm56/kirsch/internal/arch
+   ```
+
+2. `test ! -e internal/provider/models.go; echo "exit $?"`
+   Expected: `exit 0`.
+
+3. `grep -rn "provider\.LookupModel" --include='*.go' internal cmd; echo "exit $?"`
+   Expected: no lines of output, then `exit 1`. `grep` exits 1 when nothing matches.
+
+**Your steps (operator)**
+
+Every step below runs with `XDG_CONFIG_HOME` pointed at a fresh test folder,
+`~/kirsch-m6-test/config`, so your real `~/.config` is never read or written.
+The setup also points session data at `~/kirsch-m6-test/data`. To undo this,
+run `unset XDG_CONFIG_HOME`. Delete the `~/kirsch-m6-test` folder when you are
+finished with it.
+
+**m6-d1 setup (run once).** In a Terminal:
+
+```bash
+mkdir -p ~/kirsch-m6-test/config/kirsch ~/kirsch-m6-test/data ~/kirsch-m6-test/repo
+cd ~/kirsch-m6-test/repo && git init
+printf 'A test folder for Kirsch.\n' > README.md
+printf '[session]\nstorage_dir = "~/kirsch-m6-test/data"\n' > ~/kirsch-m6-test/config/kirsch/config.toml
+export XDG_CONFIG_HOME=~/kirsch-m6-test/config
+```
+
+Build Kirsch from its top folder with `npm run build`. It writes `bin/kirsch`.
+The commands below use `~/path/to/kirsch/bin/kirsch`. Replace that with the
+folder where you cloned Kirsch.
+
+**m6-d1 step 1 — Doctor with no models.toml.** Run:
+
+```bash
+rm -f ~/kirsch-m6-test/config/kirsch/models.toml
+cd ~/kirsch-m6-test/repo && ~/path/to/kirsch/bin/kirsch doctor
+```
+
+You should see this line. The other lines depend on your machine.
+
+```
+ok  model: endpoint opencode, model minimax-m3: context window 128000 tokens
+```
+
+- [ ] m6-d1 step 1: the `model` line reads exactly as above.
+
+**m6-d1 step 2 — A row that replaces minimax-m3.** Write this file, then run doctor.
+
+```bash
+cat > ~/kirsch-m6-test/config/kirsch/models.toml <<'EOF'
+[[model]]
+id = "minimax-m3"
+context_window = 256000
+max_output = 4096
+pricing = "per_token"
+input_per_mtok = 0.30
+output_per_mtok = 1.20
+cache_read_per_mtok = 0.06
+cache_write_per_mtok = 0
+unverified = true
+source = "https://opencode.ai/data/minimax/minimax-m3.md (read 2026-11-25)"
+EOF
+cd ~/kirsch-m6-test/repo && ~/path/to/kirsch/bin/kirsch doctor
+```
+
+You should see this line:
+
+```
+ok  model: endpoint opencode, model minimax-m3: context window 256000 tokens
+```
+
+- [ ] m6-d1 step 2: the window reads 256000, not 128000.
+
+**m6-d1 step 3 — A typo key.** Write the same file as step 2, but with
+`context_windw` in place of `context_window`. Then start Kirsch:
+
+```bash
+cd ~/kirsch-m6-test/repo && ~/path/to/kirsch/bin/kirsch
+```
+
+You should see one line that starts `kirsch: `, ends with
+`/kirsch-m6-test/config/kirsch/models.toml: unknown key(s): model.context_windw`,
+and returns you to the shell. The Kirsch screen does not open.
+
+- [ ] m6-d1 step 3a: the start line starts `kirsch: ` and ends with the suffix above.
+
+Then run doctor:
+
+```bash
+cd ~/kirsch-m6-test/repo && ~/path/to/kirsch/bin/kirsch doctor
+```
+
+You should see the `model` line start with `fail  model: `, followed by the same
+path and the same text, ending `unknown key(s): model.context_windw`.
+
+- [ ] m6-d1 step 3b: the doctor `model` line reads `fail` and ends with the same suffix.
+
+**m6-d1 step 4 — A new model id.** `m6-test-model` is a test id, not a real
+model. Use a test id so no real price or limit is implied.
+
+a. Write this config, which points the opencode endpoint at the test id.
+Remove models.toml, then run doctor.
+
+```bash
+cat > ~/kirsch-m6-test/config/kirsch/config.toml <<'EOF'
+[session]
+storage_dir = "~/kirsch-m6-test/data"
+
+[provider.opencode]
+model = "m6-test-model"
+EOF
+rm -f ~/kirsch-m6-test/config/kirsch/models.toml
+cd ~/kirsch-m6-test/repo && ~/path/to/kirsch/bin/kirsch doctor
+```
+
+You should see:
+
+```
+warn  model: endpoint opencode, model m6-test-model: not in the table; conservative fallback, context window 128000 tokens
+```
+
+- [ ] m6-d1 step 4a: the `model` line reads `warn` and says `not in the table`.
+
+b. Write this models.toml, then run doctor again.
+
+```bash
+cat > ~/kirsch-m6-test/config/kirsch/models.toml <<'EOF'
+[[model]]
+id = "m6-test-model"
+context_window = 200000
+max_output = 8192
+pricing = "unknown"
+EOF
+cd ~/kirsch-m6-test/repo && ~/path/to/kirsch/bin/kirsch doctor
+```
+
+You should see:
+
+```
+ok  model: endpoint opencode, model m6-test-model: context window 200000 tokens
+```
+
+- [ ] m6-d1 step 4b: the `model` line reads `ok` and does not say `not in the table`.
+
+**m6-d1 step 5 — Minimax cost in the status bar.** *(model — costs tokens)*
+This step needs your OpenCode key. Set it in this Terminal the way you normally
+do, as `KIRSCH_OPENCODE_API_KEY` or `OPENCODE_API_KEY`. Do not put the key in a
+file. Then reset the test folder and start Kirsch:
+
+```bash
+rm -f ~/kirsch-m6-test/config/kirsch/models.toml
+printf '[session]\nstorage_dir = "~/kirsch-m6-test/data"\n' > ~/kirsch-m6-test/config/kirsch/config.toml
+cd ~/kirsch-m6-test/repo && ~/path/to/kirsch/bin/kirsch --new
+```
+
+Type `say hello in one sentence`, press `Enter`, and wait until the composer is
+idle.
+
+You should see the status bar name the model `minimax-m3`. After the reply, the
+status bar shows a cost that ends `$0.` followed by four digits, for example
+`$0.0004`. If no `$` cost appears, widen the window and send the prompt again.
+The cost shows only in the widest status-bar layout that fits.
+
+- [ ] m6-d1 step 5: a cost ending `$0.` and four digits appears in the status bar.
+
+**m6-d1 step 6 — Operator decision (answer in writing; not a tick).**
+
+> **Question for the operator.** Confirm or correct the minimax rates (input $0.30, output $1.20, cache read $0.06, cache write: m3 0 / m2.7 $0.38 per million tokens) and whether to use OpenCode's published limits (m3 1M/512K, m2.7 205K/131K) instead of 128000/4096.
+>
+> Answer:
+
+*m6-d2 and m6-d3 steps to be added when they land.*
 
 ---
 

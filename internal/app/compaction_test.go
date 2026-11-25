@@ -9,7 +9,7 @@ package app
 // or runCompaction directly.
 //
 // The model's context window is made small through the a.modelInfo seam
-// (production uses provider.LookupModel), so the 75% threshold is reached with
+// (production reads the App's model catalog), so the 75% threshold is reached with
 // a few thousand characters instead of hundreds of kilobytes. The figures are:
 //
 //	window 30000, reserve 4096 -> budget 25904, threshold 19428 tokens
@@ -37,6 +37,7 @@ import (
 
 	"github.com/djm56/kirsch/internal/agent"
 	"github.com/djm56/kirsch/internal/config"
+	"github.com/djm56/kirsch/internal/model"
 	"github.com/djm56/kirsch/internal/provider"
 	"github.com/djm56/kirsch/internal/session"
 	"github.com/djm56/kirsch/internal/telemetry"
@@ -91,8 +92,8 @@ func newCompactionEnvOn(t *testing.T, endpoint string, maxOutput int, script ...
 	a := testAppWithConfig(t, cfg, c)
 	t.Cleanup(a.Close)
 
-	a.modelInfo = func(id string) provider.ModelInfo {
-		return provider.ModelInfo{ID: id, Known: true, ContextWindow: compactionWindow, MaxOutput: maxOutput}
+	a.modelInfo = func(id string) model.ModelInfo {
+		return model.ModelInfo{ID: id, Known: true, ContextWindow: compactionWindow, MaxOutput: maxOutput}
 	}
 	fake := provider.NewFake(script...)
 	a.providerBuilder = func(string, config.EndpointConfig, string, string, string, *telemetry.Logger) (provider.Provider, error) {
@@ -681,7 +682,7 @@ var (
 )
 
 // usageCost is claude-sonnet-5-5's cost for a call, from the prices in
-// internal/provider/models.go: 2.0 in, 10.0 out, 0.1 cache read, 2.5 cache
+// internal/model/models.toml: 2.0 in, 10.0 out, 0.1 cache read, 2.5 cache
 // write, per million tokens. The arithmetic is written out here, not taken
 // from ModelInfo.Cost, so a bug in Cost cannot hide in the expectation.
 func usageCost(u provider.Usage) float64 {

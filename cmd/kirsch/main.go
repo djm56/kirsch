@@ -25,6 +25,7 @@ import (
 	"github.com/djm56/kirsch/internal/clipboard"
 	"github.com/djm56/kirsch/internal/config"
 	"github.com/djm56/kirsch/internal/doctor"
+	"github.com/djm56/kirsch/internal/model"
 	"github.com/djm56/kirsch/internal/session"
 	"github.com/djm56/kirsch/internal/telemetry"
 	"github.com/djm56/kirsch/internal/tui"
@@ -175,6 +176,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 		outcome := doctorProbes(doctor.Options{
 			WorkspaceFlag:    *flagWorkspace,
 			GlobalConfigPath: config.GlobalPath(os.Getenv("XDG_CONFIG_HOME"), home),
+			ModelsPath:       config.ModelsPath(os.Getenv("XDG_CONFIG_HOME"), home),
 			HomeDir:          home,
 			LookPath:         exec.LookPath,
 			Getenv:           os.Getenv,
@@ -208,6 +210,13 @@ func run(args []string, stdout, stderr io.Writer) error {
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
+	// The model catalog: the embedded table with the user's models.toml laid
+	// over it. A file that does not load stops the start, as a bad config.toml
+	// does; the error names the file.
+	catalog, err := model.Load(config.ModelsPath(os.Getenv("XDG_CONFIG_HOME"), home))
+	if err != nil {
+		return err
+	}
 
 	// Decide how the TUI session will be initialised before the program starts.
 	// The initSession callback is invoked inside startupPostAttach so that the
@@ -225,6 +234,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 	}
 
 	a := app.New(ws, cfg, log)
+	a.SetCatalog(catalog)
 	defer a.Close()
 
 	info := a.WorkspaceInfo()

@@ -19,6 +19,7 @@ import (
 	"github.com/djm56/kirsch/internal/agent"
 	"github.com/djm56/kirsch/internal/agent/prompt"
 	"github.com/djm56/kirsch/internal/config"
+	"github.com/djm56/kirsch/internal/model"
 	"github.com/djm56/kirsch/internal/patch"
 	"github.com/djm56/kirsch/internal/policy"
 	"github.com/djm56/kirsch/internal/provider"
@@ -3509,9 +3510,11 @@ func TestAppUsageEventWritesUsageJSON(t *testing.T) {
 }
 
 // TestAppUsageEventNonPerTokenModels verifies adaptTurnEvent correctly handles
-// usage events for non-per-token models (Flat, unknown ID, empty string).
-// For these models, Cost returns ok=false and CostUSD=0, so all token counts
-// accumulate in CostUnknownTokens instead.
+// usage events for non-per-token models (a flat row from a user catalog, unknown
+// ID, empty string). For these models, Cost returns ok=false and CostUSD=0, so
+// all token counts accumulate in CostUnknownTokens instead. minimax-m2.7 is no
+// longer one of them: it is per token (operator decision 2026-11-25), and
+// TestAppUsageEventMinimaxIsPerToken covers it.
 func TestAppUsageEventNonPerTokenModels(t *testing.T) {
 	tests := []struct {
 		modelID string
@@ -3522,10 +3525,13 @@ func TestAppUsageEventNonPerTokenModels(t *testing.T) {
 		// For non-per-token models: costUSD should be 0, costUnknownTokens = sum of all tokens
 		wantCostUSD     float64
 		wantCostUnknown int64
+		// catalog, when set, replaces the embedded catalog through SetCatalog.
+		catalog *model.Catalog
 	}{
-		// minimax-m2.7: PricingFlat model
+		// A flat row from a user models.toml: PricingFlat model
 		{
-			modelID:         "minimax-m2.7",
+			modelID:         "flat-test-model",
+			catalog:         flatTestCatalog(t, "flat-test-model"),
 			in:              100,
 			out:             50,
 			read:            20,
@@ -3563,6 +3569,7 @@ func TestAppUsageEventNonPerTokenModels(t *testing.T) {
 			c := newCollector(-1)
 			a := testApp(t, "repo-small", c)
 			defer a.Close()
+			a.SetCatalog(tt.catalog)
 			a.storeMu.Lock()
 			a.layout = layout
 			a.storeMu.Unlock()

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/djm56/kirsch/internal/app"
 	"github.com/djm56/kirsch/internal/config"
+	"github.com/djm56/kirsch/internal/model"
 	"github.com/djm56/kirsch/internal/telemetry"
 	"github.com/djm56/kirsch/internal/tui"
 	"github.com/djm56/kirsch/internal/workspace"
@@ -50,8 +52,9 @@ func (s *sink) snapshot() []any {
 // wiredUsageFrame submits a prompt through a model wired by wireCallbacks over
 // a real App whose provider is the real Anthropic client talking to a local
 // server that serves usageSSE, feeds every message the app sends into the
-// model, and returns the rendered frame. model is the endpoint's model id.
-func wiredUsageFrame(t *testing.T, model string) string {
+// model, and returns the rendered frame. modelID is the endpoint's model id. cat
+// is the catalog handed to App.SetCatalog; nil leaves the embedded one.
+func wiredUsageFrame(t *testing.T, modelID string, cat *model.Catalog) string {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -70,11 +73,12 @@ func wiredUsageFrame(t *testing.T, model string) string {
 		BaseURL:   srv.URL,
 		Auth:      "x-api-key",
 		APIKeyEnv: "KIRSCH_USAGE_WIRING_KEY",
-		Model:     model,
+		Model:     modelID,
 	}
 	cfg.Session.StorageDir = filepath.Join(t.TempDir(), "sessions")
 	log := telemetry.Disabled()
 	a := app.New(ws, cfg, log)
+	a.SetCatalog(cat)
 	t.Cleanup(func() { a.Close() })
 	s := &sink{}
 	a.SetVersion("0.1.0-test") // the provider client requires one for its User-Agent
@@ -128,7 +132,7 @@ func TestUsageEventThroughRealWiringReachesTheStatusBar(t *testing.T) {
 	const notice = "cost display unavailable, conservative budget in use"
 
 	t.Run("per-token model shows totals and cost, no notice", func(t *testing.T) {
-		view := wiredUsageFrame(t, "claude-sonnet-5-5")
+		view := wiredUsageFrame(t, "claude-sonnet-5-5", nil)
 		if !strings.Contains(view, totals+" · $0.01") {
 			t.Errorf("status bar lacks %q:\n%s", totals+" · $0.01", view)
 		}
@@ -137,8 +141,32 @@ func TestUsageEventThroughRealWiringReachesTheStatusBar(t *testing.T) {
 		}
 	})
 
+	// minimax-m2.7 was a flat row before the catalog moved into data; it is now
+	// per token (operator decision 2026-11-25), so its frame carries a cost:
+	// 1000 in, 300 out, 8000 read, 2000 write at 0.30, 1.20, 0.06, 0.38 per MTok.
+	t.Run("minimax-m2.7 is per token and shows its cost", func(t *testing.T) {
+		view := wiredUsageFrame(t, "minimax-m2.7", nil)
+		if !strings.Contains(view, totals+" · $0.0019") {
+			t.Errorf("status bar lacks %q:\n%s", totals+" · $0.0019", view)
+		}
+		if strings.Contains(view, notice) {
+			t.Errorf("notice shown for a known model:\n%s", view)
+		}
+	})
+
+	// Flat pricing is covered by a catalog built from a user models.toml with a
+	// flat row, passed through SetCatalog as main does.
 	t.Run("flat model shows totals and no money", func(t *testing.T) {
-		view := wiredUsageFrame(t, "minimax-m2.7")
+		path := filepath.Join(t.TempDir(), "models.toml")
+		body := "[[model]]\nid = \"flat-test-model\"\ncontext_window = 128000\nmax_output = 4096\npricing = \"flat\"\n"
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cat, err := model.Load(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		view := wiredUsageFrame(t, "flat-test-model", cat)
 		if !strings.Contains(view, totals) {
 			t.Errorf("status bar lacks %q:\n%s", totals, view)
 		}
@@ -151,7 +179,7 @@ func TestUsageEventThroughRealWiringReachesTheStatusBar(t *testing.T) {
 	})
 
 	t.Run("unlisted model shows $? and the notice once", func(t *testing.T) {
-		view := wiredUsageFrame(t, "mystery-model-1")
+		view := wiredUsageFrame(t, "mystery-model-1", nil)
 		if !strings.Contains(view, totals+" · $?") {
 			t.Errorf("status bar lacks %q:\n%s", totals+" · $?", view)
 		}

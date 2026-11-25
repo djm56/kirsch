@@ -29,7 +29,7 @@
 # except XDG_CONFIG_HOME and XDG_STATE_HOME, which it puts back (see below).
 #
 # It follows "Setup", "Guard functions" and "Cleanup" in
-# plan/testing/manual/milestone-5.md. Where it differs from them:
+# plan/testing/manual/completed/milestone-5.md. Where it differs from them:
 #   - guard first checks that awk, env and grep are on PATH (GUARD FAIL: <tool>
 #     was not found, return 2); requires T_CFG and T_STATE to be non-empty, so
 #     an all-unset terminal does not pass; and runs keycount before

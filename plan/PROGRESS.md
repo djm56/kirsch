@@ -53,7 +53,7 @@ Definitions are in [`milestones/milestone-6.md`](milestones/milestone-6.md). Not
 
 | ID | Title | Status | Owner | Waits on |
 |---|---|---|---|---|
-| m6-d1 | Model catalog in data | not started | — | O30 |
+| m6-d1 | Model catalog in data | done (code, docs; mission-20261125-02; uncommitted) — operator test at Sprint 1 end | @hicks | O30 |
 | m6-d2 | Roles and resolution | not started | — | m6-d1 |
 | m6-d3 | `kirsch models` | not started | — | m6-d1, m6-d2 |
 | m6-d4 | Retry with backoff | not started | — | O31 |
@@ -906,6 +906,28 @@ The operator answered these on 2026-11-25 (mission-20261125-01). O30, O31 and O3
 | D-minimax-pricing | `minimax-m3` and `minimax-m2.7` are billed per token, so the m6-d8 budget cap applies to them. The crew looks up the published per-token rates in m6-d1 and writes them into `models.toml` marked UNVERIFIED. Context window and max output also stay UNVERIFIED. The operator confirms or corrects these at the Sprint 1 test. (mission-20261125-01) | 2026-11-25 |
 | D-A7-date | The contract-table "Providers" row (amendment 97, ADR 0012 Decision 6) moves to the M7 tag. At v0.2.0 it reads "any Messages-format endpoint; model chosen per role". "Chat-format" is added at v0.3.0. (mission-20261125-01) | 2026-11-25 |
 | D-m6-d14-owns | m6-d14 owns the slash-command coverage test and `doc/how-it-works.md`. (mission-20261125-01) | 2026-11-25 |
+
+## Open from m6-d1 (mission-20261125-02)
+
+- The minimax rates and limits await operator confirmation. Rates: input $0.30, output $1.20, cache read $0.06 per million tokens, cache write 0 for `minimax-m3` and $0.38 for `minimax-m2.7`. Limits in the table: context window 128000 and max output 4096. OpenCode publishes 1M/512K for `minimax-m3` and 205K/131K for `minimax-m2.7`. The question is m6-d1 step 6 in `plan/testing/manual/milestone-6.md`.
+- Review warnings carried to m6-d2 (from `.claude/memory/missions/mission-20261125-02/PROGRESS.md`, "Carried to m6-d2"):
+  - 3b-W1 — `catalog_test.go:66-68` comment overclaims (TestEmbeddedParsesAndPinsIDs).
+  - 3b-W2 — `catalog_test.go:629-642`: the W3 Load subtest mutates the `Embedded()` singleton; safe only while the package has no `t.Parallel`.
+  - 3b-S1 — rate field list written three times in `catalog.go` (245-259, 263-273, 291-299), with no upper bound.
+  - 3b-S2 — "zero …" case names at `catalog_test.go:486` and `:488` send missing keys.
+  - 3b-S4 — subtest name at `catalog_test.go:285`.
+  - 3b-S3 — no action: the reviewer found the TestLoadErrors path guard holds; it was deliberately not carried.
+  - 5-W1 — `doctor/probes.go:121-125` Run docblock omits the `model.Load` pre-TUI step.
+  - 5-W2 — `app/compaction_test.go:81` says the opencode default is flat-rate; it is per-token now.
+  - 5-W3 — no test shows a SetCatalog row reaching CheckOnboarding, ResumeLastSession cost seeding, or the Submit providerModel site.
+  - 5-W4 — arch test does not ban `internal/agent` and `internal/agent/prompt` importing `internal/model` (`imports_test.go:24-30`).
+  - 5-S1 — locals named `model` shadow the import at `app.go:3048` and `:3165`.
+  - 5-S2 — `ActiveModelInfo` docblock `app.go:1697-1699` names `internal/provider`.
+  - 5-S3 — `SetCatalog` docblock `app.go:671-675` should name providerModel.
+  - 5-S4 — `SetCatalog` is unguarded against future goroutines in `New`.
+  - 5-S5 — doctor Options docblock `probes.go:52-55` omits ModelsPath; the FAIL line could add "; kirsch will not start".
+- A CHANGELOG line is owed at m6-d14: "minimax costs now shown per token; ~/.config/kirsch/models.toml".
+- `Kirsch — Build Plan v0.2 to v0.6.md` at the repo root is a tracked, stale copy of the build plan. Its m6-d1 row still names `internal/provider/models.go`. The operator decides whether to delete it.
 
 ## Carried from the build plan filing (mission-20261030-05)
 

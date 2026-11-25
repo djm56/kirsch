@@ -1130,3 +1130,26 @@ func TestRunDoctorChangesNothing(t *testing.T) {
 		}
 	}
 }
+
+// TestRunStartFailsOnMalformedModelsToml drives run() with no subcommand, the
+// normal start, against a real repository and a models.toml that is not TOML.
+// Start must stop with an error naming that file, before the TUI is built, the
+// way a bad config.toml does. The entry point is run's own start path; nothing
+// is stubbed, and a start that ignored the error would go on to build the TUI
+// instead of returning.
+func TestRunStartFailsOnMalformedModelsToml(t *testing.T) {
+	repo := gitRepoOrSkip(t)
+	cfgHome := isolatedEnv(t)
+	path := filepath.Join(cfgHome, "kirsch", "models.toml")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("this = [is not toml\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	err := run([]string{"--workspace", repo}, &stdout, &stderr)
+	if err == nil || !strings.Contains(err.Error(), path) {
+		t.Errorf("run = %v, want an error naming %s", err, path)
+	}
+}

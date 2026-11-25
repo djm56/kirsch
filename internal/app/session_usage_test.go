@@ -32,6 +32,7 @@ import (
 
 	"github.com/djm56/kirsch/internal/agent"
 	"github.com/djm56/kirsch/internal/config"
+	"github.com/djm56/kirsch/internal/model"
 	"github.com/djm56/kirsch/internal/provider"
 	"github.com/djm56/kirsch/internal/telemetry"
 	"github.com/djm56/kirsch/internal/tui"
@@ -47,8 +48,8 @@ type usageEnv struct {
 	fake *provider.Fake
 }
 
-// newUsageEnv builds an App whose default endpoint uses model. The real
-// provider.LookupModel is in force, so an id outside the table is really unknown.
+// newUsageEnv builds an App whose default endpoint uses model. The embedded
+// catalog is in force, so an id outside the table is really unknown.
 func newUsageEnv(t *testing.T, model string, script ...provider.Turn) *usageEnv {
 	t.Helper()
 	cfg := config.Defaults()
@@ -303,10 +304,10 @@ func TestUnknownModelNoticeOnceAcrossTwoTurns(t *testing.T) {
 	if budget == nil {
 		t.Fatal("no BudgetMsg")
 	}
-	if want := provider.LookupModel("mystery-model-1").ContextWindow; budget.ContextWindow != want {
+	if want := model.Embedded().Lookup("mystery-model-1").ContextWindow; budget.ContextWindow != want {
 		t.Errorf("BudgetMsg.ContextWindow = %d, want the conservative %d", budget.ContextWindow, want)
 	}
-	if budget.ContextWindow == provider.LookupModel("claude-sonnet-5-5").ContextWindow {
+	if budget.ContextWindow == model.Embedded().Lookup("claude-sonnet-5-5").ContextWindow {
 		t.Error("control: the unknown model got a known model's window")
 	}
 }

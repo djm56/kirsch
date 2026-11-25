@@ -683,6 +683,17 @@ func GlobalPath(xdgConfigHome, home string) string {
 	return filepath.Join(home, ".config", "kirsch", "config.toml")
 }
 
+// ModelsPath returns the user's model catalog location for the given
+// environment: models.toml in the same directory as GlobalPath. Resolved by the
+// caller; an empty result means there is no home to look in.
+func ModelsPath(xdgConfigHome, home string) string {
+	global := GlobalPath(xdgConfigHome, home)
+	if global == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(global), "models.toml")
+}
+
 // ProjectPath returns the per-workspace config location.
 func ProjectPath(workspaceRoot string) string {
 	if workspaceRoot == "" {

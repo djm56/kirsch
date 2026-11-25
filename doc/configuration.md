@@ -14,14 +14,15 @@ every key, what it does, and where it may be set.
 
 ## Where the config files live
 
-Kirsch reads a global file and a project file. Either may be missing; a
-missing file is not an error.
+Kirsch reads a global file and a project file, and an optional model catalog.
+Each may be missing; a missing file is not an error.
 
 | Scope | Path | Notes |
 |---|---|---|
 | Global | `$XDG_CONFIG_HOME/kirsch/config.toml` | Used when `XDG_CONFIG_HOME` is set and not empty. |
 | Global | `~/.config/kirsch/config.toml` | Used otherwise. |
 | Project | `.kirsch/config.toml` at the workspace root | The workspace is the enclosing Git repository, or the directory named with `--workspace`. |
+| Global | `$XDG_CONFIG_HOME/kirsch/models.toml`, else `~/.config/kirsch/models.toml` | Optional. Adds or replaces model rows; see [The model catalog](#the-model-catalog). |
 
 The project file is read from the repository you are working in. Read the
 [project file rules](#what-the-project-file-may-set) before you rely on it.
@@ -188,6 +189,67 @@ does not turn that prompt off.
 | Key | Default | Valid values | Scope | What it does |
 |---|---|---|---|---|
 | `telemetry.debug_log` | `false` | `true` or `false` | Global | Writes the debug log on every run. Off by default. The `KIRSCH_DEBUG` variable and the `--debug` option turn it on for one run. See [Debug log](#debug-log). |
+
+## The model catalog
+
+Kirsch carries a built-in table of models: each model's context window, output
+limit and pricing. Your `models.toml` file adds rows to that table, or replaces
+a built-in row with the same `id`. A replacement replaces the whole row, so
+write every field the row needs. Kirsch reads the file when it starts.
+
+Each row is a `[[model]]` table. Rates are USD per million tokens. Kirsch
+checks each key as follows:
+
+| Key | Type | Required | Valid values |
+|---|---|---|---|
+| `id` | string | Yes | Not empty. Unique within the file. |
+| `context_window` | integer | Yes | Above 0. |
+| `max_output` | integer | Yes | Above 0, and not above `context_window`. |
+| `pricing` | string | Yes | `"per_token"`, `"flat"` or `"unknown"`. |
+| `input_per_mtok` | number | Yes, for `per_token` | Above 0. Absent or 0 for `flat` and `unknown`. |
+| `output_per_mtok` | number | Yes, for `per_token` | Above 0. Absent or 0 for `flat` and `unknown`. |
+| `cache_read_per_mtok` | number | Yes, for `per_token` | 0 or above. Absent or 0 for `flat` and `unknown`. |
+| `cache_write_per_mtok` | number | Yes, for `per_token` | 0 or above. Absent or 0 for `flat` and `unknown`. |
+| `unverified` | boolean | No, default `false` | `true` marks the figures as not yet confirmed against a published source. |
+| `source` | string | No | Where the figures came from. Kirsch accepts it and does not use it. |
+| `compat` | table | No | Reserved. The file may hold it, but no flag is defined or read yet. |
+
+Every rate must be a finite number. An unknown key is an error, not a warning
+as in `config.toml`: a misspelt key stops startup and names the key.
+
+- **A model not in the table.** Kirsch uses the smallest context window of any
+  row in the table, your rows included, and a 16384-token output limit. It
+  shows the cost as unknown (`$?`).
+- **A file that cannot be read, or has an error.** Kirsch does not start. It
+  prints the error with the file path. `kirsch doctor` shows the `model` line
+  as failed. A missing file is fine.
+- **The built-in `minimax-m3` and `minimax-m2.7` rows.** Both are per token at
+  the OpenCode list prices read 2026-11-25: input $0.30, output $1.20 and cache
+  read $0.06 per million tokens. Cache write is $0 for `minimax-m3`, which the
+  OpenCode page does not price, and $0.38 for `minimax-m2.7`. Both rows are
+  marked `unverified`. Their context window (128000) and output limit (4096)
+  are conservative figures, not published limits. The built-in rows are in
+  `internal/model/models.toml`.
+
+A complete row. This one replaces the built-in `minimax-m3` row and changes
+only its context window, from 128000 to 256000:
+
+```toml
+[[model]]
+id = "minimax-m3"
+context_window = 256000
+max_output = 4096
+pricing = "per_token"
+input_per_mtok = 0.30
+output_per_mtok = 1.20
+cache_read_per_mtok = 0.06
+cache_write_per_mtok = 0
+unverified = true
+source = "https://opencode.ai/data/minimax/minimax-m3.md (read 2026-11-25)"
+```
+
+The `unverified` line is kept, because the window is still a figure you have
+not checked. Leaving it out marks the row as verified.
 
 ## Environment variables
 

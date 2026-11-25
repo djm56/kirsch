@@ -11,7 +11,7 @@ import (
 
 	"github.com/djm56/kirsch/internal/config"
 	"github.com/djm56/kirsch/internal/doctor"
-	"github.com/djm56/kirsch/internal/provider"
+	"github.com/djm56/kirsch/internal/model"
 )
 
 // These tests drive run() with "doctor" (through doctorRun), so they cover what
@@ -115,7 +115,7 @@ func TestRunDoctorModelLine(t *testing.T) {
 	// Expected lines come from the built-in default and the model table.
 	cfg := config.Defaults()
 	epName := cfg.Provider.Default
-	info := provider.LookupModel(cfg.Provider.Endpoints[epName].Model)
+	info := model.Embedded().Lookup(cfg.Provider.Endpoints[epName].Model)
 	if !info.Known {
 		t.Fatal("control: the default model is not in the table")
 	}
@@ -131,7 +131,7 @@ func TestRunDoctorModelLine(t *testing.T) {
 		t.Fatalf("run doctor = %v, want nil (an unknown model only warns)\n%s", err, out)
 	}
 	want := fmt.Sprintf("warn  model: endpoint %s, model no-such-model: not in the table; conservative fallback, context window %d tokens\n",
-		epName, provider.ConservativeBudget())
+		epName, model.Embedded().ConservativeBudget())
 	if !strings.Contains(out, want) {
 		t.Errorf("stdout lacks %q:\n%s", want, out)
 	}
@@ -231,5 +231,44 @@ func TestRunDoctorSkippedLinesWhenConfigDidNotLoad(t *testing.T) {
 	}
 	if strings.Contains(out+errOut, "skipped-run-level-value") {
 		t.Error("a key value reached doctor's output (value withheld from this message)")
+	}
+}
+
+// TestRunDoctorModelLineReadsModelsToml: run passes config.ModelsPath to doctor,
+// so a user row in <XDG_CONFIG_HOME>/kirsch/models.toml that overrides the
+// default model's window is what the model line prints (the control in
+// TestRunDoctorModelLine prints the embedded window), and a malformed file makes
+// the line fail and run return errDoctorFailed, with the path in the line.
+func TestRunDoctorModelLineReadsModelsToml(t *testing.T) {
+	repo := gitRepoOrSkip(t)
+	cfgHome := isolatedEnv(t)
+	cfg := config.Defaults()
+	epName := cfg.Provider.Default
+	id := cfg.Provider.Endpoints[epName].Model
+	path := filepath.Join(cfgHome, "kirsch", "models.toml")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	window := model.Embedded().Lookup(id).ContextWindow/2 + 1
+	body := fmt.Sprintf("[[model]]\nid = %q\ncontext_window = %d\nmax_output = 1000\npricing = \"unknown\"\n", id, window)
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, _, err := doctorRun(t, "--workspace", repo)
+	want := fmt.Sprintf("ok  model: endpoint %s, model %s: context window %d tokens\n", epName, id, window)
+	if err != nil || !strings.Contains(out, want) {
+		t.Errorf("stdout lacks %q (err %v):\n%s", want, err, out)
+	}
+
+	if err := os.WriteFile(path, []byte("this = [is not toml\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, _, err = doctorRun(t, "--workspace", repo)
+	if !errors.Is(err, errDoctorFailed) {
+		t.Errorf("run doctor = %v, want errDoctorFailed", err)
+	}
+	if line := lineStarting(out, "fail  model:"); line == "" || !strings.Contains(line, path) {
+		t.Errorf("no fail model line naming %s:\n%s", path, out)
 	}
 }

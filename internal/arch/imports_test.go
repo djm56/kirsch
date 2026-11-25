@@ -36,6 +36,7 @@ var forbidden = map[string][]string{
 		"internal/session",
 	},
 	"internal/tui": {
+		"internal/model", // amendment 92: the UI receives role and model names as strings
 		"internal/provider",
 		"internal/tool",
 		"internal/workspace",
@@ -56,6 +57,12 @@ var forbidden = map[string][]string{
 	// the one prefix "internal" bans every package of ours (architecture.md §3
 	// rule 6).
 	"internal/clipboard": {
+		"internal",
+	},
+	// The model catalog is a leaf: it imports no internal package at all
+	// (callers pass the user-file path in), so the one prefix "internal" bans
+	// every package of ours.
+	"internal/model": {
 		"internal",
 	},
 	"internal/session": {
@@ -206,6 +213,9 @@ func TestGuardedPackagesAreReal(t *testing.T) {
 	}
 	if !exists["internal/clipboard"] {
 		t.Error("internal/clipboard not found; the rule table or the module path is wrong")
+	}
+	if !exists["internal/model"] {
+		t.Error("internal/model not found; the rule table or the module path is wrong")
 	}
 	if !exists["internal/doctor"] {
 		t.Error("internal/doctor not found; the rule table or the module path is wrong")

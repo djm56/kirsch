@@ -10,20 +10,28 @@ import (
 	"strings"
 
 	"github.com/djm56/kirsch/internal/agent"
+	"github.com/djm56/kirsch/internal/model"
 	"github.com/djm56/kirsch/internal/provider"
 )
 
 // providerModel adapts provider.Provider to agent.Model.
 type providerModel struct {
-	p             provider.Provider
+	p provider.Provider
+	// catalog resolves Info. Nil means the embedded catalog.
+	catalog       *model.Catalog
 	model         string
 	promptCaching bool
 	thinking      provider.ThinkingLevel
 }
 
-// Info returns capability information for the configured model.
+// Info returns capability information for the configured model, read from the
+// catalog the adapter was built with, or the embedded one when that is nil.
 func (pm *providerModel) Info() agent.ModelInfo {
-	info := provider.LookupModel(pm.model)
+	c := pm.catalog
+	if c == nil {
+		c = model.Embedded()
+	}
+	info := c.Lookup(pm.model)
 	return agent.ModelInfo{
 		ContextWindow: info.ContextWindow,
 		MaxOutput:     info.MaxOutput,

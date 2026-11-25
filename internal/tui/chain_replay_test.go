@@ -9,7 +9,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 )
 
-// Chain replay. The v0.1.5 walkthrough in plan/testing/manual/ux-round-v0.1.md runs
+// Chain replay. The v0.1.5 walkthrough in plan/testing/manual/completed/ux-round-v0.1.md runs
 // its sections 1 to 10 one after another in one session, so what a section starts
 // from is what the section before it left behind. The single-state captures cannot
 // show that: each starts from an empty model. chainReplay drives sections 1 to 10 in

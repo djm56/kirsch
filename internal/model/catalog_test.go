@@ -1,0 +1,643 @@
+package model
+
+import (
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+// absFloat returns the absolute value of a float64.
+func absFloat(f float64) float64 {
+	if f < 0 {
+		return -f
+	}
+	return f
+}
+
+// writeUserFile writes content to a models.toml in a fresh temp dir and returns its path.
+func writeUserFile(t *testing.T, content string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "models.toml")
+	if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+		t.Fatalf("write user file: %v", err)
+	}
+	return p
+}
+
+// mustLoad calls Load on a user file holding content and fails the test on error.
+func mustLoad(t *testing.T, content string) *Catalog {
+	t.Helper()
+	c, err := Load(writeUserFile(t, content))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	return c
+}
+
+// catalogOf builds a Catalog straight from rows, bypassing the TOML decoder, so
+// the conservative-limit tests can use rows of any shape.
+func catalogOf(rows ...ModelInfo) *Catalog {
+	c := &Catalog{rows: map[string]ModelInfo{}}
+	for _, r := range rows {
+		c.rows[r.ID] = r
+	}
+	return c
+}
+
+// tableMinimum scans the catalog rows for the smallest ContextWindow and, among
+// the rows holding it, the smallest MaxOutput. It is written independently of
+// conservativeLimits so the two can disagree.
+func tableMinimum(c *Catalog) (window, maxOut int) {
+	window, maxOut = -1, -1
+	for _, m := range c.rows {
+		if window == -1 || m.ContextWindow < window {
+			window, maxOut = m.ContextWindow, m.MaxOutput
+			continue
+		}
+		if m.ContextWindow == window && m.MaxOutput < maxOut {
+			maxOut = m.MaxOutput
+		}
+	}
+	return window, maxOut
+}
+
+// TestEmbeddedParsesAndPinsIDs calls Embedded (which panics on a bad snapshot)
+// and Rows, and pins the exact embedded id set. It is the one test that names
+// the set; every other count derives from len(Embedded().Rows()).
+func TestEmbeddedParsesAndPinsIDs(t *testing.T) {
+	rows := Embedded().Rows()
+	var got []string
+	for _, r := range rows {
+		got = append(got, r.ID)
+	}
+	want := []string{
+		"claude-fable-5-1", "claude-haiku-4-5-20251001", "claude-opus-5-5",
+		"claude-sonnet-5-5", "minimax-m2.7", "minimax-m3",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Rows() ids = %v, want %v (sorted)", got, want)
+	}
+	for _, r := range rows {
+		if !r.Known {
+			t.Errorf("%s: Known = false on a catalog row", r.ID)
+		}
+	}
+}
+
+// TestEmbeddedRowFigures pins every field of every embedded row.
+func TestEmbeddedRowFigures(t *testing.T) {
+	tests := []ModelInfo{
+		{ID: "claude-sonnet-5-5", ContextWindow: 1000000, MaxOutput: 128000, InputPerMTok: 2.0, OutputPerMTok: 10.0, CacheReadPerMTok: 0.1, CacheWritePerMTok: 2.5},
+		{ID: "claude-opus-5-5", ContextWindow: 1000000, MaxOutput: 128000, InputPerMTok: 4.0, OutputPerMTok: 20.0, CacheReadPerMTok: 0.2, CacheWritePerMTok: 5.0},
+		{ID: "claude-fable-5-1", ContextWindow: 1000000, MaxOutput: 128000, InputPerMTok: 10.0, OutputPerMTok: 50.0, CacheReadPerMTok: 0.25, CacheWritePerMTok: 12.5},
+		{ID: "claude-haiku-4-5-20251001", ContextWindow: 200000, MaxOutput: 64000, InputPerMTok: 1.0, OutputPerMTok: 5.0, CacheReadPerMTok: 0.1, CacheWritePerMTok: 1.25},
+		{ID: "minimax-m3", ContextWindow: 128000, MaxOutput: 4096, InputPerMTok: 0.30, OutputPerMTok: 1.20, CacheReadPerMTok: 0.06, CacheWritePerMTok: 0, Unverified: true},
+		{ID: "minimax-m2.7", ContextWindow: 128000, MaxOutput: 4096, InputPerMTok: 0.30, OutputPerMTok: 1.20, CacheReadPerMTok: 0.06, CacheWritePerMTok: 0.38, Unverified: true},
+	}
+	for _, want := range tests {
+		t.Run(want.ID, func(t *testing.T) {
+			got := Embedded().Lookup(want.ID)
+			if !got.Known || got.Pricing != PricingPerToken {
+				t.Fatalf("Known/Pricing = %v/%v, want true/PricingPerToken", got.Known, got.Pricing)
+			}
+			if got.ContextWindow != want.ContextWindow || got.MaxOutput != want.MaxOutput {
+				t.Errorf("window/maxOutput = %d/%d, want %d/%d", got.ContextWindow, got.MaxOutput, want.ContextWindow, want.MaxOutput)
+			}
+			if got.Unverified != want.Unverified {
+				t.Errorf("Unverified = %v, want %v", got.Unverified, want.Unverified)
+			}
+			if len(got.Compat) != 0 {
+				t.Errorf("Compat = %v, want empty in M6", got.Compat)
+			}
+			for _, f := range []struct {
+				name      string
+				got, want float64
+			}{
+				{"InputPerMTok", got.InputPerMTok, want.InputPerMTok},
+				{"OutputPerMTok", got.OutputPerMTok, want.OutputPerMTok},
+				{"CacheReadPerMTok", got.CacheReadPerMTok, want.CacheReadPerMTok},
+				{"CacheWritePerMTok", got.CacheWritePerMTok, want.CacheWritePerMTok},
+			} {
+				if absFloat(f.got-f.want) > 1e-12 {
+					t.Errorf("%s = %v, want %v", f.name, f.got, f.want)
+				}
+			}
+		})
+	}
+}
+
+// TestUnknownModelFallback verifies unknown ids return the fallback row.
+func TestUnknownModelFallback(t *testing.T) {
+	c := Embedded()
+	m := c.Lookup("unknown-future-model-xyz")
+	if m.Known {
+		t.Error("Unknown model should have Known = false")
+	}
+	wantWindow, _ := tableMinimum(c)
+	if m.ContextWindow != wantWindow {
+		t.Errorf("Unknown model ContextWindow = %d, want catalog minimum %d", m.ContextWindow, wantWindow)
+	}
+	// The literal is deliberate: it pins the figure amendment 100 names.
+	if m.MaxOutput != 16384 {
+		t.Errorf("Unknown model MaxOutput = %d, want 16384", m.MaxOutput)
+	}
+	if m.Pricing != PricingUnknown {
+		t.Errorf("Unknown model Pricing = %v, want PricingUnknown", m.Pricing)
+	}
+	if m.ID != "unknown-future-model-xyz" {
+		t.Errorf("Unknown model ID = %q", m.ID)
+	}
+}
+
+// TestPricingUnknownIsZeroValue verifies PricingUnknown is the zero value.
+func TestPricingUnknownIsZeroValue(t *testing.T) {
+	var zero Pricing
+	if zero != PricingUnknown {
+		t.Errorf("zero Pricing should be PricingUnknown, got %v", zero)
+	}
+	if (ModelInfo{}).Pricing != PricingUnknown {
+		t.Errorf("zero ModelInfo.Pricing should be PricingUnknown")
+	}
+}
+
+// TestCostPerTokenModel verifies cost with distinct, non-zero counts so a swapped price fails.
+func TestCostPerTokenModel(t *testing.T) {
+	m := Embedded().Lookup("claude-sonnet-5-5")
+	// 1000*2.0 + 500*10.0 + 200*0.1 + 100*2.5 = 7270 -> 0.00727
+	costUSD, ok := m.Cost(1000, 500, 200, 100)
+	if !ok {
+		t.Error("Cost should return ok=true for PricingPerToken model")
+	}
+	if absFloat(costUSD-0.00727) > 1e-10 {
+		t.Errorf("Cost = %v, want 0.00727", costUSD)
+	}
+}
+
+// TestCostFlatModel uses a flat row from a user file (no embedded row is flat any more).
+func TestCostFlatModel(t *testing.T) {
+	c := mustLoad(t, "[[model]]\nid = \"flat-test\"\ncontext_window = 1000\nmax_output = 100\npricing = \"flat\"\n")
+	m := c.Lookup("flat-test")
+	if m.Pricing != PricingFlat || !m.Known {
+		t.Fatalf("control: flat-test Pricing/Known = %v/%v", m.Pricing, m.Known)
+	}
+	costUSD, ok := m.Cost(1000, 500, 200, 100)
+	if ok || costUSD != 0 {
+		t.Errorf("Cost = %v, %v; want 0, false for PricingFlat", costUSD, ok)
+	}
+}
+
+// TestCostUnknownModel verifies cost is ok=false for an id not in the catalog.
+func TestCostUnknownModel(t *testing.T) {
+	m := Embedded().Lookup("unknown-model-xyz")
+	costUSD, ok := m.Cost(1000, 500, 200, 100)
+	if ok || costUSD != 0 {
+		t.Errorf("Cost = %v, %v; want 0, false", costUSD, ok)
+	}
+}
+
+// TestCostAllPerTokenModels checks the cost of every claude row for the same counts.
+func TestCostAllPerTokenModels(t *testing.T) {
+	tests := []struct {
+		modelID  string
+		wantCost float64
+	}{
+		{"claude-sonnet-5-5", 0.000727},
+		{"claude-opus-5-5", 0.001454},
+		{"claude-fable-5-1", 0.00363},
+		{"claude-haiku-4-5-20251001", 0.0003645},
+	}
+	for _, tt := range tests {
+		t.Run(tt.modelID, func(t *testing.T) {
+			cost, ok := Embedded().Lookup(tt.modelID).Cost(100, 50, 20, 10)
+			if !ok {
+				t.Fatal("Cost should return ok=true for known per-token model")
+			}
+			if absFloat(cost-tt.wantCost) > 1e-10 {
+				t.Errorf("Cost = %v, want %v", cost, tt.wantCost)
+			}
+		})
+	}
+}
+
+// TestCostZeroTokens verifies cost is zero when all token counts are zero.
+func TestCostZeroTokens(t *testing.T) {
+	costUSD, ok := Embedded().Lookup("claude-sonnet-5-5").Cost(0, 0, 0, 0)
+	if !ok || costUSD != 0 {
+		t.Errorf("Cost = %v, %v; want 0, true", costUSD, ok)
+	}
+}
+
+// TestConservativeBudgetEqualsTableMinimum checks the unknown-model budget
+// against a minimum computed inside the test, and that a known model keeps its
+// own window.
+func TestConservativeBudgetEqualsTableMinimum(t *testing.T) {
+	c := Embedded()
+	wantWindow, wantOut := tableMinimum(c)
+
+	t.Run("unknown model gets the catalog minimum window and the fixed output limit", func(t *testing.T) {
+		got := c.Lookup("an-id-that-is-not-in-the-table")
+		if got.Known {
+			t.Fatal("control: the id is in the catalog")
+		}
+		if got.ContextWindow != wantWindow || got.MaxOutput != UnknownModelMaxOutput {
+			t.Errorf("window/maxOutput = %d/%d, want %d/%d", got.ContextWindow, got.MaxOutput, wantWindow, UnknownModelMaxOutput)
+		}
+		if c.ConservativeBudget() != wantWindow {
+			t.Errorf("ConservativeBudget() = %d, want %d", c.ConservativeBudget(), wantWindow)
+		}
+		if c.ConservativeMaxOutput() != wantOut {
+			t.Errorf("ConservativeMaxOutput() = %d, want %d", c.ConservativeMaxOutput(), wantOut)
+		}
+	})
+
+	t.Run("known model keeps its own window", func(t *testing.T) {
+		for id, row := range c.rows {
+			got := c.Lookup(id)
+			if got.ContextWindow != row.ContextWindow || got.MaxOutput != row.MaxOutput {
+				t.Errorf("%s window/maxOutput = %d/%d, want its row %d/%d", id, got.ContextWindow, got.MaxOutput, row.ContextWindow, row.MaxOutput)
+			}
+		}
+		if c.Lookup("claude-sonnet-5-5").ContextWindow == wantWindow {
+			t.Error("control: claude-sonnet-5-5 has the minimum window, so this cannot tell its own window from the fallback")
+		}
+	})
+}
+
+// TestConservativeBudgetFollowsTheTable uses synthetic catalogs, so the figure
+// cannot be a constant that merely equals today's rows.
+func TestConservativeBudgetFollowsTheTable(t *testing.T) {
+	t.Run("a smaller row lowers the budget", func(t *testing.T) {
+		c := catalogOf(
+			ModelInfo{ID: "big", Known: true, ContextWindow: 500000, MaxOutput: 9000},
+			ModelInfo{ID: "small", Known: true, ContextWindow: 50000, MaxOutput: 1234},
+		)
+		got := c.Lookup("neither")
+		if got.ContextWindow != 50000 || got.MaxOutput != UnknownModelMaxOutput {
+			t.Errorf("window/maxOutput = %d/%d, want 50000/%d", got.ContextWindow, got.MaxOutput, UnknownModelMaxOutput)
+		}
+		if c.ConservativeMaxOutput() != 1234 {
+			t.Errorf("ConservativeMaxOutput() = %d, want 1234", c.ConservativeMaxOutput())
+		}
+	})
+
+	t.Run("every row above one million is not capped", func(t *testing.T) {
+		c := catalogOf(
+			ModelInfo{ID: "a", Known: true, ContextWindow: 2000000, MaxOutput: 70000},
+			ModelInfo{ID: "b", Known: true, ContextWindow: 3000000, MaxOutput: 80000},
+		)
+		got := c.Lookup("neither")
+		if got.ContextWindow != 2000000 || got.MaxOutput != UnknownModelMaxOutput {
+			t.Errorf("window/maxOutput = %d/%d, want 2000000/%d", got.ContextWindow, got.MaxOutput, UnknownModelMaxOutput)
+		}
+		if c.ConservativeMaxOutput() != 70000 {
+			t.Errorf("ConservativeMaxOutput() = %d, want 70000", c.ConservativeMaxOutput())
+		}
+	})
+
+	t.Run("a minimum row of exactly one million keeps its MaxOutput", func(t *testing.T) {
+		c := catalogOf(ModelInfo{ID: "only", Known: true, ContextWindow: 1000000, MaxOutput: 128000})
+		got := c.Lookup("neither")
+		if got.ContextWindow != 1000000 || got.MaxOutput != UnknownModelMaxOutput {
+			t.Errorf("window/maxOutput = %d/%d, want 1000000/%d", got.ContextWindow, got.MaxOutput, UnknownModelMaxOutput)
+		}
+		if c.ConservativeMaxOutput() != 128000 {
+			t.Errorf("ConservativeMaxOutput() = %d, want 128000", c.ConservativeMaxOutput())
+		}
+	})
+
+	t.Run("a tie on the window takes the smaller MaxOutput whatever the map order", func(t *testing.T) {
+		c := catalogOf(
+			ModelInfo{ID: "x", Known: true, ContextWindow: 100000, MaxOutput: 8000},
+			ModelInfo{ID: "y", Known: true, ContextWindow: 100000, MaxOutput: 2000},
+			ModelInfo{ID: "z", Known: true, ContextWindow: 100000, MaxOutput: 5000},
+		)
+		for i := 0; i < 200; i++ {
+			if got := c.ConservativeMaxOutput(); got != 2000 {
+				t.Fatalf("run %d: ConservativeMaxOutput() = %d, want 2000", i, got)
+			}
+		}
+	})
+
+	t.Run("an empty catalog returns 0", func(t *testing.T) {
+		c := catalogOf()
+		if c.ConservativeBudget() != 0 || c.ConservativeMaxOutput() != 0 {
+			t.Errorf("empty catalog budget/maxOutput = %d/%d, want 0/0", c.ConservativeBudget(), c.ConservativeMaxOutput())
+		}
+	})
+}
+
+// TestCostStateStrings pins the three strings the TUI receives.
+func TestCostStateStrings(t *testing.T) {
+	for _, tc := range []struct {
+		p    Pricing
+		want string
+	}{
+		{PricingPerToken, "per_token"},
+		{PricingFlat, "flat"},
+		{PricingUnknown, "unknown"},
+	} {
+		if got := CostState(tc.p); got != tc.want {
+			t.Errorf("CostState(%v) = %q, want %q", tc.p, got, tc.want)
+		}
+	}
+}
+
+// TestLoadWithoutUserFile covers the two no-user-file cases through Load: an
+// empty path and a path that does not exist.
+func TestLoadWithoutUserFile(t *testing.T) {
+	for name, path := range map[string]string{
+		"empty path":   "",
+		"missing file": filepath.Join(t.TempDir(), "absent.toml"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, err := Load(path)
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			if want := len(Embedded().Rows()); len(c.Rows()) != want {
+				t.Errorf("rows = %d, want the %d embedded rows", len(c.Rows()), want)
+			}
+		})
+	}
+}
+
+// TestLoadUnreadablePathIsError uses a directory as the path: a read error that
+// is not "not exist" must be returned, naming the path.
+func TestLoadUnreadablePathIsError(t *testing.T) {
+	dir := t.TempDir()
+	_, err := Load(dir)
+	if err == nil || !strings.Contains(err.Error(), dir) {
+		t.Errorf("Load(dir) error = %v, want one naming %q", err, dir)
+	}
+}
+
+// TestLoadDecodesEveryField decodes a user row carrying every key and checks
+// every ModelInfo field, including unverified and compat.
+func TestLoadDecodesEveryField(t *testing.T) {
+	c := mustLoad(t, `
+[[model]]
+id = "full-row"
+context_window = 90000
+max_output = 9000
+pricing = "per_token"
+input_per_mtok = 1.5
+output_per_mtok = 7.5
+cache_read_per_mtok = 0.25
+cache_write_per_mtok = 1.75
+unverified = true
+source = "https://example.invalid/prices"
+[model.compat]
+no_parallel_tools = true
+other_flag = false
+`)
+	got := c.Lookup("full-row")
+	want := ModelInfo{
+		ID: "full-row", Known: true, ContextWindow: 90000, MaxOutput: 9000,
+		Pricing: PricingPerToken, InputPerMTok: 1.5, OutputPerMTok: 7.5,
+		CacheReadPerMTok: 0.25, CacheWritePerMTok: 1.75, Unverified: true,
+		Compat: map[string]bool{"no_parallel_tools": true, "other_flag": false},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("decoded row = %+v, want %+v", got, want)
+	}
+}
+
+// TestLoadUserRowOverridesEmbedded checks a user row replaces the whole embedded
+// row with its id: every field of the user row wins, including those the user
+// row leaves at zero.
+func TestLoadUserRowOverridesEmbedded(t *testing.T) {
+	c := mustLoad(t, `
+[[model]]
+id = "claude-sonnet-5-5"
+context_window = 50000
+max_output = 5000
+pricing = "flat"
+`)
+	got := c.Lookup("claude-sonnet-5-5")
+	want := ModelInfo{ID: "claude-sonnet-5-5", Known: true, ContextWindow: 50000, MaxOutput: 5000, Pricing: PricingFlat}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("overridden row = %+v, want %+v", got, want)
+	}
+	if want := len(Embedded().Rows()); len(c.Rows()) != want {
+		t.Errorf("rows = %d, want %d (override adds no row)", len(c.Rows()), want)
+	}
+	// Positive control: an embedded row the user did not name is untouched.
+	if o := c.Lookup("claude-opus-5-5"); o.InputPerMTok != 4.0 {
+		t.Errorf("claude-opus-5-5 InputPerMTok = %v, want 4.0 untouched", o.InputPerMTok)
+	}
+	// The embedded catalog itself must not have been modified by Load.
+	if Embedded().Lookup("claude-sonnet-5-5").Pricing != PricingPerToken {
+		t.Error("Load modified the shared embedded catalog")
+	}
+}
+
+// TestLoadUserRowWithNewIDIsAdded checks an added row appears and the embedded rows stay.
+func TestLoadUserRowWithNewIDIsAdded(t *testing.T) {
+	c := mustLoad(t, "[[model]]\nid = \"brand-new\"\ncontext_window = 64000\nmax_output = 8000\npricing = \"unknown\"\n")
+	if got := c.Lookup("brand-new"); !got.Known || got.ContextWindow != 64000 || got.Pricing != PricingUnknown {
+		t.Errorf("brand-new = %+v, want a known unknown-priced 64000 row", got)
+	}
+	if want := len(Embedded().Rows()) + 1; len(c.Rows()) != want {
+		t.Errorf("rows = %d, want %d (embedded rows plus the new one)", len(c.Rows()), want)
+	}
+	if !c.Lookup("claude-opus-5-5").Known {
+		t.Error("embedded row lost after adding a user row")
+	}
+}
+
+// TestLoadUserRowChangesConservativeBudget checks that user rows count toward the budget.
+func TestLoadUserRowChangesConservativeBudget(t *testing.T) {
+	c := mustLoad(t, "[[model]]\nid = \"tiny\"\ncontext_window = 8000\nmax_output = 800\npricing = \"unknown\"\n")
+	if c.ConservativeBudget() != 8000 || c.ConservativeMaxOutput() != 800 {
+		t.Errorf("budget/maxOutput = %d/%d, want 8000/800", c.ConservativeBudget(), c.ConservativeMaxOutput())
+	}
+	if got := c.Lookup("not-there"); got.ContextWindow != 8000 {
+		t.Errorf("unknown-model window = %d, want 8000", got.ContextWindow)
+	}
+	// Control: the embedded catalog's budget is larger, so the change came from the user row.
+	if Embedded().ConservativeBudget() <= 8000 {
+		t.Error("control: embedded budget is not above 8000")
+	}
+}
+
+// userFileName is the relative path TestLoadErrors loads. No catalog field name
+// or error word is a substring of it.
+const userFileName = "zz.toml"
+
+// TestLoadErrors drives Load with a file for each rule and checks the error
+// names the file path and, in the message with the path removed, the offending
+// field or value. The expected text of the context_window and max_output cases
+// is the wording of their own > 0 guards, so another rule's message cannot
+// satisfy them.
+func TestLoadErrors(t *testing.T) {
+	const ok = "context_window = 1000\nmax_output = 100\n"
+	tests := []struct {
+		name    string
+		content string
+		want    []string // every substring the error must contain
+	}{
+		{"syntax error names the line", "[[model]]\nid = \n", []string{"line 2"}},
+		{"unknown top-level key", "bogus = 1\n", []string{"unknown key", "bogus"}},
+		{"unknown row key", "[[model]]\nid = \"a\"\n" + ok + "pricing = \"unknown\"\nflavour = \"x\"\n", []string{"unknown key", "flavour"}},
+		{"missing id", "[[model]]\n" + ok + "pricing = \"unknown\"\n", []string{"id is required"}},
+		{"duplicate id", "[[model]]\nid = \"d\"\n" + ok + "pricing = \"unknown\"\n[[model]]\nid = \"d\"\n" + ok + "pricing = \"unknown\"\n", []string{"duplicate id", "\"d\""}},
+		{"zero context_window", "[[model]]\nid = \"a\"\nmax_output = 100\npricing = \"unknown\"\n", []string{"context_window must be > 0", "got 0"}},
+		{"negative context_window", "[[model]]\nid = \"a\"\ncontext_window = -5\nmax_output = 1\npricing = \"unknown\"\n", []string{"context_window must be > 0", "-5"}},
+		{"zero max_output", "[[model]]\nid = \"a\"\ncontext_window = 1000\npricing = \"unknown\"\n", []string{"max_output must be > 0", "got 0"}},
+		{"max_output above context_window", "[[model]]\nid = \"a\"\ncontext_window = 1000\nmax_output = 1001\npricing = \"unknown\"\n", []string{"max_output", "1001", "context_window"}},
+		{"missing pricing", "[[model]]\nid = \"a\"\n" + ok, []string{"pricing must be", "got \"\""}},
+		{"bad pricing value", "[[model]]\nid = \"a\"\n" + ok + "pricing = \"free-lunch\"\n", []string{"pricing must be", "free-lunch"}},
+		{"per_token missing input", "[[model]]\nid = \"a\"\n" + ok + "pricing = \"per_token\"\noutput_per_mtok = 1\ncache_read_per_mtok = 0\ncache_write_per_mtok = 0\n", []string{"input_per_mtok", "required"}},
+		{"per_token missing output", "[[model]]\nid = \"a\"\n" + ok + "pricing = \"per_token\"\ninput_per_mtok = 1\ncache_read_per_mtok = 0\ncache_write_per_mtok = 0\n", []string{"output_per_mtok", "required"}},
+		{"per_token missing cache read", "[[model]]\nid = \"a\"\n" + ok + "pricing = \"per_token\"\ninput_per_mtok = 1\noutput_per_mtok = 1\ncache_write_per_mtok = 0\n", []string{"cache_read_per_mtok", "required"}},
+		{"per_token missing cache write", "[[model]]\nid = \"a\"\n" + ok + "pricing = \"per_token\"\ninput_per_mtok = 1\noutput_per_mtok = 1\ncache_read_per_mtok = 0\n", []string{"cache_write_per_mtok", "required"}},
+		{"per_token zero input", "[[model]]\nid = \"a\"\n" + ok + "pricing = \"per_token\"\ninput_per_mtok = 0\noutput_per_mtok = 1\ncache_read_per_mtok = 0\ncache_write_per_mtok = 0\n", []string{"input_per_mtok", "> 0"}},
+		{"per_token zero output", "[[model]]\nid = \"a\"\n" + ok + "pricing = \"per_token\"\ninput_per_mtok = 1\noutput_per_mtok = 0\ncache_read_per_mtok = 0\ncache_write_per_mtok = 0\n", []string{"output_per_mtok", "> 0"}},
+		{"per_token negative cache read", "[[model]]\nid = \"a\"\n" + ok + "pricing = \"per_token\"\ninput_per_mtok = 1\noutput_per_mtok = 1\ncache_read_per_mtok = -0.5\ncache_write_per_mtok = 0\n", []string{"cache_read_per_mtok", "-0.5"}},
+		{"per_token negative cache write", "[[model]]\nid = \"a\"\n" + ok + "pricing = \"per_token\"\ninput_per_mtok = 1\noutput_per_mtok = 1\ncache_read_per_mtok = 0\ncache_write_per_mtok = -2\n", []string{"cache_write_per_mtok", "-2"}},
+		{"flat with a rate", "[[model]]\nid = \"a\"\n" + ok + "pricing = \"flat\"\ninput_per_mtok = 1\n", []string{"input_per_mtok must be absent or 0", "\"flat\""}},
+		{"unknown with a rate", "[[model]]\nid = \"a\"\n" + ok + "pricing = \"unknown\"\ncache_write_per_mtok = 3\n", []string{"cache_write_per_mtok must be absent or 0", "\"unknown\""}},
+		{"per_token nan input", "[[model]]\nid = \"a\"\n" + ok + "pricing = \"per_token\"\ninput_per_mtok = nan\noutput_per_mtok = 1\ncache_read_per_mtok = 0\ncache_write_per_mtok = 0\n", []string{"input_per_mtok must be a finite number", "NaN"}},
+		{"per_token inf output", "[[model]]\nid = \"a\"\n" + ok + "pricing = \"per_token\"\ninput_per_mtok = 1\noutput_per_mtok = inf\ncache_read_per_mtok = 0\ncache_write_per_mtok = 0\n", []string{"output_per_mtok must be a finite number", "+Inf"}},
+		{"per_token negative inf cache read", "[[model]]\nid = \"a\"\n" + ok + "pricing = \"per_token\"\ninput_per_mtok = 1\noutput_per_mtok = 1\ncache_read_per_mtok = -inf\ncache_write_per_mtok = 0\n", []string{"cache_read_per_mtok must be a finite number", "-Inf"}},
+		{"per_token nan cache write", "[[model]]\nid = \"a\"\n" + ok + "pricing = \"per_token\"\ninput_per_mtok = 1\noutput_per_mtok = 1\ncache_read_per_mtok = 0\ncache_write_per_mtok = nan\n", []string{"cache_write_per_mtok must be a finite number", "NaN"}},
+		{"flat nan rate", "[[model]]\nid = \"a\"\n" + ok + "pricing = \"flat\"\ninput_per_mtok = nan\n", []string{"input_per_mtok must be a finite number", "NaN"}},
+		{"unknown inf rate", "[[model]]\nid = \"a\"\n" + ok + "pricing = \"unknown\"\noutput_per_mtok = inf\n", []string{"output_per_mtok must be a finite number", "+Inf"}},
+	}
+	// The file is read through a relative path, so the path in the error is
+	// userFileName and no test name or temp directory can leak a field name
+	// into it. The path is then stripped from the message before the wanted
+	// substrings are matched, so a substring can only match the message itself.
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			if err := os.WriteFile(userFileName, []byte(tc.content), 0o600); err != nil {
+				t.Fatalf("write user file: %v", err)
+			}
+			c, err := Load(userFileName)
+			if err == nil {
+				t.Fatalf("Load succeeded (%d rows), want an error", len(c.Rows()))
+			}
+			if !strings.Contains(err.Error(), userFileName) {
+				t.Errorf("error %q does not name the file path %q", err, userFileName)
+			}
+			msg := strings.ReplaceAll(err.Error(), userFileName, "")
+			for _, w := range tc.want {
+				if strings.Contains(userFileName, w) {
+					t.Fatalf("test bug: want %q occurs in the path %q, so it proves nothing about the message", w, userFileName)
+				}
+				if !strings.Contains(msg, w) {
+					t.Errorf("error message %q (path removed) does not mention %q", msg, w)
+				}
+			}
+		})
+	}
+}
+
+// TestLoadAcceptsBoundaryValues is the positive side of the validation rules:
+// max_output equal to context_window and explicit zero rates on flat and
+// unknown rows are valid.
+func TestLoadAcceptsBoundaryValues(t *testing.T) {
+	c := mustLoad(t, `
+[[model]]
+id = "edge"
+context_window = 1000
+max_output = 1000
+pricing = "flat"
+input_per_mtok = 0
+cache_write_per_mtok = 0
+`)
+	if got := c.Lookup("edge"); !got.Known || got.MaxOutput != 1000 || got.Pricing != PricingFlat {
+		t.Errorf("edge = %+v", got)
+	}
+}
+
+// TestRowsSortedByID checks Rows() order over a catalog whose map order is random.
+func TestRowsSortedByID(t *testing.T) {
+	c := mustLoad(t, "[[model]]\nid = \"aaa\"\ncontext_window = 10\nmax_output = 1\npricing = \"unknown\"\n[[model]]\nid = \"zzz\"\ncontext_window = 10\nmax_output = 1\npricing = \"unknown\"\n")
+	rows := c.Rows()
+	for i := 1; i < len(rows); i++ {
+		if rows[i-1].ID >= rows[i].ID {
+			t.Fatalf("Rows() not sorted at %d: %q then %q", i, rows[i-1].ID, rows[i].ID)
+		}
+	}
+	if rows[0].ID != "aaa" || rows[len(rows)-1].ID != "zzz" {
+		t.Errorf("first/last = %q/%q, want aaa/zzz", rows[0].ID, rows[len(rows)-1].ID)
+	}
+}
+
+// TestRowsAndLookupDoNotShareCompat writes to the Compat map of a row returned
+// by Lookup and of a row returned by Rows, and checks the catalog still holds
+// the original flags. A third subtest does the same through Load's copy of an
+// embedded row, which has no Compat of its own, by planting one on the embedded
+// singleton for the length of the subtest.
+func TestRowsAndLookupDoNotShareCompat(t *testing.T) {
+	const row = `
+[[model]]
+id = "with-compat"
+context_window = 1000
+max_output = 100
+pricing = "unknown"
+[model.compat]
+no_parallel_tools = true
+`
+	want := map[string]bool{"no_parallel_tools": true}
+
+	// scribble overwrites an existing flag and adds a new one.
+	scribble := func(m map[string]bool) {
+		m["no_parallel_tools"] = false
+		m["injected"] = true
+	}
+
+	t.Run("Lookup", func(t *testing.T) {
+		c := mustLoad(t, row)
+		got := c.Lookup("with-compat")
+		if !reflect.DeepEqual(got.Compat, want) {
+			t.Fatalf("control: Lookup Compat = %v, want %v", got.Compat, want)
+		}
+		scribble(got.Compat)
+		if now := c.Lookup("with-compat").Compat; !reflect.DeepEqual(now, want) {
+			t.Errorf("after writing to a Lookup result, catalog Compat = %v, want %v", now, want)
+		}
+	})
+
+	t.Run("Rows", func(t *testing.T) {
+		c := mustLoad(t, row)
+		var found bool
+		for _, r := range c.Rows() {
+			if r.ID != "with-compat" {
+				continue
+			}
+			found = true
+			if !reflect.DeepEqual(r.Compat, want) {
+				t.Fatalf("control: Rows Compat = %v, want %v", r.Compat, want)
+			}
+			scribble(r.Compat)
+		}
+		if !found {
+			t.Fatal("control: with-compat not in Rows()")
+		}
+		for _, r := range c.Rows() {
+			if r.ID == "with-compat" && !reflect.DeepEqual(r.Compat, want) {
+				t.Errorf("after writing to a Rows result, catalog Compat = %v, want %v", r.Compat, want)
+			}
+		}
+	})
+
+	t.Run("Load copy of an embedded row", func(t *testing.T) {
+		emb := Embedded()
+		emb.rows["planted"] = ModelInfo{ID: "planted", Known: true, ContextWindow: 1000, MaxOutput: 100, Compat: map[string]bool{"no_parallel_tools": true}}
+		defer delete(emb.rows, "planted")
+
+		c := mustLoad(t, row)
+		if got := c.Lookup("planted"); !reflect.DeepEqual(got.Compat, want) {
+			t.Fatalf("control: Load carried Compat %v, want %v", got.Compat, want)
+		}
+		scribble(c.rows["planted"].Compat) // the Load result's own copy of the row
+		if now := emb.rows["planted"].Compat; !reflect.DeepEqual(now, want) {
+			t.Errorf("after writing to Load's copy, embedded Compat = %v, want %v", now, want)
+		}
+	})
+}

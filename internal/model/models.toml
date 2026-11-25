@@ -1,0 +1,91 @@
+# Embedded model catalog snapshot. One [[model]] table per model; a user file at
+# ~/.config/kirsch/models.toml overrides a row here by id.
+#
+# Prices are USD per million tokens. Claude prices read 2026-11-05 from
+# https://platform.claude.com/docs/en/about-claude/pricing.md;
+# context windows and max output for claude-sonnet-5-5, claude-opus-5-5 and
+# claude-fable-5-1 read 2026-11-05 from
+# https://platform.claude.com/docs/en/about-claude/models/overview.md.
+# claude-haiku-4-5-20251001's 200K/64K were not re-read: it is not in the overview page's
+# comparison table (only a link in its legacy-models line).
+# claude-haiku-5-5 has no row: both pages above, read 2026-11-19, price it by prompt
+# length ($0.10 input up to 100,000 prompt tokens, $0.50 above), and a row
+# holds one set of prices. It is looked up as an unknown model.
+# Cache read pricing: 10% of input price (5% on claude-opus-5-5 and claude-sonnet-5-5,
+# 2.5% on claude-fable-5-1).
+# Cache write figures are the published 5-minute cache-write rates, read 2026-11-05.
+
+[[model]]
+id = "claude-sonnet-5-5"
+context_window = 1000000
+max_output = 128000
+pricing = "per_token"
+input_per_mtok = 2.0
+output_per_mtok = 10.0
+cache_read_per_mtok = 0.1
+cache_write_per_mtok = 2.5
+
+[[model]]
+id = "claude-opus-5-5"
+context_window = 1000000
+max_output = 128000
+pricing = "per_token"
+input_per_mtok = 4.0
+output_per_mtok = 20.0
+cache_read_per_mtok = 0.2
+cache_write_per_mtok = 5.0
+
+[[model]]
+id = "claude-fable-5-1"
+context_window = 1000000
+max_output = 128000
+pricing = "per_token"
+input_per_mtok = 10.0
+output_per_mtok = 50.0
+cache_read_per_mtok = 0.25
+cache_write_per_mtok = 12.5
+
+[[model]]
+id = "claude-haiku-4-5-20251001"
+context_window = 200000
+max_output = 64000
+pricing = "per_token"
+input_per_mtok = 1.0
+output_per_mtok = 5.0
+cache_read_per_mtok = 0.1
+cache_write_per_mtok = 1.25
+
+# minimax-m3 and minimax-m2.7: billed per token (operator decision 2026-11-25).
+# Context window and max output are the former fallback figures, not published
+# limits; the whole row is unverified.
+
+# Rates read 2026-11-25 from https://opencode.ai/data/minimax/minimax-m3.md
+# (OpenCode data page: input $0.30, output $1.20, cached input $0.06, cache
+# write "-", "list prices from the OpenCode model catalog"). The page gives no
+# cache-write price, so cache_write_per_mtok is 0.
+[[model]]
+id = "minimax-m3"
+context_window = 128000
+max_output = 4096
+pricing = "per_token"
+input_per_mtok = 0.30
+output_per_mtok = 1.20
+cache_read_per_mtok = 0.06
+cache_write_per_mtok = 0
+unverified = true
+source = "https://opencode.ai/data/minimax/minimax-m3.md (read 2026-11-25)"
+
+# Rates read 2026-11-25 from https://opencode.ai/data/minimax/minimax-m2-7.md
+# (OpenCode data page: input $0.30, output $1.20, cached input $0.06, cache
+# write $0.38, "list prices from the OpenCode model catalog").
+[[model]]
+id = "minimax-m2.7"
+context_window = 128000
+max_output = 4096
+pricing = "per_token"
+input_per_mtok = 0.30
+output_per_mtok = 1.20
+cache_read_per_mtok = 0.06
+cache_write_per_mtok = 0.38
+unverified = true
+source = "https://opencode.ai/data/minimax/minimax-m2-7.md (read 2026-11-25)"

@@ -796,3 +796,29 @@ func TestProjectWarningsSortedAndUnique(t *testing.T) {
 		t.Fatalf("warnings = %v, want %v", got, want)
 	}
 }
+
+// TestModelsPath pins the model catalog location: models.toml beside the global
+// config.toml, under XDG_CONFIG_HOME when it is set and under ~/.config
+// otherwise, and empty when neither names a place.
+func TestModelsPath(t *testing.T) {
+	tests := []struct {
+		name      string
+		xdg, home string
+		want      string
+	}{
+		{"xdg form", "/xdg", "/home/u", filepath.Join("/xdg", "kirsch", "models.toml")},
+		{"home form", "", "/home/u", filepath.Join("/home/u", ".config", "kirsch", "models.toml")},
+		{"neither", "", "", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := ModelsPath(tt.xdg, tt.home)
+			if got != tt.want {
+				t.Errorf("ModelsPath(%q, %q) = %q, want %q", tt.xdg, tt.home, got, tt.want)
+			}
+			if tt.want != "" && filepath.Dir(got) != filepath.Dir(GlobalPath(tt.xdg, tt.home)) {
+				t.Errorf("ModelsPath dir %q differs from GlobalPath dir %q", filepath.Dir(got), filepath.Dir(GlobalPath(tt.xdg, tt.home)))
+			}
+		})
+	}
+}

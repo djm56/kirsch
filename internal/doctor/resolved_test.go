@@ -10,7 +10,7 @@ import (
 	"testing"
 
 	"github.com/djm56/kirsch/internal/config"
-	"github.com/djm56/kirsch/internal/provider"
+	"github.com/djm56/kirsch/internal/model"
 )
 
 // envOf returns a getenv backed by a fixed map; names not in it read as empty.
@@ -212,7 +212,7 @@ func TestModelLine(t *testing.T) {
 		// table, not pinned to a model id or window.
 		cfg := config.Defaults()
 		epName := cfg.Provider.Default
-		info := provider.LookupModel(cfg.Provider.Endpoints[epName].Model)
+		info := model.Embedded().Lookup(cfg.Provider.Endpoints[epName].Model)
 		if !info.Known {
 			t.Fatal("control: the default model is not in the table")
 		}
@@ -230,12 +230,51 @@ func TestModelLine(t *testing.T) {
 		out := Run(Options{LookPath: lookWithout(), GlobalConfigPath: path})
 		got := one(t, out.Results, "model")
 		want := fmt.Sprintf("endpoint %s, model no-such-model: not in the table; conservative fallback, context window %d tokens",
-			defaultEndpoint(), provider.ConservativeBudget())
+			defaultEndpoint(), model.Embedded().ConservativeBudget())
 		if got.Status != StatusWarn || got.Detail != want {
 			t.Errorf("model line = {%v %q}, want {warn %q}", got.Status, got.Detail, want)
 		}
-		if provider.LookupModel("no-such-model").Known {
+		if model.Embedded().Lookup("no-such-model").Known {
 			t.Fatal("control: the test model id is in the table")
+		}
+	})
+}
+
+// TestModelLineUsesTheUserCatalog: the model line reads model.Load(ModelsPath),
+// the catalog main starts with. A user row overriding the default model's
+// window is what the line reports (the control above, without a file, reports
+// the embedded window); a models.toml that does not load makes the line a fail
+// carrying the path, because kirsch would refuse to start.
+func TestModelLineUsesTheUserCatalog(t *testing.T) {
+	cfg := config.Defaults()
+	epName := cfg.Provider.Default
+	id := cfg.Provider.Endpoints[epName].Model
+	embedded := model.Embedded().Lookup(id)
+	if !embedded.Known {
+		t.Fatal("control: the default model is not in the table")
+	}
+
+	t.Run("override", func(t *testing.T) {
+		chdirOutsideRepo(t)
+		path := filepath.Join(t.TempDir(), "models.toml")
+		window := embedded.ContextWindow/2 + 1
+		writeFile(t, path, fmt.Sprintf("[[model]]\nid = %q\ncontext_window = %d\nmax_output = 1000\npricing = \"unknown\"\n", id, window))
+		got := one(t, Run(Options{LookPath: lookWithout(), ModelsPath: path}).Results, "model")
+		want := fmt.Sprintf("endpoint %s, model %s: context window %d tokens", epName, id, window)
+		if got.Status != StatusOK || got.Detail != want {
+			t.Errorf("model line = {%v %q}, want {ok %q}", got.Status, got.Detail, want)
+		}
+		if window == embedded.ContextWindow {
+			t.Fatal("control: the override window equals the embedded window")
+		}
+	})
+	t.Run("malformed", func(t *testing.T) {
+		chdirOutsideRepo(t)
+		path := filepath.Join(t.TempDir(), "models.toml")
+		writeFile(t, path, "this = [is not toml\n")
+		got := one(t, Run(Options{LookPath: lookWithout(), ModelsPath: path}).Results, "model")
+		if got.Status != StatusFail || !strings.Contains(got.Detail, path) {
+			t.Errorf("model line = {%v %q}, want a fail naming %s", got.Status, got.Detail, path)
 		}
 	})
 }

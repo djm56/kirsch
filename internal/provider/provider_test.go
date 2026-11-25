@@ -841,46 +841,6 @@ func TestFakeCancellationMidTurn(t *testing.T) {
 	}
 }
 
-// T11: model table
-func TestModelTable(t *testing.T) {
-	cases := []struct {
-		id             string
-		expectKnown    bool
-		expectCtx      int
-		expectMaxOut   int
-		expectPricing  Pricing
-		expectInputPer float64
-	}{
-		{"claude-sonnet-5-5", true, 1000000, 128000, PricingPerToken, 2.0},
-		{"claude-opus-5-5", true, 1000000, 128000, PricingPerToken, 4.0},
-		{"claude-fable-5-1", true, 1000000, 128000, PricingPerToken, 10.0},
-		{"claude-haiku-4-5-20251001", true, 200000, 64000, PricingPerToken, 1.0},
-		{"minimax-m3", true, 128000, 4096, PricingFlat, 0.0},
-		{"minimax-m2.7", true, 128000, 4096, PricingFlat, 0.0},
-		{"unknown-model", false, 128000, 16384, PricingUnknown, 0.0},
-	}
-
-	for _, c := range cases {
-		m := LookupModel(c.id)
-
-		if m.Known != c.expectKnown {
-			t.Errorf("%s: Known mismatch, expected %v, got %v", c.id, c.expectKnown, m.Known)
-		}
-		if m.ContextWindow != c.expectCtx {
-			t.Errorf("%s: ContextWindow mismatch, expected %d, got %d", c.id, c.expectCtx, m.ContextWindow)
-		}
-		if m.MaxOutput != c.expectMaxOut {
-			t.Errorf("%s: MaxOutput mismatch, expected %d, got %d", c.id, c.expectMaxOut, m.MaxOutput)
-		}
-		if m.Pricing != c.expectPricing {
-			t.Errorf("%s: Pricing mismatch, expected %v, got %v", c.id, c.expectPricing, m.Pricing)
-		}
-		if m.Pricing == PricingPerToken && m.InputPerMTok != c.expectInputPer {
-			t.Errorf("%s: InputPerMTok mismatch, expected %f, got %f", c.id, c.expectInputPer, m.InputPerMTok)
-		}
-	}
-}
-
 // T12: concurrency
 func TestFakeConcurrency(t *testing.T) {
 	fake := NewFake(

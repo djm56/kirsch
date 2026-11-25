@@ -30,6 +30,7 @@ import (
 	"github.com/djm56/kirsch/internal/agent"
 	"github.com/djm56/kirsch/internal/agent/prompt"
 	"github.com/djm56/kirsch/internal/config"
+	"github.com/djm56/kirsch/internal/model"
 	"github.com/djm56/kirsch/internal/patch"
 	"github.com/djm56/kirsch/internal/policy"
 	"github.com/djm56/kirsch/internal/provider"
@@ -479,11 +480,16 @@ type App struct {
 	// endpoint. Production uses the Anthropic adapter; tests swap it for a fake.
 	providerBuilder providerBuilder
 
+	// catalog is the model table every lookup reads. New sets the embedded
+	// catalog; SetCatalog replaces it before Run.
+	catalog *model.Catalog
+
 	// modelInfo resolves the capability figures Submit budgets against.
-	// Production uses provider.LookupModel. Tests replace it so a model with a
+	// Production uses a closure over a.catalog that reads it at call time, so
+	// SetCatalog changes what it returns. Tests replace it so a model with a
 	// small context window can drive the compaction thresholds without
 	// building hundreds of kilobytes of conversation.
-	modelInfo func(id string) provider.ModelInfo
+	modelInfo func(id string) model.ModelInfo
 
 	// afterCompactHook, when non-nil, runs inside runCompaction after the
 	// summary call has succeeded and before the pre-swap cancellation
@@ -646,11 +652,12 @@ func New(ws *workspace.Workspace, cfg config.Config, log *telemetry.Logger) *App
 		rootCancel:       cancel,
 		approvals:        make(map[int64]*approval),
 		providerBuilder:  defaultProviderBuilder,
-		modelInfo:        provider.LookupModel,
+		catalog:          model.Embedded(),
 		loadProjectCtxFn: prompt.LoadProjectContext,
 		conv:             &agent.Conversation{},
 		touchedFilesSeen: make(map[string]bool),
 	}
+	a.modelInfo = func(id string) model.ModelInfo { return a.catalog.Lookup(id) }
 	a.reg.Register(&tool.ReadFile{WS: ws})
 	a.reg.Register(&tool.ListFiles{WS: ws})
 	a.reg.Register(&tool.SearchCode{WS: ws})
@@ -659,6 +666,18 @@ func New(ws *workspace.Workspace, cfg config.Config, log *telemetry.Logger) *App
 	a.reg.Register(&tool.ApplyPatch{WS: ws, Approver: &approvalAdapter{app: a}})
 	a.reg.Register(&tool.RunCommand{WS: ws, Config: &a.cfg, Policy: a.pol, Approver: &approvalAdapter{app: a}, ProgressSink: nil})
 	return a
+}
+
+// SetCatalog replaces the model catalog the App reads: the modelInfo default,
+// ActiveModelInfo, CheckOnboarding, session resume pricing, recordUsage and the
+// providers GetActiveModel and Submit build. Call it once, before Run. A nil
+// catalog is ignored and the current one stays, so a caller that failed to build
+// one cannot leave the App without a table.
+func (a *App) SetCatalog(c *model.Catalog) {
+	if c == nil {
+		return
+	}
+	a.catalog = c
 }
 
 // Registry exposes the tool registry. Used by main's start-up log (the tool
@@ -1519,7 +1538,7 @@ func (a *App) ResumeLastSession() error {
 		// priced once at the current model's rates, the same Cost call
 		// recordUsage makes per call. A model without per-token pricing adds
 		// nothing, as in recordUsage.
-		if cost, ok := provider.LookupModel(modelID).Cost(
+		if cost, ok := a.catalog.Lookup(modelID).Cost(
 			totals.InputTokens, totals.OutputTokens,
 			totals.CacheReadTokens, totals.CacheWriteTokens,
 		); ok {
@@ -1534,7 +1553,7 @@ func (a *App) ResumeLastSession() error {
 		sessionUsageMsgFor(
 			a.sessionTokensIn, a.sessionTokensOut,
 			a.sessionTokensRead, a.sessionTokensWrite,
-			a.sessionCostUSD, modelID,
+			a.sessionCostUSD, a.catalog.Lookup(modelID),
 		),
 	})
 	return nil
@@ -1676,7 +1695,7 @@ func (a *App) transcriptToItems(trans session.Transcript) []tui.Item {
 }
 
 // ActiveModelInfo returns the model name and context window for the active
-// endpoint as plain TUI status fields. It keeps provider.LookupModel on the
+// endpoint as plain TUI status fields. It keeps the model catalog on the
 // app side of the boundary so internal/tui never imports internal/provider.
 func (a *App) ActiveModelInfo() tui.Status {
 	epName := a.cfg.Provider.Default
@@ -1684,7 +1703,7 @@ func (a *App) ActiveModelInfo() tui.Status {
 	if !ok {
 		return tui.Status{}
 	}
-	info := provider.LookupModel(ep.Model)
+	info := a.catalog.Lookup(ep.Model)
 	return tui.Status{Model: info.ID, ContextWindow: info.ContextWindow}
 }
 
@@ -1786,7 +1805,7 @@ func (a *App) CheckOnboarding(getenv func(string) string) {
 	}
 
 	key, _ := ep.ResolveKey(getenv)
-	info := provider.LookupModel(ep.Model)
+	info := a.catalog.Lookup(ep.Model)
 	if !info.Known {
 		a.log.Warn("unknown model, using conservative fallback", "model", ep.Model, "endpoint", epName)
 	}
@@ -1888,8 +1907,9 @@ func (a *App) Submit(userText string, getenv func(string) string) {
 		return
 	}
 
-	model := &providerModel{
+	pm := &providerModel{
 		p:             prov,
+		catalog:       a.catalog,
 		model:         ep.Model,
 		promptCaching: ep.PromptCaching,
 		thinking:      parseThinkingLevel(ep.Thinking),
@@ -1898,7 +1918,7 @@ func (a *App) Submit(userText string, getenv func(string) string) {
 	info := a.modelInfo(ep.Model)
 
 	ag := &agent.Agent{
-		Model:     model,
+		Model:     pm,
 		MaxTokens: info.MaxOutput,
 		System:    a.promptState(),
 		Recorder:  store,
@@ -2493,21 +2513,21 @@ func (a *App) buildSessionUsageMsg(modelID string) tui.SessionUsageMsg {
 	cost := a.sessionCostUSD
 	a.storeMu.Unlock()
 
-	return sessionUsageMsgFor(in, out, read, write, cost, modelID)
+	return sessionUsageMsgFor(in, out, read, write, cost, a.catalog.Lookup(modelID))
 }
 
 // sessionUsageMsgFor builds a SessionUsageMsg from the given totals. CostState
-// and ModelKnown describe modelID. It takes no lock, so ResumeLastSession, which
-// already holds storeMu, can use it where buildSessionUsageMsg would deadlock.
-func sessionUsageMsgFor(in, out, read, write int64, cost float64, modelID string) tui.SessionUsageMsg {
-	modelInfo := provider.LookupModel(modelID)
+// and ModelKnown describe modelInfo, the catalog's row for the active model. It
+// takes no lock, so ResumeLastSession, which already holds storeMu, can use it
+// where buildSessionUsageMsg would deadlock.
+func sessionUsageMsgFor(in, out, read, write int64, cost float64, modelInfo model.ModelInfo) tui.SessionUsageMsg {
 	return tui.SessionUsageMsg{
 		TokensIn:   int(in),
 		TokensOut:  int(out),
 		CacheRead:  int(read),
 		CacheWrite: int(write),
 		CostUSD:    cost,
-		CostState:  provider.CostState(modelInfo.Pricing),
+		CostState:  model.CostState(modelInfo.Pricing),
 		ModelKnown: modelInfo.Known,
 	}
 }
@@ -2527,7 +2547,7 @@ func sessionUsageMsgFor(in, out, read, write int64, cost float64, modelID string
 // corrupt usage.json: session.AddUsage reports it through its first return
 // value, because that package must not write to the terminal.
 func (a *App) recordUsage(usage agent.Usage, modelID string) {
-	modelInfo := provider.LookupModel(modelID)
+	modelInfo := a.catalog.Lookup(modelID)
 	costUSD, costOK := modelInfo.Cost(
 		int64(usage.InputTokens),
 		int64(usage.OutputTokens),
@@ -3076,6 +3096,7 @@ func (a *App) GetActiveModel(getenv func(string) string) agent.Model {
 
 	return &providerModel{
 		p:             prov,
+		catalog:       a.catalog,
 		model:         ep.Model,
 		promptCaching: ep.PromptCaching,
 		thinking:      parseThinkingLevel(ep.Thinking),

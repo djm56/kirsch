@@ -23,7 +23,7 @@ import (
 )
 
 // cutOffView is the notice as the frame draws it for a request sent with the
-// unknown-model output limit (provider.UnknownModelMaxOutput, 16384): the card
+// unknown-model output limit (model.UnknownModelMaxOutput, 16384): the card
 // draws the leading bullet, the text comes from cutOffNoticeText.
 const cutOffView = "· reply cut off — output limit reached (16384 tokens)"
 

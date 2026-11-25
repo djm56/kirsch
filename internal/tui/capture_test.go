@@ -2162,7 +2162,7 @@ func sectionsGap(sections []int, names []string, notCaptured string) []int {
 // alone, and on a NOT-CAPTURED.md with the entry for a named section removed reports
 // that section.
 func TestCaptureSectionsAreAccountedFor(t *testing.T) {
-	raw, err := os.ReadFile("../../plan/testing/manual/ux-round-v0.1.md")
+	raw, err := os.ReadFile("../../plan/testing/manual/completed/ux-round-v0.1.md")
 	if err != nil {
 		t.Fatalf("read the walkthrough: %v", err)
 	}
