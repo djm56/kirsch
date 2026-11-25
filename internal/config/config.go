@@ -59,15 +59,16 @@ type ModelsConfig struct {
 	// endpoint.
 	Main string `toml:"main"`
 	// Compact names the endpoint assigned to the compact role. Validate checks
-	// that it exists and Config.Roles copies it; no other non-test code reads
-	// it. Compaction is sent to the main endpoint whatever Compact names.
+	// that it exists and Config.Roles copies it, and `kirsch models` lists it.
+	// Compaction is sent to the main endpoint whatever Compact names.
 	Compact string `toml:"compact"`
 	// Quick names the endpoint assigned to the quick role. Validate checks that
-	// it exists and Config.Roles copies it; no other non-test code reads it.
+	// it exists and Config.Roles copies it, and `kirsch models` lists it. No
+	// request's endpoint is chosen by the quick role.
 	Quick string `toml:"quick"`
 	// Fallback is a list of endpoint names. Validate checks that each exists,
-	// is not repeated and is not the main endpoint, and Config.Roles copies it;
-	// no other non-test code reads it. A failed request is not retried on another
+	// is not repeated and is not the main endpoint, and Config.Roles copies it,
+	// and `kirsch models` lists it. A failed request is not retried on another
 	// endpoint.
 	Fallback []string `toml:"fallback"`
 }
@@ -162,7 +163,7 @@ func Defaults() Config {
 type Options struct {
 	GlobalPath  string  // may be empty or missing
 	ProjectPath string  // may be empty or missing
-	Flags       *Config // overlaid by ApplyFlags, which names the fields it copies; a flag provider.default does not displace [models].main
+	Flags       *Config // overlaid by ApplyFlags; a flag provider.default does not displace [models].main
 	HomeDir     string  // for ~ expansion; empty disables it
 }
 

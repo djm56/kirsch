@@ -104,24 +104,32 @@ const usageText = `Usage:
   kirsch [flags]
   kirsch resume [flags]
   kirsch doctor [flags]
+  kirsch models [--json]
 
 Commands:
   resume    resume the most recent session for this workspace
   doctor    check the installation and report problems
+  models    list the global config's endpoints, their models and roles
 
 Flags:
   --workspace <path>  workspace root (defaults to the enclosing Git repository)
   --new               start a fresh session even when a previous session exists
   --debug             write a structured debug log
+  --json              print the models list as JSON (kirsch models only)
   --version           print the version and exit
   --help, -h          show this help and exit
 `
 
 // run parses args and starts the TUI. Output goes to stdout and stderr so the
-// tests can capture it. Requests for help or the version, and the doctor report,
-// are answered here, before the workspace is detected and the config loaded for a
-// session; doctor does its own detection and loading. They return nil, except
-// that a doctor report with a failing check returns errDoctorFailed.
+// tests can capture it. Requests for help or the version, the doctor report and
+// the models list are answered here, before the workspace is detected and the
+// config loaded for a session; doctor does its own detection and loading, and
+// models loads its own config and does no detection. --json without models
+// returns an error before any of these but help. Help and the version return
+// nil unless the write fails. A doctor report with a failing check returns
+// errDoctorFailed. models returns runModels' error, which is non-nil when the
+// global config does not load or validate, models.toml does not load, or the
+// write fails.
 func run(args []string, stdout, stderr io.Writer) error {
 	ver := buildVersion()
 
@@ -136,6 +144,9 @@ func run(args []string, stdout, stderr io.Writer) error {
 		case "doctor":
 			subcommand = "doctor"
 			args = args[1:]
+		case "models":
+			subcommand = "models"
+			args = args[1:]
 		default:
 			return fmt.Errorf("unknown command %q", args[0])
 		}
@@ -146,6 +157,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 	flagNew := fs.Bool("new", false, "start a fresh session even when a previous session exists")
 	flagDebug := fs.Bool("debug", false, "write a structured debug log")
 	flagVersion := fs.Bool("version", false, "print the version and exit")
+	flagJSON := fs.Bool("json", false, "print the models list as JSON (kirsch models only)")
 
 	// The flag set writes into buf; where buf goes depends on the outcome below.
 	var buf strings.Builder
@@ -160,6 +172,9 @@ func run(args []string, stdout, stderr io.Writer) error {
 		// A bad flag: the flag package's error and usage go to stderr.
 		_, _ = io.WriteString(stderr, buf.String())
 		return err
+	}
+	if *flagJSON && subcommand != "models" {
+		return errors.New("--json is only valid with `kirsch models`")
 	}
 	if *flagVersion {
 		_, err := fmt.Fprintf(stdout, "kirsch %s\n", ver)
@@ -188,6 +203,14 @@ func run(args []string, stdout, stderr io.Writer) error {
 			return errDoctorFailed
 		}
 		return nil
+	}
+
+	// Models reads the global config and the model catalog and does not call
+	// workspace.Detect, so it runs outside a repository. --help and --version,
+	// handled above, win when given with models.
+	if subcommand == "models" {
+		home, _ := os.UserHomeDir()
+		return runModels(stdout, *flagJSON, os.Getenv("XDG_CONFIG_HOME"), home)
 	}
 
 	ws, err := workspace.Detect(*flagWorkspace)

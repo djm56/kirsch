@@ -369,10 +369,13 @@ func TestStateAndLockSkipped(t *testing.T) {
 
 // TestStateNeedsHome: with an empty HomeDir both lines name the cause, for a
 // storage_dir that uses the home directory and for an absolute one that does
-// not (App.stateRoot asks for the home directory in both cases). The state line
-// fails, because createSessionStore and ResumeLastSession both need the state
-// root, so no start succeeds; the lock line warns, because App.AcquireLock
-// carries on without one.
+// not (App.stateRoot asks for the home directory in both cases). An empty
+// storage_dir cannot reach the state line through Run, because config.Load
+// keeps the default for an empty value, so stateRootFor is called directly for
+// it: it must report the unknown home directory too. The state line fails,
+// because createSessionStore and ResumeLastSession both need the state root, so
+// no start succeeds; the lock line warns, because App.AcquireLock carries on
+// without one.
 func TestStateNeedsHome(t *testing.T) {
 	for _, storage := range []string{"~/kr", filepath.Join(t.TempDir(), "kr")} {
 		out, _ := stateRunRaw(t, storage, "")
@@ -388,6 +391,9 @@ func TestStateNeedsHome(t *testing.T) {
 		if got := one(t, out.Results, "state"); !strings.HasSuffix(got.Detail, "; "+cannotStart) {
 			t.Errorf("state for %q = %+v, want it to end %q", storage, got, "; "+cannotStart)
 		}
+	}
+	if _, err := stateRootFor("", ""); err == nil || err.Error() != "home directory unknown" {
+		t.Errorf("stateRootFor(\"\", \"\") error = %v, want \"home directory unknown\"", err)
 	}
 }
 

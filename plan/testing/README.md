@@ -14,6 +14,7 @@ the automated suite actually covers, and how the security tooling is wired.
 | [`manual/completed/ux-round-v0.1.md`](manual/completed/ux-round-v0.1.md) | Checking the UX round (v0.1.2–v0.1.5) by hand. Complete; operator tested in combined runbook (commit bbe70cf, 2026-11-23). Reference only. |
 | [`manual/user-testing/milestone-5-donovan.md`](manual/user-testing/milestone-5-donovan.md) | The operator's plain step-by-step test checklist for M5. Setup: `source scripts/m5-test-env.sh`. Start at [`../milestones/completed/milestone-5-start-here.md`](../milestones/completed/milestone-5-start-here.md). |
 | [`manual/milestone-6.md`](manual/milestone-6.md) | Living checklist for Milestone 6 (More than one model). Updated as deliverables land; create a dated results file from relevant sections before each test run |
+| [`manual/user-testing/milestone-6-sprint-1-donovan-2026-11-25.md`](manual/user-testing/milestone-6-sprint-1-donovan-2026-11-25.md) | Your Sprint 1 test for Milestone 6 (m6-d1, m6-d2, m6-d3). Start with `source scripts/m6-test-env.sh`. |
 | [`automated-tests.md`](automated-tests.md) | You want to know what the suite covers, and what it deliberately does not |
 | [`security.md`](security.md) | Running the security tooling, or triaging what it reports |
 

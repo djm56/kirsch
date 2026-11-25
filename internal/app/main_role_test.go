@@ -258,6 +258,8 @@ func TestManualCompactUsesMainEndpoint(t *testing.T) {
 			if len(reqs) != 1 {
 				t.Fatalf("provider received %d requests, want 1 (the summary call)", len(reqs))
 			}
+			// Cross-check only: GetActiveModel picks the model and
+			// TestGetActiveModelUsesMainEndpoint owns that assertion.
 			if reqs[0].Model != tc.modelID {
 				t.Errorf("summary request model = %q, want %q", reqs[0].Model, tc.modelID)
 			}

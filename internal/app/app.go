@@ -480,8 +480,8 @@ type App struct {
 	// endpoint. Production uses the Anthropic adapter; tests swap it for a fake.
 	providerBuilder providerBuilder
 
-	// catalog is the model table every lookup reads. New sets the embedded
-	// catalog; SetCatalog replaces it before Run.
+	// catalog is the model table the App's lookups read. New sets the embedded
+	// catalog; SetCatalog replaces it.
 	catalog *model.Catalog
 
 	// modelInfo resolves the capability figures Submit budgets against.
@@ -672,9 +672,10 @@ func New(ws *workspace.Workspace, cfg config.Config, log *telemetry.Logger) *App
 // and the current one stays, so a caller that failed to build one cannot leave
 // the App without a table.
 //
-// The write to a.catalog takes no lock. It is safe because the caller makes it
-// before starting any goroutine that reads the catalog: main calls SetCatalog
-// straight after New, before p.Run.
+// The write to a.catalog takes no lock. The caller must not call SetCatalog
+// after any goroutine that reads the catalog has started. App methods read it
+// through a.catalog, and newProviderModel passes it to each providerModel it
+// builds. main calls SetCatalog straight after New, before p.Run.
 func (a *App) SetCatalog(c *model.Catalog) {
 	if c == nil {
 		return
@@ -1697,9 +1698,9 @@ func (a *App) transcriptToItems(trans session.Transcript) []tui.Item {
 }
 
 // ActiveModelInfo returns the model name and context window for the active
-// endpoint as plain TUI status fields. It keeps the model catalog on the
-// app side of the boundary so internal/tui never imports internal/model (the
-// arch rule) or internal/provider.
+// endpoint as plain TUI status fields (tui.Status), so the catalog lookup runs
+// here. The forbidden map in internal/arch/imports_test.go bars internal/tui
+// from importing internal/model and internal/provider.
 func (a *App) ActiveModelInfo() tui.Status {
 	epName := a.cfg.MainEndpoint()
 	ep, ok := a.cfg.Provider.Endpoints[epName]

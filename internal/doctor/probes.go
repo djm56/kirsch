@@ -50,9 +50,10 @@ const skippedNoWorkspace = "skipped: no workspace"
 const noRepoDetail = "not in a Git repository"
 
 // Options carries what Run takes from the caller instead of reading it itself.
-// workspace.Detect is not injected: it reads the process working directory and runs the real git found on PATH, whatever
-// LookPath says. A test that fakes a missing git through LookPath therefore
-// changes the git line, not what Detect sees.
+// workspace.Detect is not injected: it reads the process working directory and
+// runs the real git found on PATH, whatever LookPath says. A test that fakes a
+// missing git through LookPath therefore changes the git line, not what Detect
+// sees.
 type Options struct {
 	// WorkspaceFlag is the value of --workspace; empty means "the enclosing
 	// Git repository". It goes to workspace.Detect unchanged.
@@ -65,12 +66,11 @@ type Options struct {
 	ModelsPath string
 	// HomeDir is the home directory. config.Load expands a leading ~ in
 	// session.storage_dir with it, and the state and lock lines need it to find
-	// the state folder for any storage_dir, empty, ~ and absolute alike. Empty
-	// turns off that ~ expansion, and the state line then fails and the lock
-	// line warns, with a detail starting "cannot work out the state folder: home
-	// directory unknown", for any storage_dir, absolute included (unless the
-	// config did not load or no workspace was found, when the state and lock
-	// lines are skipped).
+	// the state folder. Empty turns off that ~ expansion, and the state line
+	// then fails and the lock line warns, with a detail starting "cannot work
+	// out the state folder: home directory unknown", for any storage_dir,
+	// absolute included (unless the config did not load or no workspace was
+	// found, when the state and lock lines are skipped).
 	HomeDir string
 	// LookPath finds an executable on PATH for the git and rg presence probes
 	// only. Nil means exec.LookPath.
@@ -122,12 +122,10 @@ type Outcome struct {
 // call as "not a repository" and returns no error. The model line is a fail
 // when model.Load returns an error, which main returns before the TUI is built.
 // After the TUI is built, startupPostAttach can return an error before p.Run:
-// its session start
-// (initSession → App.StartNewSession → createSessionStore) fails on a state
-// folder kirsch cannot use, so the state line fails for those; its
-// App.AcquireLock never returns an error, so the lock line never fails (see
-// stateResults). main.run can also return an error from flag parsing, an
-// unknown command and the program itself; doctor does not probe those.
+// its session start (initSession → App.StartNewSession → createSessionStore)
+// fails on a state folder kirsch cannot use, so the state line fails for those.
+// The lock line is ok or warn, never a fail; stateResults gives the reason.
+// Doctor does not probe main.run's other error returns.
 func Run(o Options) Outcome {
 	lookPath := o.LookPath
 	if lookPath == nil {
@@ -184,8 +182,8 @@ func Run(o Options) Outcome {
 // produced. With no loaded config, a line that reads the config says
 // skippedNoConfig instead. A skipped line is a warn: nothing was checked, which
 // is not a pass, and it cannot fail the run because the config line has
-// already failed it. loadConfig sets ConfigLoaded true after its fail returns,
-// so a false ConfigLoaded means the config line is a fail.
+// already failed it. loadConfig sets ConfigLoaded true only on the path that
+// returns no fail, so a false ConfigLoaded means the config line is a fail.
 //
 // Statuses follow the O5 rule against main.run's start path: a line is a fail
 // only when its problem would stop kirsch starting, and a warn when kirsch

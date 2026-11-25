@@ -147,8 +147,8 @@ type rateField struct {
 	pos bool
 }
 
-// rateFields lists the rate columns of rawRow. TestRateFieldsCoverEveryRawRate fails when a *float64 field of rawRow is
-// missing from it.
+// rateFields lists the rate columns of rawRow. TestRateFieldsCoverEveryRawRate
+// fails when a *float64 field of rawRow is missing from it.
 var rateFields = []rateField{
 	{"input_per_mtok", func(r *rawRow) *float64 { return r.InputPerMTok }, func(m *ModelInfo) *float64 { return &m.InputPerMTok }, true},
 	{"output_per_mtok", func(r *rawRow) *float64 { return r.OutputPerMTok }, func(m *ModelInfo) *float64 { return &m.OutputPerMTok }, true},

@@ -61,31 +61,55 @@ Run these from the top folder of Kirsch. Each command names its expected result.
 
 **Your steps (operator)**
 
-Every step below runs with `XDG_CONFIG_HOME` pointed at a fresh test folder,
-`~/kirsch-m6-test/config`, so your real `~/.config` is never read or written.
-The setup also points session data at `~/kirsch-m6-test/data`. To undo this,
-run `unset XDG_CONFIG_HOME`. Delete the `~/kirsch-m6-test` folder when you are
-finished with it.
+Every step below runs in a Terminal where the setup script has been sourced (see
+the setup below). The script points `XDG_CONFIG_HOME` at a test folder,
+`~/kirsch-m6-test/config`, so your real `~/.config` is never read or written, and
+points session data at `~/kirsch-m6-test/data`. Delete the `~/kirsch-m6-test`
+folder yourself when you have finished with it.
 
-**m6-d1 setup (run once).** In a Terminal:
+**m6-d1 setup (run once).** In a Terminal, from the Kirsch folder:
 
 ```bash
-mkdir -p ~/kirsch-m6-test/config/kirsch ~/kirsch-m6-test/data ~/kirsch-m6-test/repo
-cd ~/kirsch-m6-test/repo && git init
-printf 'A test folder for Kirsch.\n' > README.md
-printf '[session]\nstorage_dir = "~/kirsch-m6-test/data"\n' > ~/kirsch-m6-test/config/kirsch/config.toml
-export XDG_CONFIG_HOME=~/kirsch-m6-test/config
+cd <kirsch folder>
+npm run build
+source scripts/m6-test-env.sh
 ```
 
-Build Kirsch from its top folder with `npm run build`. It writes `bin/kirsch`.
-The commands below use `~/path/to/kirsch/bin/kirsch`. Replace that with the
-folder where you cloned Kirsch.
+`npm run build` writes `bin/kirsch`. The script replaces the manual `mkdir`,
+`git init`, `printf` and `export` commands this block used to list: it makes the
+test folders and a practice Git repository, writes the base `config.toml`, and
+points `XDG_CONFIG_HOME` and `XDG_STATE_HOME` at the test folder. It also exports
+`KIRSCH_BIN`, the path to `bin/kirsch` in the Kirsch folder. Every command below
+that runs Kirsch uses `"$KIRSCH_BIN"`, so run the setup in the same Terminal
+first.
+
+`Ready.` followed by the summary means the setup is done. This is a real run
+under a scratch home folder. Your paths replace `<scratch-home>` and
+`<kirsch folder>`. The key line names the variable that is set, never its value,
+and says `not set` when neither is exported:
+
+```
+Ready.
+  Test folder:    <scratch-home>/kirsch-m6-test
+  Test project:   <scratch-home>/kirsch-m6-test/repo  (a practice Git repository)
+  Settings:       <scratch-home>/kirsch-m6-test/config/kirsch/config.toml
+  Sessions:       <scratch-home>/kirsch-m6-test/data
+  kirsch:         <kirsch folder>/bin/kirsch
+  OpenCode key:   not set. m6-d1 step 5 needs KIRSCH_OPENCODE_API_KEY or OPENCODE_API_KEY exported.
+Opened a new terminal window? Source this file again there.
+When you have finished testing, type: m6_done
+```
+
+To undo the setup in this Terminal, type `m6_done`. It puts `XDG_CONFIG_HOME` and
+`XDG_STATE_HOME` back as they were before you first sourced the script, unsets
+`KIRSCH_BIN`, and prints the line that deletes the test folder. It deletes
+nothing itself; paste that line only when you have finished with the folder.
 
 **m6-d1 step 1 — Doctor with no models.toml.** Run:
 
 ```bash
 rm -f ~/kirsch-m6-test/config/kirsch/models.toml
-cd ~/kirsch-m6-test/repo && ~/path/to/kirsch/bin/kirsch doctor
+cd ~/kirsch-m6-test/repo && "$KIRSCH_BIN" doctor
 ```
 
 You should see this line. The other lines depend on your machine.
@@ -112,7 +136,7 @@ cache_write_per_mtok = 0
 unverified = true
 source = "https://opencode.ai/data/minimax/minimax-m3.md (read 2026-11-25)"
 EOF
-cd ~/kirsch-m6-test/repo && ~/path/to/kirsch/bin/kirsch doctor
+cd ~/kirsch-m6-test/repo && "$KIRSCH_BIN" doctor
 ```
 
 You should see this line:
@@ -127,7 +151,7 @@ ok  model: endpoint opencode, model minimax-m3: context window 256000 tokens
 `context_windw` in place of `context_window`. Then start Kirsch:
 
 ```bash
-cd ~/kirsch-m6-test/repo && ~/path/to/kirsch/bin/kirsch
+cd ~/kirsch-m6-test/repo && "$KIRSCH_BIN"
 ```
 
 You should see one line that starts `kirsch: `, ends with
@@ -139,7 +163,7 @@ and returns you to the shell. The Kirsch screen does not open.
 Then run doctor:
 
 ```bash
-cd ~/kirsch-m6-test/repo && ~/path/to/kirsch/bin/kirsch doctor
+cd ~/kirsch-m6-test/repo && "$KIRSCH_BIN" doctor
 ```
 
 You should see the `model` line start with `fail  model: `, followed by the same
@@ -162,7 +186,7 @@ storage_dir = "~/kirsch-m6-test/data"
 model = "m6-test-model"
 EOF
 rm -f ~/kirsch-m6-test/config/kirsch/models.toml
-cd ~/kirsch-m6-test/repo && ~/path/to/kirsch/bin/kirsch doctor
+cd ~/kirsch-m6-test/repo && "$KIRSCH_BIN" doctor
 ```
 
 You should see:
@@ -183,7 +207,7 @@ context_window = 200000
 max_output = 8192
 pricing = "unknown"
 EOF
-cd ~/kirsch-m6-test/repo && ~/path/to/kirsch/bin/kirsch doctor
+cd ~/kirsch-m6-test/repo && "$KIRSCH_BIN" doctor
 ```
 
 You should see:
@@ -202,7 +226,7 @@ file. Then reset the test folder and start Kirsch:
 ```bash
 rm -f ~/kirsch-m6-test/config/kirsch/models.toml
 printf '[session]\nstorage_dir = "~/kirsch-m6-test/data"\n' > ~/kirsch-m6-test/config/kirsch/config.toml
-cd ~/kirsch-m6-test/repo && ~/path/to/kirsch/bin/kirsch --new
+cd ~/kirsch-m6-test/repo && "$KIRSCH_BIN" --new
 ```
 
 Type `say hello in one sentence`, press `Enter`, and wait until the composer is
@@ -267,8 +291,9 @@ holds m6-d1 (`7331901`) plus the m6-d2 changes.
 
 **Execution context for this section.** Every step runs with the m6-d1 setup
 above: `XDG_CONFIG_HOME` points at `~/kirsch-m6-test/config`, session data goes to
-`~/kirsch-m6-test/data`, and the repository is `~/kirsch-m6-test/repo`. Step 5 adds
-`XDG_STATE_HOME` so the debug log stays in the test folder too. Each step rewrites
+`~/kirsch-m6-test/data`, and the repository is `~/kirsch-m6-test/repo`. The setup
+also points `XDG_STATE_HOME` at `~/kirsch-m6-test/state`, so the debug log stays in
+the test folder too. Each step rewrites
 `~/kirsch-m6-test/config/kirsch/config.toml` in full, so a value from an earlier
 step does not carry into a later one. Remove `models.toml` when a step says so.
 The output lines below were captured with the test folder in a scratch location.
@@ -287,7 +312,7 @@ storage_dir = "~/kirsch-m6-test/data"
 [models]
 main = "anthropic"
 EOF
-cd ~/kirsch-m6-test/repo && ~/path/to/kirsch/bin/kirsch doctor
+cd ~/kirsch-m6-test/repo && "$KIRSCH_BIN" doctor
 ```
 
 You should see this `model` line:
@@ -316,7 +341,7 @@ default = "opencode"
 [models]
 main = "anthropic"
 EOF
-cd ~/kirsch-m6-test/repo && ~/path/to/kirsch/bin/kirsch doctor
+cd ~/kirsch-m6-test/repo && "$KIRSCH_BIN" doctor
 ```
 
 You should see this `config` warning. The path before the colon is your own
@@ -342,8 +367,8 @@ storage_dir = "~/kirsch-m6-test/data"
 main = "anthropic"
 compact = "nope"
 EOF
-cd ~/kirsch-m6-test/repo && ~/path/to/kirsch/bin/kirsch; echo "exit $?"
-cd ~/kirsch-m6-test/repo && ~/path/to/kirsch/bin/kirsch doctor; echo "exit $?"
+cd ~/kirsch-m6-test/repo && "$KIRSCH_BIN"; echo "exit $?"
+cd ~/kirsch-m6-test/repo && "$KIRSCH_BIN" doctor; echo "exit $?"
 ```
 
 Start should print one line and return you to the shell. The Kirsch screen does
@@ -374,7 +399,7 @@ storage_dir = "~/kirsch-m6-test/data"
 main = "anthropic"
 fallback = ["anthropic"]
 EOF
-cd ~/kirsch-m6-test/repo && ~/path/to/kirsch/bin/kirsch; echo "exit $?"
+cd ~/kirsch-m6-test/repo && "$KIRSCH_BIN"; echo "exit $?"
 ```
 
 You should see exactly this, and the Kirsch screen does not open:
@@ -400,7 +425,7 @@ cat > ~/kirsch-m6-test/repo/.kirsch/config.toml <<'EOF'
 [models]
 main = "anthropic"
 EOF
-cd ~/kirsch-m6-test/repo && ~/path/to/kirsch/bin/kirsch doctor
+cd ~/kirsch-m6-test/repo && "$KIRSCH_BIN" doctor
 ```
 
 You should see this `config` warning. The path before the colon is your project
@@ -421,16 +446,15 @@ The same warning also goes to the debug log. Start Kirsch once with the debug lo
 on, then quit it the way you usually do:
 
 ```bash
-export XDG_STATE_HOME=~/kirsch-m6-test/state
-cd ~/kirsch-m6-test/repo && KIRSCH_DEBUG=1 ~/path/to/kirsch/bin/kirsch
+cd ~/kirsch-m6-test/repo && KIRSCH_DEBUG=1 "$KIRSCH_BIN"
 grep 'models.main' ~/kirsch-m6-test/state/kirsch/debug.log
 ```
 
 The `grep` prints one line that contains `"msg":"config"` and ends with
 `key \"models.main\" ignored (a project config may set only [context].project_files)"}`.
-The `export` line is for this step only. Run `unset XDG_STATE_HOME` afterwards.
-The debug log is off in normal runs, so the warning is not shown on screen
-during a start without `KIRSCH_DEBUG=1`.
+The setup already sets `XDG_STATE_HOME` to `~/kirsch-m6-test/state`, so the log is
+written there. Leave it set for the later steps. The debug log is off in normal
+runs, so the warning is not shown on screen during a start without `KIRSCH_DEBUG=1`.
 
 Finally, remove the project file, so later steps start clean:
 
@@ -466,7 +490,7 @@ storage_dir = "~/kirsch-m6-test/data"
 [models]
 main = "anthropic"
 EOF
-cd ~/kirsch-m6-test/repo && ~/path/to/kirsch/bin/kirsch --new
+cd ~/kirsch-m6-test/repo && "$KIRSCH_BIN" --new
 ```
 
 Type `say hello in one sentence`, press `Enter`, and wait until the composer is idle.
@@ -476,7 +500,186 @@ You should see the status bar name `claude-sonnet-5-5`, the model of the
 
 - [ ] m6-d2 step 6 (optional, unobserved): the status bar names `claude-sonnet-5-5`.
 
-*m6-d3 steps to be added when they land.*
+### m6-d3 — `kirsch models` and the test setup script
+
+**Technical checks (crew)**
+
+Run these from the top folder of Kirsch. Each command names its expected result.
+The outputs were captured on 2026-11-25 with Go 1.26.11, on the build that holds
+the m6-d3 changes.
+
+1. `go test -count=1 -run Models ./cmd/kirsch/`
+   Expected: one line starting `ok`, then the prompt returns.
+
+   ```
+   ok  	github.com/djm56/kirsch/cmd/kirsch	0.366s
+   ```
+
+   The time differs from run to run. The `ok` and the package name must match.
+
+2. `npm run test:m6-test-env`
+   Expected: npm first prints a short banner, then one line per case, each
+   starting `PASS`. No line starts with `FAIL`, and the last line ends with
+   `0 failed, 0 skipped`. The run runs each case under bash and under zsh, in a
+   temporary home folder, and changes nothing in your real one.
+
+   ```
+   PASS bash: fresh setup makes the layout, marker, base config, repo and exports
+   PASS bash: an existing models.toml is deleted and announced, a neighbour stays
+   PASS bash: sourcing again rewrites a changed config.toml and says so
+   PASS bash: a folder without the marker gives Not ready: and nothing is created or changed
+   PASS bash: running it as a program prints the must-be-sourced message and exits non-zero
+   PASS bash: m6_done restores set XDG variables, unsets its own, prints the delete line
+   PASS bash: m6_done unsets XDG variables that were unset before sourcing
+   PASS bash: API key variables set before sourcing are unchanged after sourcing and after m6_done
+   PASS bash: summary shows the key variable name, never its value, and says not set when none is
+   PASS bash: m6_check passes on a good setup and fails when repo/.git is gone
+   PASS zsh: fresh setup makes the layout, marker, base config, repo and exports
+   PASS zsh: an existing models.toml is deleted and announced, a neighbour stays
+   PASS zsh: sourcing again rewrites a changed config.toml and says so
+   PASS zsh: a folder without the marker gives Not ready: and nothing is created or changed
+   PASS zsh: running it as a program prints the must-be-sourced message and exits non-zero
+   PASS zsh: m6_done restores set XDG variables, unsets its own, prints the delete line
+   PASS zsh: m6_done unsets XDG variables that were unset before sourcing
+   PASS zsh: API key variables set before sourcing are unchanged after sourcing and after m6_done
+   PASS zsh: summary shows the key variable name, never its value, and says not set when none is
+   PASS zsh: m6_check passes on a good setup and fails when repo/.git is gone
+   20 passed, 0 failed, 0 skipped
+   ```
+
+**Your steps (operator)**
+
+**Execution context for this section.** Run the steps in a Terminal in which you
+have sourced `scripts/m6-test-env.sh` (the setup above), so `KIRSCH_BIN` is set.
+Sourcing the script deletes any `models.toml` in the test folder, so the table
+comes from the built-in catalog unless a step writes one. Each step that needs a
+particular `config.toml` writes it in full. Step 1 starts from the base config the
+setup writes. The outputs below were captured with no API key exported, with
+`HOME` set to a scratch folder. Where a pasted line starts with a path, your path
+replaces it.
+
+**m6-d3 step 1 — The table from the repository.** Run:
+
+```bash
+cd ~/kirsch-m6-test/repo && "$KIRSCH_BIN" models
+```
+
+You should see exactly this table:
+
+```
+ENDPOINT   MODEL              WINDOW   MAX OUTPUT  PRICING                 ROLES
+anthropic  claude-sonnet-5-5  1000000  128000      per_token               -
+opencode   minimax-m3         128000   4096        per_token (unverified)  main, compact, quick
+```
+
+- [ ] m6-d3 step 1: the table matches the block above; `opencode` lists `main, compact, quick` and `anthropic` shows `-`.
+
+**m6-d3 step 2 — The same table outside any repository.** Run:
+
+```bash
+cd ~ && "$KIRSCH_BIN" models
+```
+
+If `git -C ~ rev-parse --show-toplevel` prints a path, your home folder is inside
+a repository: use a folder for which it prints nothing. You should see the same
+table as step 1, and no line that mentions Git or a workspace.
+
+- [ ] m6-d3 step 2: the table is the same as in step 1, and no line mentions Git or a workspace.
+
+**m6-d3 step 3 — Roles move with the config.** Write this config, then run the
+command:
+
+```bash
+cat > ~/kirsch-m6-test/config/kirsch/config.toml <<'EOF'
+[session]
+storage_dir = "~/kirsch-m6-test/data"
+
+[models]
+main = "anthropic"
+compact = "opencode"
+EOF
+cd ~/kirsch-m6-test/repo && "$KIRSCH_BIN" models
+```
+
+You should see exactly this table. `quick` is not set, so it follows `main` to
+`anthropic`:
+
+```
+ENDPOINT   MODEL              WINDOW   MAX OUTPUT  PRICING                 ROLES
+anthropic  claude-sonnet-5-5  1000000  128000      per_token               main, quick
+opencode   minimax-m3         128000   4096        per_token (unverified)  compact
+```
+
+- [ ] m6-d3 step 3: `main, quick` is on the `anthropic` row and `compact` is on the `opencode` row.
+
+**m6-d3 step 4 — The JSON.** Write the base config, then run the command:
+
+```bash
+printf '[session]\nstorage_dir = "~/kirsch-m6-test/data"\n' > ~/kirsch-m6-test/config/kirsch/config.toml
+cd ~/kirsch-m6-test/repo && "$KIRSCH_BIN" models --json
+```
+
+You should see a JSON array with one object per endpoint in step 1, and exit
+status 0. Each object has exactly these keys, in this order: `endpoint`,
+`model`, `known`, `context_window`, `max_output`, `pricing`, `unverified`,
+`roles`. This is the `opencode` object:
+
+```
+  {
+    "endpoint": "opencode",
+    "model": "minimax-m3",
+    "known": true,
+    "context_window": 128000,
+    "max_output": 4096,
+    "pricing": "per_token",
+    "unverified": true,
+    "roles": [
+      "main",
+      "compact",
+      "quick"
+    ]
+  }
+```
+
+- [ ] m6-d3 step 4: the output is a JSON array; each object has exactly the keys above, in that order; `pricing` reads `per_token` with no `(unverified)` on it, and `unverified` is `true` for `opencode`.
+
+**m6-d3 step 5 — `--json` without `models`.** Run:
+
+```bash
+cd ~/kirsch-m6-test/repo && "$KIRSCH_BIN" --json; echo "exit $?"
+```
+
+You should see exactly these lines, and the Kirsch screen does not open:
+
+```
+kirsch: --json is only valid with `kirsch models`
+exit 1
+```
+
+- [ ] m6-d3 step 5: the output is the lines above, and the Kirsch screen does not open.
+
+**m6-d3 step 6 — Undo the setup (run this last).** Run:
+
+```bash
+echo "$XDG_CONFIG_HOME"
+m6_done
+echo "$XDG_CONFIG_HOME"
+```
+
+The first `echo` prints the test folder's config path. After `m6_done` you should
+see these lines, and the last `echo` prints the value your Terminal had
+before you first sourced the script. If that was unset, it prints an empty line.
+
+```
+Test setup forgotten in this terminal.
+The test folder is still on disk. To delete it, paste this line (nothing here deletes it for you):
+rm -rf -- <scratch-home>/kirsch-m6-test
+```
+
+`m6_done` removes the setup from this Terminal, so source the script again before
+any further step. Running the `rm -rf` line is your call; the crew does not run it.
+
+- [ ] m6-d3 step 6: `m6_done` prints the lines above, and the last `echo` shows the value from before sourcing (or an empty line when it was unset).
 
 ---
 

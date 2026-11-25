@@ -45,6 +45,71 @@ on without the flag.
 
 ---
 
+## Listing your models
+
+```bash
+kirsch models          # the endpoints in your global config, with their models and roles
+kirsch models --json   # the same rows as a JSON array
+```
+
+`kirsch models` prints one row for each endpoint in your global config: the
+endpoint's name, the model it sends, that model's context window and output
+limit, its pricing, and the roles that send requests to it. It reads
+`config.toml` from the global config folder, and the model table from
+`models.toml` in the same folder. That folder is `$XDG_CONFIG_HOME/kirsch`, or
+`~/.config/kirsch` when `XDG_CONFIG_HOME` is unset. It never reads a project
+file, and it does not look for a workspace, so it works outside a Git
+repository. `--workspace` has no effect on it.
+
+This example was captured on 2026-11-25 from a folder outside any repository,
+with no `config.toml` and no `models.toml`, so the built-in table is used:
+
+```
+ENDPOINT   MODEL              WINDOW   MAX OUTPUT  PRICING                 ROLES
+anthropic  claude-sonnet-5-5  1000000  128000      per_token               -
+opencode   minimax-m3         128000   4096        per_token (unverified)  main, compact, quick
+```
+
+The columns:
+
+- **ENDPOINT** and **MODEL** are the endpoint's name from its `[provider.<name>]`
+  table, and the model id it sends.
+- **WINDOW** and **MAX OUTPUT** are the context window and the output limit, in
+  tokens. For a model the table does not list, they are fallback figures.
+- **PRICING** is `per_token` (billed per token), `flat` (a subscription, so no
+  money is shown), or `unknown` (no price). `(unverified)` means the table marks
+  that model's figures as not yet checked against the provider. `unknown (not in
+  catalog)` means the table has no row for the model at all.
+- **ROLES** lists the roles that send requests to the endpoint: `main`,
+  `compact`, `quick`, and `fallback 1`, `fallback 2` and so on, counted from the
+  first entry of `[models].fallback`. A role you do not set follows `main`, so
+  `quick` appears on the main endpoint's row. `-` means no role. Only `main`
+  chooses the endpoint for a request today. `compact`, `quick` and `fallback` are
+  shown here but do not yet change where a request goes.
+
+`--json` prints the same rows as an indented JSON array. Each object has these
+keys:
+
+| Key | Type | Meaning |
+|-----|------|---------|
+| `endpoint` | string | The endpoint's name |
+| `model` | string | The model id |
+| `known` | boolean | `false` when the table has no row for the model |
+| `context_window` | number | The context window, in tokens |
+| `max_output` | number | The output limit, in tokens |
+| `pricing` | string | `per_token`, `flat` or `unknown`, with no suffix |
+| `unverified` | boolean | `true` when the table marks the model's figures as unverified |
+| `roles` | array of strings | The roles on this endpoint, as in the table; `[]` when there are none |
+
+The JSON `pricing` value has no suffix. The `(unverified)` and `(not in
+catalog)` wording in the table comes from the `unverified` and `known` keys.
+
+A problem in `config.toml` or `models.toml` stops the command with the same
+message Kirsch prints when it starts, and the exit status is 1. `--json` is
+refused with every other command.
+
+---
+
 ## The screen
 
 ```
