@@ -41,9 +41,11 @@ func TestProviderEventToAgentMapsUsage(t *testing.T) {
 }
 
 // TestProviderEventToAgentMapsEveryType calls providerEventToAgent once for each
-// provider.EventType, walking the values from zero until String reports one it
-// does not know, so a value added without a row here fails. Each mapped type must
-// land on its agent counterpart; EventRetrying must be reported unmapped.
+// provider.EventType, walking the values from zero up to provider.EventTypeLimit.
+// Each type must be in the mapped table or the dropped set, so a value added
+// below the limit with neither fails whatever String returns for it. A mapped
+// type must land on its agent counterpart; a dropped one must be reported
+// unmapped.
 func TestProviderEventToAgentMapsEveryType(t *testing.T) {
 	want := map[provider.EventType]agent.EventType{
 		provider.EventTextDelta:     agent.EventTextDelta,
@@ -55,11 +57,15 @@ func TestProviderEventToAgentMapsEveryType(t *testing.T) {
 		provider.EventMessageDone:   agent.EventMessageDone,
 		provider.EventError:         agent.EventError,
 	}
-	seen := 0
-	for et := provider.EventTextDelta; et.String() != "EventUnknown"; et++ {
-		seen++
-		ae, ok := providerEventToAgent(provider.StreamEvent{Type: et})
+	// Types that deliberately have no agent counterpart.
+	dropped := map[provider.EventType]bool{provider.EventRetrying: true}
+	for et := provider.EventTextDelta; et < provider.EventTypeLimit; et++ {
 		wantType, mapped := want[et]
+		if !mapped && !dropped[et] {
+			t.Errorf("provider event type %d is neither in the mapped table nor the dropped set", int(et))
+			continue
+		}
+		ae, ok := providerEventToAgent(provider.StreamEvent{Type: et})
 		if ok != mapped {
 			t.Errorf("%v: ok = %v, want %v", et, ok, mapped)
 			continue
@@ -67,9 +73,6 @@ func TestProviderEventToAgentMapsEveryType(t *testing.T) {
 		if mapped && ae.Type != wantType {
 			t.Errorf("%v: agent type = %v, want %v", et, ae.Type, wantType)
 		}
-	}
-	if seen != len(want)+1 {
-		t.Errorf("walked %d provider event types, table has %d mapped plus EventRetrying", seen, len(want))
 	}
 }
 

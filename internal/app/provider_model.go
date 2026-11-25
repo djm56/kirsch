@@ -7,49 +7,111 @@ package app
 
 import (
 	"context"
+	"errors"
 	"strings"
+	"sync"
 
 	"github.com/djm56/kirsch/internal/agent"
 	"github.com/djm56/kirsch/internal/model"
 	"github.com/djm56/kirsch/internal/provider"
+	"github.com/djm56/kirsch/internal/provider/anthropic"
 )
 
 // providerModel adapts provider.Provider to agent.Model.
 type providerModel struct {
 	p provider.Provider
+	// endpoint is the name of the endpoint p talks to. It fills
+	// FallbackInfo.From.
+	endpoint string
 	// catalog resolves Info. Nil means the embedded catalog.
 	catalog       *model.Catalog
 	model         string
 	promptCaching bool
 	thinking      provider.ThinkingLevel
+	// fallback is the endpoint a request is re-sent to when p fails. Nil means
+	// there is none, and Stream then forwards p's events as they arrive.
+	fallback *fallbackTarget
+	// onFallback is called once per fallback attempt; see FallbackInfo. Nil is
+	// allowed.
+	onFallback func(FallbackInfo)
+
+	// answeredMu guards answered.
+	answeredMu sync.Mutex
+	// answered is the model id that answered the latest Stream call: model, or
+	// the fallback's model once that call went to the fallback. Empty before the
+	// first call.
+	answered string
+}
+
+// fallbackTarget is the one endpoint a failed request is re-sent to.
+type fallbackTarget struct {
+	endpoint      string
+	p             provider.Provider
+	model         string
+	promptCaching bool
+}
+
+// FallbackInfo describes one attempt to answer a request from the fallback
+// endpoint after the main endpoint failed.
+type FallbackInfo struct {
+	From   string // the main endpoint's name
+	To     string // the fallback endpoint's name
+	Model  string // the fallback endpoint's model id
+	Reason string // string(anthropic.ErrorKind) of main's failure, or "error" when it carried none
+	OK     bool   // true when the fallback's first event was not an error; false when it was an error, or the fallback passed no event
+}
+
+// cat returns the catalog the adapter was built with, or the embedded one when
+// that is nil.
+func (pm *providerModel) cat() *model.Catalog {
+	if pm.catalog == nil {
+		return model.Embedded()
+	}
+	return pm.catalog
 }
 
 // Info returns capability information for the configured model, read from the
 // catalog the adapter was built with, or the embedded one when that is nil.
 func (pm *providerModel) Info() agent.ModelInfo {
-	c := pm.catalog
-	if c == nil {
-		c = model.Embedded()
-	}
-	info := c.Lookup(pm.model)
+	info := pm.cat().Lookup(pm.model)
 	return agent.ModelInfo{
 		ContextWindow: info.ContextWindow,
 		MaxOutput:     info.MaxOutput,
 	}
 }
 
-// Stream translates an agent.Request into a provider.Request, forwards events
-// to the provider, and maps each provider.StreamEvent back into an agent.Event.
-func (pm *providerModel) Stream(ctx context.Context, req agent.Request, onEvent func(agent.Event)) error {
+// setAnswered records id as the model answering the current Stream call.
+func (pm *providerModel) setAnswered(id string) {
+	pm.answeredMu.Lock()
+	pm.answered = id
+	pm.answeredMu.Unlock()
+}
+
+// AnsweredModel returns the model id that answered the latest Stream call: the
+// configured model, or the fallback's model when that call was sent to the
+// fallback. Usage the call reported is priced at this model's rates. Before any
+// call it returns the configured model.
+func (pm *providerModel) AnsweredModel() string {
+	pm.answeredMu.Lock()
+	defer pm.answeredMu.Unlock()
+	if pm.answered == "" {
+		return pm.model
+	}
+	return pm.answered
+}
+
+// buildRequest translates an agent.Request into a provider.Request for the
+// given model, prompt-caching setting and thinking level.
+func buildRequest(req agent.Request, modelID string, promptCaching bool, thinking provider.ThinkingLevel) provider.Request {
 	preq := provider.Request{
-		Model:     pm.model,
+		Model:     modelID,
 		MaxTokens: req.MaxTokens,
-		Thinking:  pm.thinking,
+		Thinking:  thinking,
 	}
 
 	if req.System != "" {
 		preq.System = []provider.SystemBlock{
-			{Text: req.System, Cache: pm.promptCaching},
+			{Text: req.System, Cache: promptCaching},
 		}
 	}
 
@@ -74,14 +136,198 @@ func (pm *providerModel) Stream(ctx context.Context, req agent.Request, onEvent 
 		}
 	}
 
-	return pm.p.Stream(ctx, preq, func(ev provider.StreamEvent) {
+	return preq
+}
+
+// forwardEvents returns a provider callback that maps each event to its agent
+// event and passes it to onEvent.
+func forwardEvents(onEvent func(agent.Event)) func(provider.StreamEvent) {
+	return func(ev provider.StreamEvent) {
 		// An event with no agent counterpart, such as a retry event, is dropped
 		// here. providerModel holds no logger; the Client that sends a retry event
 		// writes its own "provider retry" debug line.
 		if ae, ok := providerEventToAgent(ev); ok {
 			onEvent(ae)
 		}
+	}
+}
+
+// Stream translates an agent.Request into a provider.Request, forwards events
+// to the provider, and maps each provider.StreamEvent back into an agent.Event.
+//
+// With no fallback, events are forwarded as they arrive. With one, see
+// streamWithFallback. Each call starts with AnsweredModel back at the configured
+// model.
+func (pm *providerModel) Stream(ctx context.Context, req agent.Request, onEvent func(agent.Event)) error {
+	pm.setAnswered(pm.model)
+	preq := buildRequest(req, pm.model, pm.promptCaching, pm.thinking)
+	if pm.fallback == nil {
+		return pm.p.Stream(ctx, preq, forwardEvents(onEvent))
+	}
+	return pm.streamWithFallback(ctx, req, preq, onEvent)
+}
+
+// streamWithFallback sends preq to the main endpoint and, when that endpoint
+// fails before anything but thinking has been passed on, re-sends req once to
+// the fallback endpoint.
+//
+// Main's thinking events are held back, and so is a terminal EventError, until
+// main's first event of another type; at that point the held events are passed on
+// in order and every later event is forwarded live. Once that has happened main's
+// outcome stands, failure included. If main fails before it, the held events are
+// dropped, except that a cancelled request (ctx done, or an error that is
+// context.Canceled or context.DeadlineExceeded) takes no fallback and gets the
+// held events and the error as an unbuffered run would have. A failure is a
+// terminal EventError or a non-nil return from Stream.
+//
+// A later event arriving after a held EventError releases the held events and the
+// error first, so such a stream is forwarded as it is without a fallback.
+func (pm *providerModel) streamWithFallback(ctx context.Context, req agent.Request, preq provider.Request, onEvent func(agent.Event)) error {
+	var (
+		held   []agent.Event // main's thinking events, in arrival order
+		failEv *agent.Event  // main's EventError, not yet passed on
+		live   bool          // true once main's events are passed on as they arrive
+	)
+	release := func() {
+		for _, h := range held {
+			onEvent(h)
+		}
+		held = nil
+		if failEv != nil {
+			onEvent(*failEv)
+			failEv = nil
+		}
+		live = true
+	}
+
+	mainErr := pm.p.Stream(ctx, preq, func(ev provider.StreamEvent) {
+		ae, ok := providerEventToAgent(ev)
+		if !ok {
+			return
+		}
+		if live {
+			onEvent(ae)
+			return
+		}
+		switch {
+		case failEv == nil && (ae.Type == agent.EventThinkingDelta || ae.Type == agent.EventThinkingDone):
+			held = append(held, ae)
+		case failEv == nil && ae.Type == agent.EventError:
+			failEv = &ae
+		default:
+			release()
+			onEvent(ae)
+		}
 	})
+	if live {
+		return mainErr
+	}
+
+	var evErr error
+	if failEv != nil {
+		evErr = failEv.Err
+	}
+	if (failEv == nil && mainErr == nil) || wasCancelled(ctx, evErr, mainErr) {
+		release()
+		return mainErr
+	}
+	return pm.streamFallback(ctx, req, failureReason(evErr, mainErr), onEvent)
+}
+
+// wasCancelled reports whether the request was cancelled: ctx is done, or one of
+// errs is context.Canceled or context.DeadlineExceeded.
+func wasCancelled(ctx context.Context, errs ...error) bool {
+	if ctx.Err() != nil {
+		return true
+	}
+	for _, err := range errs {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return true
+		}
+	}
+	return false
+}
+
+// failureReason labels main's failure for FallbackInfo.Reason: the Kind of the
+// first *anthropic.Error found in errs, or "error" when none carries one.
+func failureReason(errs ...error) string {
+	for _, err := range errs {
+		var ae *anthropic.Error
+		if errors.As(err, &ae) {
+			return string(ae.Kind)
+		}
+	}
+	return "error"
+}
+
+// streamFallback re-sends req to the fallback endpoint and forwards its events
+// live. The request carries no thinking block, the fallback's model and prompt
+// caching setting, and thinking off, and its MaxTokens is cut to the fallback
+// model's catalog MaxOutput when that is above zero and below req.MaxTokens.
+// AnsweredModel reports the fallback's model until the next Stream call. The
+// caller's req is not modified. A failure of the fallback is not followed by
+// another attempt: its EventError is forwarded and its Stream error is
+// returned.
+//
+// onFallback is called once. It is called before the fallback's first event is
+// passed on, with OK true unless that event is an error; when the fallback
+// passes no event it is called after Stream returns, with OK false.
+func (pm *providerModel) streamFallback(ctx context.Context, req agent.Request, reason string, onEvent func(agent.Event)) error {
+	fb := pm.fallback
+	freq := req
+	freq.Messages = withoutThinking(req.Messages)
+	fpreq := buildRequest(freq, fb.model, fb.promptCaching, provider.ThinkingOff)
+	if limit := pm.cat().Lookup(fb.model).MaxOutput; limit > 0 && fpreq.MaxTokens > limit {
+		fpreq.MaxTokens = limit
+	}
+	pm.setAnswered(fb.model)
+
+	info := FallbackInfo{From: pm.endpoint, To: fb.endpoint, Model: fb.model, Reason: reason}
+	notified := false
+	notify := func(ok bool) {
+		if notified {
+			return
+		}
+		notified = true
+		info.OK = ok
+		if pm.onFallback != nil {
+			pm.onFallback(info)
+		}
+	}
+
+	err := fb.p.Stream(ctx, fpreq, func(ev provider.StreamEvent) {
+		ae, ok := providerEventToAgent(ev)
+		if !ok {
+			return
+		}
+		notify(ae.Type != agent.EventError)
+		onEvent(ae)
+	})
+	notify(false)
+	return err
+}
+
+// withoutThinking returns a copy of msgs with every thinking block removed. A
+// message left with no block is dropped, because the API refuses an empty
+// message; dropping one can leave two messages of the same role next to each
+// other, and they are not merged. The slices are new; msgs and its blocks are
+// not modified.
+func withoutThinking(msgs []agent.Message) []agent.Message {
+	out := make([]agent.Message, 0, len(msgs))
+	for _, m := range msgs {
+		blocks := make([]agent.Block, 0, len(m.Content))
+		for _, b := range m.Content {
+			if b.Kind != agent.BlockThinking {
+				blocks = append(blocks, b)
+			}
+		}
+		if len(blocks) == 0 {
+			continue
+		}
+		m.Content = blocks
+		out = append(out, m)
+	}
+	return out
 }
 
 // agentBlocksToProvider maps agent blocks to provider-neutral blocks.

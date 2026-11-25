@@ -83,9 +83,11 @@ The columns:
 - **ROLES** lists the roles that send requests to the endpoint: `main`,
   `compact`, `quick`, and `fallback 1`, `fallback 2` and so on, counted from the
   first entry of `[models].fallback`. A role you do not set follows `main`, so
-  `quick` appears on the main endpoint's row. `-` means no role. Only `main`
-  chooses the endpoint for a request today. `compact`, `quick` and `fallback` are
-  shown here but do not yet change where a request goes.
+  `quick` appears on the main endpoint's row. `-` means no role. `main` chooses
+  the endpoint for a request. `fallback` is used only when a request to `main`
+  fails; see [When the main endpoint fails](#when-the-main-endpoint-fails).
+  `compact` and `quick` do not yet choose an endpoint: compaction, including
+  `/compact`, is sent to `main`, and no request is sent to `quick`.
 
 `--json` prints the same rows as an indented JSON array. Each object has these
 keys:
@@ -430,6 +432,20 @@ global config (see [configuration.md](configuration.md)). Every reply then shows
 as plain text, as it did in v0.1.3. `c` and `/copy` copy the source text whether
 or not markdown is on. Modals and diffs still highlight when `render_markdown` is
 off.
+
+---
+
+## When the main endpoint fails
+
+If a request to `main` fails and `[models].fallback` names an endpoint with its
+API key set, Kirsch sends the request once more to that endpoint. Before its reply,
+the transcript shows one notice. When the fallback answers, the notice reads, for
+example, `· fake failed (auth); fake2 answered (fake2-model)`, where `fake` is `main`
+and `fake2` is the fallback. When the fallback fails too, it reads
+`· fake failed (auth); fake2 failed too`, and the error card after it is the
+fallback's error. The notice is shown in the live session only, not again when you
+resume. [Troubleshooting](troubleshooting.md#when-main-fails-and-a-fallback-answers)
+says what to check.
 
 ---
 

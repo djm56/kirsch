@@ -41,6 +41,9 @@ const (
 	eventTypeAssistantDelta = "assistant.delta"
 	// eventTypeCompactionApplied is the JSONL type for a compaction summary.
 	eventTypeCompactionApplied = "compaction.applied"
+	// eventTypeFallbackUsed is the JSONL type recording one attempt to answer a
+	// request from the fallback endpoint. Resume ignores it.
+	eventTypeFallbackUsed = "fallback_used"
 )
 
 // baseEvent carries fields present on every JSONL line.
@@ -95,6 +98,18 @@ type compactionAppliedEvent struct {
 	ReplacedFrom int    `json:"replaced_from"`
 	ReplacedTo   int    `json:"replaced_to"`
 	Summary      string `json:"summary"`
+}
+
+// fallbackUsedEvent records one attempt to answer a request from the fallback
+// endpoint after the main endpoint failed. OK is always written, false
+// included.
+type fallbackUsedEvent struct {
+	baseEvent
+	From   string `json:"from"`
+	To     string `json:"to"`
+	Model  string `json:"model"`
+	Reason string `json:"reason"`
+	OK     bool   `json:"ok"`
 }
 
 // toolCompletedEvent records the result of a tool call.
@@ -362,6 +377,18 @@ func marshalCompactionApplied(from, to int, summary string) ([]byte, error) {
 		ReplacedFrom: from,
 		ReplacedTo:   to,
 		Summary:      summary,
+	})
+}
+
+// marshalFallbackUsed returns a JSONL line for a fallback_used event.
+func marshalFallbackUsed(from, to, model, reason string, ok bool) ([]byte, error) {
+	return marshalLine(fallbackUsedEvent{
+		baseEvent: baseEvent{Version: eventVersion, Type: eventTypeFallbackUsed},
+		From:      from,
+		To:        to,
+		Model:     model,
+		Reason:    reason,
+		OK:        ok,
 	})
 }
 

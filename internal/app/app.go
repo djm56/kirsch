@@ -1911,7 +1911,10 @@ func (a *App) Submit(userText string, getenv func(string) string) {
 		return
 	}
 
-	pm := a.newProviderModel(prov, ep)
+	pm := a.newProviderModel(epName, prov, ep)
+	// getenv is the lookup that resolved main's key above; the fallback's key
+	// resolves through it too.
+	a.attachFallback(pm, getenv, epName, gen)
 
 	info := a.modelInfo(ep.Model)
 
@@ -2210,7 +2213,8 @@ func (a *App) sendAsyncSequence(msgs []tea.Msg) {
 // a message is delivered only if gen is still the current session generation
 // when its turn comes (see deliverIfCurrent), so what a cancelled turn still
 // has queued never reaches the TUI's new session. Submit (its refusals and its
-// BudgetMsg), RunTurn, flushStore and recordCompactionUsage send through it;
+// BudgetMsg), RunTurn, flushStore, recordCompactionUsage and the fallback hook
+// send through it;
 // send is the fenced sender for callers that wait for delivery.
 // sendAsyncSequence stays for messages that belong to no turn, for example
 // notices, approval resolutions and onboarding.
@@ -2362,7 +2366,7 @@ func (a *App) RunTurn(ag *agent.Agent, conv *agent.Conversation, userText string
 			comp, err := a.runCompaction(ctx, ag.Model, conv, maxTokens)
 			// Record before the switch: the summary call is billed whether or
 			// not the compaction was applied.
-			a.recordCompactionUsage(gen, comp, compParams.modelID)
+			a.recordCompactionUsage(gen, comp, answeredModel(ag.Model, compParams.modelID))
 			switch {
 			case errors.Is(err, context.Canceled):
 				// Cancelled: runCompaction returned before touching conv or
@@ -2431,7 +2435,7 @@ func (a *App) RunTurn(ag *agent.Agent, conv *agent.Conversation, userText string
 		emit := func(ev agent.Event) {
 			// One call per event: the event's messages enter the outbox
 			// together and in order, behind everything sent before them.
-			a.sendAsyncSequenceFenced(gen, a.turnEventMsgs(ev, &textBlock, &thinkingBlock, callIDs, compParams.modelID, &cutOff, ag.MaxTokens))
+			a.sendAsyncSequenceFenced(gen, a.turnEventMsgs(ev, &textBlock, &thinkingBlock, callIDs, answeredModel(ag.Model, compParams.modelID), &cutOff, ag.MaxTokens))
 		}
 
 		err := ag.Turn(ctx, conv, userText, emit)
@@ -2503,7 +2507,8 @@ func (a *App) recordCompactionUsage(gen uint64, comp *session.Compaction, modelI
 // starts from the log's summed tokens priced once at the model in use at
 // resume, with per-call costs added after; for a session that switched models
 // before the resume that base differs from the sum of its per-call costs.
-// CostState and ModelKnown describe modelID, the model in use now.
+// CostState and ModelKnown describe modelID, the model that answered the call
+// just recorded: the configured model, or the fallback's when it answered.
 func (a *App) buildSessionUsageMsg(modelID string) tui.SessionUsageMsg {
 	a.storeMu.Lock()
 	in, out := a.sessionTokensIn, a.sessionTokensOut
@@ -3073,9 +3078,25 @@ func (a *App) runCompaction(ctx context.Context, am agent.Model, conv *agent.Con
 	return comp, nil
 }
 
-// GetActiveModel builds the active model from the current endpoint configuration.
-// It returns nil if the endpoint or API key is not available.
+// GetActiveModel builds the active model from the current endpoint configuration,
+// with the first usable [models].fallback entry attached as its fallback and a
+// hook that reports each fallback attempt, fenced to the generation current when
+// it is called. It returns nil if the endpoint or API key is not available.
+//
+// It reads a.currentGen() without opMu. Tests call it; Submit and ManualCompact
+// build their models with the generation they hold. A caller that holds the
+// returned model across NewSession gets no notice for the old generation: its
+// hook stays fenced to the generation read here. The fallback_used event is not
+// fenced: the hook writes it to whichever store is current when it runs, so a
+// model held across NewSession writes the event into the new session's store.
+// Submit and ManualCompact cannot do this, because NewSession waits on inFlight.
 func (a *App) GetActiveModel(getenv func(string) string) agent.Model {
+	return a.activeModel(getenv, a.currentGen())
+}
+
+// activeModel is GetActiveModel for a caller that holds the generation its
+// messages are fenced to.
+func (a *App) activeModel(getenv func(string) string, gen uint64) agent.Model {
 	epName := a.cfg.MainEndpoint()
 	ep, ok := a.cfg.Provider.Endpoints[epName]
 	if !ok {
@@ -3092,16 +3113,102 @@ func (a *App) GetActiveModel(getenv func(string) string) agent.Model {
 		return nil
 	}
 
-	return a.newProviderModel(prov, ep)
+	pm := a.newProviderModel(epName, prov, ep)
+	a.attachFallback(pm, getenv, epName, gen)
+	return pm
 }
 
-// newProviderModel wraps prov as the agent.Model for endpoint ep, carrying the
-// App's catalog so the model's Info reads the same table as the App. A
-// providerModel built without it has a nil catalog, and its Info then reads the
-// embedded catalog instead.
-func (a *App) newProviderModel(prov provider.Provider, ep config.EndpointConfig) *providerModel {
+// answeredModel returns the model id to price the usage of m's latest call at:
+// m's AnsweredModel when it has one, so a call the fallback answered is priced
+// at the fallback's rates, and configured otherwise.
+func answeredModel(m agent.Model, configured string) string {
+	if am, ok := m.(interface{ AnsweredModel() string }); ok {
+		return am.AnsweredModel()
+	}
+	return configured
+}
+
+// attachFallback sets pm's fallback to the first usable [models].fallback entry
+// (see resolveFallback) and its onFallback hook to fallbackHook(gen).
+func (a *App) attachFallback(pm *providerModel, getenv func(string) string, mainName string, gen uint64) {
+	pm.fallback = a.resolveFallback(getenv, mainName)
+	pm.onFallback = a.fallbackHook(gen)
+}
+
+// fallbackNoticeText is the transcript notice for one fallback attempt. The
+// notice card draws the leading bullet itself.
+func fallbackNoticeText(info FallbackInfo) string {
+	if info.OK {
+		return fmt.Sprintf("%s failed (%s); %s answered (%s)", info.From, info.Reason, info.To, info.Model)
+	}
+	return fmt.Sprintf("%s failed (%s); %s failed too", info.From, info.Reason, info.To)
+}
+
+// fallbackHook returns the onFallback hook for a model whose messages are fenced
+// to gen. For each attempt it writes one "provider fallback" debug line, records
+// a fallback_used event in the session store when there is one, and queues the
+// notice on the same fenced, ordered path as a turn's events. The hook runs
+// before the fallback's first event is passed on, so the notice is queued ahead
+// of that reply. The debug line carries endpoint names, the model id and the
+// reason, never a key.
+func (a *App) fallbackHook(gen uint64) func(FallbackInfo) {
+	return func(info FallbackInfo) {
+		a.log.Debug("provider fallback",
+			"from", info.From, "to", info.To, "model", info.Model,
+			"reason", info.Reason, "ok", info.OK)
+
+		a.storeMu.Lock()
+		store := a.store
+		a.storeMu.Unlock()
+		if store != nil {
+			store.RecordFallbackUsed(info.From, info.To, info.Model, info.Reason, info.OK)
+		}
+
+		a.sendAsyncSequenceFenced(gen, []tea.Msg{tui.NoticeMsg{Text: fallbackNoticeText(info)}})
+	}
+}
+
+// resolveFallback returns the first [models].fallback entry whose endpoint
+// exists, whose key resolves through getenv and whose provider builds, or nil
+// when none does. Each entry skipped is logged at debug level with the endpoint
+// name and the reason; the key is never logged. mainName is the main endpoint:
+// an entry equal to it is skipped, since a request failed on it must not be
+// re-sent to it.
+func (a *App) resolveFallback(getenv func(string) string, mainName string) *fallbackTarget {
+	for _, name := range a.cfg.Models.Fallback {
+		if name == mainName {
+			a.log.Debug("fallback skipped", "endpoint", name, "reason", "is the main endpoint")
+			continue
+		}
+		ep, ok := a.cfg.Provider.Endpoints[name]
+		if !ok {
+			a.log.Debug("fallback skipped", "endpoint", name, "reason", "unknown endpoint")
+			continue
+		}
+		key, _ := ep.ResolveKey(getenv)
+		if key == "" {
+			a.log.Debug("fallback skipped", "endpoint", name, "reason", "no API key")
+			continue
+		}
+		prov, err := a.providerBuilder(name, ep, key, a.version, a.sessionID, a.log)
+		if err != nil {
+			a.log.Debug("fallback skipped", "endpoint", name, "reason", "provider did not build")
+			continue
+		}
+		return &fallbackTarget{endpoint: name, p: prov, model: ep.Model, promptCaching: ep.PromptCaching}
+	}
+	return nil
+}
+
+// newProviderModel wraps prov as the agent.Model for the endpoint named
+// epName, whose configuration is ep, carrying the App's catalog so the model's
+// Info reads the same table as the App. A providerModel built without it has a
+// nil catalog, and its Info then reads the embedded catalog instead. The model
+// has no fallback and no onFallback hook; attachFallback sets them.
+func (a *App) newProviderModel(epName string, prov provider.Provider, ep config.EndpointConfig) *providerModel {
 	return &providerModel{
 		p:             prov,
+		endpoint:      epName,
 		catalog:       a.catalog,
 		model:         ep.Model,
 		promptCaching: ep.PromptCaching,
@@ -3150,14 +3257,21 @@ func (a *App) beginManualCompact() (ctx context.Context, conv *agent.Conversatio
 // returns the real outcome as the one ManualCompactMsg the TUI will see. It
 // blocks for the whole summary call, so the TUI runs it inside a tea.Cmd and
 // keeps its busy state until the returned message arrives. The outcome is the
-// return value; the only messages it sends are the ones recordCompactionUsage
-// and flushStore send, fenced to the generation it started under.
+// return value. Messages also go out through recordCompactionUsage and
+// flushStore, and through fallbackHook when the summary call falls back, each
+// fenced to the generation it started under.
 //
 // It gets its own turn context from BeginTurn, so CancelTurn (Esc) cancels
 // it, and it goes through runCompaction, the path RunTurn uses, so the
 // afterCompactHook seam, the cancellation re-check before the swap and the
 // compaction.applied record are shared. Outcomes are classified with
 // errors.Is. The store is flushed on every exit, as RunTurn does.
+//
+// Ordering: the fallback notice goes through the async outbox, while the
+// outcome returns as the tea.Cmd result, so they reach the TUI by different
+// routes. For any fallback outcome, the notice can reach the TUI after the
+// ManualCompactMsg. This is the same race internal/tui/update.go records for
+// flushStore's ErrorMsg.
 func (a *App) ManualCompact(getenv func(string) string) tui.ManualCompactMsg {
 	ctx, conv, done, ok := a.beginManualCompact()
 	if !ok {
@@ -3168,7 +3282,7 @@ func (a *App) ManualCompact(getenv func(string) string) tui.ManualCompactMsg {
 	// with inFlight) before it bumps the generation, so this is stable here.
 	gen := a.currentGen()
 
-	active := a.GetActiveModel(getenv)
+	active := a.activeModel(getenv, gen)
 	if active == nil {
 		return tui.ManualCompactMsg{
 			Outcome: tui.ManualCompactFailed,
@@ -3185,7 +3299,7 @@ func (a *App) ManualCompact(getenv func(string) string) tui.ManualCompactMsg {
 	comp, err := a.runCompaction(ctx, active, conv, maxTokens)
 	// Record before classifying the outcome: the summary call is billed whether
 	// or not the compaction was applied.
-	a.recordCompactionUsage(gen, comp, ep.Model)
+	a.recordCompactionUsage(gen, comp, answeredModel(active, ep.Model))
 	a.flushStore(gen, store)
 
 	switch {

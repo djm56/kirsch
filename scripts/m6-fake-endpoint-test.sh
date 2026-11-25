@@ -2,13 +2,16 @@
 # Tests for scripts/m6-fake-endpoint.py.
 #
 #   bash scripts/m6-fake-endpoint-test.sh
+#   M6_FAKE_BIN=path/to/copy.py bash scripts/m6-fake-endpoint-test.sh
 #
+# M6_FAKE_BIN names the fake under test, default scripts/m6-fake-endpoint.py;
+# pointing it at a deliberately broken copy shows which case catches which fault.
 # Starts the fake on a free local port, drives it with curl, and prints PASS or
 # FAIL per case. The server is killed on exit. Exits non-zero if any case fails.
 set -uo pipefail
 
 cd "$(dirname "$0")/.." || exit 1
-FAKE=scripts/m6-fake-endpoint.py
+FAKE="${M6_FAKE_BIN:-scripts/m6-fake-endpoint.py}"
 WORK="$(mktemp -d)"
 PID=""
 
@@ -40,7 +43,12 @@ ok() {
 }
 
 # start ARGS... — run the fake in the background on a free port, retrying other
-# ports when one is busy. Sets PORT and PID. Returns non-zero if none started.
+# ports when one exits without printing its first line (a busy port). Sets PORT
+# and PID, and LAST_PID to the process it launched last. Waits START_TICKS tenths
+# of a second (default 50) for that line; a process still running after that is
+# killed and reaped, and start returns non-zero without trying another port.
+# Returns non-zero too if no port worked.
+START_TICKS=50
 start() {
   local _
   for _ in 1 2 3 4 5 6 7 8 9 10; do
@@ -50,8 +58,9 @@ start() {
     PORT=$((20000 + RANDOM % 20000))
     python3 "$FAKE" --port "$PORT" "$@" >"$WORK/out" 2>"$WORK/err" &
     PID=$!
+    LAST_PID=$PID
     local waited=0
-    while [ "$waited" -lt 50 ]; do
+    while [ "$waited" -lt "$START_TICKS" ]; do
       if [ -s "$WORK/out" ]; then
         return 0
       fi
@@ -61,6 +70,18 @@ start() {
       sleep 0.1
       waited=$((waited + 1))
     done
+    # The line may have arrived during the last sleep, after the loop's check.
+    if [ -s "$WORK/out" ]; then
+      return 0
+    fi
+    # Still running after START_TICKS tenths: give up on it and kill it. A process
+    # that exited without printing falls through to the next port instead.
+    if [ "$waited" -ge "$START_TICKS" ] && kill -0 "$PID" 2>/dev/null; then
+      kill "$PID" 2>/dev/null
+      wait "$PID" 2>/dev/null
+      PID=""
+      return 1
+    fi
     wait "$PID" 2>/dev/null
     PID=""
   done
@@ -81,8 +102,8 @@ req() {
 # post PATH — POST an empty JSON object to PATH (see req).
 post() { req "$1" -X POST -d '{}'; }
 
-# bounded LIMIT ARGS... — run the fake with ARGS in the foreground of a
-# watchdog: stdout to $WORK/bout, stderr to $WORK/berr. Leaves the exit status
+# bounded LIMIT ARGS... — run the fake with ARGS in the background and poll it
+# for up to LIMIT seconds: stdout to $WORK/bout, stderr to $WORK/berr. Leaves the exit status
 # in RC, or 124 if the fake was still running after LIMIT seconds and was killed
 # (a regression that lets bad arguments through would otherwise start serving
 # and hang the suite).
@@ -179,8 +200,91 @@ else
   ok "404 on other path (server failed to start)" 1
 fi
 
+# big_post PATH — POST a 4 MiB body to PATH over a raw HTTP/1.0 socket and print
+# the status of the reply, or "reset <error name>" when the connection broke
+# first. curl is no use here: it stops sending when the reply arrives early and
+# reports the status even from a server that never read the body. The client's
+# send and receive buffers are set to 4096 bytes (the OS may round that up)
+# before connecting, so the client itself holds almost none of the body; whatever
+# else absorbs it is the server's receive buffer, which is the platform's.
+big_post() {
+  python3 -I - "$PORT" "$1" <<'PY'
+import socket, sys
+port, path, n = int(sys.argv[1]), sys.argv[2], 4 << 20
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+s.settimeout(10)
+try:
+    s.connect(("127.0.0.1", port))
+    s.sendall(("POST %s HTTP/1.0\r\nContent-Length: %d\r\n\r\n" % (path, n)).encode())
+    sent = 0
+    while sent < n:
+        s.sendall(b"\0" * 65536)
+        sent += 65536
+    data = b""
+    while True:
+        chunk = s.recv(65536)
+        if not chunk:
+            break
+        data += chunk
+    print(data.split(b" ")[1].decode() if data else "empty")
+except OSError as e:
+    print("reset", type(e).__name__)
+PY
+}
+
+# Case: a large POST to a wrong path is answered 404, not reset. The body is
+# 4 MiB, under the fake's 8 MiB drain limit, and a server that answers without
+# reading it is expected to reset the connection once the server's receive buffer
+# is full; the client's own buffers are small (see big_post). The real path on
+# the same server takes the same body and answers 200, the control that the large
+# body itself is fine.
+stop_server
+if start --sequence 200; then
+  big404=$(big_post /v1/other)
+  big200=$(big_post /v1/messages)
+  [ "$big404" = 404 ] && [ "$big200" = 200 ]
+  ok "large POST to a wrong path gets 404 (got $big404; real path $big200)" $?
+else
+  ok "large POST to a wrong path gets 404 (server failed to start)" 1
+fi
+
+# Case: start gives up on a server that never prints its first line, killing
+# and reaping it instead of waiting on it. A stand-in that only sleeps 8 seconds
+# plays the server, and START_TICKS is cut to 5, so start must return in about
+# half a second; the elapsed-time check fails a start that waits for the sleep to
+# end instead of killing it. The control for the "gone" check is a live sleep
+# process: kill -0 sees it before it is stopped, so the check can tell a live
+# process from a reaped one.
+stop_server
+real_fake=$FAKE
+printf 'import time\ntime.sleep(8)\n' >"$WORK/silent.py"
+sleep 30 &
+control_pid=$!
+kill -0 "$control_pid" 2>/dev/null
+control=$?
+kill "$control_pid" 2>/dev/null
+wait "$control_pid" 2>/dev/null
+FAKE="$WORK/silent.py"
+START_TICKS=5
+start_t0=$SECONDS
+start --sequence 200
+start_rc=$?
+start_elapsed=$((SECONDS - start_t0))
+FAKE=$real_fake
+START_TICKS=50
+silent_pid=$LAST_PID
+kill -0 "$silent_pid" 2>/dev/null
+alive=$?
+[ "$control" -eq 0 ] && [ "$start_rc" -ne 0 ] && [ "$alive" -ne 0 ] && [ -z "$PID" ] && [ "$start_elapsed" -lt 3 ]
+ok "start fails and reaps a server that never prints (start rc $start_rc, alive rc $alive, ${start_elapsed}s)" $?
+if [ "$alive" -eq 0 ]; then
+  kill "$silent_pid" 2>/dev/null
+fi
+
 # Case: methods other than POST are 404 (not the base class's 501), HEAD with no
-# body, and each is logged by method. POST /v1/messages on the same server
+# body, and BREW and HEAD are checked to be logged by method. POST /v1/messages on the same server
 # answering 200 is the control.
 stop_server
 if start --sequence 200; then
@@ -210,8 +314,8 @@ PY
   post /v1/messages
   [ "$got" = "GET=404,PUT=404,DELETE=404,OPTIONS=404,PATCH=404,BREW=404," ] \
     && [ "$head_status" = 404 ] && [ "$head_body" = 0 ] && [ "$STATUS" = 200 ] \
-    && grep -q '^not found: BREW, status 404' "$WORK/out" \
-    && grep -q '^not found: HEAD, status 404' "$WORK/out"
+    && grep -q "^not found: 'BREW', status 404" "$WORK/out" \
+    && grep -q "^not found: 'HEAD', status 404" "$WORK/out"
   ok "other methods 404 (got ${got}HEAD=$head_status)" $?
 else
   ok "other methods 404 (server failed to start)" 1
@@ -240,7 +344,7 @@ if start --sequence 200; then
   done
   [ "$s1" = 200 ] && [ "$s2" = 404 ] \
     && grep -q '^request 1: status 200' "$WORK/out" \
-    && grep -q '^not found: POST, status 404' "$WORK/out" \
+    && grep -q "^not found: 'POST', status 404" "$WORK/out" \
     && [ -z "$leaked" ]
   ok "no key, body or path in output (leaked:${leaked:- none})" $?
 else

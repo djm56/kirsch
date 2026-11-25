@@ -16,9 +16,9 @@ which cannot carry the error body. Kirsch refuses every redirect, so any 3xx in
 the sequence shows up in Kirsch as a refused redirect, Location or not. Any
 other method or path gets a 404.
 
-The server binds 127.0.0.1 only. It logs a line for each request, and never prints
-the request path, headers or body, because the client sends its API key in a
-header.
+The server binds 127.0.0.1 only. It logs a line for each request it answers, and
+never prints the request path, headers or body, because the client sends its API
+key in a header.
 
 Config block to point Kirsch at it (the key variable only needs a non-empty
 value, for example FAKE_ENDPOINT_KEY=x):
@@ -49,6 +49,11 @@ PATH = "/v1/messages"
 UNANSWERABLE = (204, 304)
 
 DIGITS = re.compile(r"[0-9]+")
+
+# The most request body, in bytes, that a 404 reply reads and discards before it
+# answers. A larger body is left unread, so a client still sending it may see
+# the connection reset instead of the 404.
+DRAIN_LIMIT = 8 << 20
 
 
 def sse(event, data):
@@ -126,14 +131,7 @@ def make_handler(state, retry_after, text):
             if self.path != PATH:
                 self.reply_not_found()
                 return
-            # Drain the request body so the client's write completes; its
-            # content is never read or printed.
-            try:
-                length = int(self.headers.get("Content-Length") or 0)
-            except ValueError:
-                length = 0
-            if length > 0:
-                self.rfile.read(length)
+            self.drain_body(None)
 
             n, status = state.next()
             sent_retry_after = False
@@ -153,13 +151,37 @@ def make_handler(state, retry_after, text):
                   % (n, status, "sent" if sent_retry_after else "not sent"), flush=True)
             self.finish_reply(body, "request %d" % n)
 
+        def drain_body(self, limit):
+            """Read and discard the request body so the client's write completes.
+
+            Reads Content-Length bytes (none when the header is missing or not a
+            number), at most limit of them when limit is not None. The content is
+            never kept or printed.
+            """
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = 0
+            if limit is not None:
+                length = min(length, limit)
+            while length > 0:
+                chunk = self.rfile.read(min(length, 65536))
+                if not chunk:
+                    break
+                length -= len(chunk)
+
         def reply_not_found(self):
-            """Answer 404, with a JSON body except to HEAD, and log the method but not the path."""
+            """Answer 404, with a JSON body except to HEAD, and log the method but not the path.
+
+            Reads and discards up to DRAIN_LIMIT bytes of request body first, so
+            a client sending a large body is answered rather than reset.
+            """
+            self.drain_body(DRAIN_LIMIT)
             body = b'{"type":"error","error":{"type":"not_found_error","message":"fake 404"}}'
             self.send_response(404)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
-            print("not found: %s, status 404" % self.command, flush=True)
+            print("not found: %r, status 404" % self.command, flush=True)
             self.finish_reply(b"" if self.command == "HEAD" else body, "not found")
 
         def finish_reply(self, body, label):

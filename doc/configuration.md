@@ -130,15 +130,17 @@ names a different one.
 Each `[models]` key names an endpoint from `[provider]`. The value is the
 endpoint's name, not a model name. A key that names no endpoint stops startup
 with an error that gives the key and the value, for example
-`models.compact = "nope"; endpoint does not exist`. Only `models.main` is used
-today. The other keys in this table are checked and stored, and nothing reads them yet.
+`models.compact = "nope"; endpoint does not exist`. `models.main` sends every model
+request, and `models.fallback` answers a request only when `models.main` fails. The
+other keys in this table, `models.compact` and `models.quick`, are checked and stored,
+and no request goes to them yet.
 
 | Key | Default | Valid values | Scope | What it does |
 |---|---|---|---|---|
 | `models.main` | empty, which means `provider.default` | The name of an endpoint under `[provider]` | Global | The endpoint Kirsch sends model turns to. When `[provider].default` is also set in the file to a different endpoint, `[models].main` wins, and `kirsch doctor` shows a warning on its `config` line. The warning names both endpoints and reads `[models].main = "anthropic" and [provider].default = "opencode" name different endpoints; [models].main is used`, using the names from your file. |
 | `models.compact` | empty, which means the main endpoint | The name of an endpoint under `[provider]` | Global | Accepted and checked, but **not used yet**. Compaction still goes to the main endpoint, whatever this names. |
 | `models.quick` | empty, which means the main endpoint | The name of an endpoint under `[provider]` | Global | Accepted and checked, but **not used yet**. No request is sent to this endpoint. |
-| `models.fallback` | `[]` (no fallback) | A list of endpoint names under `[provider]` | Global | Accepted and checked, but **not used yet**. A failed request is not retried on another endpoint. Each entry must exist, must not repeat, and must not be the main endpoint. An entry that breaks one of these stops startup with an error naming the entry, for example `models.fallback entry "anthropic"; is the main endpoint`. |
+| `models.fallback` | `[]` (no fallback) | A list of endpoint names under `[provider]` | Global | The endpoints that may answer a request when the main endpoint fails. Kirsch goes through the list in order and uses the first entry whose API key is set and whose endpoint builds. An entry with no key, or one that does not build, is skipped. The failed request is re-sent to that endpoint once, after the main endpoint has failed, including any retries it made. It happens only when the main endpoint fails before any reply text or tool call has arrived, and never after you cancel. The re-sent request carries no thinking blocks, and its thinking is off. Its output limit is cut to that model's catalog limit when that is lower. Compaction, including `/compact`, is covered too. A notice names the endpoint that answered; see [When the main endpoint fails](usage.md#when-the-main-endpoint-fails). Each entry must exist, must not repeat, and must not be the main endpoint. An entry that breaks one of these stops startup with an error naming the entry, for example `models.fallback entry "anthropic"; is the main endpoint`. |
 
 ### `[policy]`
 

@@ -18,10 +18,8 @@
 # produced by the script under test.
 #
 # Runs from the repository root, because the script finds the kirsch folder with
-# git rev-parse from the current folder. Prints PASS or FAIL per case, and when
-# zsh is not on PATH one SKIP line in place of the zsh cases (and one SKIP line
-# per shell for the empty-HOME case when / is writable or /kirsch-m6-test
-# exists), then one line with
+# git rev-parse from the current folder. Prints PASS or FAIL per case, and a SKIP
+# line that states its reason for each case it does not run, then one line with
 # the passed, failed and skipped counts. Exits non-zero if any case fails, or if
 # no case ran. At the end it deletes the mktemp -d folder it made, with rm -rf,
 # after checking the name.
@@ -203,7 +201,7 @@ for sh in $SHELLS; do
   has_line "$out" "XST=unset" || bad "XDG_STATE_HOME not unset: $out"
   finish "$sh: m6_done unsets XDG variables that were unset before sourcing"
 
-  # m6_done's else-branch message, for both ways to reach it. A second m6_done
+  # m6_done's else-branch message, checked by the cases below. A second m6_done
   # call is not possible (the first removes the functions), so (a) unsets M6_DIR,
   # which is what a second call would have found. The with-folder case above
   # ("restores set XDG variables ... prints the delete line") is the control: the
@@ -214,6 +212,17 @@ for sh in $SHELLS; do
   has_line "$out" "No delete line to print: this terminal has no test folder recorded, or the recorded one is gone." || bad "no else message with no folder recorded: $out"
   has_text "$out" "rm -rf --" && bad "a delete line was printed with no folder recorded: $out"
   finish "$sh: m6_done with no folder recorded prints the else message and no delete line"
+
+  # (c) no folder recorded because the source was refused: the folder exists
+  # without the marker, so setup stops before it records M6_DIR. The "Not ready:"
+  # line shows the source really was refused.
+  new_home; t="$h/kirsch-m6-test"
+  mkdir "$t"
+  out=$(run_in "$sh" "$h" 'source "$SCRIPT"; m6_done')
+  has_text "$out" "Not ready:" || bad "the source was not refused: $out"
+  has_line "$out" "No delete line to print: this terminal has no test folder recorded, or the recorded one is gone." || bad "no else message after a refused source: $out"
+  has_text "$out" "rm -rf --" && bad "a delete line was printed after a refused source: $out"
+  finish "$sh: m6_done after a refused source prints the else message and no delete line"
 
   # (b) recorded folder gone.
   new_home; t="$h/kirsch-m6-test"
@@ -274,8 +283,11 @@ for sh in $SHELLS; do
   # Hazard: if the HOME guard (the -z "$HOME" test in _m6_setup) regressed, the
   # script would build its folder, marker and repo at /kirsch-m6-test, outside
   # the temp folder, where cleanup does not reach. So the case runs only when
-  # that path is absent (an existing one is not from this run) and / is not
-  # writable; otherwise it is skipped and counted.
+  # that path is absent and / is not writable; otherwise it is skipped and
+  # counted. An existing /kirsch-m6-test matters because the final check below
+  # could not tell what this run made there from what was already there, and
+  # a writable / matters because the regressed script would then really build
+  # outside the temp folder.
   if [ -e /kirsch-m6-test ] || [ -w / ]; then
     echo "SKIP $sh: an empty HOME case (/kirsch-m6-test exists or / is writable)"
     skipped=$((skipped + 1))
@@ -288,6 +300,21 @@ for sh in $SHELLS; do
     has_line "$out" "XCH=unset" || bad "XDG_CONFIG_HOME was set"
     has_line "$out" "KB=unset" || bad "KIRSCH_BIN was set"
     [ ! -e "/kirsch-m6-test" ] || bad "a test folder was made at the filesystem root"
+    # Control for the checks above. This case only runs when / is not writable,
+    # so the root check cannot fail here (a regressed guard would be stopped by
+    # mkdir, not caught by it); the "HOME is empty" message is what tells a
+    # working guard from a missing one. This copy has the guard turned off: it
+    # must differ from the script under test, must not print that message, and
+    # must fail later, at mkdir.
+    nog="$TMP/noguard-$n.sh"
+    sed 's/\[ -z "\$HOME" \]/false/' "$BIN" > "$nog"
+    if cmp -s "$BIN" "$nog"; then
+      bad "the guard-less copy is identical to the script under test"
+    else
+      mut=$(run_in "$sh" "" "cd '$REPO' && source '$nog'; echo \"rc=\$?\"")
+      has_text "$mut" "Not ready: HOME is empty" && bad "the guard-less copy still printed the HOME-is-empty message: $mut"
+      has_text "$mut" "could not make the test folders" || bad "the guard-less copy did not reach the mkdir failure: $mut"
+    fi
     finish "$sh: an empty HOME gives Not ready: and nothing is created"
   fi
 

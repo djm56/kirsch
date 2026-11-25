@@ -182,8 +182,14 @@ const (
 	// EventRetrying reports a failed attempt that will be retried after a wait.
 	// It is not terminal: the stream goes on after it. A stream that sent it still
 	// ends with MessageDone, with one EventError, or, if cancelled, with neither.
-	// It is the last value so the earlier ones keep their numbers.
 	EventRetrying
+	// EventTypeLimit is one past the last real EventType. It is not an event:
+	// a consumer walks the types from zero up to it. A new type is declared
+	// between EventRetrying (or the last real type) and EventTypeLimit, never
+	// after EventTypeLimit, so that walk covers it. That is a convention. A test
+	// fails when a type declared right after the limit has a String case, and
+	// nothing fails when one has none.
+	EventTypeLimit
 )
 
 // String returns the string representation of an EventType.

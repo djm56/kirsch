@@ -633,6 +633,7 @@ var fencedCallers = map[string][]string{
 	"App.RunTurn":               {"gen"},
 	"App.flushStore":            {"gen"},
 	"App.recordCompactionUsage": {"gen"},
+	"App.fallbackHook":          {"gen"},
 	"App.ManualCompact":         {"gen"},
 	"App.Request":               {"turnGen()"},
 	"toolExecutor.Invoke":       {"turnGen()"},

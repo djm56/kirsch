@@ -25,8 +25,9 @@ var retryAfterDigitsOnly = regexp.MustCompile(`^[0-9]+$`)
 
 // backoffSchedule is the wait before retry n, indexed by the failed attempt
 // number minus one. backoffFor reuses the last entry when attempt runs past it.
-// With maxAttempts at 3 only the first two entries are reached; the third is
-// there for a larger budget, and TestBackoffForSchedule pins it.
+// Stream waits only after an attempt that another follows (client.go checks
+// attempt < maxAttempts), so the entry for the last attempt is never waited on;
+// TestBackoffForSchedule pins the values and the reuse of the last entry.
 var backoffSchedule = []time.Duration{time.Second, 4 * time.Second, 16 * time.Second}
 
 // backoffFor returns the backoff wait after the given failed attempt (1-based).
@@ -41,12 +42,11 @@ func backoffFor(attempt int) time.Duration {
 	return backoffSchedule[i]
 }
 
-// isRetryable reports whether a failed attempt may be retried. A 408, a 429 the
-// Lockout hook did not recognise (isLockout is that verdict, taken once per
-// attempt) and every status from 500 to 599 are retryable; so is a transient
-// network error (see isNetworkError). Other statuses are not. This is the one
-// statement of the retried set; TestRetryStatusesRetried and TestRetryNotRetried
-// check it.
+// isRetryable reports whether a failed attempt may be retried. status is the
+// HTTP status, 0 when there was none; isLockout is the Lockout hook's verdict on a
+// 429, taken once per attempt. The conditions are the checks below, with
+// isNetworkError deciding which network errors are transient;
+// TestRetryStatusesRetried and TestRetryNotRetried pin the statuses.
 func (c *Client) isRetryable(status int, err error, isLockout bool) bool {
 	if (status >= 500 && status <= 599) || status == http.StatusRequestTimeout {
 		return true

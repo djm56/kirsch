@@ -49,6 +49,8 @@ func TestFakeTextOnly(t *testing.T) {
 			t.Fatal("unexpected error event")
 		case EventThinkingDelta, EventThinkingDone, EventToolCallStart, EventToolCallDelta, EventToolCallEnd, EventRetrying:
 			t.Fatalf("unexpected event type in text-only turn: %v", e.Type)
+		case EventTypeLimit:
+			t.Fatal("EventTypeLimit is not an event")
 		}
 	}
 
@@ -110,6 +112,8 @@ func TestFakeSingleToolCall(t *testing.T) {
 			}
 		case EventTextDelta, EventThinkingDelta, EventThinkingDone, EventMessageDone, EventError, EventRetrying:
 			// Expected events, no action needed
+		case EventTypeLimit:
+			t.Fatal("EventTypeLimit is not an event")
 		}
 	}
 
@@ -934,13 +938,42 @@ func collectEvents(t *testing.T, fake *Fake, req Request) []StreamEvent {
 	return events
 }
 
-// TestEventRetryingValue: EventRetrying has its own name and follows EventError,
-// so the values before it keep their numbers.
+// TestEventRetryingValue: EventRetrying has its own name and is declared right
+// after EventError.
 func TestEventRetryingValue(t *testing.T) {
 	if EventRetrying.String() != "EventRetrying" {
 		t.Errorf("String = %q", EventRetrying.String())
 	}
 	if EventRetrying != EventError+1 {
 		t.Errorf("EventRetrying = %d, want %d", EventRetrying, EventError+1)
+	}
+}
+
+// TestEventTypeLimitFollowsEveryType: every value below EventTypeLimit has a real
+// name, so a value added below the limit without a String case fails, and the
+// limit itself has none, so it is not mistaken for an event. The limit is greater
+// than every type listed here, so a type listed here that is declared after it
+// fails; a type added correctly, below the limit, does not fail the comparison.
+// The values just past the limit have no name either, so a named type declared
+// after the limit fails; a type declared there with no String case is not caught.
+func TestEventTypeLimitFollowsEveryType(t *testing.T) {
+	for et := EventTextDelta; et < EventTypeLimit; et++ {
+		if et.String() == "EventUnknown" {
+			t.Errorf("EventType %d is below EventTypeLimit but has no String case", int(et))
+		}
+	}
+	named := []EventType{
+		EventTextDelta, EventThinkingDelta, EventThinkingDone, EventToolCallStart,
+		EventToolCallDelta, EventToolCallEnd, EventMessageDone, EventError, EventRetrying,
+	}
+	for _, et := range named {
+		if et >= EventTypeLimit {
+			t.Errorf("%v = %d is not below EventTypeLimit = %d", et, int(et), int(EventTypeLimit))
+		}
+	}
+	for et := EventTypeLimit; et < EventTypeLimit+8; et++ {
+		if et.String() != "EventUnknown" {
+			t.Errorf("EventType %d, at or past EventTypeLimit, is named %q, want EventUnknown", int(et), et.String())
+		}
 	}
 }

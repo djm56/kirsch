@@ -68,8 +68,9 @@ type ModelsConfig struct {
 	Quick string `toml:"quick"`
 	// Fallback is a list of endpoint names. Validate checks that each exists,
 	// is not repeated and is not the main endpoint, and Config.Roles copies it,
-	// and `kirsch models` lists it. A failed request is not retried on another
-	// endpoint.
+	// and `kirsch models` lists it. App.resolveFallback builds the first entry
+	// whose key resolves and whose provider builds as the endpoint a request is
+	// re-sent to when the main endpoint fails.
 	Fallback []string `toml:"fallback"`
 }
 

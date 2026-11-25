@@ -703,6 +703,64 @@ message.
 `XDG_STATE_HOME` is unset. See [Debug log](configuration.md#debug-log). To list
 the retries, run `grep 'provider retry'` on that file.
 
+### When main fails and a fallback answers
+
+**What happens.** A request to the main endpoint can fail after Kirsch has
+retried it, as in the section above, or at once, as with a refused key. When
+`[models].fallback` names an endpoint whose API key is set, Kirsch then sends the
+same request once to the first such endpoint. It does not try a second one. This
+happens only when the failure comes before any reply text or tool call has arrived,
+and never after you cancel. See [Models](configuration.md#models).
+
+**What you see.** One notice line appears before the reply. When the fallback
+answers, it reads:
+
+```text
+· <main> failed (<reason>); <fallback> answered (<model>)
+```
+
+The fallback's reply follows the notice. When the fallback fails as well, the
+notice reads:
+
+```text
+· <main> failed (<reason>); <fallback> failed too
+```
+
+The error card after it is the fallback's error, so its text names the fallback
+endpoint. `<reason>` says what went wrong with main. It is the kind of failure,
+such as `auth` for a refused key, or `error` when Kirsch has no kind for it.
+
+The notice is shown in the live session only. Resuming the session does not show
+it again. A reply from the fallback is priced at the fallback model's rates. After a
+resume, the cost total is priced at main's model, so it can differ from the total
+you saw.
+
+**When `failed too` appears.** Both endpoints failed the request. Check the
+fallback the same way you would check main, in this order:
+
+1. **The key.** The fallback's `api_key_env` names the variable that holds its key.
+   Confirm that variable is set in the shell you start Kirsch from.
+2. **The endpoint.** Check the fallback's `base_url` and `auth` under
+   `[provider.<name>]`. See [configuration.md](configuration.md#key-reference).
+3. **The model.** Check the fallback's `model`. `kirsch models` lists each endpoint
+   with its model. It shows `unknown (not in catalog)` for a model the catalog does
+   not list.
+
+**Where to see each attempt.** Every attempt writes one `fallback_used` line to the
+session file, whether the fallback answered or failed. The line holds these fields:
+
+- `from`, the main endpoint's name;
+- `to`, the fallback endpoint's name;
+- `model`, the fallback's model id;
+- `reason`, as in the notice;
+- `ok`, `true` when the fallback began to answer, and `false` when it failed.
+
+The session files sit in the sessions folder that `session.storage_dir` names. By
+default that is `~/.local/share/kirsch/sessions`, with one folder per workspace. To
+list the attempts, run `grep -rn fallback_used` on that folder. With the debug log on,
+each attempt also writes a `provider fallback` line with the same fields and no key.
+See [Debug log](configuration.md#debug-log).
+
 ### Missing ripgrep
 
 **What happens.** Without ripgrep, `search_code` uses Kirsch's own search.

@@ -259,6 +259,20 @@ func (s *Store) RecordCompaction(from, to int, summary string) {
 	s.postLine(line)
 }
 
+// RecordFallbackUsed writes a fallback_used event.
+//
+// from and to are the main and fallback endpoint names, model is the fallback's
+// model id, reason is why the main endpoint failed, and ok reports whether the
+// fallback began to answer. It is written for every attempt. Resume ignores it.
+func (s *Store) RecordFallbackUsed(from, to, model, reason string, ok bool) {
+	line, err := marshalFallbackUsed(from, to, model, reason, ok)
+	if err != nil {
+		s.report(err)
+		return
+	}
+	s.postLine(line)
+}
+
 // postLine enqueues a single JSONL line for the writer goroutine.
 func (s *Store) postLine(line []byte) {
 	if len(line) == 0 {

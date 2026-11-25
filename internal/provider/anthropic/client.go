@@ -27,8 +27,8 @@ import (
 type ErrorKind string
 
 const (
-	KindUnavailable ErrorKind = "unavailable"  // a retried failure that never succeeded, or any non-transient network error
-	KindRateLimited ErrorKind = "rate_limited" // 429 on every attempt, or a 429 Retry-After beyond maxRetryAfter
+	KindUnavailable ErrorKind = "unavailable"  // retries ran out and the last attempt did not get a 429 (no response counts), a non-429 Retry-After beyond maxRetryAfter, a non-transient network error, or a failed retry wait
+	KindRateLimited ErrorKind = "rate_limited" // retries ran out and the last attempt's response was a 429, or a 429 Retry-After beyond maxRetryAfter
 	KindLockout     ErrorKind = "lockout"      // 429 the Lockout hook recognised
 	KindAuth        ErrorKind = "auth"         // 401 or 403
 	KindConfig      ErrorKind = "config"       // gateway policy error such as MissingSessionID

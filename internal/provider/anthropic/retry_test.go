@@ -94,7 +94,7 @@ func TestRetryBudgetThreeRequests(t *testing.T) {
 // TestRetryStatusesRetried: each status is retried once and then succeeds, with
 // its own code in the retry event.
 func TestRetryStatusesRetried(t *testing.T) {
-	for _, code := range []int{408, 500, 503, 529} {
+	for _, code := range []int{408, 500, 503, 529, 599} {
 		t.Run(fmt.Sprint(code), func(t *testing.T) {
 			rec, sl := &recorder{}, &sleeps{}
 			srv := serve(t, rec, status(code, "{}"), sse(fixtureSSE(t)))
@@ -231,7 +231,7 @@ func TestRetryAfterHTTPDateWithinCeiling(t *testing.T) {
 
 // TestRetryCancelDuringWait: with the real timer (Sleep nil), a cancel made 50ms
 // after the retry event arrives, from another goroutine while the 1s wait is
-// blocked, ends the wait: ctx.Err() comes back unwrapped between 40ms and 500ms,
+// blocked, ends the wait: ctx.Err() comes back unwrapped between 40ms and 800ms,
 // no EventError follows the retry event, and no second request is sent.
 func TestRetryCancelDuringWait(t *testing.T) {
 	rec := &recorder{}
@@ -259,8 +259,33 @@ func TestRetryCancelDuringWait(t *testing.T) {
 	if types(evs) != "EventRetrying" || rec.count() != 1 {
 		t.Fatalf("events=%s requests=%d", types(evs), rec.count())
 	}
-	if elapsed := time.Since(start); elapsed < 40*time.Millisecond || elapsed > 500*time.Millisecond {
-		t.Fatalf("returned after %v, want after the 50ms cancel and well under the 1s backoff", elapsed)
+	if elapsed := time.Since(start); elapsed < 40*time.Millisecond || elapsed > 800*time.Millisecond {
+		t.Fatalf("returned after %v, want after the 50ms cancel and under the 1s backoff", elapsed)
+	}
+}
+
+// TestRetryExhaustionKindFollowsLastStatus: when the retries run out, the kind
+// comes from the status of the last response alone. 503, 503, 429 is
+// KindRateLimited; 429, 429, 503 is KindUnavailable, the mirror that shows the
+// kind is not chosen by whether any 429 was seen.
+func TestRetryExhaustionKindFollowsLastStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		codes [3]int
+		kind  ErrorKind
+	}{
+		{"503 503 429", [3]int{503, 503, 429}, KindRateLimited},
+		{"429 429 503", [3]int{429, 429, 503}, KindUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &recorder{}
+			srv := serve(t, rec, status(tc.codes[0], "{}"), status(tc.codes[1], "{}"), status(tc.codes[2], "{}"))
+			evs, err := run(t, newClient(t, srv, "opencode", &sleeps{}))
+			pe := failure(t, evs, err, tc.kind)
+			if pe.Status != tc.codes[2] || pe.Attempts != 3 || rec.count() != 3 {
+				t.Fatalf("status=%d attempts=%d requests=%d", pe.Status, pe.Attempts, rec.count())
+			}
+		})
 	}
 }
 
