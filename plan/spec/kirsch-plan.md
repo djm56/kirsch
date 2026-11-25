@@ -211,7 +211,8 @@ Context hierarchy: `rootCtx` (app) → `sessionCtx` → `turnCtx` (per user mess
 
 ```toml
 # ~/.config/kirsch/config.toml (global). A project file, <workspace>/.kirsch/config.toml,
-# may set only [context].project_files — see "Project config" below.
+# may set [context].project_files and, from M6 (amendment 104), [policy] once the operator
+# trusts it — see "Project config" below.
 [provider]
 default = "opencode"
 
@@ -255,7 +256,7 @@ debug_log = false           # or KIRSCH_DEBUG=1
 
 Precedence: built-in defaults → global config → project config → command-line flags. Unknown keys produce a warning, never a startup failure. A missing config file is not an error; every key has a default.
 
-**Project config is an allowlist** (operator ruling, 2026-10-02; amendment 76). A project file may set only `[context].project_files`, and each entry must resolve inside the workspace (§6.2). Every other key in a project file, in any table, is ignored with a warning naming it. The one exception is a credential-shaped key such as `api_key`, which `checkSecrets` refuses outright, because it runs first. A setting added later is global-only unless it is deliberately added to the allowlist. A repository is untrusted input (ADR 0007), and a project file overrides the global one, so anything a project file could set, a hostile repository could set. Endpoint rules, including `https://` only, literal loopback, and no redirects, are in ADR 0008.
+**Project config is an allowlist** (operator ruling, 2026-10-02; amendment 76). A project file may set only `[context].project_files`, and each entry must resolve inside the workspace (§6.2). Every other key in a project file, in any table, is ignored with a warning naming it. The one exception is a credential-shaped key such as `api_key`, which `checkSecrets` refuses outright, because it runs first. A setting added later is global-only unless it is deliberately added to the allowlist. A repository is untrusted input (ADR 0007), and a project file overrides the global one, so anything a project file could set, a hostile repository could set. Endpoint rules, including `https://` only, literal loopback, and no redirects, are in ADR 0008. *Amendment 104 (2026-11-25) narrows this for `[policy]` only: a project file may set `[policy]` allowlist entries, which apply after the operator trusts that file. `[models]` stays global-only, and `[hooks]` is not yet decided.*
 
 API key resolution: each endpoint names its key variable in `api_key_env`. Kirsch reads `KIRSCH_` + that name first, then the name itself. For `opencode` that is `KIRSCH_OPENCODE_API_KEY` → `OPENCODE_API_KEY`; for `anthropic`, `KIRSCH_ANTHROPIC_API_KEY` → `ANTHROPIC_API_KEY`. A missing key fails with a clear onboarding message. If both are set, the prefixed variable wins silently, which lets users run Kirsch alongside other tools that use the unprefixed name. `/status` names the variable that supplied the key, never its value. **Never** read keys from config files; refuse and warn if one appears there.
 
@@ -1264,10 +1265,12 @@ These record where the locked v0.1 text contradicts what the milestones after Mi
 93. **(A3) §5 Configuration** (2026-10-30, mission-20261030-05). `[provider.endpoints.<name>]` gains `api` (`anthropic-messages` default, `openai-chat` from M7), `discover`, `quota`. New `[models]` (`main`, `compact`, `quick`, `fallback`), `[hooks]` (M8), `[workspace] executor` (M9), `[session] max_cost_usd`, `[provider] offline`, `[review] second_opinion`. Project config may set `[policy]`, `[models]`, `[hooks]` in addition to `[context].project_files`. Secrets stay env-only.
 
     This conflicts with amendment 76 (§5, "Project config is an allowlist", `plan/spec/kirsch-plan.md:255`) and ADR 0008's trust boundary. The conflict is unresolved; until the operator rules, amendment 76 governs. See ADR 0010 risks.
+
+    Resolved by amendment 104 (2026-11-25).
 94. **(A4) §7 Session events** (2026-10-30, mission-20261030-05). New: `model_changed`, `agent_changed`, `fallback_used`, `checkpoint`, `undo`, `hook_ran`, `nudge`, `patch_proposed`, `patch_queued`, `patch_reviewed`, and a `fork` header. Each lands with the mission that first writes it and §7 is amended in the same commit.
 95. **(A5) ADR 0010 — Model catalog and roles** (2026-10-30, mission-20261030-05; the build plan proposed it as ADR 0009; renumbered because 0009 was taken). Supersedes ADR 0003's "one provider" and ADR 0008's two fixed endpoints. Decision: one neutral `Request`; model data lives in `models.toml` (embedded snapshot plus user file), not in Go; three roles and no fourth; fallback is an ordered list the user wrote, never a heuristic. (This is the build plan's wording. ADR 0008 ships built-in endpoints and lets a user define more; ADR 0010's Supersession paragraph states what it supersedes once accepted.) ADR filed as Proposed.
 96. **(A6) ADR 0011 — Wire-format adapters** (2026-10-30, mission-20261030-05; the build plan proposed it as ADR 0010; renumbered because 0009 was taken). One adapter package per `api` value, each translating to and from the neutral types; per-model `compat` flags replace code branches; thinking from Chat-format servers is decoded, shown, never echoed. ADR filed as Proposed.
-97. **(A7) ADR 0012 — Execution seam** (2026-10-30, mission-20261030-05; the build plan proposed it as ADR 0011; renumbered because 0009 was taken). An `Executor` interface behind every filesystem, search, git and command call; containment is checked on the path string before any executor call; patches travel as text; local first, ssh second, container only if cheap. Contract table row "Providers" becomes "any Messages- or Chat-format endpoint; model chosen per role" at the M6 tag. ADR filed as Proposed.
+97. **(A7) ADR 0012 — Execution seam** (2026-10-30, mission-20261030-05; the build plan proposed it as ADR 0011; renumbered because 0009 was taken). An `Executor` interface behind every filesystem, search, git and command call; containment is checked on the path string before any executor call; patches travel as text; local first, ssh second, container only if cheap. Contract table row "Providers" becomes "any Messages- or Chat-format endpoint; model chosen per role" at the M6 tag. ADR filed as Proposed. Timing amended by amendment 104.
 
 **Spec amendments from Milestone 5 follow-ups (2026-11-06, mission-20261106-01)**
 
@@ -1411,3 +1414,11 @@ Every row fits the left column: the key is padded to the key column, then one sp
   15 rows against the right's 23. `max(16, 23)` is still 23, and after the debug
   block leaves at M3 `max(16, 17)` is still 17. The 80×34 grid and the 80×28
   projection both survive it.
+
+104. **M6 Sprint 0 decisions** (2026-11-25, mission-20261125-01). The operator answered the Milestone 6 decisions and accepted ADR 0010. The full record is under *Milestone 6 — decisions recorded* in `plan/PROGRESS.md`. The five answers that change the spec or an ADR are these.
+
+  1. **Retry events (D4).** Every 5xx is retried, a 429 recognised as a lockout and a 402 are never retried, and each retry is a non-terminal `retrying` event, so `Stream` still ends with exactly one terminal `EventError` on failure; this replaces the m6-d4 Done-when wording on retry events.
+  2. **Command splitting (D5, O32).** Commands split on newlines as well as `&&`, `||`, `;` and `|`, and a segment containing `$(`, a backtick or `eval` never matches the allowlist, so it always asks for approval.
+  3. **Project config (D6, narrows amendment 93).** A project `.kirsch/config.toml` may set `[policy]` but not `[models]`, and its allowlist entries apply only after the operator trusts that file (asked again when its content changes) and never remove or weaken a global deny rule; `[hooks]` in project config (m8-d7) is not decided here and stays open.
+  4. **Precedence (D7).** `[models].main` wins over `[provider].default`; when `[models]` is absent, `[provider].default` is read as `main`, and `kirsch doctor` warns when both are set and name different endpoints.
+  5. **Contract-row timing (D9a, amends amendment 97).** The "Providers" row moves to the M7 tag, so at v0.2.0 it reads "any Messages-format endpoint; model chosen per role", and "Chat-format" is added at v0.3.0.

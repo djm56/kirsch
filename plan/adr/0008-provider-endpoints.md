@@ -1,6 +1,6 @@
 # ADR 0008 — One Messages-format adapter, two configured endpoints
 
-- **Status:** Accepted
+- **Status:** Accepted; superseded in part by [ADR 0010](0010-model-catalog-and-roles.md) (2026-11-25; the statement that `[provider].default` names the endpoint in use)
 - **Date:** 2026-10-02
 - **Deciders:** Project owner
 

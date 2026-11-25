@@ -1,6 +1,6 @@
 # ADR 0003 — Provider abstraction with a fake for tests
 
-- **Status:** Accepted, superseded in part by [ADR 0008](0008-provider-endpoints.md) (v0.1 targets one wire format with two configured endpoints, not one provider; 429 handling revised)
+- **Status:** Accepted, superseded in part by [ADR 0008](0008-provider-endpoints.md) (v0.1 targets one wire format with two configured endpoints, not one provider; 429 handling revised); superseded in part by [ADR 0010](0010-model-catalog-and-roles.md) (2026-11-25; the "one provider" statement)
 - **Date:** 2026-09-11
 - **Deciders:** Project owner
 

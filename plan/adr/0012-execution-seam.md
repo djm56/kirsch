@@ -27,7 +27,7 @@ Once this ADR is accepted, Kirsch adopts the following.
 3. **Patches travel as text.** A patch crosses the seam as text. It is not a file copied between machines.
 4. **Order of executors.** Local comes first (m9-d1), then ssh (m9-d3). A container executor is built only if it is cheap.
 5. **Isolation stays policy plus container.** Kirsch does not build its own OS sandbox. For executors with mounts, protected paths are enforced by the executor (O39). For the local executor, O39's default and m9-d2's Done when disagree, and this ADR does not choose between them (see Consequences).
-6. **Contract row changes at the tag.** The Contract-table row "Providers" becomes "any Messages- or Chat-format endpoint; model chosen per role" at the M6 tag, not when this ADR is accepted. The spec line is not edited by this ADR.
+6. **Contract row changes at the tag.** The Contract-table row "Providers" becomes "any Messages- or Chat-format endpoint; model chosen per role" at the M6 tag, not when this ADR is accepted. The spec line is not edited by this ADR. *Settled 2026-11-25 (mission-20261125-01, D9a, amendment 104): the change moves to the M7 tag. At v0.2.0 the row reads "any Messages-format endpoint; model chosen per role"; "Chat-format" is added at v0.3.0.*
 
 ## Consequences
 
@@ -40,7 +40,7 @@ Once this ADR is accepted, Kirsch adopts the following.
 
 - **Conflict on local protected paths.** O39's default is "policy-only on local". Milestone 9's m9-d2 "Done when" says the executor refuses writes to denylisted paths and `.git/**` itself, on the local machine too. They cannot hold together. The operator must decide before m9-d2 starts, and the answer belongs in an amendment. Until then, `doc/sandboxing.md` must not claim local enforcement.
 - **Conflict with ADR 0004 on symlinks.** ADR 0004 Decision 1 and spec principle 3 (`plan/spec/kirsch-plan.md:27`) require containment to resolve symlinks (`filepath.EvalSymlinks`). A check on the path string alone does not, and a remote executor cannot resolve local symlinks. The operator must decide how the seam keeps principle 3 (for example, resolution inside the executor) before m9-d1, and the answer belongs in an amendment.
-- **For you to decide: the contract-row timing.** Decision 6 dates the A7 contract-row change ("any Messages- or Chat-format endpoint") at the M6 tag, but the Chat-format adapter arrives with M7 (v0.3.0), and M6 uses only the Messages adapter. Move the change to the M7 tag or confirm M6.
+- **For you to decide: the contract-row timing.** Decision 6 dates the A7 contract-row change ("any Messages- or Chat-format endpoint") at the M6 tag, but the Chat-format adapter arrives with M7 (v0.3.0), and M6 uses only the Messages adapter. Move the change to the M7 tag or confirm M6. *Settled 2026-11-25 (mission-20261125-01, D9a): moved to the M7 tag, as Decision 6 now states.*
 - **Remote tools are a dependency.** The ssh executor needs `rg` and `git` on the remote. A missing one is a doctor failure (m9-d3), and the remote path depends on it.
 - **Milestone 9 only.** Nothing in this ADR changes the behaviour of any milestone before Milestone 9.
 - Re-read against the code before the milestone that builds it. The M9 seam is built on the tools and workspace as they stand at M8.

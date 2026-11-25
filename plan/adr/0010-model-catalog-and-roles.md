@@ -1,8 +1,8 @@
 # ADR 0010 — Model catalog and roles
 
-- **Status:** Proposed
+- **Status:** Accepted (2026-11-25)
 - **Date:** 2026-10-30
-- **Deciders:** Project owner (the operator), via the build plan (filed 2026-10-30); acceptance pending
+- **Deciders:** Project owner (the operator), via the build plan (filed 2026-10-30); accepted by the operator on 2026-11-25 (mission-20261125-01)
 
 ## Context
 
@@ -29,7 +29,7 @@ Once this ADR is accepted, Kirsch adopts the following.
 4. **Fallback is a list the user wrote.** `fallback` is an ordered list of endpoints the user sets. Kirsch never picks a fallback by heuristic.
 5. **Package boundaries.** `internal/model` owns the catalog and roles. `internal/agent` depends on its interfaces only. `internal/tui` never imports it. `internal/arch/imports_test.go` is updated in the same mission as the package.
 
-**Supersession.** When accepted, this ADR supersedes ADR 0003 in part, on its "one provider" statement, and ADR 0008 in part, on its statement that `[provider].default` names the endpoint in use (`plan/adr/0008-provider-endpoints.md:58`). How `[models].main` relates to `[provider].default` is not settled (see Consequences). The build plan's row A5 says "two fixed endpoints" for ADR 0008; ADR 0008 does not say that (see Context). ADR 0008 still governs the trust boundary for `[provider]`. The Status lines of ADR 0003 and ADR 0008 are deliberately **not** edited by this ADR. Updating them on acceptance is the operator's call.
+**Supersession.** When accepted, this ADR supersedes ADR 0003 in part, on its "one provider" statement, and ADR 0008 in part, on its statement that `[provider].default` names the endpoint in use (`plan/adr/0008-provider-endpoints.md:58`). How `[models].main` relates to `[provider].default` is not settled (see Consequences). The build plan's row A5 says "two fixed endpoints" for ADR 0008; ADR 0008 does not say that (see Context). ADR 0008 still governs the trust boundary for `[provider]`. The Status lines of ADR 0003 and ADR 0008 are deliberately **not** edited by this ADR. Updating them on acceptance is the operator's call. *Done 2026-11-25 (mission-20261125-01): the operator accepted this ADR, and the Status lines of ADR 0003 and ADR 0008 now name it.*
 
 ## Consequences
 
@@ -41,9 +41,9 @@ Once this ADR is accepted, Kirsch adopts the following.
 
 **Negative / risks**
 
-- **Project `[models]`.** A3 lets project config set `[models]`. ADR 0008 forbids a project file from choosing the endpoint, the credential, the model or the thinking level, and it names `[provider]` only. This ADR does not settle whether a project `[models]` entry may name an endpoint or a model. That question must be answered before m6-d2 is built, or the trust boundary has a gap. The same question applies to `[policy]` and `[hooks]`. A project-set `[hooks]` entry would run commands from an untrusted repository without an approval card (ADR 0007). Amendment 76 (spec §5, line 255) currently ignores every project-file key except `[context].project_files`.
-- **Precedence between `[models]` and `[provider]`.** Precedence between `[models].main` and `[provider].default` (ADR 0008, global-only) is unspecified. Decide before m6-d2.
-- **Embedded figures can drift.** The embedded `models.toml` snapshot is a copy of published figures. Its currency depends on the refresh path (O30 default: `kirsch models refresh` imports models.dev JSON).
+- **Project `[models]`.** A3 lets project config set `[models]`. ADR 0008 forbids a project file from choosing the endpoint, the credential, the model or the thinking level, and it names `[provider]` only. This ADR does not settle whether a project `[models]` entry may name an endpoint or a model. That question must be answered before m6-d2 is built, or the trust boundary has a gap. The same question applies to `[policy]` and `[hooks]`. A project-set `[hooks]` entry would run commands from an untrusted repository without an approval card (ADR 0007). Amendment 76 (spec §5, line 255) currently ignores every project-file key except `[context].project_files`. *Settled 2026-11-25 (mission-20261125-01, D6, amendment 104): a project `.kirsch/config.toml` may set `[policy]` but not `[models]`, which is global-only. Project `[policy]` allowlist entries apply only after the operator trusts that file, are asked again when its content changes, and never remove or weaken a global deny rule. `[hooks]` in project config (m8-d7) is not decided and stays open.*
+- **Precedence between `[models]` and `[provider]`.** Precedence between `[models].main` and `[provider].default` (ADR 0008, global-only) is unspecified. Decide before m6-d2. *Settled 2026-11-25 (mission-20261125-01, D7, amendment 104): `[models].main` wins over `[provider].default`. When `[models]` is absent, `[provider].default` is read as `main`. When both are set and name different endpoints, `kirsch doctor` warns.*
+- **Embedded figures can drift.** The embedded `models.toml` snapshot is a copy of published figures. Its currency depends on the refresh path. *Settled 2026-11-25 (O30, mission-20261125-01): `kirsch models refresh` is not in M6, so figures change only by editing `models.toml` or the user file.*
 - **Fixed role count.** The role set may not fit a future need. The plan allows no fourth role.
 - Re-read against the code before the milestone that builds it. The catalog and role types are reshaped by M6, and the milestones after M6 build on them.
-- The Status lines of ADR 0003 and ADR 0008 now disagree with this ADR's supersession until the operator updates them.
+- The Status lines of ADR 0003 and ADR 0008 now disagree with this ADR's supersession until the operator updates them. *Done 2026-11-25 (mission-20261125-01): both Status lines now name this ADR.*

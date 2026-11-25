@@ -35,7 +35,7 @@ The instruction set is written (mission-20261023-06). [`completed/milestone-5.md
 
 ## Milestone 6 (active)
 
-The instruction set is written (mission-20261030-05). [`milestone-6.md`](milestone-6.md) carries the goal, the scope, the operator decisions table, and the deliverables. Live status is in [`../PROGRESS.md`](../PROGRESS.md). Begin with [`milestone-6-start-here.md`](milestone-6-start-here.md) — the front door: open decisions, what starts first, and the deliverables table. Before starting, resolve O30–O32 (see the milestone document) and A1–A5 and A7 (see [`../build-plan-v0.2-v0.6.md`](../build-plan-v0.2-v0.6.md)).
+The instruction set is written (mission-20261030-05). [`milestone-6.md`](milestone-6.md) carries the goal, the scope, the operator decisions table, and the deliverables. Live status is in [`../PROGRESS.md`](../PROGRESS.md). Begin with [`milestone-6-start-here.md`](milestone-6-start-here.md) — the front door: the Sprint 0 record, what starts first, and the deliverables table. The Sprint 0 decisions were recorded on 2026-11-25 (mission-20261125-01): O30–O32 (see the milestone document), ADR 0010 accepted, and A1–A5 and A7 recorded as amendments 91–95 and 97 in `plan/spec/kirsch-plan.md` §11. `m6-d1` is next.
 
 ## Deliverables
 
