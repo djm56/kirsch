@@ -39,6 +39,10 @@ before it.
    key in it is ignored, with a warning that names the key. The warning goes
    to the [debug log](#debug-log).
 
+The main endpoint is `[models].main` when it is set, and `[provider].default`
+when it is not. When both are set and name different endpoints, `[models].main`
+wins. See [`[models]`](#models) in the key reference.
+
 Command-line flags are not a configuration layer. Kirsch reads no
 configuration from command-line flags in v0.1, and no key on this page can
 be set that way.
@@ -50,6 +54,9 @@ repository is untrusted input, and a project file overrides the global one,
 so anything it could set, a hostile repository could set. Kirsch therefore
 ignores every other key in a project file and names each ignored key in a
 warning. That warning is written to the [debug log](#debug-log).
+
+`[models]` is one of those ignored tables. It is global only: a project file
+may not choose which endpoint a turn goes to.
 
 The rules for `context.project_files` itself are in the
 [context table](#context). In short, each entry must be a relative path
@@ -117,6 +124,21 @@ and `prompt_caching` default to off.
 Startup checks every endpoint in the file, not only the one in use. A
 malformed endpoint therefore stops startup even when `provider.default`
 names a different one.
+
+### `[models]`
+
+Each `[models]` key names an endpoint from `[provider]`. The value is the
+endpoint's name, not a model name. A key that names no endpoint stops startup
+with an error that gives the key and the value, for example
+`models.compact = "nope"; endpoint does not exist`. Only `models.main` is used
+today. The other keys in this table are checked and stored, and nothing reads them yet.
+
+| Key | Default | Valid values | Scope | What it does |
+|---|---|---|---|---|
+| `models.main` | empty, which means `provider.default` | The name of an endpoint under `[provider]` | Global | The endpoint Kirsch sends model turns to. When `[provider].default` is also set in the file to a different endpoint, `[models].main` wins, and `kirsch doctor` shows a warning on its `config` line. The warning names both endpoints and reads `[models].main = "anthropic" and [provider].default = "opencode" name different endpoints; [models].main is used`, using the names from your file. |
+| `models.compact` | empty, which means the main endpoint | The name of an endpoint under `[provider]` | Global | Accepted and checked, but **not used yet**. Compaction still goes to the main endpoint, whatever this names. |
+| `models.quick` | empty, which means the main endpoint | The name of an endpoint under `[provider]` | Global | Accepted and checked, but **not used yet**. No request is sent to this endpoint. |
+| `models.fallback` | `[]` (no fallback) | A list of endpoint names under `[provider]` | Global | Accepted and checked, but **not used yet**. A failed request is not retried on another endpoint. Each entry must exist, must not repeat, and must not be the main endpoint. An entry that breaks one of these stops startup with an error naming the entry, for example `models.fallback entry "anthropic"; is the main endpoint`. |
 
 ### `[policy]`
 
@@ -214,7 +236,11 @@ checks each key as follows:
 | `source` | string | No | Where the figures came from. Kirsch accepts it and does not use it. |
 | `compat` | table | No | Reserved. The file may hold it, but no flag is defined or read yet. |
 
-Every rate must be a finite number. An unknown key is an error, not a warning
+Every rate you set must be a finite number of no more than `1000000`, whatever
+the pricing. A larger rate stops startup. The error gives the file path and the
+model's row, then the field, for example
+`<path>/models.toml: model #1 ("ceiling-test"): input_per_mtok must be <= 1000000, got 1000001`.
+An unknown key is an error, not a warning
 as in `config.toml`: a misspelt key stops startup and names the key.
 
 - **A model not in the table.** Kirsch uses the smallest context window of any
@@ -285,6 +311,8 @@ check stops startup and names the key at fault. The checks include, for
 example:
 
 - `provider.default` names an endpoint that exists.
+- Each `[models]` key that is set names an endpoint that exists. Each
+  `models.fallback` entry exists, is not repeated, and is not the main endpoint.
 - Each endpoint has the fields the table marks as required, and its `auth` and
   `thinking` hold valid values.
 - Each `base_url` passes the rules in the endpoint table.

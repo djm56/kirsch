@@ -19,6 +19,8 @@ import (
 	"strings"
 
 	"github.com/BurntSushi/toml"
+
+	"github.com/djm56/kirsch/internal/model"
 )
 
 // Config is the full v0.1 configuration. Blocks that nothing consumes until
@@ -26,6 +28,7 @@ import (
 // is worse than one that does not exist.
 type Config struct {
 	Provider  ProviderConfig  `toml:"provider"`
+	Models    ModelsConfig    `toml:"models"`
 	Policy    PolicyConfig    `toml:"policy"`
 	Context   ContextConfig   `toml:"context"`
 	Session   SessionConfig   `toml:"session"`
@@ -40,6 +43,33 @@ type ProviderConfig struct {
 	Default   string
 	Endpoints map[string]EndpointConfig
 	unknown   []string // endpoint keys this version does not recognise; reported as warnings
+	// defaultSet is true when the global file (UnmarshalTOML) or ApplyFlags
+	// supplied Default, as opposed to the built-in value. Load warns about a
+	// conflict with [models].main only when it is true.
+	defaultSet bool
+}
+
+// ModelsConfig holds the [models] table: an endpoint name per role (ADR 0010).
+// Each value is a key of Provider.Endpoints. It is global only:
+// mergeProjectFile does not apply it, because a project file may not choose
+// which endpoint a turn goes to (ADR 0008).
+type ModelsConfig struct {
+	// Main names the main endpoint. Config.MainEndpoint returns it, or
+	// Provider.Default when it is empty, and the app sends turns to that
+	// endpoint.
+	Main string `toml:"main"`
+	// Compact names the endpoint assigned to the compact role. Validate checks
+	// that it exists and Config.Roles copies it; no other non-test code reads
+	// it. Compaction is sent to the main endpoint whatever Compact names.
+	Compact string `toml:"compact"`
+	// Quick names the endpoint assigned to the quick role. Validate checks that
+	// it exists and Config.Roles copies it; no other non-test code reads it.
+	Quick string `toml:"quick"`
+	// Fallback is a list of endpoint names. Validate checks that each exists,
+	// is not repeated and is not the main endpoint, and Config.Roles copies it;
+	// no other non-test code reads it. A failed request is not retried on another
+	// endpoint.
+	Fallback []string `toml:"fallback"`
 }
 
 // EndpointConfig is one configured Messages-format endpoint (ADR 0008).
@@ -132,7 +162,7 @@ func Defaults() Config {
 type Options struct {
 	GlobalPath  string  // may be empty or missing
 	ProjectPath string  // may be empty or missing
-	Flags       *Config // non-nil fields override everything; see ApplyFlags
+	Flags       *Config // overlaid by ApplyFlags, which names the fields it copies; a flag provider.default does not displace [models].main
 	HomeDir     string  // for ~ expansion; empty disables it
 }
 
@@ -142,6 +172,10 @@ type WarningKind int
 const (
 	WarnUnknownKey WarningKind = iota
 	WarnProjectIgnored
+	// WarnModelsMainOverridesDefault: [models].main is set, [provider].default
+	// was supplied by the global file or a flag rather than the built-in value,
+	// and the two name different endpoints.
+	WarnModelsMainOverridesDefault
 )
 
 // Warning is a non-fatal configuration problem. Unknown keys produce these;
@@ -161,6 +195,8 @@ func (w Warning) String() string {
 			return fmt.Sprintf("%s: %s", w.File, w.Msg)
 		}
 		return fmt.Sprintf("%s: key %q ignored (a project config may set only [context].project_files)", w.File, w.Key)
+	case WarnModelsMainOverridesDefault:
+		return fmt.Sprintf("%s: %s", w.File, w.Msg)
 	case WarnUnknownKey:
 		if w.Key != "" {
 			return fmt.Sprintf("%s: unknown key %q (ignored)", w.File, w.Key)
@@ -197,6 +233,7 @@ func (p *ProviderConfig) UnmarshalTOML(data any) error {
 			// default is a string at the top level
 			if s, ok := val.(string); ok {
 				p.Default = s
+				p.defaultSet = true
 			} else {
 				return fmt.Errorf("provider.default must be a string")
 			}
@@ -300,6 +337,13 @@ func Load(o Options) (Config, []Warning, error) {
 	if o.Flags != nil {
 		ApplyFlags(&cfg, o.Flags)
 	}
+	if cfg.Provider.defaultSet && cfg.Models.Main != "" && cfg.Models.Main != cfg.Provider.Default {
+		warns = append(warns, Warning{
+			File: o.GlobalPath, Key: "models.main", Kind: WarnModelsMainOverridesDefault,
+			Msg: fmt.Sprintf("[models].main = %q and [provider].default = %q name different endpoints; [models].main is used",
+				cfg.Models.Main, cfg.Provider.Default),
+		})
+	}
 	if o.HomeDir != "" {
 		cfg.Session.StorageDir = ExpandHome(cfg.Session.StorageDir, o.HomeDir)
 	}
@@ -392,6 +436,7 @@ func mergeProjectFile(cfg *Config, path string) ([]Warning, error) {
 	// Known top-level config sections
 	knownSections := map[string]bool{
 		"provider":  true,
+		"models":    true,
 		"policy":    true,
 		"context":   true,
 		"session":   true,
@@ -504,9 +549,16 @@ func checkSecrets(md toml.MetaData, path string) error {
 
 // ApplyFlags overlays command-line values. Only non-zero fields override, so
 // an unset flag leaves the file-derived value alone.
+//
+// A flag-supplied Provider.Default does not change the main endpoint when the
+// global file sets [models].main, because MainEndpoint prefers Models.Main.
+// When the two differ, Load emits WarnModelsMainOverridesDefault, and that
+// warning names the global file and [provider].default although the value came
+// from a flag.
 func ApplyFlags(cfg *Config, f *Config) {
 	if f.Provider.Default != "" {
 		cfg.Provider.Default = f.Provider.Default
+		cfg.Provider.defaultSet = true
 	}
 	if f.Session.StorageDir != "" {
 		cfg.Session.StorageDir = f.Session.StorageDir
@@ -618,6 +670,35 @@ func (c Config) Validate() error {
 		return fmt.Errorf("provider.default = %q; endpoint does not exist", c.Provider.Default)
 	}
 
+	// Validate [models].main, compact and quick: a named endpoint must exist.
+	for _, r := range []struct{ key, val string }{
+		{"models.main", c.Models.Main},
+		{"models.compact", c.Models.Compact},
+		{"models.quick", c.Models.Quick},
+	} {
+		if r.val == "" {
+			continue
+		}
+		if _, ok := c.Provider.Endpoints[r.val]; !ok {
+			return fmt.Errorf("%s = %q; endpoint does not exist", r.key, r.val)
+		}
+	}
+	// Validate [models].fallback: an entry must exist, must not repeat an
+	// earlier entry, and must not be the main endpoint.
+	seenFallback := make(map[string]bool, len(c.Models.Fallback))
+	for _, name := range c.Models.Fallback {
+		if _, ok := c.Provider.Endpoints[name]; !ok {
+			return fmt.Errorf("models.fallback entry %q; endpoint does not exist", name)
+		}
+		if seenFallback[name] {
+			return fmt.Errorf("models.fallback entry %q; repeated", name)
+		}
+		seenFallback[name] = true
+		if name == c.MainEndpoint() {
+			return fmt.Errorf("models.fallback entry %q; is the main endpoint", name)
+		}
+	}
+
 	// Validate each endpoint in sorted order
 	endpoints := make([]string, 0, len(c.Provider.Endpoints))
 	for name := range c.Provider.Endpoints {
@@ -700,4 +781,35 @@ func ProjectPath(workspaceRoot string) string {
 		return ""
 	}
 	return filepath.Join(workspaceRoot, ".kirsch", "config.toml")
+}
+
+// MainEndpoint returns the endpoint that plays the main role: [models].main
+// when set, otherwise [provider].default (plan amendment 104, D7).
+func (c Config) MainEndpoint() string {
+	if c.Models.Main != "" {
+		return c.Models.Main
+	}
+	return c.Provider.Default
+}
+
+// Roles returns the endpoints assigned to roles, in the form model.Resolve
+// takes. Main is the effective main endpoint, not the raw [models].main value.
+// Fallback is a copy, so changing it leaves c untouched.
+func (c Config) Roles() model.Roles {
+	return model.Roles{
+		Main:     c.MainEndpoint(),
+		Compact:  c.Models.Compact,
+		Quick:    c.Models.Quick,
+		Fallback: slices.Clone(c.Models.Fallback),
+	}
+}
+
+// EndpointModels returns each endpoint's model id, keyed by endpoint name, in
+// the form model.Resolve takes.
+func (c Config) EndpointModels() map[string]string {
+	m := make(map[string]string, len(c.Provider.Endpoints))
+	for name, e := range c.Provider.Endpoints {
+		m[name] = e.Model
+	}
+	return m
 }

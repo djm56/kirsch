@@ -668,11 +668,13 @@ func New(ws *workspace.Workspace, cfg config.Config, log *telemetry.Logger) *App
 	return a
 }
 
-// SetCatalog replaces the model catalog the App reads: the modelInfo default,
-// ActiveModelInfo, CheckOnboarding, session resume pricing, recordUsage and the
-// providers GetActiveModel and Submit build. Call it once, before Run. A nil
-// catalog is ignored and the current one stays, so a caller that failed to build
-// one cannot leave the App without a table.
+// SetCatalog replaces the model catalog the App reads. A nil catalog is ignored
+// and the current one stays, so a caller that failed to build one cannot leave
+// the App without a table.
+//
+// The write to a.catalog takes no lock. It is safe because the caller makes it
+// before starting any goroutine that reads the catalog: main calls SetCatalog
+// straight after New, before p.Run.
 func (a *App) SetCatalog(c *model.Catalog) {
 	if c == nil {
 		return
@@ -1526,7 +1528,7 @@ func (a *App) ResumeLastSession() error {
 	a.sessionTokensRead = 0
 	a.sessionTokensWrite = 0
 	a.sessionCostUSD = 0
-	modelID := a.cfg.Provider.Endpoints[a.cfg.Provider.Default].Model
+	modelID := a.cfg.Provider.Endpoints[a.cfg.MainEndpoint()].Model
 	if totals, err := session.LoadUsageTotals(path); err != nil {
 		a.log.Debug("failed to load session usage", "error", err)
 	} else {
@@ -1696,9 +1698,10 @@ func (a *App) transcriptToItems(trans session.Transcript) []tui.Item {
 
 // ActiveModelInfo returns the model name and context window for the active
 // endpoint as plain TUI status fields. It keeps the model catalog on the
-// app side of the boundary so internal/tui never imports internal/provider.
+// app side of the boundary so internal/tui never imports internal/model (the
+// arch rule) or internal/provider.
 func (a *App) ActiveModelInfo() tui.Status {
-	epName := a.cfg.Provider.Default
+	epName := a.cfg.MainEndpoint()
 	ep, ok := a.cfg.Provider.Endpoints[epName]
 	if !ok {
 		return tui.Status{}
@@ -1711,7 +1714,7 @@ func (a *App) ActiveModelInfo() tui.Status {
 // exposes the API key value, only the name of the variable that supplied it,
 // and it reports only the proxy hostname, stripping any userinfo. ui-spec §6.
 func (a *App) StatusInfo(getenv func(string) string) tui.StatusInfoMsg {
-	epName := a.cfg.Provider.Default
+	epName := a.cfg.MainEndpoint()
 	ep, ok := a.cfg.Provider.Endpoints[epName]
 	if !ok {
 		return tui.StatusInfoMsg{}
@@ -1798,7 +1801,7 @@ func proxyHost(getenv func(string) string) string {
 // API key, an unknown model, or (for opencode) the ADR 0008 data-flow notice.
 // It is safe to call from outside the Bubble Tea event loop.
 func (a *App) CheckOnboarding(getenv func(string) string) {
-	epName := a.cfg.Provider.Default
+	epName := a.cfg.MainEndpoint()
 	ep, ok := a.cfg.Provider.Endpoints[epName]
 	if !ok {
 		return
@@ -1865,7 +1868,7 @@ func (a *App) Submit(userText string, getenv func(string) string) {
 		return
 	}
 
-	epName := a.cfg.Provider.Default
+	epName := a.cfg.MainEndpoint()
 	ep, ok := a.cfg.Provider.Endpoints[epName]
 	if !ok {
 		a.sendAsyncSequenceFenced(gen, []tea.Msg{tui.TurnErrorMsg{
@@ -1907,13 +1910,7 @@ func (a *App) Submit(userText string, getenv func(string) string) {
 		return
 	}
 
-	pm := &providerModel{
-		p:             prov,
-		catalog:       a.catalog,
-		model:         ep.Model,
-		promptCaching: ep.PromptCaching,
-		thinking:      parseThinkingLevel(ep.Thinking),
-	}
+	pm := a.newProviderModel(prov, ep)
 
 	info := a.modelInfo(ep.Model)
 
@@ -3045,8 +3042,8 @@ func (a *App) ResolveToolApproval(id int64, decision policy.Decision) {
 // goroutine is live. NewSession waits for both before it replaces a.conv.
 // Callers that bypass Submit and ManualCompact, as tests do, must keep to the
 // same rule themselves.
-func (a *App) runCompaction(ctx context.Context, model agent.Model, conv *agent.Conversation, maxTokens int) (*session.Compaction, error) {
-	comp, err := session.Compact(ctx, model, conv.Messages, maxTokens)
+func (a *App) runCompaction(ctx context.Context, am agent.Model, conv *agent.Conversation, maxTokens int) (*session.Compaction, error) {
+	comp, err := session.Compact(ctx, am, conv.Messages, maxTokens)
 	// comp may be non-nil even on error, carrying usage from the stream.
 	// Return early on error, but allow callers to record usage from comp before
 	// they switch on the error type.
@@ -3078,7 +3075,7 @@ func (a *App) runCompaction(ctx context.Context, model agent.Model, conv *agent.
 // GetActiveModel builds the active model from the current endpoint configuration.
 // It returns nil if the endpoint or API key is not available.
 func (a *App) GetActiveModel(getenv func(string) string) agent.Model {
-	epName := a.cfg.Provider.Default
+	epName := a.cfg.MainEndpoint()
 	ep, ok := a.cfg.Provider.Endpoints[epName]
 	if !ok {
 		return nil
@@ -3094,6 +3091,14 @@ func (a *App) GetActiveModel(getenv func(string) string) agent.Model {
 		return nil
 	}
 
+	return a.newProviderModel(prov, ep)
+}
+
+// newProviderModel wraps prov as the agent.Model for endpoint ep, carrying the
+// App's catalog so the model's Info reads the same table as the App. A
+// providerModel built without it has a nil catalog, and its Info then reads the
+// embedded catalog instead.
+func (a *App) newProviderModel(prov provider.Provider, ep config.EndpointConfig) *providerModel {
 	return &providerModel{
 		p:             prov,
 		catalog:       a.catalog,
@@ -3162,21 +3167,21 @@ func (a *App) ManualCompact(getenv func(string) string) tui.ManualCompactMsg {
 	// with inFlight) before it bumps the generation, so this is stable here.
 	gen := a.currentGen()
 
-	model := a.GetActiveModel(getenv)
-	if model == nil {
+	active := a.GetActiveModel(getenv)
+	if active == nil {
 		return tui.ManualCompactMsg{
 			Outcome: tui.ManualCompactFailed,
 			Detail:  "no active model available",
 		}
 	}
-	ep := a.cfg.Provider.Endpoints[a.cfg.Provider.Default]
+	ep := a.cfg.Provider.Endpoints[a.cfg.MainEndpoint()]
 	maxTokens := min(a.modelInfo(ep.Model).MaxOutput, outputReserve)
 
 	a.storeMu.Lock()
 	store := a.store
 	a.storeMu.Unlock()
 
-	comp, err := a.runCompaction(ctx, model, conv, maxTokens)
+	comp, err := a.runCompaction(ctx, active, conv, maxTokens)
 	// Record before classifying the outcome: the summary call is billed whether
 	// or not the compaction was applied.
 	a.recordCompactionUsage(gen, comp, ep.Model)

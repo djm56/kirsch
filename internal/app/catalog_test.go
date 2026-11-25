@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/djm56/kirsch/internal/agent"
 	"github.com/djm56/kirsch/internal/config"
@@ -12,6 +13,7 @@ import (
 	"github.com/djm56/kirsch/internal/provider"
 	"github.com/djm56/kirsch/internal/session"
 	"github.com/djm56/kirsch/internal/telemetry"
+	"github.com/djm56/kirsch/internal/tui"
 )
 
 // userCatalog writes body as a models.toml under a temp dir and returns
@@ -193,7 +195,9 @@ func TestProviderModelInfoCatalog(t *testing.T) {
 
 // TestGetActiveModelCarriesTheAppCatalog: the providerModel GetActiveModel
 // builds answers Info from the App's catalog. The provider builder is a fake,
-// so no network is touched; the model's window is the override's.
+// so no network is touched; the model's window is the override's. Submit builds
+// its model through the same App.newProviderModel, so this test is what would
+// catch that helper dropping the catalog (it does not drive Submit itself).
 func TestGetActiveModelCarriesTheAppCatalog(t *testing.T) {
 	a := testApp(t, "repo-small", newCollector(-1))
 	defer a.Close()
@@ -211,5 +215,90 @@ func TestGetActiveModelCarriesTheAppCatalog(t *testing.T) {
 	a.SetCatalog(userCatalog(t, overrideSonnet))
 	if got := a.GetActiveModel(getenv).Info().ContextWindow; got != 54321 {
 		t.Errorf("GetActiveModel Info window = %d, want 54321", got)
+	}
+}
+
+// userOnlyModel is a model id the embedded catalog does not hold, so the
+// embedded catalog reports it unknown while a catalog built from userOnlyRow
+// knows it.
+const userOnlyModel = "user-only-model"
+
+const userOnlyRow = "[[model]]\nid = \"" + userOnlyModel + "\"\ncontext_window = 64000\nmax_output = 4096\n" +
+	"pricing = \"per_token\"\ninput_per_mtok = 100\noutput_per_mtok = 200\ncache_read_per_mtok = 10\ncache_write_per_mtok = 20\n"
+
+// userOnlyConfig is the default config with endpoint's model set to
+// userOnlyModel and endpoint made the default.
+func userOnlyConfig(endpoint string) config.Config {
+	cfg := config.Defaults()
+	cfg.Provider.Default = endpoint
+	ep := cfg.Provider.Endpoints[endpoint]
+	ep.Model = userOnlyModel
+	cfg.Provider.Endpoints[endpoint] = ep
+	return cfg
+}
+
+// TestSetCatalogReachesCheckOnboarding: entry point App.CheckOnboarding. The
+// opencode endpoint always sends a message, so the message arriving is the
+// control for the flag. With a user-only model and no SetCatalog the flag is
+// set (the embedded catalog does not know it); after SetCatalog with the row it
+// is clear. A CheckOnboarding that read model.Embedded() would set it with and
+// without SetCatalog.
+func TestSetCatalogReachesCheckOnboarding(t *testing.T) {
+	env := map[string]string{"KIRSCH_OPENCODE_API_KEY": "secret"}
+	getenv := func(k string) string { return env[k] }
+	unknown := func(withCatalog bool) bool {
+		c := newCollector(1)
+		a := testAppWithConfig(t, userOnlyConfig("opencode"), c)
+		defer a.Close()
+		if withCatalog {
+			a.SetCatalog(userCatalog(t, userOnlyRow))
+		}
+		a.CheckOnboarding(getenv)
+		return c.wait(t, 2*time.Second)[0].(tui.OnboardingStateMsg).UnknownModel
+	}
+	if !unknown(false) {
+		t.Fatal("control: the embedded catalog knows the user-only model")
+	}
+	if unknown(true) {
+		t.Error("after SetCatalog with the user-only row CheckOnboarding still sent UnknownModel")
+	}
+}
+
+// TestSetCatalogReachesResumeLastSession: entry point App.ResumeLastSession.
+// The log's usage is priced, and the SessionUsageMsg classified, from the App's
+// catalog: a user-only per-token row gives override rates and per_token/known,
+// where the embedded catalog (the control) gives zero cost, unknown and not known.
+func TestSetCatalogReachesResumeLastSession(t *testing.T) {
+	resume := func(withCatalog bool) (tui.SessionUsageMsg, float64) {
+		stateDir := t.TempDir()
+		cfg := userOnlyConfig("anthropic")
+		cfg.Session.StorageDir = filepath.Join(stateDir, "sessions")
+		c := newCollector(-1)
+		a := testAppWithConfig(t, cfg, c)
+		t.Cleanup(a.Close)
+		if withCatalog {
+			a.SetCatalog(userCatalog(t, userOnlyRow))
+		}
+		writeUsageLog(t, a, resumeUsageEvents, nil)
+		if err := a.ResumeLastSession(); err != nil {
+			t.Fatalf("ResumeLastSession: %v", err)
+		}
+		msg := sessionUsage(t, c, 1)[0]
+		a.storeMu.Lock()
+		defer a.storeMu.Unlock()
+		return msg, a.sessionCostUSD
+	}
+
+	ctl, ctlCost := resume(false)
+	if ctlCost != 0 || ctl.CostUSD != 0 || ctl.CostState != "unknown" || ctl.ModelKnown {
+		t.Fatalf("control: embedded catalog gave cost %v, msg {%v %q known=%v}, want 0, {0 unknown false}", ctlCost, ctl.CostUSD, ctl.CostState, ctl.ModelKnown)
+	}
+	want := (3500*100.0 + 550*200.0 + 40*10.0 + 12*20.0) / 1e6
+	got, cost := resume(true)
+	if math.Abs(cost-want) > 1e-12 || math.Abs(got.CostUSD-want) > 1e-12 {
+		t.Errorf("seeded cost = %v, message cost = %v, want %v from the override rates", cost, got.CostUSD, want)
+	}
+	if got.CostState != "per_token" || !got.ModelKnown {
+		t.Errorf("message = {%q known=%v}, want {per_token true}", got.CostState, got.ModelKnown)
 	}
 }

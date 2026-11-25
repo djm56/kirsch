@@ -15,6 +15,7 @@ import (
 	"math"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -94,8 +95,7 @@ func CostState(p Pricing) string {
 }
 
 // clone returns a copy of m that shares no mutable state with it: the Compat
-// map is copied, and a nil map stays nil. Every path that hands a row out of a
-// Catalog, or copies one between catalogs, goes through it.
+// map is copied, and a nil map stays nil.
 func (m ModelInfo) clone() ModelInfo {
 	if m.Compat != nil {
 		c := make(map[string]bool, len(m.Compat))
@@ -128,6 +128,32 @@ type rawRow struct {
 	Unverified        bool            `toml:"unverified"`
 	Source            string          `toml:"source"`
 	Compat            map[string]bool `toml:"compat"`
+}
+
+// MaxRatePerMTok is the ceiling on any rate in a catalog row, in USD per
+// million tokens. A rate above it is a validation error: it is far past any
+// real price, and it keeps rates well clear of the float64 range where Cost
+// would overflow to +Inf.
+const MaxRatePerMTok = 1e6
+
+// rateField describes one rate column: its TOML key, how to read it from a
+// decoded row, where it lands in a ModelInfo, and whether per-token pricing
+// requires it to be > 0 rather than >= 0. The loops in validate walk rateFields,
+// so a rate listed there is checked by those loops.
+type rateField struct {
+	key string
+	raw func(*rawRow) *float64
+	out func(*ModelInfo) *float64
+	pos bool
+}
+
+// rateFields lists the rate columns of rawRow. TestRateFieldsCoverEveryRawRate fails when a *float64 field of rawRow is
+// missing from it.
+var rateFields = []rateField{
+	{"input_per_mtok", func(r *rawRow) *float64 { return r.InputPerMTok }, func(m *ModelInfo) *float64 { return &m.InputPerMTok }, true},
+	{"output_per_mtok", func(r *rawRow) *float64 { return r.OutputPerMTok }, func(m *ModelInfo) *float64 { return &m.OutputPerMTok }, true},
+	{"cache_read_per_mtok", func(r *rawRow) *float64 { return r.CacheReadPerMTok }, func(m *ModelInfo) *float64 { return &m.CacheReadPerMTok }, false},
+	{"cache_write_per_mtok", func(r *rawRow) *float64 { return r.CacheWritePerMTok }, func(m *ModelInfo) *float64 { return &m.CacheWritePerMTok }, false},
 }
 
 // rawFile is the whole file as decoded.
@@ -175,14 +201,32 @@ func Load(userPath string) (*Catalog, error) {
 	if err != nil {
 		return nil, err
 	}
-	merged := make(map[string]ModelInfo, len(Embedded().rows)+len(userRows))
-	for id, m := range Embedded().rows {
+	return overlay(Embedded(), userRows), nil
+}
+
+// overlay returns a new catalog holding base's rows with user's laid over them:
+// a user row replaces the base row with the same id, and a new id is added. It
+// copies the rows, so neither base nor user is changed or shared with the
+// result.
+func overlay(base *Catalog, user map[string]ModelInfo) *Catalog {
+	merged := make(map[string]ModelInfo, len(base.rows)+len(user))
+	for id, m := range base.rows {
 		merged[id] = m.clone()
 	}
-	for id, m := range userRows {
-		merged[id] = m
+	for id, m := range user {
+		merged[id] = m.clone()
 	}
-	return &Catalog{rows: merged}, nil
+	return &Catalog{rows: merged}
+}
+
+// formatRate prints a rate as a plain decimal below 1e15, so the ceiling shows
+// as 1000000 rather than 1e+06, and in exponent form from 1e15 up, so a huge
+// value such as 1e308 stays short.
+func formatRate(v float64) string {
+	if v < 1e15 {
+		return strconv.FormatFloat(v, 'f', -1, 64)
+	}
+	return strconv.FormatFloat(v, 'g', -1, 64)
 }
 
 // parseRows decodes and validates one catalog file. name is the file path used
@@ -219,8 +263,7 @@ func parseRows(data []byte, name string) (map[string]ModelInfo, error) {
 	return rows, nil
 }
 
-// validate checks one decoded row and converts it to a ModelInfo. Every
-// required or enumerated field is guarded explicitly.
+// validate checks one decoded row and converts it to a ModelInfo.
 func (r rawRow) validate() (ModelInfo, error) {
 	if r.ID == "" {
 		return ModelInfo{}, errors.New("id is required and must not be empty")
@@ -242,63 +285,49 @@ func (r rawRow) validate() (ModelInfo, error) {
 		Unverified:    r.Unverified,
 		Compat:        r.Compat,
 	}
-	// Every rate must be a finite number whatever the pricing kind: NaN and
-	// +-Inf pass the sign checks below and would make Cost return NaN or Inf.
-	for _, rt := range []struct {
-		key string
-		v   *float64
-	}{
-		{"input_per_mtok", r.InputPerMTok},
-		{"output_per_mtok", r.OutputPerMTok},
-		{"cache_read_per_mtok", r.CacheReadPerMTok},
-		{"cache_write_per_mtok", r.CacheWritePerMTok},
-	} {
-		if rt.v != nil && (math.IsNaN(*rt.v) || math.IsInf(*rt.v, 0)) {
-			return ModelInfo{}, fmt.Errorf("%s must be a finite number, got %v", rt.key, *rt.v)
+	// A rate that is present must be a finite number no larger than
+	// MaxRatePerMTok, checked before the pricing-kind rules below. For a
+	// per_token row this is what rejects NaN, which passes the sign checks and
+	// would make Cost return NaN; +Inf is also above the ceiling, and -Inf gets
+	// a clearer message here than from the sign check. For a flat or unknown row
+	// the "absent or 0" rule rejects these values and any rate above the
+	// ceiling as well, so there this check changes the message, not the outcome.
+	for _, rf := range rateFields {
+		v := rf.raw(&r)
+		if v == nil {
+			continue
+		}
+		if math.IsNaN(*v) || math.IsInf(*v, 0) {
+			return ModelInfo{}, fmt.Errorf("%s must be a finite number, got %v", rf.key, *v)
+		}
+		if *v > MaxRatePerMTok {
+			return ModelInfo{}, fmt.Errorf("%s must be <= %s, got %s", rf.key, formatRate(MaxRatePerMTok), formatRate(*v))
 		}
 	}
 	switch r.Pricing {
 	case "per_token":
 		info.Pricing = PricingPerToken
-		rates := []struct {
-			key string
-			in  *float64
-			out *float64
-			pos bool // must be > 0, not just >= 0
-		}{
-			{"input_per_mtok", r.InputPerMTok, &info.InputPerMTok, true},
-			{"output_per_mtok", r.OutputPerMTok, &info.OutputPerMTok, true},
-			{"cache_read_per_mtok", r.CacheReadPerMTok, &info.CacheReadPerMTok, false},
-			{"cache_write_per_mtok", r.CacheWritePerMTok, &info.CacheWritePerMTok, false},
-		}
-		for _, rt := range rates {
-			if rt.in == nil {
-				return ModelInfo{}, fmt.Errorf("%s is required when pricing is %q", rt.key, r.Pricing)
+		for _, rf := range rateFields {
+			in := rf.raw(&r)
+			if in == nil {
+				return ModelInfo{}, fmt.Errorf("%s is required when pricing is %q", rf.key, r.Pricing)
 			}
-			if *rt.in < 0 || (rt.pos && *rt.in == 0) {
+			if *in < 0 || (rf.pos && *in == 0) {
 				bound := ">= 0"
-				if rt.pos {
+				if rf.pos {
 					bound = "> 0"
 				}
-				return ModelInfo{}, fmt.Errorf("%s must be %s, got %v", rt.key, bound, *rt.in)
+				return ModelInfo{}, fmt.Errorf("%s must be %s, got %v", rf.key, bound, *in)
 			}
-			*rt.out = *rt.in
+			*rf.out(&info) = *in
 		}
 	case "flat", "unknown":
 		if r.Pricing == "flat" {
 			info.Pricing = PricingFlat
 		}
-		for _, rt := range []struct {
-			key string
-			v   *float64
-		}{
-			{"input_per_mtok", r.InputPerMTok},
-			{"output_per_mtok", r.OutputPerMTok},
-			{"cache_read_per_mtok", r.CacheReadPerMTok},
-			{"cache_write_per_mtok", r.CacheWritePerMTok},
-		} {
-			if rt.v != nil && *rt.v != 0 {
-				return ModelInfo{}, fmt.Errorf("%s must be absent or 0 when pricing is %q, got %v", rt.key, r.Pricing, *rt.v)
+		for _, rf := range rateFields {
+			if v := rf.raw(&r); v != nil && *v != 0 {
+				return ModelInfo{}, fmt.Errorf("%s must be absent or 0 when pricing is %q, got %v", rf.key, r.Pricing, *v)
 			}
 		}
 	default:

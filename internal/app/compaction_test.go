@@ -67,7 +67,8 @@ type compactionEnv struct {
 	logAtExit []string
 }
 
-// newCompactionEnv builds the App on the default endpoint. maxOutput is the
+// newCompactionEnv builds the App on the default endpoint, which is the main
+// endpoint because the config sets no [models].main. maxOutput is the
 // model's MaxOutput as the modelInfo seam reports it. script is the fake
 // provider's reply sequence.
 func newCompactionEnv(t *testing.T, maxOutput int, script ...provider.Turn) *compactionEnv {
@@ -78,7 +79,7 @@ func newCompactionEnv(t *testing.T, maxOutput int, script ...provider.Turn) *com
 // newCompactionEnvOn is newCompactionEnv with the named endpoint made the
 // default, or the config's own default when endpoint is empty. The usage tests
 // pick "anthropic" because its model, claude-sonnet-5-5, has per-token pricing,
-// so usage.json's cost fields are exercised; the opencode default is flat-rate.
+// so usage.json's cost fields are exercised.
 func newCompactionEnvOn(t *testing.T, endpoint string, maxOutput int, script ...provider.Turn) *compactionEnv {
 	t.Helper()
 	dir := t.TempDir()

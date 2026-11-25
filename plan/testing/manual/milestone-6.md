@@ -221,7 +221,262 @@ The cost shows only in the widest status-bar layout that fits.
 >
 > Answer:
 
-*m6-d2 and m6-d3 steps to be added when they land.*
+### m6-d2 — Roles and resolution
+
+**Technical checks (crew)**
+
+Run these from the top folder of Kirsch. Each command names its expected result.
+The outputs were captured on 2026-11-25 with Go 1.26.11 on the commit that
+holds m6-d1 (`7331901`) plus the m6-d2 changes.
+
+1. `go test -count=1 ./internal/model/ ./internal/config/ ./internal/doctor/`
+   Expected: one line per package, each starting `ok`, then the prompt returns.
+
+   ```
+   ok  	github.com/djm56/kirsch/internal/model
+   ok  	github.com/djm56/kirsch/internal/config
+   ok  	github.com/djm56/kirsch/internal/doctor
+   ```
+
+2. `go test -count=1 -v -run 'MainEndpoint|ModelsMain|Roles' ./internal/app/ | grep -E '^(--- |ok|FAIL)'`
+   Expected: one `--- PASS:` line for each test that matches the name pattern,
+   then a final `ok` line. Any `--- FAIL:` line is a failure. The run takes a few seconds.
+
+   ```
+   --- PASS: TestSubmitUsesMainEndpoint (0.17s)
+   --- PASS: TestGetActiveModelUsesMainEndpoint (0.02s)
+   --- PASS: TestStatusInfoUsesMainEndpoint (0.04s)
+   --- PASS: TestCheckOnboardingUsesMainEndpoint (0.01s)
+   --- PASS: TestManualCompactUsesMainEndpoint (0.14s)
+   --- PASS: TestResumeLastSessionPricesAtMainEndpoint (0.07s)
+   ok  	github.com/djm56/kirsch/internal/app	3.732s
+   ```
+
+   The timings differ from run to run. The names and the `PASS` lines must match.
+
+3. `go test -count=1 ./internal/config/`
+   Expected: `ok` on one line. This runs `TestKeyCoverage_PageDocumentsEveryKey`, which
+   fails if `doc/configuration.md` does not list every config key, including the
+   `[models]` keys.
+
+   ```
+   ok  	github.com/djm56/kirsch/internal/config
+   ```
+
+**Your steps (operator)**
+
+**Execution context for this section.** Every step runs with the m6-d1 setup
+above: `XDG_CONFIG_HOME` points at `~/kirsch-m6-test/config`, session data goes to
+`~/kirsch-m6-test/data`, and the repository is `~/kirsch-m6-test/repo`. Step 5 adds
+`XDG_STATE_HOME` so the debug log stays in the test folder too. Each step rewrites
+`~/kirsch-m6-test/config/kirsch/config.toml` in full, so a value from an earlier
+step does not carry into a later one. Remove `models.toml` when a step says so.
+The output lines below were captured with the test folder in a scratch location.
+Where a line starts with a path, the path is your own and the rest of the line
+must match.
+
+**m6-d2 step 1 — `[models].main` routes the main endpoint.** Write this config,
+then run doctor:
+
+```bash
+rm -f ~/kirsch-m6-test/config/kirsch/models.toml
+cat > ~/kirsch-m6-test/config/kirsch/config.toml <<'EOF'
+[session]
+storage_dir = "~/kirsch-m6-test/data"
+
+[models]
+main = "anthropic"
+EOF
+cd ~/kirsch-m6-test/repo && ~/path/to/kirsch/bin/kirsch doctor
+```
+
+You should see this `model` line:
+
+```
+ok  model: endpoint anthropic, model claude-sonnet-5-5: context window 1000000 tokens
+```
+
+You should see no `warn  config:` line that mentions `[models].main`. The `key`
+line may read `warn` with `no key found`. That is expected when no Anthropic key
+is set, and it does not change this step.
+
+- [ ] m6-d2 step 1: the `model` line names endpoint `anthropic`, and no `config` line mentions `[models].main`.
+
+**m6-d2 step 2 — `[provider].default` names a different endpoint.** Add a
+`[provider]` table to the same file, then run doctor:
+
+```bash
+cat > ~/kirsch-m6-test/config/kirsch/config.toml <<'EOF'
+[session]
+storage_dir = "~/kirsch-m6-test/data"
+
+[provider]
+default = "opencode"
+
+[models]
+main = "anthropic"
+EOF
+cd ~/kirsch-m6-test/repo && ~/path/to/kirsch/bin/kirsch doctor
+```
+
+You should see this `config` warning. The path before the colon is your own
+`config.toml`. The rest of the line must match exactly:
+
+```
+warn  config: …/kirsch-m6-test/config/kirsch/config.toml: [models].main = "anthropic" and [provider].default = "opencode" name different endpoints; [models].main is used
+```
+
+The `model` line still names `anthropic`. `[models].main` wins.
+
+- [ ] m6-d2 step 2: the `config` line reads `warn` with the exact text above, and the `model` line still names `anthropic`.
+
+**m6-d2 step 3 — An endpoint name that does not exist.** Write this config,
+then start Kirsch and run doctor:
+
+```bash
+cat > ~/kirsch-m6-test/config/kirsch/config.toml <<'EOF'
+[session]
+storage_dir = "~/kirsch-m6-test/data"
+
+[models]
+main = "anthropic"
+compact = "nope"
+EOF
+cd ~/kirsch-m6-test/repo && ~/path/to/kirsch/bin/kirsch; echo "exit $?"
+cd ~/kirsch-m6-test/repo && ~/path/to/kirsch/bin/kirsch doctor; echo "exit $?"
+```
+
+Start should print one line and return you to the shell. The Kirsch screen does
+not open. The line is exactly:
+
+```
+kirsch: models.compact = "nope"; endpoint does not exist
+exit 1
+```
+
+Doctor's `config` line reads `fail`. The part of it that names the config
+files depends on your machine. The line must end with
+`models.compact = "nope"; endpoint does not exist`, and doctor exits with
+`exit 1`.
+
+- [ ] m6-d2 step 3a: start prints exactly the line above and exits 1.
+- [ ] m6-d2 step 3b: the doctor `config` line reads `fail` and ends with `models.compact = "nope"; endpoint does not exist`.
+
+**m6-d2 step 4 — Fallback names the main endpoint.** Write this config, then
+start Kirsch:
+
+```bash
+cat > ~/kirsch-m6-test/config/kirsch/config.toml <<'EOF'
+[session]
+storage_dir = "~/kirsch-m6-test/data"
+
+[models]
+main = "anthropic"
+fallback = ["anthropic"]
+EOF
+cd ~/kirsch-m6-test/repo && ~/path/to/kirsch/bin/kirsch; echo "exit $?"
+```
+
+You should see exactly this, and the Kirsch screen does not open:
+
+```
+kirsch: models.fallback entry "anthropic"; is the main endpoint
+exit 1
+```
+
+- [ ] m6-d2 step 4: start prints exactly the line above and exits 1.
+
+**m6-d2 step 5 — A project file cannot set `[models]`.** Write this config and
+this project file, then run doctor:
+
+```bash
+cat > ~/kirsch-m6-test/config/kirsch/config.toml <<'EOF'
+[session]
+storage_dir = "~/kirsch-m6-test/data"
+EOF
+rm -f ~/kirsch-m6-test/config/kirsch/models.toml
+mkdir -p ~/kirsch-m6-test/repo/.kirsch
+cat > ~/kirsch-m6-test/repo/.kirsch/config.toml <<'EOF'
+[models]
+main = "anthropic"
+EOF
+cd ~/kirsch-m6-test/repo && ~/path/to/kirsch/bin/kirsch doctor
+```
+
+You should see this `config` warning. The path before the colon is your project
+file, `…/kirsch-m6-test/repo/.kirsch/config.toml`:
+
+```
+warn  config: …/kirsch-m6-test/repo/.kirsch/config.toml: key "models.main" ignored (a project config may set only [context].project_files)
+```
+
+The `model` line still names the opencode endpoint, because the project file was
+ignored:
+
+```
+ok  model: endpoint opencode, model minimax-m3: context window 128000 tokens
+```
+
+The same warning also goes to the debug log. Start Kirsch once with the debug log
+on, then quit it the way you usually do:
+
+```bash
+export XDG_STATE_HOME=~/kirsch-m6-test/state
+cd ~/kirsch-m6-test/repo && KIRSCH_DEBUG=1 ~/path/to/kirsch/bin/kirsch
+grep 'models.main' ~/kirsch-m6-test/state/kirsch/debug.log
+```
+
+The `grep` prints one line that contains `"msg":"config"` and ends with
+`key \"models.main\" ignored (a project config may set only [context].project_files)"}`.
+The `export` line is for this step only. Run `unset XDG_STATE_HOME` afterwards.
+The debug log is off in normal runs, so the warning is not shown on screen
+during a start without `KIRSCH_DEBUG=1`.
+
+Finally, remove the project file, so later steps start clean:
+
+```bash
+rm -f ~/kirsch-m6-test/repo/.kirsch/config.toml
+```
+
+- [ ] m6-d2 step 5a: the doctor `config` line reads `warn` with the text above, and the `model` line names `opencode`.
+- [ ] m6-d2 step 5b: the debug log holds the `models.main` warning, on a line with `"msg":"config"`.
+
+**m6-d2 step 6 — The status bar names the anthropic model.** *(model — costs
+tokens; optional)*
+
+This step is **optional**. It sends one prompt to Anthropic and uses Anthropic
+tokens, which cost money. The operator prefers not to spend Anthropic tokens, so
+skip this step unless you want to check the status bar directly. Step 1's doctor
+line already shows that turns are routed to `anthropic`, and it does so without
+sending a request.
+
+**Not observed by the crew.** The crew did not run this step, because it needs a
+live Anthropic key and sends a real request. The expectation below comes from the
+code: `Config.MainEndpoint` returns `[models].main`, and the status bar reads the
+main endpoint's model (`TestGetActiveModelUsesMainEndpoint` pins that read).
+
+If you run it, set `KIRSCH_ANTHROPIC_API_KEY` or `ANTHROPIC_API_KEY` in this Terminal,
+the way you normally do, and never put the key in a file. Then:
+
+```bash
+cat > ~/kirsch-m6-test/config/kirsch/config.toml <<'EOF'
+[session]
+storage_dir = "~/kirsch-m6-test/data"
+
+[models]
+main = "anthropic"
+EOF
+cd ~/kirsch-m6-test/repo && ~/path/to/kirsch/bin/kirsch --new
+```
+
+Type `say hello in one sentence`, press `Enter`, and wait until the composer is idle.
+
+You should see the status bar name `claude-sonnet-5-5`, the model of the
+`anthropic` endpoint, and not `minimax-m3`.
+
+- [ ] m6-d2 step 6 (optional, unobserved): the status bar names `claude-sonnet-5-5`.
+
+*m6-d3 steps to be added when they land.*
 
 ---
 

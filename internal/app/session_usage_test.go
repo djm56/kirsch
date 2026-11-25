@@ -48,9 +48,9 @@ type usageEnv struct {
 	fake *provider.Fake
 }
 
-// newUsageEnv builds an App whose default endpoint uses model. The embedded
+// newUsageEnv builds an App whose default endpoint uses modelID. The embedded
 // catalog is in force, so an id outside the table is really unknown.
-func newUsageEnv(t *testing.T, model string, script ...provider.Turn) *usageEnv {
+func newUsageEnv(t *testing.T, modelID string, script ...provider.Turn) *usageEnv {
 	t.Helper()
 	cfg := config.Defaults()
 	cfg.Provider.Default = "usage-test"
@@ -58,7 +58,7 @@ func newUsageEnv(t *testing.T, model string, script ...provider.Turn) *usageEnv 
 		BaseURL:   "https://example.com",
 		Auth:      "x-api-key",
 		APIKeyEnv: "USAGE_TEST_KEY",
-		Model:     model,
+		Model:     modelID,
 	}
 	cfg.Session.StorageDir = filepath.Join(t.TempDir(), "sessions")
 

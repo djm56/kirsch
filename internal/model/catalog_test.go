@@ -64,8 +64,7 @@ func tableMinimum(c *Catalog) (window, maxOut int) {
 }
 
 // TestEmbeddedParsesAndPinsIDs calls Embedded (which panics on a bad snapshot)
-// and Rows, and pins the exact embedded id set. It is the one test that names
-// the set; every other count derives from len(Embedded().Rows()).
+// and Rows, and pins the exact embedded id set.
 func TestEmbeddedParsesAndPinsIDs(t *testing.T) {
 	rows := Embedded().Rows()
 	var got []string
@@ -282,7 +281,7 @@ func TestConservativeBudgetFollowsTheTable(t *testing.T) {
 		}
 	})
 
-	t.Run("every row above one million is not capped", func(t *testing.T) {
+	t.Run("the minimum window is returned as-is whatever its size", func(t *testing.T) {
 		c := catalogOf(
 			ModelInfo{ID: "a", Known: true, ContextWindow: 2000000, MaxOutput: 70000},
 			ModelInfo{ID: "b", Known: true, ContextWindow: 3000000, MaxOutput: 80000},
@@ -483,9 +482,12 @@ func TestLoadErrors(t *testing.T) {
 		{"unknown row key", "[[model]]\nid = \"a\"\n" + ok + "pricing = \"unknown\"\nflavour = \"x\"\n", []string{"unknown key", "flavour"}},
 		{"missing id", "[[model]]\n" + ok + "pricing = \"unknown\"\n", []string{"id is required"}},
 		{"duplicate id", "[[model]]\nid = \"d\"\n" + ok + "pricing = \"unknown\"\n[[model]]\nid = \"d\"\n" + ok + "pricing = \"unknown\"\n", []string{"duplicate id", "\"d\""}},
-		{"zero context_window", "[[model]]\nid = \"a\"\nmax_output = 100\npricing = \"unknown\"\n", []string{"context_window must be > 0", "got 0"}},
+		{"missing context_window", "[[model]]\nid = \"a\"\nmax_output = 100\npricing = \"unknown\"\n", []string{"context_window must be > 0", "got 0"}},
+		{"zero context_window", "[[model]]\nid = \"a\"\ncontext_window = 0\nmax_output = 100\npricing = \"unknown\"\n", []string{"context_window must be > 0", "got 0"}},
 		{"negative context_window", "[[model]]\nid = \"a\"\ncontext_window = -5\nmax_output = 1\npricing = \"unknown\"\n", []string{"context_window must be > 0", "-5"}},
-		{"zero max_output", "[[model]]\nid = \"a\"\ncontext_window = 1000\npricing = \"unknown\"\n", []string{"max_output must be > 0", "got 0"}},
+		{"missing max_output", "[[model]]\nid = \"a\"\ncontext_window = 1000\npricing = \"unknown\"\n", []string{"max_output must be > 0", "got 0"}},
+		{"zero max_output", "[[model]]\nid = \"a\"\ncontext_window = 1000\nmax_output = 0\npricing = \"unknown\"\n", []string{"max_output must be > 0", "got 0"}},
+		{"negative max_output", "[[model]]\nid = \"a\"\ncontext_window = 1000\nmax_output = -7\npricing = \"unknown\"\n", []string{"max_output must be > 0", "-7"}},
 		{"max_output above context_window", "[[model]]\nid = \"a\"\ncontext_window = 1000\nmax_output = 1001\npricing = \"unknown\"\n", []string{"max_output", "1001", "context_window"}},
 		{"missing pricing", "[[model]]\nid = \"a\"\n" + ok, []string{"pricing must be", "got \"\""}},
 		{"bad pricing value", "[[model]]\nid = \"a\"\n" + ok + "pricing = \"free-lunch\"\n", []string{"pricing must be", "free-lunch"}},
@@ -504,6 +506,8 @@ func TestLoadErrors(t *testing.T) {
 		{"per_token negative inf cache read", "[[model]]\nid = \"a\"\n" + ok + "pricing = \"per_token\"\ninput_per_mtok = 1\noutput_per_mtok = 1\ncache_read_per_mtok = -inf\ncache_write_per_mtok = 0\n", []string{"cache_read_per_mtok must be a finite number", "-Inf"}},
 		{"per_token nan cache write", "[[model]]\nid = \"a\"\n" + ok + "pricing = \"per_token\"\ninput_per_mtok = 1\noutput_per_mtok = 1\ncache_read_per_mtok = 0\ncache_write_per_mtok = nan\n", []string{"cache_write_per_mtok must be a finite number", "NaN"}},
 		{"flat nan rate", "[[model]]\nid = \"a\"\n" + ok + "pricing = \"flat\"\ninput_per_mtok = nan\n", []string{"input_per_mtok must be a finite number", "NaN"}},
+		{"per_token rate above ceiling", "[[model]]\nid = \"a\"\n" + ok + "pricing = \"per_token\"\ninput_per_mtok = 1\noutput_per_mtok = 1e308\ncache_read_per_mtok = 0\ncache_write_per_mtok = 0\n", []string{"output_per_mtok must be <= 1000000, got 1e+308"}},
+		{"flat rate above ceiling reports the ceiling, not the flat-rate rule", "[[model]]\nid = \"a\"\n" + ok + "pricing = \"flat\"\ncache_read_per_mtok = 1000001\n", []string{"cache_read_per_mtok must be <= 1000000, got 1000001"}},
 		{"unknown inf rate", "[[model]]\nid = \"a\"\n" + ok + "pricing = \"unknown\"\noutput_per_mtok = inf\n", []string{"output_per_mtok must be a finite number", "+Inf"}},
 	}
 	// The file is read through a relative path, so the path in the error is
@@ -536,9 +540,11 @@ func TestLoadErrors(t *testing.T) {
 	}
 }
 
-// TestLoadAcceptsBoundaryValues is the positive side of the validation rules:
-// max_output equal to context_window and explicit zero rates on flat and
-// unknown rows are valid.
+// TestLoadAcceptsBoundaryValues loads, through Load, rows that sit on the
+// accept side of validate's rules: a flat row with max_output equal to
+// context_window and rates set to an explicit 0, an unknown row with rates set
+// to an explicit 0, and a per-token row whose input rate is exactly
+// MaxRatePerMTok.
 func TestLoadAcceptsBoundaryValues(t *testing.T) {
 	c := mustLoad(t, `
 [[model]]
@@ -548,9 +554,57 @@ max_output = 1000
 pricing = "flat"
 input_per_mtok = 0
 cache_write_per_mtok = 0
+
+[[model]]
+id = "edge-unknown"
+context_window = 1000
+max_output = 100
+pricing = "unknown"
+output_per_mtok = 0
+cache_read_per_mtok = 0
 `)
 	if got := c.Lookup("edge"); !got.Known || got.MaxOutput != 1000 || got.Pricing != PricingFlat {
 		t.Errorf("edge = %+v", got)
+	}
+	if got := c.Lookup("edge-unknown"); !got.Known || got.Pricing != PricingUnknown {
+		t.Errorf("edge-unknown = %+v", got)
+	}
+
+	top := mustLoad(t, `
+[[model]]
+id = "top"
+context_window = 1000
+max_output = 100
+pricing = "per_token"
+input_per_mtok = 1000000
+output_per_mtok = 999999
+cache_read_per_mtok = 999998
+cache_write_per_mtok = 999997
+`)
+	// The rates differ from one another, with input_per_mtok at the ceiling, so
+	// a swapped accessor in rateFields shows as a wrong field.
+	got := top.Lookup("top")
+	if !got.Known || got.InputPerMTok != MaxRatePerMTok || got.OutputPerMTok != 999999 ||
+		got.CacheReadPerMTok != 999998 || got.CacheWritePerMTok != 999997 {
+		t.Errorf("top = %+v, want rates 1000000, 999999, 999998, 999997", got)
+	}
+}
+
+// TestFormatRate checks formatRate below 1e15, where it prints a plain decimal,
+// and from 1e15 up, where it prints the exponent form.
+func TestFormatRate(t *testing.T) {
+	for _, tc := range []struct {
+		in   float64
+		want string
+	}{
+		{1000000, "1000000"},
+		{5e14, "500000000000000"},
+		{1e15, "1e+15"},
+		{1e308, "1e+308"},
+	} {
+		if got := formatRate(tc.in); got != tc.want {
+			t.Errorf("formatRate(%v) = %q, want %q", tc.in, got, tc.want)
+		}
 	}
 }
 
@@ -570,9 +624,9 @@ func TestRowsSortedByID(t *testing.T) {
 
 // TestRowsAndLookupDoNotShareCompat writes to the Compat map of a row returned
 // by Lookup and of a row returned by Rows, and checks the catalog still holds
-// the original flags. A third subtest does the same through Load's copy of an
-// embedded row, which has no Compat of its own, by planting one on the embedded
-// singleton for the length of the subtest.
+// the original flags. The "overlay copy" subtests do the same through
+// overlay's copy of a base row and of a user row; they build the base with
+// catalogOf rather than planting a row on the Embedded singleton.
 func TestRowsAndLookupDoNotShareCompat(t *testing.T) {
 	const row = `
 [[model]]
@@ -626,18 +680,51 @@ no_parallel_tools = true
 		}
 	})
 
-	t.Run("Load copy of an embedded row", func(t *testing.T) {
-		emb := Embedded()
-		emb.rows["planted"] = ModelInfo{ID: "planted", Known: true, ContextWindow: 1000, MaxOutput: 100, Compat: map[string]bool{"no_parallel_tools": true}}
-		defer delete(emb.rows, "planted")
-
-		c := mustLoad(t, row)
+	t.Run("overlay copy of a base row", func(t *testing.T) {
+		base := catalogOf(ModelInfo{ID: "planted", Known: true, ContextWindow: 1000, MaxOutput: 100, Compat: map[string]bool{"no_parallel_tools": true}})
+		c := overlay(base, nil)
 		if got := c.Lookup("planted"); !reflect.DeepEqual(got.Compat, want) {
-			t.Fatalf("control: Load carried Compat %v, want %v", got.Compat, want)
+			t.Fatalf("control: overlay carried Compat %v, want %v", got.Compat, want)
 		}
-		scribble(c.rows["planted"].Compat) // the Load result's own copy of the row
-		if now := emb.rows["planted"].Compat; !reflect.DeepEqual(now, want) {
-			t.Errorf("after writing to Load's copy, embedded Compat = %v, want %v", now, want)
+		scribble(c.rows["planted"].Compat) // the overlay result's own copy of the row
+		if now := base.rows["planted"].Compat; !reflect.DeepEqual(now, want) {
+			t.Errorf("after writing to overlay's copy, base Compat = %v, want %v", now, want)
 		}
 	})
+
+	t.Run("overlay copy of a user row", func(t *testing.T) {
+		user := map[string]ModelInfo{"planted": {ID: "planted", Known: true, ContextWindow: 1000, MaxOutput: 100, Compat: map[string]bool{"no_parallel_tools": true}}}
+		c := overlay(catalogOf(), user)
+		if got := c.Lookup("planted"); !reflect.DeepEqual(got.Compat, want) {
+			t.Fatalf("control: overlay carried Compat %v, want %v", got.Compat, want)
+		}
+		scribble(c.rows["planted"].Compat) // the overlay result's own copy of the row
+		if now := user["planted"].Compat; !reflect.DeepEqual(now, want) {
+			t.Errorf("after writing to overlay's copy, user Compat = %v, want %v", now, want)
+		}
+	})
+}
+
+// TestRateFieldsCoverEveryRawRate fails when a *float64 field is added to
+// rawRow without an entry in rateFields, which would leave it unchecked.
+func TestRateFieldsCoverEveryRawRate(t *testing.T) {
+	listed := map[string]bool{}
+	for _, rf := range rateFields {
+		listed[rf.key] = true
+	}
+	rt := reflect.TypeOf(rawRow{})
+	var floats int
+	for i := 0; i < rt.NumField(); i++ {
+		f := rt.Field(i)
+		if f.Type != reflect.TypeOf((*float64)(nil)) {
+			continue
+		}
+		floats++
+		if tag := f.Tag.Get("toml"); !listed[tag] {
+			t.Errorf("rawRow field %s (toml %q) is not in rateFields", f.Name, tag)
+		}
+	}
+	if floats != len(rateFields) {
+		t.Errorf("rawRow has %d *float64 fields, rateFields lists %d", floats, len(rateFields))
+	}
 }

@@ -22,6 +22,7 @@ const modulePrefix = "github.com/djm56/kirsch/"
 // what is enforced.
 var forbidden = map[string][]string{
 	"internal/agent": {
+		"internal/model", // stricter than amendment 92, which allows internal/model interfaces: this entry forbids any import of internal/model
 		"internal/tui",
 		"internal/provider",
 		"internal/tool",
@@ -29,6 +30,7 @@ var forbidden = map[string][]string{
 		"internal/session",
 	},
 	"internal/agent/prompt": {
+		"internal/model", // stricter than amendment 92, which allows internal/model interfaces: this entry forbids any import of internal/model
 		"internal/tui",
 		"internal/provider",
 		"internal/tool",

@@ -49,13 +49,10 @@ const skippedNoWorkspace = "skipped: no workspace"
 // --workspace was given and workspace.Detect found no enclosing repository.
 const noRepoDetail = "not in a Git repository"
 
-// Options carries what Run takes from the caller instead of reading it itself:
-// the --workspace value, the config paths, the home directory, the PATH lookup
-// used for the git and rg presence probes and the environment reader used for
-// the key line. Only those are injected.
-// workspace.Detect is not: it reads the process working directory and runs the
-// real git found on PATH, whatever LookPath says. A test that fakes a missing
-// git through LookPath therefore changes the git line, not what Detect sees.
+// Options carries what Run takes from the caller instead of reading it itself.
+// workspace.Detect is not injected: it reads the process working directory and runs the real git found on PATH, whatever
+// LookPath says. A test that fakes a missing git through LookPath therefore
+// changes the git line, not what Detect sees.
 type Options struct {
 	// WorkspaceFlag is the value of --workspace; empty means "the enclosing
 	// Git repository". It goes to workspace.Detect unchanged.
@@ -66,14 +63,14 @@ type Options struct {
 	// missing file means the embedded catalog alone. The model line loads it with
 	// model.Load, the call main makes at start.
 	ModelsPath string
-	// HomeDir is the home directory. It has two uses: config.Load expands a
-	// leading ~ in session.storage_dir with it (the only key it expands), and
-	// the state and lock lines need it to find the state folder for every
-	// storage_dir, empty, ~ and absolute alike. Empty turns off that ~
-	// expansion, and the state line then fails and the lock line warns, each
-	// with a detail starting "cannot work out the state folder: home directory
-	// unknown", for every storage_dir, absolute included (unless the config did
-	// not load or no workspace was found, when both lines are skipped).
+	// HomeDir is the home directory. config.Load expands a leading ~ in
+	// session.storage_dir with it, and the state and lock lines need it to find
+	// the state folder for any storage_dir, empty, ~ and absolute alike. Empty
+	// turns off that ~ expansion, and the state line then fails and the lock
+	// line warns, with a detail starting "cannot work out the state folder: home
+	// directory unknown", for any storage_dir, absolute included (unless the
+	// config did not load or no workspace was found, when the state and lock
+	// lines are skipped).
 	HomeDir string
 	// LookPath finds an executable on PATH for the git and rg presence probes
 	// only. Nil means exec.LookPath.
@@ -110,7 +107,7 @@ type Outcome struct {
 // project-context lines (resolvedResults), then the state-folder and lock lines
 // (stateResults). It never stops at the first failure; every check that can run
 // does run. It only reads: it creates no file or folder and uses no network. Its
-// only lock activity is one momentary, non-blocking shared lock attempt on an
+// lock activity is a momentary, non-blocking shared lock attempt on an
 // existing .lock file (session.ProbeLock), which it drops at once. It never
 // disturbs a kirsch that already holds the lock, but a kirsch starting in that
 // moment is refused the lock and starts in concurrent-instance mode (no resume,
@@ -119,10 +116,13 @@ type Outcome struct {
 // The pass/fail rule is O5: a check fails when the problem would stop kirsch
 // starting, and warns when kirsch still starts but works less well. "Would stop
 // kirsch starting" is read off the steps of main.run that can return an error
-// before the program runs. Three come before the TUI is built:
-// workspace.Detect, config.Load and Config.Validate (the git line fails only in
-// the case where Detect would fail for want of git). The fourth is
-// startupPostAttach, after the TUI is built and before p.Run: its session start
+// before p.Run. The git line is a fail when git is not on PATH and no
+// --workspace was given, the case in which workspace.Detect fails for want of
+// git; with --workspace it is a warn, because Detect then reads a failed git
+// call as "not a repository" and returns no error. The model line is a fail
+// when model.Load returns an error, which main returns before the TUI is built.
+// After the TUI is built, startupPostAttach can return an error before p.Run:
+// its session start
 // (initSession → App.StartNewSession → createSessionStore) fails on a state
 // folder kirsch cannot use, so the state line fails for those; its
 // App.AcquireLock never returns an error, so the lock line never fails (see
@@ -179,20 +179,19 @@ func Run(o Options) Outcome {
 	return out
 }
 
-// resolvedResults returns the four lines that need the resolved configuration,
-// in report order: key, backend, model, context. The backend line does not read
-// the config, so it is always produced; the other three read the default
-// endpoint or the project-file list, so with no loaded config they each say
-// skippedNoConfig. A skipped line is a warn: nothing was checked, which is not
-// a pass, and it cannot fail the run because the config line has already failed
-// it (ConfigLoaded is false only when that line is a fail).
+// resolvedResults returns, in report order, the lines that read the resolved
+// configuration and the backend line, which reads no config and so is always
+// produced. With no loaded config, a line that reads the config says
+// skippedNoConfig instead. A skipped line is a warn: nothing was checked, which
+// is not a pass, and it cannot fail the run because the config line has
+// already failed it. loadConfig sets ConfigLoaded true after its fail returns,
+// so a false ConfigLoaded means the config line is a fail.
 //
-// Statuses follow the O5 rule against main.run's start path. Only the model
-// line can stop kirsch starting: main returns the error from loading models.toml
-// before the TUI is built, so a file that does not load is a fail. The other
-// three read no file main loads, so none is a fail. Each is a warn when kirsch
-// starts but works less well (no key; pure-Go search; a model not in the table;
-// an unusable project-context file).
+// Statuses follow the O5 rule against main.run's start path: a line is a fail
+// only when its problem would stop kirsch starting, and a warn when kirsch
+// starts but works less well. main returns the error from loading models.toml
+// before the TUI is built, so a models file that does not load makes the model
+// line a fail (modelResult).
 func resolvedResults(out Outcome, o Options) []Result {
 	getenv := o.Getenv
 	if getenv == nil {
@@ -207,8 +206,8 @@ func resolvedResults(out Outcome, o Options) []Result {
 			{StatusWarn, checkContext, skippedNoConfig},
 		}
 	}
-	// Validate has accepted the config, so the default endpoint exists.
-	epName := out.Config.Provider.Default
+	// Validate has accepted the config, so the main endpoint exists.
+	epName := out.Config.MainEndpoint()
 	ep := out.Config.Provider.Endpoints[epName]
 	return []Result{
 		keyResult(epName, ep, getenv),
@@ -218,7 +217,7 @@ func resolvedResults(out Outcome, o Options) []Result {
 	}
 }
 
-// keyResult reports whether the default endpoint's API key can be resolved and
+// keyResult reports whether the main endpoint's API key can be resolved and
 // which variable wins (EndpointConfig.ResolveKey: KIRSCH_<name> before <name>).
 // Only the variable's name is printed. The key value is discarded where
 // ResolveKey returns it and never reaches a Result. No key is a warn: kirsch
@@ -262,7 +261,7 @@ func backendResult() Result {
 	return Result{StatusWarn, checkBackend, "search_code uses " + b + " (rg is not on PATH)"}
 }
 
-// modelResult reports the default endpoint's model as the catalog resolves it:
+// modelResult reports the main endpoint's model as the catalog resolves it:
 // the id, the context window and whether the table knows the model. The catalog
 // is model.Load(modelsPath), the one main builds at start. A Load error is a
 // fail carrying its text, because main returns it and kirsch does not start.
