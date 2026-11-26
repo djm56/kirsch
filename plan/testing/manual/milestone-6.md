@@ -2007,7 +2007,160 @@ When you finish, stop the fake copies with Ctrl-C, and type `/quit` if Kirsch is
 Covers: m6-d10 (compaction on `compact`), m6-d11 (per-project policy, command splitting),
 m6-d13 (agent profiles).
 
-*Test steps to be added when m6-d10, m6-d11 and m6-d13 land.*
+### m6-d10 — compaction on the compact role
+
+**Technical checks (crew)**
+
+Run these from the top folder of Kirsch. Each command names its expected result.
+The outputs were captured on 2026-11-26 with Go 1.26.11 (the toolchain in `go.mod`),
+on the working tree that holds the m6-d10 changes, before the m6-d10 commit. Before the
+operator steps, `bin/kirsch` was rebuilt with `npm run build`, and `bin/kirsch --version`
+printed `kirsch 0.2.0-dev`.
+
+1. `go test -count=1 -run 'Compact|Compaction|OriginalTask|DataFlow|Onboarding|StatusInfo' ./internal/app/ ./internal/session/ ./internal/tui/`
+   Expected: a line starting `ok` for each package named, no line starting `FAIL`, no line reading `[no tests to run]`, then the prompt returns.
+
+   ```
+   ok  	github.com/djm56/kirsch/internal/app	10.037s
+   ok  	github.com/djm56/kirsch/internal/session	1.655s
+   ok  	github.com/djm56/kirsch/internal/tui	0.925s
+   ```
+
+   The same command with `-v` added printed 232 `--- PASS` lines, and no `--- FAIL` or `--- SKIP` line, so the pass is not an empty run.
+
+2. `go test -count=1 ./internal/arch/`
+   Expected: a line starting `ok`, no line starting `FAIL`, then the prompt returns.
+
+   ```
+   ok  	github.com/djm56/kirsch/internal/arch	1.437s
+   ```
+
+**Fake endpoints**
+
+The steps use `scripts/m6-fake-endpoint.py`, with one copy on port 8789 and one on port 8790, each in its own Terminal tab, from the kirsch folder. Port 8789 is the main endpoint, `fake`. Port 8790 is the compact endpoint, `fake2`. Start them before the steps, so the copies answer the requests the steps send.
+
+```bash
+python3 scripts/m6-fake-endpoint.py --port 8789 --sequence 200 --text "Fake one reply: the main endpoint answered."
+python3 scripts/m6-fake-endpoint.py --port 8790 --sequence 200 --text "Fake two reply: the switched endpoint answered."
+```
+
+Each copy prints a line for each request it answers, in the form `request N: status 200, Retry-After not sent`. The model names, `fake-model` and `fake2-model`, are not in Kirsch's built-in catalog, so the status bar shows `$?`.
+
+**Your steps (operator)**
+
+**Execution context for this section.** Each step runs in the Kirsch tab, in a Terminal in which you have sourced `scripts/m6-test-env.sh` (without a pipe) and then run the setup block below. Sourcing the setup script rewrites `config.toml`, so run the setup block once, after sourcing. Step 1 sends no request. Steps 2 and 3 send six messages each to the fake on port 8789, and each `/compact` sends its summary request to the copy named in that step. Both copies must be running before step 2.
+
+Before the setup block, in the Kirsch tab, run:
+
+```bash
+source scripts/m6-test-env.sh
+unset ANTHROPIC_API_KEY KIRSCH_ANTHROPIC_API_KEY
+cat > ~/kirsch-m6-test/config/kirsch/config.toml <<'EOF'
+[session]
+storage_dir = "~/kirsch-m6-test/data"
+
+[provider.fake]
+base_url = "http://127.0.0.1:8789/v1"
+auth = "x-api-key"
+api_key_env = "FAKE_ENDPOINT_KEY"
+model = "fake-model"
+
+[provider.fake2]
+base_url = "http://127.0.0.1:8790/v1"
+auth = "x-api-key"
+api_key_env = "FAKE2_ENDPOINT_KEY"
+model = "fake2-model"
+
+[models]
+main = "fake"
+compact = "fake2"
+EOF
+export FAKE_ENDPOINT_KEY=key-m6d10-check
+export FAKE2_ENDPOINT_KEY=key-m6d10-check-2
+cd ~/kirsch-m6-test/repo
+```
+
+The key variables need only a non-empty value; the fakes do not check them.
+
+**Before each launch of Kirsch**, run this in the Kirsch tab:
+
+```bash
+echo "$XDG_CONFIG_HOME"
+echo "$XDG_STATE_HOME"
+echo "$(cd ~/kirsch-m6-test/data && pwd -P)"
+grep -n storage_dir ~/kirsch-m6-test/config/kirsch/config.toml
+```
+
+The first line must end in `kirsch-m6-test/config`, the second in `kirsch-m6-test/state`, the third in `kirsch-m6-test/data`, and the grep must print `storage_dir = "~/kirsch-m6-test/data"`. If any of the first three does not point into `~/kirsch-m6-test`, stop, and do not start Kirsch.
+
+**Step 1 — /status names the compact endpoint.** Run `"$KIRSCH_BIN" --new`. Wait until the status bar reads `fake/fake-model · idle`. Type `/status` and press Enter. The crew's screen read, with the session id left out and the line breaks of the notice kept:
+
+```
+ · model fake-model · endpoint fake · base_url 127.0.0.1 · key source FAKE_ENDPOINT_KEY · context
+ none · branch master · dirty 1 · session … · tokens in 0
+ out 0 cache 0 · budget none · compact fake2/fake2-model · compaction — · grants none
+```
+
+- [ ] m6-d10 step 1: the notice contains `compact fake2/fake2-model`, between `budget none` and `compaction —`. Crew-observed.
+
+**Step 2 — compaction sends the summary to the compact endpoint.** Type six messages, one at a time, each followed by Enter. Wait for each reply and for the status bar to read `fake/fake-model · idle` before you type the next. Each reply reads `Fake one reply: the main endpoint answered.`
+
+Compaction needs at least six turns. Five turns are not enough: with five messages, `/compact` shows `nothing to compact yet` and sends nothing. The crew saw this with five messages in a control run. Then type `/compact` and press Enter. The crew's screen read ends:
+
+```
+ · compaction complete
+
+ fake/fake-model · idle · in 35 out 63 cache 0/0 · $?
+```
+
+- [ ] m6-d10 step 2a: the notice reads `compaction complete`. Crew-observed.
+- [ ] m6-d10 step 2b: the fake2 tab (port 8790) prints `request 1: status 200, Retry-After not sent`, and the fake tab (port 8789) prints no new line when you press `/compact`. Its six lines came from the six messages, one for each reply. Crew-observed.
+
+Type `/quit`, then Enter. In the Kirsch tab, run this to count the summary label in the session the steps used:
+
+```bash
+grep -c 'Original task (verbatim):' "$(ls -t ~/kirsch-m6-test/data/sessions/*/*.jsonl | head -1)"
+```
+
+The crew's run printed `1`.
+
+- [ ] m6-d10 step 2c: the count is `1`. Crew-observed. Your count is the same in kind; the session file name is yours.
+
+**Step 3 — the compact endpoint's key is not set.** Type `/quit`, then Enter if Kirsch is still open. In the Kirsch tab, run `unset FAKE2_ENDPOINT_KEY`. Then run the "Before each launch" checks above. Run `"$KIRSCH_BIN" --new` and wait for `fake/fake-model · idle`. Type `/status` and press Enter. The crew's screen read contains:
+
+```
+ budget none · compact fake2 not usable; main used · compaction — · grants none
+```
+
+- [ ] m6-d10 step 3a: the notice reads `compact fake2 not usable; main used`. Crew-observed.
+
+Type six messages, as in step 2, and wait for the reply and `idle` each time. Then type `/compact` and press Enter. The crew's screen read contains, in this order:
+
+```
+ · compact endpoint fake2 is not usable (no API key); compacting on fake
+ · compaction complete
+```
+
+- [ ] m6-d10 step 3b: the notice reads `compact endpoint fake2 is not usable (no API key); compacting on fake`, and `compaction complete` follows it. Crew-observed.
+- [ ] m6-d10 step 3c: the fake tab (port 8789) prints one new line for the summary, numbered after the six replies. The fake2 tab (port 8790) prints no new line. Crew-observed.
+
+When you finish, stop the two fake copies with Ctrl-C, and type `/quit` if Kirsch is still open.
+
+**Not observed by the crew**
+
+- **A real Terminal window.** Not observed by the crew. The crew ran Kirsch through a pseudo-terminal with the size set to 100 columns and 30 rows, answered the terminal's colour and cursor queries once each, and read the screen from its output.
+- **The content of the summary.** Not observed by the crew. The fakes return fixed text, so the crew saw only that a summary was made and that its label was recorded.
+- **The cost of a compaction.** Not observed by the crew. Both fake models are unpriced, so the status bar shows `$?` throughout.
+- **`compaction does not fit <compact endpoint>; compacting on <main>`.** Not observed by the crew. It needs a long conversation and a compact model with a smaller window.
+- **A reason other than `no API key` in the not-usable notice.** Not observed by the crew. A provider build error and `unknown endpoint` were not produced.
+- **A summary call that fails on a separate compact endpoint.** Not observed by the crew. The no-fallback rule rests on the automated tests.
+- **A second compaction in one session, and a resumed session.** Not observed by the crew. Each session in the steps had one compaction.
+- **Compact left unset, following a `/model` or `--model` choice.** Not observed by the crew.
+- **A first message longer than 8000 characters.** Not observed by the crew. The fixed line `too long to repeat here; it is the first message of this conversation, unchanged` did not appear.
+- **The opencode data-flow notice with `compact` set to opencode.** Not observed by the crew.
+- **Widths other than 100 columns.** Not observed by the crew.
+
+*Test steps to be added when m6-d11 and m6-d13 land.*
 
 ---
 

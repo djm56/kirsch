@@ -268,8 +268,9 @@ func TestOnlyPaletteSGRReachesView(t *testing.T) {
 }
 
 // renderOnboarding builds the Milestone 3 onboarding screen (screen 12) with
-// all notices active. It mirrors render() but uses an empty transcript plus an
-// OnboardingState rather than the fixture.
+// every notice active, the data-flow notice included (it is drawn from
+// ShowDataFlowNotice alone, not from Endpoint). It mirrors render() but uses an
+// empty transcript plus an OnboardingState rather than the fixture.
 func renderOnboarding(t *testing.T, caps Caps, w, h int) string {
 	t.Helper()
 	m := New(Options{
@@ -277,11 +278,12 @@ func renderOnboarding(t *testing.T, caps Caps, w, h int) string {
 		Caps:    caps,
 		Status:  Status{Model: "unknown-model", Family: "unknown"},
 		Onboarding: &OnboardingState{
-			NoAPIKey:     true,
-			KeyVars:      [2]string{"KIRSCH_OPENCODE_API_KEY", "OPENCODE_API_KEY"},
-			NotGitRepo:   true,
-			UnknownModel: true,
-			Endpoint:     "opencode",
+			NoAPIKey:           true,
+			KeyVars:            [2]string{"KIRSCH_OPENCODE_API_KEY", "OPENCODE_API_KEY"},
+			NotGitRepo:         true,
+			UnknownModel:       true,
+			Endpoint:           "opencode",
+			ShowDataFlowNotice: true,
 		},
 	})
 	mm, _ := m.Update(tea.WindowSizeMsg{Width: w, Height: h})
@@ -310,6 +312,18 @@ func TestOnboardingFrameInvariants(t *testing.T) {
 				if cw := cellWidth(l); cw > w {
 					t.Errorf("%dx%d row %d: %d cols, want <= %d", w, h, i+1, cw, w)
 				}
+			}
+			// Positive control: the sweep covers the data-flow notice rows, the
+			// widest wrapping row of the screen. The gate is the set of swept
+			// sizes at which the whole notice is drawn: widths 79 and above at
+			// heights 24 and above, and widths 40 to 78 at heights 34 and above.
+			// Below 40 columns the frame shows "terminal too narrow" instead of
+			// the transcript; at the other excluded sizes the transcript height
+			// cuts the onboarding rows off before or inside the notice. A
+			// fixture without ShowDataFlowNotice fails at every gated size.
+			noticeDrawn := (w >= 79 && h >= 24) || (w >= 40 && h >= 34)
+			if noticeDrawn && !strings.Contains(collapseSpace(out), collapseSpace(DataFlowNotice)) {
+				t.Errorf("%dx%d: data-flow notice rows absent from the frame", w, h)
 			}
 		}
 	}
@@ -396,34 +410,43 @@ func TestOnboardingNamesKeyVariablesInOrder(t *testing.T) {
 	}
 }
 
-// TestOnboardingDataFlowNoticeIsEndpointSpecific proves ADR 0008's notice is
-// shown for the opencode endpoint and omitted otherwise.
-func TestOnboardingDataFlowNoticeIsEndpointSpecific(t *testing.T) {
-	mk := func(endpoint string) string {
+// TestOnboardingDataFlowNoticeFollowsTheFlag proves ADR 0008's notice is shown
+// when internal/app sets OnboardingState.ShowDataFlowNotice and omitted when it
+// does not, whatever the Endpoint field names: the screen does not decide it.
+// An anthropic main with the flag set (an opencode compact endpoint) shows it;
+// an opencode Endpoint with the flag clear does not; the two clear cases are the
+// controls that the notice text is not always there.
+func TestOnboardingDataFlowNoticeFollowsTheFlag(t *testing.T) {
+	mk := func(endpoint string, show bool) string {
 		m := New(Options{
 			Version: fixtureVersion,
 			Caps:    Caps{Colour: false, Unicode: true},
 			Status:  Status{Model: "unknown-model", Family: "unknown"},
 			Onboarding: &OnboardingState{
-				NoAPIKey:     true,
-				KeyVars:      [2]string{"KIRSCH_OPENCODE_API_KEY", "OPENCODE_API_KEY"},
-				NotGitRepo:   true,
-				UnknownModel: true,
-				Endpoint:     endpoint,
+				NoAPIKey:           true,
+				KeyVars:            [2]string{"KIRSCH_OPENCODE_API_KEY", "OPENCODE_API_KEY"},
+				NotGitRepo:         true,
+				UnknownModel:       true,
+				Endpoint:           endpoint,
+				ShowDataFlowNotice: show,
 			},
 		})
 		mm, _ := m.Update(tea.WindowSizeMsg{Width: 80, Height: 34})
 		return mm.(Model).View()
 	}
+	has := func(view string) bool { return strings.Contains(collapseSpace(view), collapseSpace(DataFlowNotice)) }
 
-	opencode := mk("opencode")
-	if !strings.Contains(collapseSpace(opencode), collapseSpace(DataFlowNotice)) {
-		t.Errorf("opencode output missing data-flow notice %q", DataFlowNotice)
+	if !has(mk("opencode", true)) {
+		t.Errorf("opencode main with the flag set: data-flow notice %q missing", DataFlowNotice)
 	}
-
-	other := mk("anthropic")
-	if strings.Contains(collapseSpace(other), collapseSpace(DataFlowNotice)) {
-		t.Error("non-opencode output contains the opencode data-flow notice")
+	if !has(mk("anthropic", true)) {
+		t.Errorf("anthropic main with the flag set (opencode compact): data-flow notice %q missing", DataFlowNotice)
+	}
+	if has(mk("anthropic", false)) {
+		t.Error("anthropic main with the flag clear shows the data-flow notice")
+	}
+	if has(mk("opencode", false)) {
+		t.Error("the screen decided from Endpoint: an opencode Endpoint with the flag clear shows the notice")
 	}
 }
 

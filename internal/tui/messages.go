@@ -135,7 +135,15 @@ type OnboardingStateMsg struct {
 	KeyVars      [2]string // prefixed variable, then bare variable
 	NotGitRepo   bool
 	UnknownModel bool
-	Endpoint     string // active endpoint kind, e.g. "opencode" or "anthropic"
+	// Endpoint is the active endpoint's name, e.g. "opencode" or "anthropic".
+	// Update copies it into OnboardingState, where no production code reads
+	// it: ShowDataFlowNotice, not Endpoint, decides the notice. Tests in
+	// internal/app and internal/tui read it.
+	Endpoint string
+	// ShowDataFlowNotice is true when the ADR 0008 notice applies: the main
+	// endpoint, or a usable compact endpoint, is opencode. internal/app decides;
+	// the screen only shows it.
+	ShowDataFlowNotice bool
 }
 
 // OnboardingClearMsg removes the onboarding state, so the empty-session screen
@@ -245,7 +253,7 @@ type CommandOutputChunkMsg struct {
 // internal/app computes these from config and environment; internal/tui only
 // renders them. ui-spec §6, /status.
 type StatusInfoMsg struct {
-	Endpoint           string // active endpoint kind, e.g. "opencode" or "anthropic"
+	Endpoint           string // active endpoint name, e.g. "opencode" or "anthropic"
 	BaseURLHost        string // hostname of the configured base_url
 	KeySource          string // name of the env variable that supplied the key
 	ProxyHost          string // proxy hostname, or empty if none is configured
@@ -260,6 +268,13 @@ type StatusInfoMsg struct {
 	CompactionPercent  int    // estimated budget consumption as a percentage, or -1 if not yet computed
 	ActiveGrants       int    // number of active session grants, or 0 if none
 	Budget             string // the budget line, already worded by the app; empty to omit it
+	// CompactEndpoint and CompactModel name where compaction's summary request
+	// goes. CompactEndpoint is empty to omit the part. CompactUnusable is true
+	// when [models].compact names an endpoint that cannot be used, so main is
+	// used; CompactEndpoint is then that endpoint and CompactModel is empty.
+	CompactEndpoint string
+	CompactModel    string
+	CompactUnusable bool
 }
 
 // DiffResultMsg delivers the outcome of the /diff command's GetDiff call, which

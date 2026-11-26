@@ -73,7 +73,7 @@ func (m Model) onboardingRows(lay Layout) []string {
 		add("")
 	}
 
-	if ob.Endpoint == "opencode" {
+	if ob.ShowDataFlowNotice {
 		line := m.gly.Bullet + " " + DataFlowNotice
 		for _, w := range wrap(line, lay.ContentW) {
 			add(m.sty.Dim(w))

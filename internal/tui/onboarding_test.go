@@ -16,11 +16,12 @@ func TestOnboardingStateMsgUpdatesModel(t *testing.T) {
 	})
 
 	next, _ := m.Update(OnboardingStateMsg{
-		NoAPIKey:     true,
-		KeyVars:      [2]string{"KIRSCH_OPENCODE_API_KEY", "OPENCODE_API_KEY"},
-		NotGitRepo:   false,
-		UnknownModel: true,
-		Endpoint:     "opencode",
+		NoAPIKey:           true,
+		KeyVars:            [2]string{"KIRSCH_OPENCODE_API_KEY", "OPENCODE_API_KEY"},
+		NotGitRepo:         false,
+		UnknownModel:       true,
+		Endpoint:           "opencode",
+		ShowDataFlowNotice: true,
 	})
 
 	mm := next.(Model)
@@ -67,10 +68,11 @@ func TestOnboardingStateMsgOverwritesExistingState(t *testing.T) {
 		Endpoint:     "anthropic",
 	})
 	apply(OnboardingStateMsg{
-		NoAPIKey:     false,
-		KeyVars:      [2]string{"KIRSCH_OPENCODE_API_KEY", "OPENCODE_API_KEY"},
-		UnknownModel: true,
-		Endpoint:     "opencode",
+		NoAPIKey:           false,
+		KeyVars:            [2]string{"KIRSCH_OPENCODE_API_KEY", "OPENCODE_API_KEY"},
+		UnknownModel:       true,
+		Endpoint:           "opencode",
+		ShowDataFlowNotice: true,
 	})
 
 	if m.onboarding.NoAPIKey {

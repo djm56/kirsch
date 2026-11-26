@@ -957,15 +957,17 @@ func TestCompactionOriginalTaskAndLastFourPreserved(t *testing.T) {
 	if comp.Messages[from].Role != agent.RoleAssistant {
 		t.Errorf("Expected summary at index %d, got role %v", from, comp.Messages[from].Role)
 	}
-	// Assert the summary content text matches.
-	if comp.Summary != "summary" {
-		t.Errorf("Expected summary text 'summary', got %q", comp.Summary)
+	// The summary is the model's text, then the original task under its label
+	// (amendment 109 (7)); the replacement message holds the same text.
+	wantSummary := "summary\n\n" + OriginalTaskLabel + "\n\n" + originalTaskText(msgs)
+	if comp.Summary != wantSummary {
+		t.Errorf("Expected summary text %q, got %q", wantSummary, comp.Summary)
 	}
 	if len(comp.Messages[from].Content) == 0 || comp.Messages[from].Content[0].Kind != agent.BlockText {
 		t.Errorf("Summary message at index %d should have text content", from)
 	}
-	if len(comp.Messages[from].Content) > 0 && comp.Messages[from].Content[0].Text != "summary" {
-		t.Errorf("Summary message text should be 'summary', got %q", comp.Messages[from].Content[0].Text)
+	if len(comp.Messages[from].Content) > 0 && comp.Messages[from].Content[0].Text != wantSummary {
+		t.Errorf("Summary message text should be %q, got %q", wantSummary, comp.Messages[from].Content[0].Text)
 	}
 
 	// Messages after the summary should match the original messages after the compacted range.

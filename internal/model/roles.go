@@ -13,8 +13,9 @@ const (
 	RoleMain Role = "main"
 	// RoleCompact is the [models].compact key. Endpoint returns Roles.Compact
 	// for it, or Roles.Main when Compact is empty. `kirsch models` passes it to
-	// place the role on an endpoint; compaction is sent to the main endpoint
-	// whatever [models].compact names.
+	// place the role on an endpoint, and compactEndpointOf in internal/app passes
+	// it, with the session's effective main as Roles.Main, to choose where a
+	// compaction's summary request goes.
 	RoleCompact Role = "compact"
 	// RoleQuick is the [models].quick key. Endpoint returns Roles.Quick for it,
 	// or Roles.Main when Quick is empty. `kirsch models` passes it to place the
@@ -28,8 +29,9 @@ const (
 type Roles struct {
 	Main, Compact, Quick string
 	// Fallback is the [models].fallback list, in the order the file gives it.
-	// Neither Endpoint nor Resolve reads it; `kirsch models` lists it, and no
-	// code tries these endpoints when a request fails.
+	// Neither Endpoint nor Resolve reads it; `kirsch models` lists it, and
+	// App.resolveFallback reads it from the config to pick the endpoint a failed
+	// main request is re-sent to.
 	Fallback []string
 }
 

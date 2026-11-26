@@ -63,7 +63,9 @@ type ModelsConfig struct {
 	Main string `toml:"main"`
 	// Compact names the endpoint assigned to the compact role. Validate checks
 	// that it exists and Config.Roles copies it, and `kirsch models` lists it.
-	// Compaction is sent to the main endpoint whatever Compact names.
+	// App.resolveCompaction sends a compaction's summary request to it, or to
+	// the main endpoint in effect when it is empty, when it cannot be used or
+	// when the request does not fit its model's window.
 	Compact string `toml:"compact"`
 	// Quick names the endpoint assigned to the quick role. Validate checks that
 	// it exists and Config.Roles copies it, and `kirsch models` lists it. No
@@ -882,7 +884,9 @@ func (c Config) MainEndpoint() string {
 }
 
 // Roles returns the endpoints assigned to roles, in the form model.Resolve
-// takes. Main is the effective main endpoint, not the raw [models].main value.
+// takes. Main is MainEndpoint: [models].main, or [provider].default when that
+// is empty. It does not include the App's session override of the main endpoint,
+// so the App does not use Roles to place a role (see App.compactEndpoint).
 // Fallback is a copy, so changing it leaves c untouched.
 func (c Config) Roles() model.Roles {
 	return model.Roles{

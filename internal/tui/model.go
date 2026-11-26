@@ -78,7 +78,10 @@ type OnboardingState struct {
 	KeyVars      [2]string // prefixed, then bare: e.g. KIRSCH_OPENCODE_API_KEY, OPENCODE_API_KEY
 	NotGitRepo   bool      // true when the working directory is not inside a git repo
 	UnknownModel bool      // true when the active model is not in the cost table
-	Endpoint     string    // active endpoint kind, e.g. "opencode" or "anthropic"
+	Endpoint     string    // active endpoint name, e.g. "opencode" or "anthropic"
+	// ShowDataFlowNotice is true when the ADR 0008 notice is shown, as decided
+	// by internal/app (the main endpoint, or a usable compact endpoint, is opencode).
+	ShowDataFlowNotice bool
 }
 
 // ModelChoice is one row of the /model picker: an endpoint name, the model id

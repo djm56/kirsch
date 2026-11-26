@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/djm56/kirsch/internal/agent"
 )
@@ -37,10 +38,29 @@ Be concise but complete. Format each section as a heading followed by bullet poi
 
 If a final report already appears in the summarized messages, preserve the most recent final report verbatim. Never omit or paraphrase an existing final report.`
 
+// OriginalTaskLabel is the line that introduces the original task text at the
+// end of a compaction summary: Compact appends "\n\n", this label, "\n\n" and the
+// text blocks of message 0 (or OriginalTaskTooLong in their place), so the
+// summary the store records, and Resume replays, carries the task.
+const OriginalTaskLabel = "Original task (verbatim):"
+
+// OriginalTaskTooLong replaces the text of message 0 after the label when that
+// text is longer than originalTaskMaxChars.
+const OriginalTaskTooLong = "too long to repeat here; it is the first message of this conversation, unchanged"
+
+// originalTaskMaxChars is the longest message 0 text, in characters (Unicode
+// code points, as utf8.RuneCountInString counts them, not bytes), that a
+// summary repeats verbatim. A longer one would be carried in every compaction
+// and could push the compaction request over its budget.
+const originalTaskMaxChars = 8000
+
 // Compaction represents the result of a compaction operation.
 type Compaction struct {
-	From     int
-	To       int
+	From int
+	To   int
+	// Summary is the model's summary followed by the original task text under
+	// OriginalTaskLabel; it is what the replacement message and the recorded
+	// compaction.applied event hold.
 	Summary  string
 	Messages []agent.Message
 	Usage    agent.Usage // Token usage for the summary model call
@@ -105,7 +125,11 @@ func PlanCompaction(msgs []agent.Message) (from, to int, ok bool) {
 // Compact makes one model call that summarizes the messages in the range
 // PlanCompaction selects. It returns a Compaction carrying that range, the
 // summary text, and the conversation with the range replaced by one assistant
-// message holding the summary.
+// message holding the summary. The summary is the model's text, then
+// OriginalTaskLabel and the text blocks of message 0 verbatim, or
+// OriginalTaskTooLong when that text is over originalTaskMaxChars characters;
+// message 0 itself is left as it is. When message 0 holds no text block nothing
+// is appended.
 //
 // Usage is read from the EventMessageDone the model emits. On every error
 // return after the model call began, the returned Compaction is non-nil and
@@ -123,33 +147,11 @@ func PlanCompaction(msgs []agent.Message) (from, to int, ok bool) {
 // measure the compacted result against any budget. All thinking blocks are
 // dropped from the summary request.
 func Compact(ctx context.Context, m agent.Model, msgs []agent.Message, maxTokens int) (*Compaction, error) {
-	from, to, ok := PlanCompaction(msgs)
+	req, ok := SummaryRequest(msgs, maxTokens)
 	if !ok {
 		return nil, ErrNothingToCompact
 	}
-
-	// Extract the messages to compact (the middle range).
-	middleMessages := msgs[from : to+1]
-
-	// Render the middle range to text. All thinking blocks are dropped.
-	summaryText := renderMessagesForSummary(middleMessages)
-
-	// Build the summary request.
-	req := agent.Request{
-		System: compactionSystemPrompt,
-		Messages: []agent.Message{
-			{
-				Role: agent.RoleUser,
-				Content: []agent.Block{
-					{
-						Kind: agent.BlockText,
-						Text: fmt.Sprintf("Summarize this work session:\n\n%s", summaryText),
-					},
-				},
-			},
-		},
-		MaxTokens: maxTokens,
-	}
+	from, to, _ := PlanCompaction(msgs)
 
 	// Collect the summary text from the model's response.
 	// Usage is captured even if later errors occur (stream, cancellation, or validation).
@@ -196,6 +198,11 @@ func Compact(ctx context.Context, m agent.Model, msgs []agent.Message, maxTokens
 		return &Compaction{Usage: usage}, fmt.Errorf("%w: empty or whitespace-only summary", ErrCompactionFailed)
 	}
 
+	// The model's summary is followed by the original task text (or the fixed
+	// line for a long one), so the task survives as written whatever the model
+	// kept of it. The empty check above ran on the model's text alone.
+	summary += originalTaskSuffix(msgs)
+
 	// Apply the compaction to create the new message slice.
 	// Deep-copy only the messages outside [from, to]: applyCompaction replaces
 	// that range, so the entries there stay zero-valued and are never read.
@@ -225,9 +232,78 @@ func Compact(ctx context.Context, m agent.Model, msgs []agent.Message, maxTokens
 	}, nil
 }
 
+// SummaryRequest builds the request Compact sends to summarise msgs: the
+// compaction system prompt, one user message holding the rendered range
+// PlanCompaction selects, and maxTokens as the output cap. ok is false, with a
+// zero request, when PlanCompaction finds nothing to compact. A caller that
+// wants the size of the request before sending it, such as the app's check
+// that it fits a model's context window, reads it from here.
+func SummaryRequest(msgs []agent.Message, maxTokens int) (req agent.Request, ok bool) {
+	from, to, ok := PlanCompaction(msgs)
+	if !ok {
+		return agent.Request{}, false
+	}
+
+	// Render the middle range to text. All thinking blocks are dropped.
+	summaryText := renderMessagesForSummary(msgs[from:to+1], originalTaskSuffix(msgs))
+
+	return agent.Request{
+		System: compactionSystemPrompt,
+		Messages: []agent.Message{
+			{
+				Role: agent.RoleUser,
+				Content: []agent.Block{
+					{
+						Kind: agent.BlockText,
+						Text: fmt.Sprintf("Summarize this work session:\n\n%s", summaryText),
+					},
+				},
+			},
+		},
+		MaxTokens: maxTokens,
+	}, true
+}
+
+// originalTaskText returns the text blocks of message 0 joined with "\n", or
+// "" when there is no message 0 or it holds no text block.
+func originalTaskText(msgs []agent.Message) string {
+	if len(msgs) == 0 {
+		return ""
+	}
+	var parts []string
+	for _, b := range msgs[0].Content {
+		if b.Kind == agent.BlockText {
+			parts = append(parts, b.Text)
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+// originalTaskSuffix returns what Compact appends to a summary: "\n\n",
+// OriginalTaskLabel, "\n\n", then the text of message 0 (originalTaskText) when
+// it is at most originalTaskMaxChars characters, and OriginalTaskTooLong when
+// it is longer. It returns "" when message 0 holds no text.
+func originalTaskSuffix(msgs []agent.Message) string {
+	original := originalTaskText(msgs)
+	if original == "" {
+		return ""
+	}
+	if utf8.RuneCountInString(original) > originalTaskMaxChars {
+		original = OriginalTaskTooLong
+	}
+	return "\n\n" + OriginalTaskLabel + "\n\n" + original
+}
+
 // renderMessagesForSummary renders the middle messages to text for the summary request.
 // All thinking blocks are dropped from the summary input (spec 6.5).
-func renderMessagesForSummary(msgs []agent.Message) string {
+//
+// suffix is originalTaskSuffix of the whole conversation, in whichever of its
+// two forms (verbatim text or the fixed line) applies to message 0. A text
+// block that ends with suffix, which is what an earlier compaction's summary
+// does, is rendered without it: the new summary gets the suffix appended once
+// by Compact, so the request does not carry it a second time. A block that
+// merely mentions the label is rendered whole. An empty suffix strips nothing.
+func renderMessagesForSummary(msgs []agent.Message, suffix string) string {
 	var sb strings.Builder
 
 	for i, m := range msgs {
@@ -236,7 +312,7 @@ func renderMessagesForSummary(msgs []agent.Message) string {
 		for _, b := range m.Content {
 			switch b.Kind {
 			case agent.BlockText:
-				sb.WriteString(b.Text)
+				sb.WriteString(strings.TrimSuffix(b.Text, suffix))
 				sb.WriteString("\n")
 
 			case agent.BlockThinking:

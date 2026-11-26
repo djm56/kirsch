@@ -444,7 +444,7 @@ func TestOnboardingFollowsAModelSwitch(t *testing.T) {
 		t.Fatalf("setup: the data-flow notice is shown before the switch to opencode")
 	}
 
-	m = drive(m, ModelChangedMsg{Endpoint: "opencode", Model: "minimax-m3"}, OnboardingStateMsg{Endpoint: "opencode"})
+	m = drive(m, ModelChangedMsg{Endpoint: "opencode", Model: "minimax-m3"}, OnboardingStateMsg{Endpoint: "opencode", ShowDataFlowNotice: true})
 	if !strings.Contains(m.View(), dataFlowHead) {
 		t.Errorf("the data-flow notice is not shown after the switch to opencode:\n%s", m.View())
 	}

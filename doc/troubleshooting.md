@@ -761,6 +761,52 @@ list the attempts, run `grep -rn fallback_used` on that folder. With the debug l
 each attempt also writes a `provider fallback` line with the same fields and no key.
 See [Debug log](configuration.md#debug-log).
 
+### Compaction went to main instead of my compact endpoint
+
+**What happens.** When `[models].compact` names an endpoint, the summary request of a
+compaction goes there. A compaction runs on main instead when that endpoint cannot be
+used, or when the summary does not fit its model's window. Either way, the transcript
+shows one notice before the summary request. See [Compaction](usage.md#compaction).
+
+**What you see.** One of these two lines:
+
+```text
+compact endpoint <name> is not usable (<reason>); compacting on <main>
+```
+
+```text
+compaction does not fit <compact endpoint>; compacting on <main>
+```
+
+**Before you compact.** `/status` shows the compact part of its line as
+`compact <endpoint>/<model>` when the summary can go there, and as
+`compact <name> not usable; main used` when it cannot. If you see the second form, the
+first notice follows when you compact, once the conversation has enough turns to
+compact. Below that, `/compact` shows `nothing to compact yet` and sends nothing.
+
+**When the first notice appears.** `<reason>` says why the endpoint cannot be used.
+
+1. `no API key`. The key is not set in the shell you start Kirsch from. Set the
+   variable named by the endpoint's `api_key_env`, or `KIRSCH_` followed by that
+   name. Kirsch checks both. See [Models](configuration.md#models).
+2. `unknown endpoint`. Kirsch refuses a `[models].compact` name that is not in
+   `[provider]` when it starts, so this reason should not appear. If it does, check
+   the spelling of the name in your config file.
+3. A provider build error, shown on one line with the key text replaced by `[key]`.
+   Check the endpoint's `base_url`, `auth` and `model` under `[provider.<name>]`.
+   See [configuration.md](configuration.md#key-reference).
+
+**When the second notice appears.** The summary request is larger than the compact
+model's context window, less the output the summary may use. Check the compact
+endpoint's `model`. `kirsch models` lists each endpoint's model with its window. A
+model with a smaller window than main makes this notice likely. `/new` starts a session
+with a shorter history.
+
+**When the summary call itself fails.** A separate compact endpoint has no fallback. If
+its summary call fails, the compaction fails with a `compaction failed:` notice, and
+main is not tried, so the summary does not go to main in this case. Check the
+endpoint's key, `base_url` and `model` as in steps 1 and 3 above.
+
 ### Missing ripgrep
 
 **What happens.** Without ripgrep, `search_code` uses Kirsch's own search.

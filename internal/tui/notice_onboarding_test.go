@@ -22,9 +22,10 @@ func noticeModel(withOnboarding bool, notice string) Model {
 	msgs := []tea.Msg{tea.WindowSizeMsg{Width: 120, Height: 40}}
 	if withOnboarding {
 		msgs = append(msgs, OnboardingStateMsg{
-			NoAPIKey: true,
-			KeyVars:  [2]string{"KIRSCH_OPENCODE_API_KEY", "OPENCODE_API_KEY"},
-			Endpoint: "opencode",
+			NoAPIKey:           true,
+			KeyVars:            [2]string{"KIRSCH_OPENCODE_API_KEY", "OPENCODE_API_KEY"},
+			Endpoint:           "opencode",
+			ShowDataFlowNotice: true,
 		})
 	}
 	msgs = append(msgs, NoticeMsg{Text: notice})
@@ -145,9 +146,10 @@ func noKeyModel80() Model {
 	return drive(m,
 		tea.WindowSizeMsg{Width: 80, Height: 24},
 		OnboardingStateMsg{
-			NoAPIKey: true,
-			KeyVars:  [2]string{"KIRSCH_OPENCODE_API_KEY", "OPENCODE_API_KEY"},
-			Endpoint: "opencode",
+			NoAPIKey:           true,
+			KeyVars:            [2]string{"KIRSCH_OPENCODE_API_KEY", "OPENCODE_API_KEY"},
+			Endpoint:           "opencode",
+			ShowDataFlowNotice: true,
 		},
 		NoticeMsg{Text: "no previous session — starting fresh"},
 	)
@@ -258,9 +260,10 @@ func fitModel(height, k int) Model {
 	msgs := []tea.Msg{
 		tea.WindowSizeMsg{Width: 80, Height: height},
 		OnboardingStateMsg{
-			NoAPIKey: true,
-			KeyVars:  [2]string{"KIRSCH_OPENCODE_API_KEY", "OPENCODE_API_KEY"},
-			Endpoint: "opencode",
+			NoAPIKey:           true,
+			KeyVars:            [2]string{"KIRSCH_OPENCODE_API_KEY", "OPENCODE_API_KEY"},
+			Endpoint:           "opencode",
+			ShowDataFlowNotice: true,
 		},
 	}
 	for i := 0; i < k; i++ {
@@ -352,9 +355,10 @@ func TestIntroOffWhenRegionCannotShowIt(t *testing.T) {
 			msgs := []tea.Msg{
 				tea.WindowSizeMsg{Width: tc.width, Height: tc.height},
 				OnboardingStateMsg{
-					NoAPIKey: true,
-					KeyVars:  [2]string{"KIRSCH_OPENCODE_API_KEY", "OPENCODE_API_KEY"},
-					Endpoint: "opencode",
+					NoAPIKey:           true,
+					KeyVars:            [2]string{"KIRSCH_OPENCODE_API_KEY", "OPENCODE_API_KEY"},
+					Endpoint:           "opencode",
+					ShowDataFlowNotice: true,
 				},
 			}
 			if tc.notice {

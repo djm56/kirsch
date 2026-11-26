@@ -764,9 +764,9 @@ func onboardingSwitchApp(t *testing.T, want int, keys ...string) *switchApp {
 //     resolves CHOSEN_KEY and OC_KEY only); switching to chosen sends an
 //     OnboardingClearMsg, which removes the no-key hint;
 //   - to_opencode: switching from dflt to opencode sends an OnboardingStateMsg
-//     for "opencode", which the TUI draws as the data-flow notice. It is the
-//     positive control for the clears: the same path sends a state message
-//     when there is something to say;
+//     for "opencode" with a key (it asserts Endpoint and NoAPIKey only, not
+//     ShowDataFlowNotice). It is the positive control for the clears: the same
+//     path sends a state message when there is something to say;
 //   - away_from_opencode: opencode is the main (set with
 //     SetStartupMainEndpoint); switching to chosen sends an OnboardingClearMsg,
 //     which removes the notice.

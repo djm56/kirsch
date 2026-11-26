@@ -13,7 +13,8 @@ func flatten(s string) string {
 
 // TestStatusCommandRendersAllFields verifies /status builds a notice containing
 // endpoint, base_url host, key source, proxy host, context file/size, branch,
-// and the shared ADR 0008 data-flow notice for opencode.
+// and the shared ADR 0008 data-flow notice, which /status shows because
+// ShowDataFlowNotice is set (it is the positive control for the omission test).
 func TestStatusCommandRendersAllFields(t *testing.T) {
 	m := New(Options{
 		Version: "0.1.0",
@@ -78,9 +79,13 @@ func TestStatusCommandOmitsProxyWhenAbsent(t *testing.T) {
 	}
 }
 
-// TestStatusCommandOmitsDataFlowNoticeForNonOpencode verifies the ADR 0008
-// notice is absent for endpoints other than opencode.
-func TestStatusCommandOmitsDataFlowNoticeForNonOpencode(t *testing.T) {
+// TestStatusCommandOmitsDataFlowNoticeWhenFlagClear: entry point runSlash
+// "status" over a stubbed StatusInfo. /status omits the ADR 0008 notice when
+// ShowDataFlowNotice is clear; the endpoint name is not what decides it, since
+// internal/app sets the flag for a usable opencode compact endpoint under any
+// main. TestStatusCommandRendersAllFields is the positive control: the same
+// path with the flag set shows the notice.
+func TestStatusCommandOmitsDataFlowNoticeWhenFlagClear(t *testing.T) {
 	m := New(Options{
 		Version: "0.1.0",
 		Caps:    Caps{Colour: false, Unicode: true},
@@ -99,7 +104,7 @@ func TestStatusCommandOmitsDataFlowNoticeForNonOpencode(t *testing.T) {
 	text := flatten(strings.Join(mm.plainLines, "\n"))
 
 	if strings.Contains(text, DataFlowNotice) {
-		t.Errorf("non-opencode /status output contains data-flow notice\n%s", text)
+		t.Errorf("/status output contains data-flow notice with ShowDataFlowNotice clear\n%s", text)
 	}
 }
 
@@ -203,5 +208,51 @@ func TestStatusCommandRendersBudgetLine(t *testing.T) {
 	}
 	if !strings.Contains(text, "endpoint anthropic") {
 		t.Errorf("/status output lacks the endpoint segment, so the omission check proves nothing:\n%s", text)
+	}
+}
+
+// TestStatusCommandNamesCompactEndpoint (amendment 109 (8)): entry point
+// Model.runSlash("status"). The compact part reads "compact <endpoint>/<model>"
+// when the endpoint is usable and "compact <name> not usable; main used" when
+// it is not. The controls are the part's absence when the app names no compact
+// endpoint, and the other form's text absent from each case.
+func TestStatusCommandNamesCompactEndpoint(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		info    StatusInfoMsg
+		want    string
+		notWant string
+	}{
+		{
+			"usable",
+			StatusInfoMsg{Endpoint: "anthropic", CompactEndpoint: "opencode", CompactModel: "minimax-m3"},
+			"compact opencode/minimax-m3", "not usable",
+		},
+		{
+			"not usable",
+			StatusInfoMsg{Endpoint: "anthropic", CompactEndpoint: "cmp", CompactUnusable: true},
+			"compact cmp not usable; main used", "compact cmp/",
+		},
+		{"no compact endpoint named", StatusInfoMsg{Endpoint: "anthropic"}, "endpoint anthropic", "compact "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := New(Options{
+				Version: "0.1.0",
+				Caps:    Caps{Colour: false, Unicode: true},
+				Status:  Status{Model: "claude-sonnet-5-5"},
+			})
+			info := tc.info
+			m.StatusInfo = func() StatusInfoMsg { return info }
+
+			out, _ := m.runSlash("status", "", Layout{TermW: 160, ContentW: 156, Pad: 2, H: 30, ShowTranscript: true, TranscriptH: 20})
+			text := flatten(strings.Join(out.(Model).plainLines, "\n"))
+
+			if !strings.Contains(text, tc.want) {
+				t.Errorf("/status output lacks %q:\n%s", tc.want, text)
+			}
+			if strings.Contains(text, tc.notWant) {
+				t.Errorf("/status output contains %q:\n%s", tc.notWant, text)
+			}
+		})
 	}
 }

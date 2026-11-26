@@ -448,11 +448,12 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case OnboardingStateMsg:
 		m.onboarding = &OnboardingState{
-			NoAPIKey:     msg.NoAPIKey,
-			KeyVars:      msg.KeyVars,
-			NotGitRepo:   msg.NotGitRepo,
-			UnknownModel: msg.UnknownModel,
-			Endpoint:     msg.Endpoint,
+			NoAPIKey:           msg.NoAPIKey,
+			KeyVars:            msg.KeyVars,
+			NotGitRepo:         msg.NotGitRepo,
+			UnknownModel:       msg.UnknownModel,
+			Endpoint:           msg.Endpoint,
+			ShowDataFlowNotice: msg.ShowDataFlowNotice,
 		}
 		m.relayout(m.layout())
 		return m, nil
@@ -1769,6 +1770,16 @@ func (m Model) runSlash(cmd, args string, lay Layout) (tea.Model, tea.Cmd) {
 		// Budget line: worded by the app, shown as given when it is not empty
 		if info.Budget != "" {
 			parts = append(parts, "budget "+info.Budget)
+		}
+
+		// Compact role: where the summary request goes, worded here from the
+		// app's facts; omitted when the app names no endpoint.
+		if info.CompactEndpoint != "" {
+			if info.CompactUnusable {
+				parts = append(parts, "compact "+info.CompactEndpoint+" not usable; main used")
+			} else {
+				parts = append(parts, "compact "+info.CompactEndpoint+"/"+info.CompactModel)
+			}
 		}
 
 		// Compaction percent

@@ -96,8 +96,9 @@ The columns:
   `quick` appears on the main endpoint's row. `-` means no role. `main` chooses
   the endpoint for a request. `fallback` is used only when a request to `main`
   fails; see [When the main endpoint fails](#when-the-main-endpoint-fails).
-  `compact` and `quick` do not yet choose an endpoint: compaction, including
-  `/compact`, is sent to `main`, and no request is sent to `quick`.
+  `compact` chooses the endpoint for a compaction's summary request, including
+  `/compact`; see [Compaction](#compaction). `quick` does not yet choose an
+  endpoint: no request is sent to it.
 
 `--json` prints the same rows as an indented JSON array. Each object has these
 keys:
@@ -478,6 +479,76 @@ says what to check.
 
 ---
 
+## Compaction
+
+When a conversation outgrows the context window, Kirsch summarises its middle with
+one model call. The first message and the last four turns are kept as they are, and
+the turns between them are replaced by the summary. `/compact` does the same on
+demand. Compaction needs at least six turns. With fewer, `/compact` shows
+`nothing to compact yet`, and no request is sent.
+
+**Where the summary goes.** The summary request goes to the endpoint the `compact`
+role names, with that endpoint's model. When `[models].compact` is empty, that is
+the main endpoint in effect, so a `/model` or `--model` choice applies to it. A
+separate compact endpoint has no fallback: if its call fails, the compaction fails,
+and `[models].fallback` is not tried. A compaction that runs on main keeps main's
+fallback. Its usage is priced at the model that answered the summary request. The
+settings are in [Models](configuration.md#models).
+
+**What `/status` shows.** `/status` has a `compact` part, placed before the
+compaction percentage. It takes one of two forms:
+
+- `compact <endpoint>/<model>` names the endpoint and model the summary goes to.
+- `compact <name> not usable; main used` means `[models].compact` names `<name>`,
+  but that endpoint cannot be used now, so the summary goes to main.
+
+**The notices.** When the compact endpoint cannot be used, the transcript shows this
+notice before the summary request:
+
+```text
+compact endpoint <name> is not usable (<reason>); compacting on <main>
+```
+
+`<reason>` is `no API key`, `unknown endpoint`, or the provider's build error on one
+line, with the key text replaced by `[key]`. The compaction then runs on main.
+
+When the summary request would not fit the compact model's context window, the
+transcript shows this notice before the summary request:
+
+```text
+compaction does not fit <compact endpoint>; compacting on <main>
+```
+
+Kirsch estimates the size of the summary request and compares it with the compact
+model's context window less the summary's output limit. The compaction then runs on
+main. Neither notice appears when no summary request is sent. If you see one, check
+the steps in [Troubleshooting](troubleshooting.md#compaction-went-to-main-instead-of-my-compact-endpoint).
+
+**The original task.** The summary ends with your first message again, so the task
+stays in view after compaction. The end of the summary reads:
+
+```text
+<summary text>
+
+Original task (verbatim):
+
+<the text of your first message>
+```
+
+The label is `Original task (verbatim):`. When the first message is longer than
+8000 characters, counted as Unicode characters, the line after the label reads
+instead:
+
+```text
+too long to repeat here; it is the first message of this conversation, unchanged
+```
+
+Your first message itself is never changed. A later compaction does not repeat the
+label. It leaves that ending out of its request, so the new summary carries the
+first message once.
+
+---
+
 ## Capping what a session spends
 
 Set a cap in your global config file, or for one run on the command line:
@@ -574,13 +645,13 @@ stack trace is never mistaken for one. `Tab` completes a unique prefix. `/c` and
 | Command | What it does |
 |---|---|
 | `/help` | The help overlay |
-| `/status` | A notice summarising the session — for example the model, endpoint, branch, dirty count, token totals and compaction level |
+| `/status` | A notice summarising the session — for example the model, endpoint, branch, dirty count, token totals, the compact endpoint and model, and compaction level |
 | `/diff` | The unstaged working-tree diff, in a modal |
 | `/files` | A notice listing the files changed by approved patches this session. A resumed session starts this list empty and does not rebuild it from the earlier transcript |
 | `/approvals` | Lists active session grants, and offers to clear them |
 | `/new` | Start a new session — confirms first if a turn is running |
 | `/model` | Open the model picker. It lists the endpoints that have an API key set, as `endpoint/model`. Up and Down (or `k` and `j`) choose, Enter switches, Esc or Ctrl+C cancels. While a turn or a compaction is running the composer is disabled, so `/model` cannot be typed. See [Switching model mid-session](#switching-model-mid-session) |
-| `/compact` | Compact the conversation history |
+| `/compact` | Compact the conversation history. The summary goes to the `compact` endpoint; see [Compaction](#compaction) |
 | `/quit` | Quit |
 | `/exit` | Quit — the same thing, spelt the other way |
 | `/copy` | Copy the last reply's text to the clipboard. See [Copying](#copying) |

@@ -807,7 +807,7 @@ trimmed, unparsed, except for `/copy` (below).
 | Command | Behaviour |
 |---|---|
 | `/help` | Help overlay |
-| `/status` | Notice: model, branch, dirty file count, session id, tokens (in/out/cache), compaction %, project-context file loaded, active grants |
+| `/status` | Notice: model, branch, dirty file count, session id, tokens (in/out/cache), compact endpoint/model or `compact <name> not usable; main used` (m6-d10, amendment 109 (8)), compaction %, project-context file loaded, active grants |
 | `/diff` | Diff modal on the working tree (`git diff`) (corrected, amendment 102) |
 | `/files` | Notice listing files touched this session |
 | `/approvals` | Notice listing active session grants; offers to clear (confirm prompt) |

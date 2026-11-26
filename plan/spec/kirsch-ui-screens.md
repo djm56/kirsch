@@ -772,9 +772,11 @@ hint                "↑↓ history · ⇧↑/Tab cards · /help"        muted  
   keys are never read from config files.
 - The not-a-Git-repo notice uses the same wording as the M1 `--workspace` path.
 - The unknown-model notice is dim and informational; it does not fail launch.
-- The opencode data-flow notice is shown only when the active endpoint is `opencode`,
-  per ADR 0008. It is part of this screen; `/status` carries the matching notice in
-  Task 7.
+- The opencode data-flow notice is shown when the effective main endpoint is `opencode`,
+  or when a usable compact endpoint is `opencode`, per ADR 0008 and amendment 109 (8).
+  An unusable compact endpoint does not count, because the summary goes to main then.
+  It is part of this screen; `/status` carries the matching notice in Task 7, decided
+  by the same rule.
 
 ---
 

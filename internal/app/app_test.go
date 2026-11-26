@@ -2220,7 +2220,8 @@ func TestCheckOnboardingMissingKeyNamesVariables(t *testing.T) {
 
 // TestCheckOnboardingKeyPresentSuppressesMessage is the positive control for
 // the absence of the missing-key notice (DIR-026). A fully configured
-// non-opencode endpoint must not emit onboarding data.
+// non-opencode main with no [models].compact set, so the compact role is main
+// too, must not emit onboarding data.
 func TestCheckOnboardingKeyPresentSuppressesMessage(t *testing.T) {
 	c := newCollector(0)
 	cfg := config.Defaults()
@@ -2285,21 +2286,24 @@ func TestCheckOnboardingUnknownModelFlag(t *testing.T) {
 	}
 }
 
-// TestCheckOnboardingEndpointKind verifies the active endpoint kind reaches the
-// TUI so it can gate the ADR 0008 opencode data-flow notice. screen 12.
-func TestCheckOnboardingEndpointKind(t *testing.T) {
+// TestCheckOnboardingEndpointName verifies the active endpoint's name reaches
+// the TUI in OnboardingStateMsg.Endpoint; each subtest asserts that field and
+// nothing else. The TUI copies the field into OnboardingState and decides
+// nothing from it: the ADR 0008 data-flow notice follows ShowDataFlowNotice,
+// which the tests in compact_role_test.go cover, not this test. screen 12.
+func TestCheckOnboardingEndpointName(t *testing.T) {
 	tests := []struct {
 		name   string
 		active string
 		ep     config.EndpointConfig
 	}{
 		{
-			name:   "opencode data-flow notice",
+			name:   "opencode endpoint name",
 			active: "opencode",
 			ep:     config.EndpointConfig{APIKeyEnv: "OPENCODE_API_KEY", Model: "minimax-m3"},
 		},
 		{
-			name:   "anthropic missing key",
+			name:   "anthropic endpoint name",
 			active: "anthropic",
 			ep:     config.EndpointConfig{APIKeyEnv: "ANTHROPIC_API_KEY", Model: "claude-sonnet-5-5"},
 		},
@@ -2865,7 +2869,11 @@ func TestRunCommandStreamsOutputToCard(t *testing.T) {
 }
 
 // TestStatusInfoDataFlowNoticeOpencodeOnly verifies the ADR 0008 notice flag is
-// set for the opencode endpoint and unset for any other endpoint.
+// set for an opencode main and unset for an anthropic main, with no
+// [models].compact set, so the compact role is main too. Despite the name, the
+// flag is not opencode-main only: a usable opencode compact endpoint sets it
+// under any main, which the tests in compact_role_test.go cover. The name is
+// kept because the Milestone 3 manual test sheets run it by name.
 func TestStatusInfoDataFlowNoticeOpencodeOnly(t *testing.T) {
 	testCases := []struct {
 		endpoint string

@@ -401,11 +401,12 @@ func scenarios() []scenario {
 		{Screen: "12", Unicode: true, Build: func(m *Model) {
 			m.status = Status{Endpoint: "opencode", Model: "unknown-model", Family: "unknown"}
 			m.onboarding = &OnboardingState{
-				NoAPIKey:     true,
-				KeyVars:      [2]string{"KIRSCH_OPENCODE_API_KEY", "OPENCODE_API_KEY"},
-				NotGitRepo:   true,
-				UnknownModel: true,
-				Endpoint:     "opencode",
+				NoAPIKey:           true,
+				KeyVars:            [2]string{"KIRSCH_OPENCODE_API_KEY", "OPENCODE_API_KEY"},
+				NotGitRepo:         true,
+				UnknownModel:       true,
+				Endpoint:           "opencode",
+				ShowDataFlowNotice: true,
 			}
 		}},
 	}

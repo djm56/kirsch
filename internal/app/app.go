@@ -58,8 +58,10 @@ type turnGenKey struct{}
 type compactionParams struct {
 	estimatedTokens int    // estimated token count for the pending request
 	contextWindow   int    // model's context window in tokens
-	modelID         string // the model ID for cost computation
-	maxOutput       int    // model's max output in tokens (for compaction's maxTokens)
+	modelID         string // the main model's ID, for cost computation and for pricing a compaction that runs on main
+	// getenv is the lookup Submit resolved the main key through; the compact
+	// endpoint's key resolves through it too. Nil means the App's own lookup.
+	getenv func(string) string
 }
 
 // ApprovalRequest describes what is being asked for approval.
@@ -2089,6 +2091,13 @@ func (a *App) StatusInfo(getenv func(string) string) tui.StatusInfoMsg {
 	contextFile, contextSize := a.contextState()
 	budget := costCapStatusLine(a.cfg.Session.MaxCostUSD, spentUSD, a.modelInfo(ep.Model).Pricing)
 
+	// The compact role as the endpoint table and the keys show it: the endpoint
+	// and model a summary request goes to, or that the endpoint cannot be used
+	// and main is. This cannot see the size check of amendment 109 (5), which
+	// needs a conversation, so a summary that does not fit still shows the
+	// compact endpoint here. The data-flow notice follows this same view.
+	compactEndpoint, compactModel, compactUnusable := a.compactRoleFor(getenv, epName, ep.Model)
+
 	return tui.StatusInfoMsg{
 		Endpoint:           epName,
 		BaseURLHost:        hostOnly(ep.BaseURL),
@@ -2096,7 +2105,10 @@ func (a *App) StatusInfo(getenv func(string) string) tui.StatusInfoMsg {
 		ProxyHost:          proxyHost(getenv),
 		ContextFile:        contextFile,
 		ContextSize:        contextSize,
-		ShowDataFlowNotice: epName == "opencode",
+		CompactEndpoint:    compactEndpoint,
+		CompactModel:       compactModel,
+		CompactUnusable:    compactUnusable,
+		ShowDataFlowNotice: dataFlowNotice(epName, compactEndpoint, compactUnusable),
 		DirtyCount:         dirtyCount,
 		SessionID:          sessionID,
 		TokensIn:           tokensIn,
@@ -2133,7 +2145,8 @@ func proxyHost(getenv func(string) string) string {
 
 // CheckOnboarding inspects the active endpoint and sends an OnboardingStateMsg
 // to the TUI when the user needs to see something before starting: a missing
-// API key, an unknown model, or (for opencode) the ADR 0008 data-flow notice.
+// API key, an unknown model, or the ADR 0008 data-flow notice (see
+// dataFlowNotice for when it applies).
 // It is safe to call from outside the Bubble Tea event loop.
 func (a *App) CheckOnboarding(getenv func(string) string) {
 	msg, say, ok := a.onboardingFor(a.mainEndpoint(), getenv)
@@ -2145,8 +2158,9 @@ func (a *App) CheckOnboarding(getenv func(string) string) {
 
 // onboardingFor works out the onboarding state for endpoint epName, with the
 // key resolved through getenv. ok is false when the endpoint is not in the
-// config. say is false for a fully configured non-opencode endpoint (a key, a
-// known model), which has nothing to tell the user.
+// config. say is false for a fully configured endpoint (a key, a known model)
+// when the data-flow notice does not apply either: the notice follows
+// amendment 109 (8), through compactRoleFor and dataFlowNotice, as /status does.
 func (a *App) onboardingFor(epName string, getenv func(string) string) (msg tui.OnboardingStateMsg, say, ok bool) {
 	ep, ok := a.cfg.Provider.Endpoints[epName]
 	if !ok {
@@ -2165,7 +2179,9 @@ func (a *App) onboardingFor(epName string, getenv func(string) string) (msg tui.
 		UnknownModel: !info.Known,
 		Endpoint:     epName,
 	}
-	say = msg.NoAPIKey || msg.UnknownModel || msg.Endpoint == "opencode"
+	compactEndpoint, _, compactUnusable := a.compactRoleFor(getenv, epName, ep.Model)
+	msg.ShowDataFlowNotice = dataFlowNotice(epName, compactEndpoint, compactUnusable)
+	say = msg.NoAPIKey || msg.UnknownModel || msg.ShowDataFlowNotice
 	return msg, say, true
 }
 
@@ -2318,8 +2334,8 @@ func (a *App) Submit(userText string, getenv func(string) string) {
 	compParams := compactionParams{
 		estimatedTokens: estimated,
 		contextWindow:   info.ContextWindow,
-		maxOutput:       info.MaxOutput,
 		modelID:         ep.Model,
+		getenv:          getenv,
 	}
 	a.RunTurn(ag, a.conv, userText, compParams)
 }
@@ -2582,12 +2598,13 @@ func (a *App) sendAsyncSequence(msgs []tea.Msg) {
 // sendAsyncSequenceFenced is sendAsyncSequence with each message fenced to gen:
 // a message is delivered only if gen is still the current session generation
 // when its turn comes (see deliverIfCurrent), so what a cancelled turn still
-// has queued never reaches the TUI's new session. Submit (its refusals and its
-// BudgetMsg), RunTurn, flushStore, recordCompactionUsage and the fallback hook
-// send through it;
-// send is the fenced sender for callers that wait for delivery.
-// sendAsyncSequence stays for messages that belong to no turn, for example
-// notices, approval resolutions and onboarding.
+// has queued never reaches the TUI's new session. A message that belongs to one
+// session generation, so that it must be dropped when the session is replaced
+// before it is delivered, goes through it with that generation; this includes a
+// notice raised by a turn or a compaction. send is the fenced sender for callers
+// that wait for delivery. sendAsyncSequence stays for messages that are not tied
+// to a generation, for example the restore of a resumed session, approval
+// resolutions, SendNotice and the startup onboarding.
 func (a *App) sendAsyncSequenceFenced(gen uint64, msgs []tea.Msg) {
 	a.sendSequence(msgs, gen, true)
 }
@@ -2677,9 +2694,11 @@ func (a *App) CancelTurn() {
 // translated into one of the plain-field messages in internal/tui/messages.go
 // before it crosses into the Bubble Tea program. architecture.md §3.
 //
-// compParams contains the estimated token count, context window, and max output
-// needed to determine whether compaction should run before the turn. Compaction
-// runs on the turn's goroutine, after BeginTurn, so CancelTurn/Esc cancels it.
+// compParams carries the estimated token count and context window of the main
+// model, which decide whether compaction runs before the turn, the main model's
+// id, and the key lookup. The summary request goes where resolveCompaction
+// sends it, which need not be the main model. Compaction runs on the turn's
+// goroutine, after BeginTurn, so CancelTurn/Esc cancels it.
 func (a *App) RunTurn(ag *agent.Agent, conv *agent.Conversation, userText string, compParams compactionParams) {
 	ctx := a.BeginTurn()
 	// Submit holds opMu here and NewSession holds it across its generation
@@ -2725,18 +2744,30 @@ func (a *App) RunTurn(ag *agent.Agent, conv *agent.Conversation, userText string
 		threshold := budget * 75 / 100
 
 		if compParams.estimatedTokens > threshold {
+			// The trigger above is measured against the main model's window.
+			// The summary goes to the compact role's endpoint, or to the main
+			// model when that endpoint cannot take it (amendment 109 (2), (5)).
+			getenv := compParams.getenv
+			if getenv == nil {
+				getenv = a.envLookup()
+			}
+			target := a.resolveCompaction(getenv, ag.Model, compParams.modelID, conv)
 			// Announce compaction only when there is something to compact, so
 			// the nothing-to-compact path does not flash the status.
+			// resolveCompaction sets a notice only when there is something to
+			// compact, and it is handed to the outbox here, before the summary
+			// request is sent.
 			if _, _, ok := session.PlanCompaction(conv.Messages); ok {
-				a.sendAsyncSequenceFenced(gen, []tea.Msg{tui.CompactingMsg{}})
+				announce := []tea.Msg{tui.CompactingMsg{}}
+				if target.notice != "" {
+					announce = []tea.Msg{tui.NoticeMsg{Text: target.notice}, tui.CompactingMsg{}}
+				}
+				a.sendAsyncSequenceFenced(gen, announce)
 			}
-			// The summary call is capped at the output reserve as well as the
-			// model's own maximum: the context is already at least 75% full.
-			maxTokens := min(compParams.maxOutput, outputReserve)
-			comp, err := a.runCompaction(ctx, ag.Model, conv, maxTokens)
+			comp, err := a.runCompaction(ctx, target.model, conv, target.maxTokens)
 			// Record before the switch: the summary call is billed whether or
 			// not the compaction was applied.
-			a.recordCompactionUsage(gen, comp, answeredModel(ag.Model, compParams.modelID))
+			a.recordCompactionUsage(gen, comp, answeredModel(target.model, target.modelID))
 			switch {
 			case errors.Is(err, context.Canceled):
 				// Cancelled: runCompaction returned before touching conv or
@@ -3411,6 +3442,155 @@ func (a *App) ResolveToolApproval(id int64, decision policy.Decision) {
 	a.Resolve(id, outcome)
 }
 
+// compactTarget is where one compaction's summary request goes.
+type compactTarget struct {
+	model     agent.Model // the model that takes the summary request
+	modelID   string      // its configured model id, for the catalog and pricing
+	maxTokens int         // the output cap of the summary request
+	// notice is the transcript notice to send before the summary request, or
+	// empty. It is set only when the compact endpoint was passed over for main.
+	notice string
+}
+
+// emptyTools is a tool set with no definitions, for sizing a request that carries
+// none: the summary request has no tools.
+type emptyTools struct{}
+
+// Describe returns no tool definitions.
+func (emptyTools) Describe() []agent.ToolSpec { return nil }
+
+// Invoke returns the zero result; the size estimator calls Describe only.
+func (emptyTools) Invoke(context.Context, agent.ToolCall) agent.ToolResult { return agent.ToolResult{} }
+
+// compactEndpointOf returns the endpoint that plays the compact role when main
+// is the endpoint in effect for main: [models].compact when it is set, and main
+// otherwise (model.Roles.Endpoint).
+func (a *App) compactEndpointOf(main string) string {
+	compact, err := model.Roles{Main: main, Compact: a.cfg.Models.Compact}.Endpoint(model.RoleCompact)
+	if err != nil {
+		return main
+	}
+	return compact
+}
+
+// compactEndpoint returns the endpoint that plays the compact role and the
+// endpoint that plays main. main is mainEndpoint, the session's effective main
+// with the m6-d9 override included, and not the configured main
+// (cfg.MainEndpoint, which is [models].main or [provider].default) that
+// cfg.Roles carries; the compact role is placed against that effective main.
+func (a *App) compactEndpoint() (compact, main string) {
+	main = a.mainEndpoint()
+	return a.compactEndpointOf(main), main
+}
+
+// compactRoleFor reports the compact role as the endpoint table and the keys
+// show it, for main endpoint mainName whose model is mainModel: the endpoint
+// the role names, its model, and whether it cannot be used. When the role names
+// mainName, that is mainName and mainModel, usable. When the endpoint is a
+// separate one that buildCompactModel cannot build, unusable is true and model
+// is empty, and the summary goes to mainName. It does not look at a
+// conversation, so it cannot see the size check of amendment 109 (5).
+func (a *App) compactRoleFor(getenv func(string) string, mainName, mainModel string) (endpoint, modelID string, unusable bool) {
+	name := a.compactEndpointOf(mainName)
+	if name == mainName {
+		return mainName, mainModel, false
+	}
+	pm, cep, _ := a.buildCompactModel(getenv, name)
+	if pm == nil {
+		return name, "", true
+	}
+	return name, cep.Model, false
+}
+
+// dataFlowNotice reports whether the ADR 0008 notice shows: when the main
+// endpoint is opencode, or when the compact endpoint is opencode and usable,
+// so the summary request goes there. An unusable compact endpoint is not the
+// one the summary goes to (main is). Every surface that shows the notice,
+// /status and the onboarding screen, decides through this one rule
+// (amendment 109 (8)).
+func dataFlowNotice(mainName, compactName string, compactUnusable bool) bool {
+	serving := compactName
+	if compactUnusable {
+		serving = mainName
+	}
+	return mainName == "opencode" || serving == "opencode"
+}
+
+// buildCompactModel builds the model for the separate compact endpoint named
+// name, with no fallback and no fallback hook: a summary request sent to a
+// separate compact endpoint has none (amendment 109 (3)). The model a
+// compaction uses when it runs on the effective main is the main model the
+// caller holds, which keeps its fallback, not the one built here. It returns a
+// nil model and a short reason when the endpoint is unknown, its key does not
+// resolve through getenv, or its provider does not build. The reason never
+// contains the key: a build error's text has the key text replaced by [key],
+// and SanitizeSingleLine then strips escape sequences, caps each line's width
+// and turns newlines into spaces. It has no cap on the total length.
+func (a *App) buildCompactModel(getenv func(string) string, name string) (*providerModel, config.EndpointConfig, string) {
+	ep, ok := a.cfg.Provider.Endpoints[name]
+	if !ok {
+		return nil, ep, "unknown endpoint"
+	}
+	key, _ := ep.ResolveKey(getenv)
+	if key == "" {
+		return nil, ep, "no API key"
+	}
+	prov, err := a.providerBuilder(name, ep, key, a.version, a.sessionID, a.log)
+	if err != nil {
+		return nil, ep, tui.SanitizeSingleLine(strings.ReplaceAll(err.Error(), key, "[key]"))
+	}
+	return a.newProviderModel(name, prov, ep), ep, ""
+}
+
+// resolveCompaction picks the model a compaction's summary request goes to.
+// mainModel is the model main turns use, with its fallback, and mainID its
+// configured model id.
+//
+// The request goes to the compact role's endpoint (compactEndpoint) unless:
+//   - that endpoint is the main endpoint, in which case it is mainModel and no
+//     notice is set;
+//   - conv has nothing to compact, in which case no call will be made and it is
+//     mainModel, with nothing built and no notice;
+//   - the endpoint is not usable (buildCompactModel), in which case it is
+//     mainModel and the notice says why; or
+//   - the summary request's estimate, from estimateTokens, exceeds the compact
+//     model's context window less the summary cap, in which case it is
+//     mainModel and the notice says it does not fit.
+//
+// The summary cap is min(model MaxOutput, outputReserve) for whichever model
+// takes the request. A compact model built here has no fallback; mainModel keeps
+// the fallback it carries (amendment 109 (3)).
+func (a *App) resolveCompaction(getenv func(string) string, mainModel agent.Model, mainID string, conv *agent.Conversation) compactTarget {
+	onMain := compactTarget{
+		model:     mainModel,
+		modelID:   mainID,
+		maxTokens: min(a.modelInfo(mainID).MaxOutput, outputReserve),
+	}
+	name, main := a.compactEndpoint()
+	if name == main {
+		return onMain
+	}
+	if _, _, ok := session.PlanCompaction(conv.Messages); !ok {
+		return onMain
+	}
+
+	pm, ep, reason := a.buildCompactModel(getenv, name)
+	if pm == nil {
+		onMain.notice = fmt.Sprintf("compact endpoint %s is not usable (%s); compacting on %s", name, reason, main)
+		return onMain
+	}
+
+	info := a.modelInfo(ep.Model)
+	maxTokens := min(info.MaxOutput, outputReserve)
+	req, _ := session.SummaryRequest(conv.Messages, maxTokens)
+	estimated := estimateTokens(req.System, "", &agent.Conversation{Messages: req.Messages}, emptyTools{})
+	if estimated > info.ContextWindow-maxTokens {
+		onMain.notice = fmt.Sprintf("compaction does not fit %s; compacting on %s", name, main)
+		return onMain
+	}
+	return compactTarget{model: pm, modelID: ep.Model, maxTokens: maxTokens}
+}
+
 // runCompaction summarises the middle of conv.Messages with one model call,
 // replaces conv.Messages with the compacted result, and records
 // compaction.applied. maxTokens caps the summary request's output.
@@ -3644,8 +3824,10 @@ func (a *App) beginManualCompact() (ctx context.Context, conv *agent.Conversatio
 // blocks for the whole summary call, so the TUI runs it inside a tea.Cmd and
 // keeps its busy state until the returned message arrives. The outcome is the
 // return value. Messages also go out through recordCompactionUsage and
-// flushStore, and through fallbackHook when the summary call falls back, each
-// fenced to the generation it started under.
+// flushStore, through a notice when resolveCompaction passed the compact
+// endpoint over for main, and through fallbackHook when a summary call on main
+// falls back, each fenced to the generation it started under. A summary call on
+// a separate compact endpoint has no fallback.
 //
 // It gets its own turn context from BeginTurn, so CancelTurn (Esc) cancels
 // it, and it goes through runCompaction, the path RunTurn uses, so the
@@ -3653,11 +3835,12 @@ func (a *App) beginManualCompact() (ctx context.Context, conv *agent.Conversatio
 // compaction.applied record are shared. Outcomes are classified with
 // errors.Is. The store is flushed on every exit, as RunTurn does.
 //
-// Ordering: the fallback notice goes through the async outbox, while the
-// outcome returns as the tea.Cmd result, so they reach the TUI by different
-// routes. For any fallback outcome, the notice can reach the TUI after the
-// ManualCompactMsg. This is the same race internal/tui/update.go records for
-// flushStore's ErrorMsg.
+// Ordering: the fallback notice and the compaction notice (resolveCompaction's
+// notice) go through the async outbox, while the outcome returns as the tea.Cmd
+// result, so they reach the TUI by different routes. For any outcome that
+// raises either notice, the notice can reach the TUI after the ManualCompactMsg.
+// This is the same race internal/tui/update.go records for flushStore's
+// ErrorMsg.
 func (a *App) ManualCompact(getenv func(string) string) tui.ManualCompactMsg {
 	ctx, conv, done, ok := a.beginManualCompact()
 	if !ok {
@@ -3676,16 +3859,19 @@ func (a *App) ManualCompact(getenv func(string) string) tui.ManualCompactMsg {
 		}
 	}
 	ep := a.cfg.Provider.Endpoints[a.mainEndpoint()]
-	maxTokens := min(a.modelInfo(ep.Model).MaxOutput, outputReserve)
+	target := a.resolveCompaction(getenv, active, ep.Model, conv)
 
 	a.storeMu.Lock()
 	store := a.store
 	a.storeMu.Unlock()
 
-	comp, err := a.runCompaction(ctx, active, conv, maxTokens)
+	if target.notice != "" {
+		a.sendAsyncSequenceFenced(gen, []tea.Msg{tui.NoticeMsg{Text: target.notice}})
+	}
+	comp, err := a.runCompaction(ctx, target.model, conv, target.maxTokens)
 	// Record before classifying the outcome: the summary call is billed whether
 	// or not the compaction was applied.
-	a.recordCompactionUsage(gen, comp, answeredModel(active, ep.Model))
+	a.recordCompactionUsage(gen, comp, answeredModel(target.model, target.modelID))
 	a.flushStore(gen, store)
 
 	switch {
