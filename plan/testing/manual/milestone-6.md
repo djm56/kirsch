@@ -1334,7 +1334,229 @@ You should see one line, which carries `"ok":false` and the fixed text. The crew
 
 ---
 
-*Test steps for m6-d7 to be added when it lands.*
+### m6-d7 — Doom-loop approval card
+
+**Technical checks (crew)**
+
+Run these from the top folder of Kirsch. Each command names its expected result.
+The outputs were captured on 2026-11-26 with Go 1.26.11 (the toolchain in `go.mod`),
+on the working tree that holds the m6-d7 changes, before the m6-d7 commit. Before the
+operator steps, `bin/kirsch` was rebuilt with `npm run build`, because the binary from
+before the change does not carry it.
+
+1. `go test -count=1 -run 'Loop|CallKey' ./internal/agent/`
+   Expected: a line starting `ok`, no line starting `FAIL`, then the prompt returns.
+
+   ```
+   ok  	github.com/djm56/kirsch/internal/agent	0.631s
+   ```
+
+2. `go test -count=1 -run 'ApproveLoop|LoopRejection|LoopApprover|MaxTurns' ./internal/app/`
+   Expected: a line starting `ok`, no line starting `FAIL`, then the prompt returns.
+
+   ```
+   ok  	github.com/djm56/kirsch/internal/app	0.882s
+   ```
+
+3. `go test -count=1 -run 'LoopCard' ./internal/tui/`
+   Expected: a line starting `ok`, no line starting `FAIL`, then the prompt returns.
+
+   ```
+   ok  	github.com/djm56/kirsch/internal/tui	0.554s
+   ```
+
+4. `go test -count=1 ./internal/arch/`
+   Expected: a line starting `ok`, no line starting `FAIL`, then the prompt returns.
+
+   ```
+   ok  	github.com/djm56/kirsch/internal/arch	1.094s
+   ```
+
+5. `npm run test:m6-fake-endpoint`
+   Expected: one `PASS` line for each case, no line starting `FAIL`, and the last
+   line reads `passed=N failed=0`, where N is the number of `PASS` lines.
+
+   Captured output (2026-11-26):
+
+   ```
+   > kirsch@0.2.0-dev test:m6-fake-endpoint
+   > bash scripts/m6-fake-endpoint-test.sh
+
+   PASS 200 stream body
+   PASS sequence 529,200
+   PASS last entry repeats (got 200,529,529,529,)
+   PASS retry-after on 429
+   PASS no retry-after on 500
+   PASS 404 on other path
+   PASS large POST to a wrong path gets 404 (got 404; real path 200)
+   PASS start fails and reaps a server that never prints (start rc 1, alive rc 1, 0s)
+   PASS other methods 404 (got GET=404,PUT=404,DELETE=404,OPTIONS=404,PATCH=404,BREW=404,HEAD=404)
+   PASS no key, body or path in output (leaked: none)
+   PASS tool-cut-off: cut-off call first, text after (input: invalid {"path": "README.m)
+   PASS no tool-cut-off: first 200 is the text reply
+   PASS tool-cut-off after a 529: the first 200 is the cut-off call
+   PASS repeat-tool: same call each time, new id each time (toolu_repeat_1 read_file {"path":_"README.md"} tool_use | toolu_repeat_2 read_file {"path":_"README.md"} tool_use | toolu_repeat_3 read_file {"path":_"README.md"} tool_use)
+   PASS repeat-tool with tool-cut-off exits 2 (exit 2)
+   PASS bad --sequence exits 2 (exit 2)
+   PASS --sequence 1xx exits 2 (exit 2)
+   PASS --sequence 204 exits 2 (exit 2)
+   PASS --sequence 304 exits 2 (exit 2)
+   PASS bad --port 70000 exits 2 (exit 2)
+   PASS bad --port 0 exits 2 (exit 2)
+   PASS bad --retry-after -1 exits 2 (exit 2)
+   PASS bad --retry-after +5 exits 2 (exit 2)
+   passed=23 failed=0
+   ```
+
+**Fake endpoint**
+
+The steps use `scripts/m6-fake-endpoint.py` with one copy on port 8789, in its own
+Terminal tab, from the kirsch folder. If a copy from m6-d6 is still running on 8789,
+stop it with Ctrl-C first.
+
+```bash
+python3 scripts/m6-fake-endpoint.py --port 8789 --sequence 200 --repeat-tool
+```
+
+Every 200 reply the copy sends is the same `read_file` call on `README.md`, with the same
+input each time and a new call id on each reply. Kirsch runs the call, sends the result
+back, and gets the same call again, which is what a model stuck in a loop does. The copy
+listens on `127.0.0.1` only, prints one line for each request it answers, and never
+prints your key, the headers or the body. If it prints `cannot bind 127.0.0.1:8789`,
+another program is using that port. Stop the copy with Ctrl-C when you finish.
+
+**Your steps (operator)**
+
+**Execution context for this section.** As in m6-d5 and m6-d6, run the steps in a
+Terminal in which you have sourced `scripts/m6-test-env.sh`. Sourcing the setup script
+rewrites `config.toml`, so write the config below after you source it, and do not source
+the script again between steps.
+
+Before step 1, in the Kirsch tab, run:
+
+```bash
+source scripts/m6-test-env.sh
+cat > ~/kirsch-m6-test/config/kirsch/config.toml <<'EOF'
+[session]
+storage_dir = "~/kirsch-m6-test/data"
+
+[provider.fake]
+base_url = "http://127.0.0.1:8789/v1"
+auth = "x-api-key"
+api_key_env = "FAKE_ENDPOINT_KEY"
+model = "fake-model"
+
+[models]
+main = "fake"
+EOF
+export FAKE_ENDPOINT_KEY=key-m6d7-check
+cd ~/kirsch-m6-test/repo
+```
+
+The key variable needs only a non-empty value; the fake does not check it.
+
+Each step below says where a call number comes from. The crew counted the fake's replies
+within one message: the first reply of a message carries call 1, the next carries call 2,
+and so on. Your numbers should match the crew's, but the screen is what you check.
+
+**Step 1 — the card, and y.** In the Kirsch tab, run `"$KIRSCH_BIN" --new`. Type
+`read the README`, press Enter, and wait. Calls 1 and 2 run, each with a card that reads `✓ ok`, and no
+approval card appears for them. Call 3 is held. The crew saw the card at call 3. The
+screen read:
+
+```
+▾ read_file README.md · lines 1-1 · <1ms · ✓ ok
+  ┌──────────────────────────────────────────────────────────────────────────┐
+  │ 1   A test folder for Kirsch.                                            │
+  └──────────────────────────────────────────────────────────────────────────┘
+◐ read_file README.md · running
+┌─ approval required ──────────────────────────────────────────────────────┐
+│ repeated tool call                                                       │
+│                                                                          │
+│ read_file requested 3 times in a row with the same input                 │
+│                                                                          │
+│ [y] run it again   [n] stop the turn                                     │
+└──────────────────────────────────────────────────────────────────────────┘
+fake-model · ⠹ awaiting approval · in 15 out 27 cache 0/0 · $? context 1% full
+>                                                (input disabled, Esc cancels)
+y approve · n reject · Esc cancel
+```
+
+Press `y`. The held call runs, and its card changes to a line that reads
+`▸ repeated tool call read_file · 364ms · ✓ approved`. The crew saw the next approval
+card appear at call 6. The screen read the same as above, with the card's head line and
+elapsed time changed. Do not press a key on this second card yet.
+
+- [ ] m6-d7 step 1: the first card names `read_file`, the `y` makes the call run, and the second card appears later, with the same action keys.
+
+**Step 2 — n.** On the second card, press `n`. You should see the held call's card
+change to `▾ read_file README.md · ⊘`, a line `▸ repeated tool call read_file · 12.2s · ✗ rejected`
+(the elapsed time varies), and the dim notice below. The crew saw:
+
+```
+▾ read_file README.md · ⊘
+▸ repeated tool call read_file · 12.2s · ✗ rejected
+· turn stopped — a repeated tool call was not run
+fake-model · idle · in 30 out 54 cache 0/0 · $?
+> ▌
+↑↓ history · ⇧↑/Tab cards · /help
+```
+
+No error card appears. The prompt is back.
+
+- [ ] m6-d7 step 2: the notice `turn stopped — a repeated tool call was not run` appears, the prompt returns, and there is no error card.
+
+**Step 3 — a new message starts the count again.** Type `read the README again`, press
+Enter, and wait. Calls 1 and 2 of this message run with `✓ ok` cards and no approval card. The card
+appears at call 3 of this message. The crew saw the card read the same as
+in step 1. Do not press a key yet.
+
+- [ ] m6-d7 step 3: no approval card appears at the first call of the new message, and the card appears at its third call.
+
+**Step 4 — a and d do nothing.** On the card from step 3, press `a`, wait two seconds,
+then press `d`, and wait two seconds. The card stays on the screen with its action
+keys. The footer line stays `y approve · n reject · Esc cancel`, and no detail view opens.
+The crew saw both as described. Then press `n`. The notice appears as it did in step 2.
+
+The footer line names `y approve` and `n reject`, while the card names `run it again` and
+`stop the turn`. The crew saw this on each card. It is recorded as found and is carried
+under *Open from m6-d7* in `plan/PROGRESS.md`.
+
+- [ ] m6-d7 step 4: `a` and `d` leave the card as it is, and `n` then gives the notice.
+
+**Step 5 — the session file.** Type `/quit` and press Enter in the Kirsch tab. Then run:
+
+```bash
+grep -h '"type":"turn.completed"' "$(ls -t ~/kirsch-m6-test/data/sessions/*/*.jsonl | head -1)"
+grep -h 'not run: the user stopped' "$(ls -t ~/kirsch-m6-test/data/sessions/*/*.jsonl | head -1)"
+```
+
+You should see a `turn.completed` line for each turn that ended with `n`, each reading
+`"status":"cancelled"`: the turn that ended in step 2 and the turn that ended in step 4.
+The second command prints a `tool.completed` line for each rejected call. The crew saw:
+
+```
+{"v":1,"type":"turn.completed","status":"cancelled"}
+{"v":1,"type":"turn.completed","status":"cancelled"}
+{"v":1,"type":"tool.completed","id":"toolu_repeat_15","ok":false,"content":"not run: the user stopped this turn after the same call was repeated with the same input","truncated":false}
+{"v":1,"type":"tool.completed","id":"toolu_repeat_18","ok":false,"content":"not run: the user stopped this turn after the same call was repeated with the same input","truncated":false}
+```
+
+The file does not contain the word `loop_rejected`. The kind of the rejected result is not
+written to the session file, and the notice text is not written there either. The
+rejected call is recorded by its `"ok":false` and its fixed content.
+
+- [ ] m6-d7 step 5: each turn that ended with `n` has a `turn.completed` line with `"status":"cancelled"`, and each rejected call has a `tool.completed` line with `"ok":false` and the fixed content above.
+
+**Not observed by the crew**
+
+- **Esc while the card is up.** Not observed by the crew. The crew did not press Esc in
+  this run, so no screen for it exists.
+- **Widths other than 80 columns.** Not observed by the crew. The crew used 80 columns.
+- **A real Terminal window.** Not observed by the crew. The crew ran Kirsch through a
+  pseudo-terminal and read the screen with a terminal emulator.
+
+When you finish, stop the copy with Ctrl-C.
 
 ---
 

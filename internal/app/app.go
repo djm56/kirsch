@@ -328,6 +328,59 @@ func (te *toolExecutor) Describe() []agent.ToolSpec {
 	return out
 }
 
+var _ agent.LoopApprover = (*toolExecutor)(nil)
+
+// loopRejectedNotice is the text of the notice card RunTurn sends when a turn
+// ends with agent.ErrLoopRejected.
+const loopRejectedNotice = "turn stopped — a repeated tool call was not run"
+
+// loopCardTitle is the title of the card ApproveLoop puts to the user.
+const loopCardTitle = "repeated tool call"
+
+// ApproveLoop implements agent.LoopApprover. It puts a loop card (kind
+// tui.ApprovalKindLoop) to the user through askApproval, the machinery
+// Request uses, so the card is registered with Resolve and sent fenced to the
+// turn generation ctx carries. The card is not linked to a tool card and never
+// offers a session grant: CanApproveForSession is false, and the approval is
+// recorded with policy.OperationUnspecified, which policy.Grant refuses.
+//
+// It returns true for ApprovalOutcomeOnce, and for ApprovalOutcomeSession,
+// which no key on a loop card gives: Resolve's grant attempt fails, because
+// policy.Grant refuses policy.OperationUnspecified, so Resolve tells the TUI
+// the card was approved once, and returning true makes the call run as the
+// card says. It returns false and no error for ApprovalOutcomeDeny. When the
+// wait ends because ctx is done it returns ctx.Err(); because the root context
+// is done, that error; and when the wait ended with a cancelled answer from
+// Resolve while neither is done, context.Canceled.
+func (te *toolExecutor) ApproveLoop(ctx context.Context, c agent.ToolCall, repeats int) (bool, error) {
+	a := te.app
+	app := &approval{
+		id:        a.approveID.Add(1),
+		decision:  make(chan ApprovalOutcome, 1), // buffered: capacity 1
+		operation: policy.OperationUnspecified,
+	}
+	outcome, _ := a.askApproval(ctx, app, tui.ApprovalRequestedMsg{
+		Description: loopCardTitle,
+		Kind:        tui.ApprovalKindLoop,
+		Subject:     c.Name,
+		Detail:      []string{fmt.Sprintf("%s requested %d times in a row with the same input", c.Name, repeats)},
+	})
+	switch outcome {
+	case ApprovalOutcomeOnce, ApprovalOutcomeSession:
+		return true, nil
+	case ApprovalOutcomeCancelled:
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if err := a.rootCtx.Err(); err != nil {
+			return false, err
+		}
+		return false, context.Canceled
+	default:
+		return false, nil
+	}
+}
+
 // Invoke implements agent.Tools. It sends ToolStartedMsg and ToolCompletedMsg
 // for the call, reusing the app-side tool ID allocated by adaptTurnEvent when
 // EventToolCallStart was seen, or allocating a new one when it was not.
@@ -2465,27 +2518,33 @@ func (a *App) RunTurn(ag *agent.Agent, conv *agent.Conversation, userText string
 		err := ag.Turn(ctx, conv, userText, emit)
 
 		var status string
-		var final tea.Msg
+		var final []tea.Msg
 		switch {
 		case err == nil:
 			status = "success"
-			final = tui.TurnCompleteMsg{}
+			final = []tea.Msg{tui.TurnCompleteMsg{}}
 		case errors.Is(err, context.Canceled):
 			status = "cancelled"
-			final = tui.TurnCancelledMsg{}
+			final = []tea.Msg{tui.TurnCancelledMsg{}}
+		case errors.Is(err, agent.ErrLoopRejected):
+			// The user rejected a loop card, so a repeated call did not run.
+			// That is a stop, not a failure: a notice card, then the
+			// cancelled ending, and no error card.
+			status = "cancelled"
+			final = []tea.Msg{tui.NoticeMsg{Text: loopRejectedNotice}, tui.TurnCancelledMsg{}}
 		default:
 			status = "error"
-			final = tui.TurnErrorMsg{
+			final = []tea.Msg{tui.TurnErrorMsg{
 				Kind:    turnErrorKind(err),
 				Message: err.Error(),
 				Detail:  turnErrorDetail(err),
-			}
+			}}
 		}
 		if store != nil {
 			store.RecordTurnCompleted(status)
 		}
 
-		a.sendAsyncSequenceFenced(gen, []tea.Msg{final})
+		a.sendAsyncSequenceFenced(gen, final)
 		a.flushStore(gen, store)
 	}()
 }
@@ -2835,10 +2894,6 @@ func (a *App) Request(ctx context.Context, req ApprovalRequest) (ApprovalOutcome
 		operation: req.Operation,
 	}
 
-	a.approveMu.Lock()
-	a.approvals[id] = app
-	a.approveMu.Unlock()
-
 	// Calculate whether session approval is possible by consulting policy.
 	// Both the operation type AND the specific argv must be acceptable.
 	// If session grants are disabled (e.g. because another instance is running),
@@ -2863,9 +2918,7 @@ func (a *App) Request(ctx context.Context, req ApprovalRequest) (ApprovalOutcome
 		// Unspecified operation should not occur in practice.
 	}
 
-	// Send the approval message to the TUI.
-	a.send(a.turnGen(ctx), tui.ApprovalRequestedMsg{
-		ID:                   id,
+	return a.askApproval(ctx, app, tui.ApprovalRequestedMsg{
 		ToolID:               tool.ToolIDFrom(ctx),
 		Description:          req.Description,
 		Kind:                 kindString(req.Operation),
@@ -2879,11 +2932,27 @@ func (a *App) Request(ctx context.Context, req ApprovalRequest) (ApprovalOutcome
 		DiffAdded:            diffAdded,
 		DiffRemoved:          diffRemoved,
 	})
+}
 
-	// Block on three things:
-	// 1. User decision via the buffered channel
-	// 2. Turn cancellation (user pressed Esc)
-	// 3. Root cancellation (process shutting down)
+// askApproval is the machinery Request and ApproveLoop share. It records app
+// in the approvals map under app.id, so that Resolve finds it, sets msg.ID to
+// app.id, so the TUI keys the card by the same ID, and sends msg to the TUI,
+// fenced to the turn generation ctx carries. It then blocks until the
+// user's decision arrives on app.decision, ctx finishes (the user pressed Esc)
+// or the root context finishes (the process is shutting down). The approvals
+// entry is removed on every return. A finished ctx or root context
+// gives ApprovalOutcomeCancelled and a nil error; the decision case returns the
+// outcome Resolve sent and the grant error it recorded, if any.
+func (a *App) askApproval(ctx context.Context, app *approval, msg tui.ApprovalRequestedMsg) (ApprovalOutcome, error) {
+	id := app.id
+	msg.ID = id
+
+	a.approveMu.Lock()
+	a.approvals[id] = app
+	a.approveMu.Unlock()
+
+	a.send(a.turnGen(ctx), msg)
+
 	select {
 	case outcome := <-app.decision:
 		a.approveMu.Lock()

@@ -747,8 +747,11 @@ func (m Model) receiveApprovalRequest(msg ApprovalRequestedMsg) (tea.Model, tea.
 	// Architecture.md §3 rule 4: TUI state is mutated only inside Update.
 
 	kind := ApprovalPatch // default
-	if msg.Kind == "command" {
+	switch msg.Kind {
+	case "command":
 		kind = ApprovalCommand
+	case ApprovalKindLoop:
+		kind = ApprovalLoop
 	}
 
 	// GrantScope holds the argv prefix for display; it's non-empty iff [a] is offered.
@@ -1427,6 +1430,8 @@ func (m Model) openDetail(lay Layout) Model {
 				Kind: ModalContent, Title: "approval detail",
 				Source: it.ID, Lines: it.Approval.Detail,
 			})
+		case ApprovalLoop:
+			// A loop card has no detail view: its whole body is on the card.
 		}
 	case KindError:
 		m.openModal(ModalState{

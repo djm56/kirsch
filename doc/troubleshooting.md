@@ -886,6 +886,42 @@ terminal, which the terminal can use to set the clipboard.
 - **Large copies.** Some terminals drop a very long OSC 52 sequence. Copy less at a
   time: `/copy code N` takes one code block, and `c` takes one reply.
 
+### Kirsch asks before running a repeated tool call
+
+**What you see.** A card titled `repeated tool call`. Its body names a tool, and its
+only keys are `[y]` and `[n]`:
+
+```text
+┌─ approval required ──────────────────────────────────────────────────────┐
+│ repeated tool call                                                       │
+│                                                                          │
+│ read_file requested 3 times in a row with the same input                 │
+│                                                                          │
+│ [y] run it again   [n] stop the turn                                     │
+└──────────────────────────────────────────────────────────────────────────┘
+```
+
+**What happens.** During one turn, the model asked for the same tool call, with the
+same input, in a row up to the threshold. Kirsch holds the next repeat instead of
+running it. Nothing has failed. The card is a check on a model that may be stuck
+repeating a call. The body names the tool and the length of the run.
+
+**What to do.**
+
+- Press `y` if the repeated call is what you want. It runs. Kirsch asks again only
+  when the same call has repeated in a row up to the threshold once more.
+- Press `n` if the model is going round in circles. The call does not run, the model
+  is told that it was not run, and the turn stops with the notice
+  `turn stopped — a repeated tool call was not run`. No error card appears. Send a
+  new message to carry on; the count starts again.
+- `Esc` also stops the turn.
+
+A model that is stuck usually repeats a call because its last result did not answer
+what it needed, or because the request was unclear. A clearer instruction usually
+helps more than pressing `y` again: name the file or the value you want, say what the
+output should show, or say what to do when a call gives the same result. For the
+card's keys, see [usage.md](usage.md#the-approval-model).
+
 ---
 
 ## If the report does not explain it

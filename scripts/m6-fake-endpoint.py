@@ -7,7 +7,7 @@ the operator can watch Kirsch's retry behaviour without a real provider.
 
     python3 scripts/m6-fake-endpoint.py --port 8789 --sequence 529,529,200
         [--retry-after SECONDS] [--text "Hello from the fake endpoint."]
-        [--tool-cut-off]
+        [--tool-cut-off | --repeat-tool]
 
 Each request takes the next status from --sequence; once the sequence is used up
 the last entry repeats. A 200 returns a short streaming reply carrying --text.
@@ -38,6 +38,14 @@ which is what a reply cut off at the output limit looks like. Every later 200
 reply is the --text reply, so the next request, the one that carries Kirsch's
 answer to the cut-off call, gets plain text. Kirsch shows the cut-off notice,
 the failed tool card, then that text. Statuses other than 200 are unaffected.
+
+With --repeat-tool, every 200 reply is a complete read_file call, ended by
+stop_reason tool_use, and it is the same call each time: the same name and the
+same input, with a new tool_use id on each reply. Kirsch runs the call, sends
+the result, and gets the same call again, which is what a model stuck in a loop
+does; the loop guard asks the user before it runs a call it has now been asked
+for several times in a row with the same input. Statuses other than 200 are
+unaffected. --repeat-tool and --tool-cut-off cannot be combined.
 
 Stop it with Ctrl-C. Python 3 standard library only.
 """
@@ -109,6 +117,34 @@ def cut_off_body():
     ]).encode("utf-8")
 
 
+# The input every --repeat-tool reply carries, as the JSON text streamed in one
+# input_json_delta. It is a constant so every reply has the same input.
+REPEAT_INPUT = '{"path": "README.md"}'
+
+
+def repeat_tool_body(n):
+    """Return the streaming reply for --repeat-tool's n-th 200.
+
+    A complete read_file tool_use block, then stop_reason tool_use. The name and
+    the input are the same on every reply; only the id, which carries n, differs.
+    """
+    return "".join([
+        sse("message_start", {"type": "message_start",
+                              "message": {"usage": {"input_tokens": 5, "output_tokens": 0}}}),
+        sse("content_block_start", {"type": "content_block_start", "index": 0,
+                                    "content_block": {"type": "tool_use", "id": "toolu_repeat_%d" % n,
+                                                      "name": "read_file", "input": {}}}),
+        sse("content_block_delta", {"type": "content_block_delta", "index": 0,
+                                    "delta": {"type": "input_json_delta",
+                                              "partial_json": REPEAT_INPUT}}),
+        sse("content_block_stop", {"type": "content_block_stop", "index": 0}),
+        sse("message_delta", {"type": "message_delta",
+                              "delta": {"stop_reason": "tool_use"},
+                              "usage": {"output_tokens": 9}}),
+        sse("message_stop", {"type": "message_stop"}),
+    ]).encode("utf-8")
+
+
 def error_body(status):
     """Return the Anthropic-shaped JSON error body for a non-200 status."""
     return json.dumps({"type": "error",
@@ -142,7 +178,7 @@ class State:
             return self.count, status, 0
 
 
-def make_handler(state, retry_after, text, tool_cut_off):
+def make_handler(state, retry_after, text, tool_cut_off, repeat_tool):
     """Build the request handler class bound to the given state and options."""
 
     class Handler(BaseHTTPRequestHandler):
@@ -177,7 +213,12 @@ def make_handler(state, retry_after, text, tool_cut_off):
             n, status, ok_n = state.next()
             sent_retry_after = False
             if status == 200:
-                body = cut_off_body() if tool_cut_off and ok_n == 1 else success_body(text)
+                if repeat_tool:
+                    body = repeat_tool_body(ok_n)
+                elif tool_cut_off and ok_n == 1:
+                    body = cut_off_body()
+                else:
+                    body = success_body(text)
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
             else:
@@ -251,7 +292,12 @@ def parse_args(argv):
     p.add_argument("--tool-cut-off", action="store_true",
                    help="make the first 200 reply a read_file call cut off mid-JSON by max_tokens; "
                         "later 200 replies carry --text")
+    p.add_argument("--repeat-tool", action="store_true",
+                   help="make every 200 reply the same complete read_file call, with a new "
+                        "tool_use id each time; cannot be combined with --tool-cut-off")
     a = p.parse_args(argv)
+    if a.tool_cut_off and a.repeat_tool:
+        p.error("--tool-cut-off and --repeat-tool cannot be combined")
 
     def integer(label, raw, lo, hi):
         """Return raw as an int in lo-hi (hi None: no upper bound); usage error otherwise."""
@@ -272,15 +318,15 @@ def parse_args(argv):
     retry_after = None
     if a.retry_after is not None:
         retry_after = integer("--retry-after", a.retry_after, 0, None)
-    return port, sequence, retry_after, a.text, a.tool_cut_off
+    return port, sequence, retry_after, a.text, a.tool_cut_off, a.repeat_tool
 
 
 def main(argv):
     """Serve on 127.0.0.1 until interrupted. Returns 1 if the port cannot be bound."""
-    port, sequence, retry_after, text, tool_cut_off = parse_args(argv)
+    port, sequence, retry_after, text, tool_cut_off, repeat_tool = parse_args(argv)
     state = State(sequence)
     try:
-        server = ThreadingHTTPServer((HOST, port), make_handler(state, retry_after, text, tool_cut_off))
+        server = ThreadingHTTPServer((HOST, port), make_handler(state, retry_after, text, tool_cut_off, repeat_tool))
     except OSError as e:
         print("m6-fake-endpoint: cannot bind %s:%d: %s" % (HOST, port, e), file=sys.stderr)
         return 1

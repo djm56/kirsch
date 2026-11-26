@@ -429,6 +429,32 @@ Truncation markers where caps were hit upstream: `‹truncated — 200KB cap›`
 - `n` → rejected; returned to the model as a tool result so it can adapt.
 - A refused session grant now confirms as approved (allow-once), because the command runs.
 - Only one approval is pending at a time; input capture is exclusive (§5.1).
+- (m6-d7, amendment 106) **Loop card.** When the same tool call, with the same input,
+  is about to run again and the loop guard holds it, the user is asked first. The card
+  is an approval card of its own kind, titled `repeated tool call`; its body names the
+  tool and the length of the run, N, and nothing else:
+
+  ```
+  ┌─ approval required ─────────────────────────────┐
+  │ repeated tool call                              │
+  │                                                 │
+  │ read_file requested 3 times in a row with the   │
+  │ same input                                      │
+  │                                                 │
+  │ [y] run it again   [n] stop the turn            │
+  └─────────────────────────────────────────────────┘
+  ```
+
+  - The card says "requested", never "run": a call the user stops has not run.
+  - `y` lets the call run; the card then collapses to `▸ repeated tool call read_file · ✓ approved`.
+    `n` stops the turn; the card collapses to `▸ repeated tool call read_file · ✗ rejected`.
+    Esc cancels the turn as it does for any approval.
+  - It has no `[a]` and no `[d]`. `a` does nothing on it and no session grant is ever
+    recorded for it. `d` opens nothing, and the hint row names no detail key.
+  - It is linked to no tool card, so it does not fold away when approved (§3.8); it stays
+    as the collapsed line above.
+  - Rejecting ends the turn as cancelled and adds the notice `turn stopped — a repeated
+    tool call was not run` (§3.7). It is not an error card.
 
 ### 3.5 Thinking card
 

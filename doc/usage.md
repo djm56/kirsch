@@ -263,6 +263,10 @@ dropped. `j` and `k` are not navigation keys here, so they release the card.
 `PgUp` and `PgDn` are navigation keys: they neither release the card nor scroll
 the transcript.
 
+On a repeated tool call card, `a` and `d` do nothing, because that card offers no
+session grant and has no detail view. `y` and `n` are the only answers. See
+[the approval model](#the-approval-model).
+
 ### A modal is open
 
 | Key | Action |
@@ -626,6 +630,23 @@ that setting when you expect a card and none appears:
 `y` approves this one action. `n` rejects it. `d` shows you exactly what it
 would do — the diff for a patch, the full command and its environment for a
 command — before you answer.
+
+**A repeated tool call asks too.** Within one turn, when the model asks for the same
+tool call with the same input in a row up to the threshold, Kirsch holds the next
+repeat and shows a card titled `repeated tool call`. The body names the tool and says
+how many times in a row it was asked for with the same input. Its only keys are
+`[y] run it again   [n] stop the turn`.
+
+- `y` runs the call. The count starts again, so the next card waits until the same
+  call has repeated the threshold number of times in a row.
+- `n` does not run the call. Kirsch tells the model that the call was not run, shows
+  the notice `turn stopped — a repeated tool call was not run`, and ends the turn as
+  cancelled. No error card appears.
+- `Esc` cancels the turn while the card is up.
+
+A new message from you starts a new count, and so does a call with a different tool
+name or different input. The card never offers a session grant: `a` does nothing on
+it, and no session grant is recorded for it.
 
 **`a` grants for the session, and only commands offer it.** A session grant
 means "stop asking me about this command for the rest of this session"; it is

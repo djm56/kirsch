@@ -136,13 +136,16 @@ type ToolCard struct {
 	ApprovalItem ItemID // linked approval card; zero if unlinked
 }
 
-// ApprovalKind distinguishes the two approval variants, which differ in whether
-// they may offer a session grant.
+// ApprovalKind distinguishes the approval variants, which differ in whether
+// they may offer a session grant and in the actions they show.
 type ApprovalKind uint8
 
 const (
 	ApprovalPatch ApprovalKind = iota + 1
 	ApprovalCommand
+	// ApprovalLoop asks whether a repeated tool call may run again. It has no
+	// session grant and no detail view.
+	ApprovalLoop
 )
 
 // ApprovalOutcome is how the user resolved an approval.

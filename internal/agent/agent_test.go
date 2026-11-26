@@ -1571,6 +1571,9 @@ func TestMaxTurnGuard(t *testing.T) {
 	h.tools.results = map[string]ToolResult{
 		"read_file": {OK: true, Content: "body"},
 	}
+	// Every round makes the same call, which the loop guard would put to the
+	// user; this test is about the round limit, so the user always approves.
+	h.agent.Tools = &approvingTools{fakeTools: h.tools, answer: func(int) bool { return true }}
 
 	err := h.turn("go")
 	if err == nil {

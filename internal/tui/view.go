@@ -941,14 +941,20 @@ func (m Model) hintRow(lay Layout) string {
 		} else {
 			// Check if pending approval offers session grant
 			items := []string{"y approve"}
+			loop := false
 			if m.pendingApproval != 0 {
 				if it, _, ok := m.tr.Find(m.pendingApproval); ok {
 					if it.Approval.OffersSessionGrant() {
 						items = append(items, "a session")
 					}
+					loop = it.Approval.Kind == ApprovalLoop
 				}
 			}
-			items = append(items, "n reject", "d detail", "Esc cancel")
+			items = append(items, "n reject")
+			if !loop {
+				items = append(items, "d detail")
+			}
+			items = append(items, "Esc cancel")
 			hint = strings.Join(items, " "+m.gly.Bullet+" ")
 		}
 

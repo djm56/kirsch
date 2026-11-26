@@ -421,6 +421,12 @@ type Agent struct {
 //   - Without tool calls, Turn returns nil. With tool calls, they are invoked
 //     sequentially, in order, each with a copy of its ToolCall, and every result
 //     goes into one user message that is appended and recorded.
+//   - Each known tool call that is to be invoked is put to a loop guard first;
+//     the guard lives for this Turn only. See loopGuard, LoopApprover and
+//     ErrLoopRejected. The guard notes the call it is given before it decides,
+//     and Turn notes some calls it answers without running, among them the
+//     calls of a StopMaxTokens message, below, none of which is invoked.
+//     invokeTools says which calls are noted and which are not.
 //   - Where the assistant message's StopReason is StopMaxTokens and it
 //     has tool calls, none is invoked: each gets an error result of kind
 //     reply_cut_off with fixed content, Tools is told through UnrunReporter when
@@ -453,6 +459,7 @@ func (a *Agent) Turn(ctx context.Context, conv *Conversation, userText string, e
 
 	toolRounds := 0
 	hallucinationRetries := 0
+	guard := &loopGuard{}
 
 	for {
 		if toolRounds >= defaultMaxToolRounds {
@@ -495,6 +502,9 @@ func (a *Agent) Turn(ctx context.Context, conv *Conversation, userText string, e
 		// The round counts toward toolRounds but is not a hallucination.
 		if assistant.StopReason == StopMaxTokens {
 			results := cutOffResults(calls)
+			for _, tc := range calls {
+				guard.note(tc)
+			}
 			if rep, ok := a.Tools.(UnrunReporter); ok {
 				for i, tc := range calls {
 					rep.Unrun(ctx, copyToolCall(tc), results[i])
@@ -505,12 +515,12 @@ func (a *Agent) Turn(ctx context.Context, conv *Conversation, userText string, e
 			continue
 		}
 
-		results, hasHallucination, err := a.invokeTools(ctx, calls)
+		results, hasHallucination, err := a.invokeTools(ctx, guard, calls)
 		if err != nil {
-			// Cancellation after the assistant message was appended must leave a
-			// result block for every tool_use id, with cancelled for the calls
-			// that did not finish.
-			if errors.Is(err, context.Canceled) {
+			// Cancellation, a rejected loop and a failed loop approval after the
+			// assistant message was appended must leave a result block for every
+			// tool_use id, with cancelled for the calls that did not finish.
+			if errors.Is(err, context.Canceled) || errors.Is(err, ErrLoopRejected) || errors.Is(err, errLoopApproval) {
 				a.appendMessage(conv, resultMessage(results))
 			}
 			return err
@@ -591,11 +601,24 @@ func (a *Agent) streamAssistant(ctx context.Context, req Request, emit func(Even
 // reported as cancelled, or as policy_denied when the failing result itself was
 // policy_denied. A call to an unknown tool name is reported as
 // tool_input_invalid and is counted as a hallucination, but it is not invoked.
+// guard sees the calls in the order they are reached; loopGuard.note says
+// which are counted. admit notes the call it is given before it decides, so a
+// known call is noted whether it is allowed, refused or its approval fails, and
+// it stays noted when ctx finishes while it is in flight. An unknown-tool call
+// is noted, and so is each call after it in the message, though those are
+// answered as cancelled. When a call returns a failing result, each call after
+// it is noted and answered as skipped. Not noted: the calls after a refused
+// call, after a call whose approval failed and after a call that was in flight
+// when ctx finished, and a call reached after ctx is done. A call the guard
+// holds back and does not let through gets a loop_rejected result and the returned
+// error is ErrLoopRejected; if the approval itself fails, the call gets a
+// cancelled result and the error wraps what failed. Either way every later call
+// is reported as cancelled.
 //
 // Cancellation is respected between invocations and while an invocation is in
 // flight: the current call and all remaining calls are reported as cancelled.
 // The returned error is the context error.
-func (a *Agent) invokeTools(ctx context.Context, calls []ToolCall) ([]ResultBlock, bool, error) {
+func (a *Agent) invokeTools(ctx context.Context, guard *loopGuard, calls []ToolCall) ([]ResultBlock, bool, error) {
 	results := make([]ResultBlock, len(calls))
 	hasHallucination := false
 	known := a.knownToolNames()
@@ -617,10 +640,28 @@ func (a *Agent) invokeTools(ctx context.Context, calls []ToolCall) ([]ResultBloc
 			// hallucinated names, so this is a chosen reading.
 			hasHallucination = true
 			results[i] = unknownToolResult(tc.ID, tc.Name, a.toolNamesList())
+			guard.note(tc)
 			for j := i + 1; j < len(calls); j++ {
+				guard.note(calls[j])
 				results[j] = cancelledResult(calls[j].ID)
 			}
 			return results, hasHallucination, nil
+		}
+
+		// A known call is put to the loop guard before it runs. A rejection,
+		// or an approval that failed, answers this call and every later one of
+		// the message and ends the turn.
+		allowed, gerr := guard.admit(ctx, a.Tools, tc)
+		if gerr != nil || !allowed {
+			results[i] = cancelledResult(tc.ID)
+			if gerr == nil {
+				results[i] = loopRejectedResult(tc.ID)
+				gerr = ErrLoopRejected
+			}
+			for j := i + 1; j < len(calls); j++ {
+				results[j] = cancelledResult(calls[j].ID)
+			}
+			return results, hasHallucination, gerr
 		}
 
 		out := make(chan ToolResult, 1)
@@ -645,6 +686,7 @@ func (a *Agent) invokeTools(ctx context.Context, calls []ToolCall) ([]ResultBloc
 			}
 			if !res.OK {
 				for j := i + 1; j < len(calls); j++ {
+					guard.note(calls[j])
 					results[j] = shortCircuitResult(calls[j].ID, res.ErrorKind)
 				}
 				return results, hasHallucination, nil

@@ -261,21 +261,27 @@ func TestRunTurnMapsContextOverflowToTurnErrorMsg(t *testing.T) {
 }
 
 // TestRunTurnMapsMaxTurnsExceededToTurnErrorMsg checks the sentinel mapping for
-// the max_turns_exceeded error kind.
+// the max_turns_exceeded error kind. The model repeats one call in every
+// round, so the loop guard puts loop cards to the user; resolveLoopCards
+// approves each one, which is what lets the turn run on to the round limit. The
+// test waits for the turn's final message and not for a message count, because
+// the number of cards depends on the guard's threshold.
 func TestRunTurnMapsMaxTurnsExceededToTurnErrorMsg(t *testing.T) {
-	c := newCollector(51)
+	c := newCollector(1000)
 	a := testApp(t, "repo-small", c)
 	defer a.Close()
 	a.reg.Register(fakeTool{})
 
-	round := 0
+	stop := make(chan struct{})
+	defer close(stop)
+	resolveLoopCards(a, c, ApprovalOutcomeOnce, stop)
+
 	ag := &agent.Agent{
 		Model: &fakeModel{
 			stream: func(_ context.Context, onEvent func(agent.Event)) (agent.Message, error) {
 				onEvent(agent.Event{Type: agent.EventToolCallStart, ToolCall: &agent.ToolCall{ID: "call", Name: "fake_tool"}})
 				onEvent(agent.Event{Type: agent.EventToolCallEnd, ToolCall: &agent.ToolCall{ID: "call", Name: "fake_tool"}})
 				onEvent(agent.Event{Type: agent.EventMessageDone})
-				round++
 				return agent.Message{
 					Role: agent.RoleAssistant,
 					Content: []agent.Block{{
@@ -288,7 +294,15 @@ func TestRunTurnMapsMaxTurnsExceededToTurnErrorMsg(t *testing.T) {
 	}
 
 	a.RunTurn(ag, &agent.Conversation{}, "hi", compactionParams{})
-	msgs := c.wait(t, 5*time.Second)
+	var msgs []any
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		msgs = c.snapshot()
+		if findMsgType[tui.TurnErrorMsg](msgs) || findMsgType[tui.TurnCancelledMsg](msgs) || findMsgType[tui.TurnCompleteMsg](msgs) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 
 	if !findMsgType[tui.TurnErrorMsg](msgs) {
 		t.Fatalf("want TurnErrorMsg, got %#v", msgs)
@@ -296,6 +310,17 @@ func TestRunTurnMapsMaxTurnsExceededToTurnErrorMsg(t *testing.T) {
 	errMsg := findMsg[tui.TurnErrorMsg](msgs)
 	if errMsg.Kind != "max_turns_exceeded" {
 		t.Errorf("kind = %q, want max_turns_exceeded", errMsg.Kind)
+	}
+	// The approving path was taken: the turn reached the limit through loop
+	// cards, none of which stopped it.
+	loopCards := 0
+	for _, m := range msgs {
+		if req, ok := m.(tui.ApprovalRequestedMsg); ok && req.Kind == tui.ApprovalKindLoop {
+			loopCards++
+		}
+	}
+	if loopCards == 0 {
+		t.Error("the repeated call put no loop card to the user")
 	}
 }
 

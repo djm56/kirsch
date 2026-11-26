@@ -427,6 +427,67 @@ else
   ok "tool-cut-off after a 529 (server failed to start)" 1
 fi
 
+# repeat_calls — read the reply in $WORK/b and print "<tool_use id> <tool name>
+# <joined input_json_delta text> <stop_reason>", or "none" when it has no
+# tool_use block.
+repeat_calls() {
+  python3 -I - "$WORK/b" <<'PY'
+import json, sys
+tid = name = stop = None
+frags = []
+for line in open(sys.argv[1], encoding="utf-8"):
+    if not line.startswith("data: "):
+        continue
+    d = json.loads(line[6:])
+    cb = d.get("content_block", {})
+    if cb.get("type") == "tool_use":
+        tid, name = cb["id"], cb["name"]
+    delta = d.get("delta", {})
+    if delta.get("type") == "input_json_delta":
+        frags.append(delta["partial_json"])
+    if "stop_reason" in delta:
+        stop = delta["stop_reason"]
+print("none" if tid is None else "%s %s %s %s" % (tid, name, "".join(frags).replace(" ", "_"), stop))
+PY
+}
+
+# Case: --repeat-tool makes every 200 the same complete read_file call, with the
+# same name and input each time and a new id each time, ended by tool_use. Three
+# replies are compared, so a reply that varies on the second or third is caught.
+# The same server without the flag is the control that a 200 is otherwise text,
+# and a 529 ahead of the 200s stays an error.
+stop_server
+if start --sequence 529,200 --repeat-tool; then
+  post /v1/messages
+  first=$STATUS
+  post /v1/messages
+  r1=$(repeat_calls)
+  post /v1/messages
+  r2=$(repeat_calls)
+  post /v1/messages
+  r3=$(repeat_calls)
+  # Fields: id, name, input, stop_reason. Compare everything but the id.
+  tail1=${r1#* }
+  tail2=${r2#* }
+  tail3=${r3#* }
+  id1=${r1%% *}
+  id2=${r2%% *}
+  id3=${r3%% *}
+  [ "$first" = 529 ] && [ "$tail1" = "read_file {\"path\":_\"README.md\"} tool_use" ] \
+    && [ "$tail1" = "$tail2" ] && [ "$tail2" = "$tail3" ] \
+    && [ "$id1" != "$id2" ] && [ "$id2" != "$id3" ] && [ "$id1" != "$id3" ]
+  ok "repeat-tool: same call each time, new id each time ($r1 | $r2 | $r3)" $?
+else
+  ok "repeat-tool: same call each time, new id each time (server failed to start)" 1
+fi
+
+# Case: --repeat-tool and --tool-cut-off together are a usage error.
+stop_server
+p=$((20000 + RANDOM % 20000))
+bounded 5 --port "$p" --sequence 200 --repeat-tool --tool-cut-off
+[ "$RC" -eq 2 ] && grep -qF -- "--tool-cut-off and --repeat-tool cannot be combined" "$WORK/berr"
+ok "repeat-tool with tool-cut-off exits 2 (exit $RC)" $?
+
 # Bad arguments: each must exit 2 with its own message on stderr, within 5
 # seconds. The good-argument cases above are the control. Each runs on a free-
 # looking port so a regression that serves cannot collide with a real fake.

@@ -94,6 +94,10 @@ type NoticeMsg struct {
 	BeforeTool int64
 }
 
+// ApprovalKindLoop is the Kind of an ApprovalRequestedMsg that asks whether a
+// repeated tool call may run again. It is never offered a session grant.
+const ApprovalKindLoop = "loop"
+
 // ApprovalRequestedMsg asks the user for approval on an action. The ID
 // correlates it with the Resolve call that answers it.
 type ApprovalRequestedMsg struct {

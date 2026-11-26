@@ -324,6 +324,11 @@ func renderApproval(a *ApprovalCard, ctx renderCtx) []string {
 // actionRow builds the key row. [a] appears only where OffersSessionGrant says
 // it may, which for a patch is never. ADR 0006.
 func (a *ApprovalCard) actionRow(ctx renderCtx) string {
+	// A loop card asks a different question, whether to run the same call
+	// again, so its actions say that and it has no [a] and no detail key.
+	if a.Kind == ApprovalLoop {
+		return "[y] run it again   [n] stop the turn"
+	}
 	parts := []string{"[y] approve"}
 	if a.OffersSessionGrant() {
 		parts = append(parts, "[a] approve for session")
@@ -338,8 +343,15 @@ func (a *ApprovalCard) actionRow(ctx renderCtx) string {
 }
 
 func toolNameFor(a *ApprovalCard) string {
-	if a.Kind == ApprovalPatch {
+	switch a.Kind {
+	case ApprovalPatch:
 		return "apply_patch"
+	case ApprovalLoop:
+		// The resolved line of a loop card reads "repeated tool call <tool>",
+		// the tool's name being the card's Subject.
+		return "repeated tool call"
+	case ApprovalCommand:
+		return "run_command"
 	}
 	return "run_command"
 }
