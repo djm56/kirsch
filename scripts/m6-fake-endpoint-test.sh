@@ -351,6 +351,82 @@ else
   ok "no key, body or path in output (server failed to start)" 1
 fi
 
+# cut_input — read the reply in $WORK/b and print the tool input it streams, or
+# "none" when it streams none: the partial_json fragments joined, then "valid"
+# or "invalid" by whether they parse as JSON.
+cut_input() {
+  python3 -I - "$WORK/b" <<'PY'
+import json, sys
+frags = []
+for line in open(sys.argv[1], encoding="utf-8"):
+    if line.startswith("data: "):
+        d = json.loads(line[6:]).get("delta", {})
+        if d.get("type") == "input_json_delta":
+            frags.append(d["partial_json"])
+if not frags:
+    print("none")
+else:
+    text = "".join(frags)
+    try:
+        json.loads(text)
+        print("valid", text)
+    except ValueError:
+        print("invalid", text)
+PY
+}
+
+# Case: --tool-cut-off makes the first 200 a read_file call with unparseable
+# input and stop_reason max_tokens, and every later 200 the --text reply with
+# end_turn. The reply body is checked per request: the cut-off one carries
+# neither the text nor end_turn, the later ones neither max_tokens nor a tool
+# call. The same server without the flag is the control that a first 200 is
+# otherwise the text reply.
+stop_server
+if start --sequence 200 --text "marker-after-cut" --tool-cut-off; then
+  post /v1/messages
+  first_stop=$STATUS
+  first_input=$(cut_input)
+  grep -q '"stop_reason": "max_tokens"' "$WORK/b" && grep -q '"name": "read_file"' "$WORK/b" \
+    && ! grep -q 'marker-after-cut' "$WORK/b" && ! grep -q 'end_turn' "$WORK/b"
+  first_ok=$?
+  post /v1/messages
+  grep -q '"stop_reason": "end_turn"' "$WORK/b" && grep -q 'marker-after-cut' "$WORK/b" \
+    && ! grep -q 'max_tokens' "$WORK/b" && ! grep -q 'tool_use' "$WORK/b"
+  second_ok=$?
+  post /v1/messages
+  grep -q 'marker-after-cut' "$WORK/b" && ! grep -q 'max_tokens' "$WORK/b"
+  third_ok=$?
+  [ "$first_stop" = 200 ] && [ "${first_input%% *}" = invalid ] && [ "$first_ok" -eq 0 ] \
+    && [ "$second_ok" -eq 0 ] && [ "$third_ok" -eq 0 ]
+  ok "tool-cut-off: cut-off call first, text after (input: $first_input)" $?
+else
+  ok "tool-cut-off: cut-off call first, text after (server failed to start)" 1
+fi
+
+stop_server
+if start --sequence 200 --text "marker-plain"; then
+  post /v1/messages
+  grep -q 'marker-plain' "$WORK/b" && grep -q '"stop_reason": "end_turn"' "$WORK/b" \
+    && ! grep -q 'max_tokens' "$WORK/b" && [ "$(cut_input)" = none ]
+  ok "no tool-cut-off: first 200 is the text reply" $?
+else
+  ok "no tool-cut-off: first 200 is the text reply (server failed to start)" 1
+fi
+
+# Case: with --tool-cut-off the cut-off reply goes to the first 200, not the
+# first request. In 529,200 the 529 stays an error and the 200 after it is the
+# cut-off call.
+stop_server
+if start --sequence 529,200 --tool-cut-off; then
+  post /v1/messages
+  first=$STATUS
+  post /v1/messages
+  [ "$first" = 529 ] && [ "$STATUS" = 200 ] && grep -q '"stop_reason": "max_tokens"' "$WORK/b"
+  ok "tool-cut-off after a 529: the first 200 is the cut-off call" $?
+else
+  ok "tool-cut-off after a 529 (server failed to start)" 1
+fi
+
 # Bad arguments: each must exit 2 with its own message on stderr, within 5
 # seconds. The good-argument cases above are the control. Each runs on a free-
 # looking port so a regression that serves cannot collide with a real fake.

@@ -7,6 +7,7 @@ the operator can watch Kirsch's retry behaviour without a real provider.
 
     python3 scripts/m6-fake-endpoint.py --port 8789 --sequence 529,529,200
         [--retry-after SECONDS] [--text "Hello from the fake endpoint."]
+        [--tool-cut-off]
 
 Each request takes the next status from --sequence; once the sequence is used up
 the last entry repeats. A 200 returns a short streaming reply carrying --text.
@@ -30,6 +31,13 @@ value, for example FAKE_ENDPOINT_KEY=x):
     model = "fake-model"
     [models]
     main = "fake"
+
+With --tool-cut-off, the first 200 reply is not text: it is a read_file call
+whose input stops in the middle of its JSON, ended by stop_reason max_tokens,
+which is what a reply cut off at the output limit looks like. Every later 200
+reply is the --text reply, so the next request, the one that carries Kirsch's
+answer to the cut-off call, gets plain text. Kirsch shows the cut-off notice,
+the failed tool card, then that text. Statuses other than 200 are unaffected.
 
 Stop it with Ctrl-C. Python 3 standard library only.
 """
@@ -78,6 +86,29 @@ def success_body(text):
     ]).encode("utf-8")
 
 
+def cut_off_body():
+    """Return the streaming reply for a cut-off tool call.
+
+    A read_file tool_use block whose streamed input ends mid-JSON, then
+    stop_reason max_tokens. The input is not valid JSON on purpose.
+    """
+    return "".join([
+        sse("message_start", {"type": "message_start",
+                              "message": {"usage": {"input_tokens": 5, "output_tokens": 0}}}),
+        sse("content_block_start", {"type": "content_block_start", "index": 0,
+                                    "content_block": {"type": "tool_use", "id": "toolu_cutoff_1",
+                                                      "name": "read_file", "input": {}}}),
+        sse("content_block_delta", {"type": "content_block_delta", "index": 0,
+                                    "delta": {"type": "input_json_delta",
+                                              "partial_json": "{\"path\": \"README.m"}}),
+        sse("content_block_stop", {"type": "content_block_stop", "index": 0}),
+        sse("message_delta", {"type": "message_delta",
+                              "delta": {"stop_reason": "max_tokens"},
+                              "usage": {"output_tokens": 9}}),
+        sse("message_stop", {"type": "message_stop"}),
+    ]).encode("utf-8")
+
+
 def error_body(status):
     """Return the Anthropic-shaped JSON error body for a non-200 status."""
     return json.dumps({"type": "error",
@@ -88,20 +119,30 @@ class State:
     """The request counter and the status sequence, shared across handler threads."""
 
     def __init__(self, sequence):
-        """Start the counter at zero over a non-empty list of statuses."""
+        """Start the counters at zero over a non-empty list of statuses."""
         self.sequence = sequence
         self.count = 0
+        self.ok_count = 0
         self.lock = threading.Lock()
 
     def next(self):
-        """Return (request number, status) for the next request; past the end, the last status repeats."""
+        """Return (request number, status, 200 reply number) for the next request.
+
+        Past the end of the sequence the last status repeats. The 200 reply
+        number counts the 200 replies given so far, this one included, and is 0
+        for any other status.
+        """
         with self.lock:
             self.count += 1
             idx = min(self.count - 1, len(self.sequence) - 1)
-            return self.count, self.sequence[idx]
+            status = self.sequence[idx]
+            if status == 200:
+                self.ok_count += 1
+                return self.count, status, self.ok_count
+            return self.count, status, 0
 
 
-def make_handler(state, retry_after, text):
+def make_handler(state, retry_after, text, tool_cut_off):
     """Build the request handler class bound to the given state and options."""
 
     class Handler(BaseHTTPRequestHandler):
@@ -133,10 +174,10 @@ def make_handler(state, retry_after, text):
                 return
             self.drain_body(None)
 
-            n, status = state.next()
+            n, status, ok_n = state.next()
             sent_retry_after = False
             if status == 200:
-                body = success_body(text)
+                body = cut_off_body() if tool_cut_off and ok_n == 1 else success_body(text)
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
             else:
@@ -207,6 +248,9 @@ def parse_args(argv):
                    help="whole seconds for a Retry-After header on 429 and 529 replies")
     p.add_argument("--text", default="Hello from the fake endpoint.",
                    help="text carried by a 200 reply")
+    p.add_argument("--tool-cut-off", action="store_true",
+                   help="make the first 200 reply a read_file call cut off mid-JSON by max_tokens; "
+                        "later 200 replies carry --text")
     a = p.parse_args(argv)
 
     def integer(label, raw, lo, hi):
@@ -228,15 +272,15 @@ def parse_args(argv):
     retry_after = None
     if a.retry_after is not None:
         retry_after = integer("--retry-after", a.retry_after, 0, None)
-    return port, sequence, retry_after, a.text
+    return port, sequence, retry_after, a.text, a.tool_cut_off
 
 
 def main(argv):
     """Serve on 127.0.0.1 until interrupted. Returns 1 if the port cannot be bound."""
-    port, sequence, retry_after, text = parse_args(argv)
+    port, sequence, retry_after, text, tool_cut_off = parse_args(argv)
     state = State(sequence)
     try:
-        server = ThreadingHTTPServer((HOST, port), make_handler(state, retry_after, text))
+        server = ThreadingHTTPServer((HOST, port), make_handler(state, retry_after, text, tool_cut_off))
     except OSError as e:
         print("m6-fake-endpoint: cannot bind %s:%d: %s" % (HOST, port, e), file=sys.stderr)
         return 1

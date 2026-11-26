@@ -38,7 +38,20 @@ const (
 	toolErrPolicyDenied = "policy_denied"
 	toolErrCancelled    = "cancelled"
 	toolErrInputInvalid = "tool_input_invalid"
+	toolErrReplyCutOff  = "reply_cut_off"
 )
+
+// StopMaxTokens is the StopReason value of a message that stopped at the output
+// limit. It is the same string the provider package carries as
+// provider.StopMaxTokens: this package may not import provider, so the value is
+// repeated here as a plain string, and a test in the app package, which sees both,
+// pins the two equal.
+const StopMaxTokens = "max_tokens"
+
+// cutOffResultContent is the content of the error result given to every tool
+// call of a message that stopped at the output limit. It is fixed text so the
+// session log and the model both see the same words.
+const cutOffResultContent = "not run: the reply was cut off at the output limit before this call was complete; send it again with smaller input, or split the work into smaller steps"
 
 // defaultMaxToolRounds is the default number of tool rounds a Turn is allowed
 // before the max-turn guard trips.
@@ -313,6 +326,16 @@ type Tools interface {
 	Invoke(ctx context.Context, c ToolCall) ToolResult
 }
 
+// UnrunReporter is an optional interface a Tools implementation may also
+// implement. Turn calls Unrun for each call of a message that stopped at the
+// output limit, which Turn answers without invoking it, so that whatever shows
+// the call can show it as failed. Unrun gets the result block Turn appends to
+// the conversation for that call.
+type UnrunReporter interface {
+	// Unrun reports that call c was not invoked and was answered with r.
+	Unrun(ctx context.Context, c ToolCall, r ResultBlock)
+}
+
 // RecordKind says how a recorded message relates to the conversation.
 type RecordKind int
 
@@ -398,6 +421,12 @@ type Agent struct {
 //   - Without tool calls, Turn returns nil. With tool calls, they are invoked
 //     sequentially, in order, each with a copy of its ToolCall, and every result
 //     goes into one user message that is appended and recorded.
+//   - Where the assistant message's StopReason is StopMaxTokens and it
+//     has tool calls, none is invoked: each gets an error result of kind
+//     reply_cut_off with fixed content, Tools is told through UnrunReporter when
+//     it implements it, the results are appended and recorded as one user
+//     message, and the loop goes on. The round counts toward the tool-round
+//     limit and not toward the hallucination retries.
 //
 // Forwarding. emit gets each event the agent accepts, in arrival order, after the
 // agent has taken its own copy of the payload. An event that violates the protocol
@@ -457,6 +486,23 @@ func (a *Agent) Turn(ctx context.Context, conv *Conversation, userText string, e
 
 		if len(calls) == 0 {
 			return nil
+		}
+
+		// A message whose StopReason is StopMaxTokens may hold a call whose
+		// input was cut off, and the calls before it were written under the
+		// same cut-off reply. None of them is invoked: each gets the fixed
+		// error result and the loop goes on, so the model sees why next round.
+		// The round counts toward toolRounds but is not a hallucination.
+		if assistant.StopReason == StopMaxTokens {
+			results := cutOffResults(calls)
+			if rep, ok := a.Tools.(UnrunReporter); ok {
+				for i, tc := range calls {
+					rep.Unrun(ctx, copyToolCall(tc), results[i])
+				}
+			}
+			a.appendMessage(conv, resultMessage(results))
+			toolRounds++
+			continue
 		}
 
 		results, hasHallucination, err := a.invokeTools(ctx, calls)
@@ -655,6 +701,21 @@ func cancelledResult(callID string) ResultBlock {
 		IsError:   true,
 		ErrorKind: toolErrCancelled,
 	}
+}
+
+// cutOffResults returns one error result per call, each with the fixed
+// reply_cut_off content, in call order.
+func cutOffResults(calls []ToolCall) []ResultBlock {
+	results := make([]ResultBlock, len(calls))
+	for i, tc := range calls {
+		results[i] = ResultBlock{
+			CallID:    tc.ID,
+			Content:   cutOffResultContent,
+			IsError:   true,
+			ErrorKind: toolErrReplyCutOff,
+		}
+	}
+	return results
 }
 
 // shortCircuitResult returns the result block given to calls skipped after a

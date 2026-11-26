@@ -379,6 +379,21 @@ The line means the model had more to say and the limit stopped it. These help:
 A reply made only of thinking, with no text, that is cut off shows the line as
 it stops but not after a resume.
 
+**Tool calls in a cut-off reply.** Kirsch does not run any tool call in a reply
+that is cut off, including a call that was complete before the cut-off. Each such
+call gets a failed result with this text:
+
+```text
+not run: the reply was cut off at the output limit before this call was complete; send it again with smaller input, or split the work into smaller steps
+```
+
+When the card is drawn live, its head row shows `✗ not run: …`. The head row clips
+the text at the frame width, so on a narrow window you see only the start of the
+text. Kirsch then sends the next request. The model is told why, and it can ask
+again with smaller input or in smaller steps. That round counts toward the turn's
+tool-round limit, so a reply that keeps being cut off is stopped by that limit. The
+session file keeps each failed result, so `kirsch resume` shows the card again.
+
 ---
 
 ## How replies look

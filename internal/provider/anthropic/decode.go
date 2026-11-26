@@ -167,6 +167,11 @@ type decoder struct {
 	blocks       map[int]*blockState
 	stopReason   string // raw stop reason string; mapped to StopReason at message_stop
 	streamBytes  int64  // retained content bytes, checked against maxStreamBytes
+	// badToolInput is the error toolInput gave for the first tool call whose
+	// input was not a valid JSON object, or nil. The call is closed with input
+	// "{}" and the error is held until message_stop, which decides whether the
+	// stream fails with it (see dispatch).
+	badToolInput error
 }
 
 // Decode reads a Messages API SSE stream from r and reports it through onEvent.
@@ -180,6 +185,15 @@ type decoder struct {
 //   - Decode cannot interrupt a blocked Read, so the caller closes the body on
 //     cancellation.
 //   - Content block indexes must be integers in [0, 1023].
+//
+// A tool call whose input is not a valid JSON object does not fail the stream
+// at its block stop. It closes with a ToolCallEnd whose input is "{}", and the
+// error is held until message_stop: a stop reason of max_tokens finishes the
+// stream normally, any other fails it with that error. The stream is read on
+// after such a call, so later events, text deltas included, are emitted. A
+// protocol error later in the same stream, such as a duplicate block index or
+// an error event, ends it first and is the error returned, in place of the held
+// one. Either way a ToolCallEnd with input "{}" may precede the EventError.
 //
 // Memory is bounded by three caps. maxEventBytes (16 MiB) limits one pending SSE
 // event, maxBlockBytes (16 MiB) limits the content retained for one block, and
@@ -296,6 +310,12 @@ func (d *decoder) dispatch(we *wireEvent) (bool, error) {
 		}
 		d.messageUsage = overlayUsage(d.messageUsage, we.Usage)
 	case "message_stop":
+		// A tool call with invalid input is tolerated only when the message
+		// stopped at the output limit; any other stop reason fails the stream
+		// with the error toolInput gave.
+		if d.badToolInput != nil && mapStopReason(d.stopReason) != provider.StopMaxTokens {
+			return false, d.badToolInput
+		}
 		d.messageDone()
 		return true, nil
 	case "error":
@@ -494,8 +514,9 @@ func (d *decoder) appendToolInput(idx int, bs *blockState, partial string) error
 }
 
 // finishBlock emits the closing event for a stopped block: ThinkingDone for
-// normal or redacted thinking, ToolCallEnd for a tool call. Text and unknown
-// blocks emit nothing.
+// normal or redacted thinking, ToolCallEnd for a tool call. A tool call whose
+// input is not a valid JSON object closes with input "{}" and sets badToolInput.
+// Text and unknown blocks emit nothing.
 func (d *decoder) finishBlock(bs *blockState) error {
 	switch bs.kind {
 	case kindThinking:
@@ -511,7 +532,15 @@ func (d *decoder) finishBlock(bs *blockState) error {
 	case kindToolUse:
 		input, err := toolInput(bs)
 		if err != nil {
-			return err
+			// Not failed here: a call cut off at the output limit has
+			// incomplete input, and message_stop knows the stop reason.
+			// So the stream is read on and later events are emitted, and a
+			// later protocol error ends it first and is the error returned,
+			// in place of this one. The first bad input is the one held.
+			if d.badToolInput == nil {
+				d.badToolInput = err
+			}
+			input = json.RawMessage("{}")
 		}
 		return d.emit(provider.StreamEvent{
 			Type:     provider.EventToolCallEnd,

@@ -825,6 +825,22 @@ To give a reply more room, use a model with a larger output limit, by setting
 `provider.<name>.model` (see [configuration.md](configuration.md)). A model that
 Kirsch does not know gets 16384 tokens.
 
+**What you see on a tool card.** A tool card in the same reply shows a failed
+call, with this text in its head row:
+
+```text
+✗ not run: the reply was cut off at the output limit before this call was complete
+```
+
+**What happens.** This is the same cut-off, seen on a tool call. Kirsch did not run
+the call, because its reply reached the output limit. Kirsch sends the reason to the
+model in the next request, so the model knows the call was not run. The card and
+the reason are described in [usage.md](usage.md#a-reply-that-stops-early).
+
+**What to do.** Use the remedies under *What to do* above. Ask for less in one
+message, or split the work into two requests. To give a reply more room, use a
+model with a larger output limit.
+
 ### Copy did not reach my clipboard
 
 **What you see.** You pressed `c`, or ran `/copy`, and the hint under the

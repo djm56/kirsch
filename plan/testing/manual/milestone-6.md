@@ -1165,7 +1165,176 @@ When you finish, stop the copies with Ctrl-C.
 
 ---
 
-*Test steps for m6-d6 and m6-d7 to be added when those land.*
+### m6-d6 — Truncation guard
+
+**Technical checks (crew)**
+
+Run these from the top folder of Kirsch. Each command names its expected result.
+The outputs were captured on 2026-11-26 with Go 1.26.11 (the toolchain in `go.mod`),
+on the working tree that holds the m6-d6 changes, before the m6-d6 commit. Before the
+operator steps, `bin/kirsch` was rebuilt with `npm run build`, because the binary from
+before the change does not carry it.
+
+1. `go test -count=1 -run 'CutOff|MaxTokens|UnrunReporter|StopMaxTokens' ./internal/agent/ ./internal/app/`
+   Expected: a line starting `ok` for each package named, no line starting `FAIL`, then the prompt returns.
+
+   ```
+   ok  	github.com/djm56/kirsch/internal/agent	0.429s
+   ok  	github.com/djm56/kirsch/internal/app	0.819s
+   ```
+
+2. `go test -count=1 -run 'CutOffToolInput|InvalidToolInput' ./internal/provider/anthropic/`
+   Expected: a line starting `ok`, no line starting `FAIL`, then the prompt returns.
+
+   ```
+   ok  	github.com/djm56/kirsch/internal/provider/anthropic	0.235s
+   ```
+
+3. `go test -count=1 ./internal/arch/`
+   Expected: a line starting `ok`, no line starting `FAIL`, then the prompt returns.
+
+   ```
+   ok  	github.com/djm56/kirsch/internal/arch	1.404s
+   ```
+
+4. `npm run test:m6-fake-endpoint`
+   Expected: one `PASS` line for each case, no line starting `FAIL`, and the last
+   line reads `passed=N failed=0`, where N is the number of `PASS` lines.
+
+   Captured output (2026-11-26):
+
+   ```
+   > kirsch@0.2.0-dev test:m6-fake-endpoint
+   > bash scripts/m6-fake-endpoint-test.sh
+
+   PASS 200 stream body
+   PASS sequence 529,200
+   PASS last entry repeats (got 200,529,529,529,)
+   PASS retry-after on 429
+   PASS no retry-after on 500
+   PASS 404 on other path
+   PASS large POST to a wrong path gets 404 (got 404; real path 200)
+   PASS start fails and reaps a server that never prints (start rc 1, alive rc 1, 0s)
+   PASS other methods 404 (got GET=404,PUT=404,DELETE=404,OPTIONS=404,PATCH=404,BREW=404,HEAD=404)
+   PASS no key, body or path in output (leaked: none)
+   PASS tool-cut-off: cut-off call first, text after (input: invalid {"path": "README.m)
+   PASS no tool-cut-off: first 200 is the text reply
+   PASS tool-cut-off after a 529: the first 200 is the cut-off call
+   PASS bad --sequence exits 2 (exit 2)
+   PASS --sequence 1xx exits 2 (exit 2)
+   PASS --sequence 204 exits 2 (exit 2)
+   PASS --sequence 304 exits 2 (exit 2)
+   PASS bad --port 70000 exits 2 (exit 2)
+   PASS bad --port 0 exits 2 (exit 2)
+   PASS bad --retry-after -1 exits 2 (exit 2)
+   PASS bad --retry-after +5 exits 2 (exit 2)
+   passed=21 failed=0
+   ```
+
+**Fake endpoint**
+
+The steps use `scripts/m6-fake-endpoint.py` with one copy on port 8789, in its own
+Terminal tab, from the kirsch folder. If a copy from m6-d5 is still running on 8789,
+stop it with Ctrl-C first.
+
+```bash
+python3 scripts/m6-fake-endpoint.py --port 8789 --sequence 200 --tool-cut-off --text "Reply after the cut-off, m6-d6 check."
+```
+
+The first reply the copy sends is a `read_file` call cut off by the output limit. Every
+later reply carries the text after `--text`. The copy listens on `127.0.0.1` only, prints
+one line for each request it answers, and never prints your key, the headers or the body.
+If it prints `cannot bind 127.0.0.1:8789`, another program is using that port. Stop the
+copy with Ctrl-C when you finish.
+
+**Your steps (operator)**
+
+**Execution context for this section.** As in m6-d5, run the steps in a Terminal in
+which you have sourced `scripts/m6-test-env.sh`. Sourcing the setup script rewrites
+`config.toml`, so write the config below after you source it, and do not source the
+script again between steps.
+
+Before step 1, in the Kirsch tab, run:
+
+```bash
+source scripts/m6-test-env.sh
+cat > ~/kirsch-m6-test/config/kirsch/config.toml <<'EOF'
+[session]
+storage_dir = "~/kirsch-m6-test/data"
+
+[provider.fake]
+base_url = "http://127.0.0.1:8789/v1"
+auth = "x-api-key"
+api_key_env = "FAKE_ENDPOINT_KEY"
+model = "fake-model"
+
+[models]
+main = "fake"
+EOF
+export FAKE_ENDPOINT_KEY=key-m6d6-check
+cd ~/kirsch-m6-test/repo
+```
+
+The key variable needs only a non-empty value; the fake does not check it.
+
+**Step 1 — the cut-off reply.** In the Kirsch tab, run `"$KIRSCH_BIN" --new`. Type
+`say hello`, press Enter, and wait for the reply text. Then type `/quit` and press Enter.
+
+You should see, in this order, the dim notice, a `read_file` card whose head row
+ends with `✗ not run: …`, and then the reply text. At an 80-column window the crew saw
+the head row stop at `before th`. The crew did not test other widths. The screen read:
+
+```
+ say hello
+ · reply cut off — output limit reached (16384 tokens)
+ ┃ ▾ read_file · ✗ not run: the reply was cut off at the output limit before th
+ · cost display unavailable, conservative budget in use
+ Reply after the cut-off, m6-d6 check.
+```
+
+- [ ] m6-d6 step 1: the notice, the failed `read_file` card and the reply text appear as above, and `/quit` ends Kirsch.
+
+**Step 2 — resume.** In the Kirsch tab, run `"$KIRSCH_BIN" resume`. Do not send a new
+message. Read what the screen shows, then type `/quit` and press Enter.
+
+The crew saw the transcript come back. The failed card is shown again, but drawn
+differently: the head row shows only `✗`, and the text sits in a box that ends with `⋯`
+at 80 columns. The screen read:
+
+```
+ · session resumed
+ ── you ───────────────────────────────────────────────────────────────────────
+ say hello
+ · reply cut off — output limit reached (16384 tokens)
+ ▾ read_file · ✗
+   ┌──────────────────────────────────────────────────────────────────────────┐
+   │ not run: the reply was cut off at the output limit before this call was ⋯│
+   └──────────────────────────────────────────────────────────────────────────┘
+ Reply after the cut-off, m6-d6 check.
+ · cost display unavailable, conservative budget in use
+```
+
+Whether the card opens to show the full text was not observed by the crew.
+
+- [ ] m6-d6 step 2: the resume screen shows the failed card with the same text, and `/quit` ends Kirsch.
+
+**Step 3 — the session file.** In the Kirsch tab, run:
+
+```bash
+grep -h '"type":"tool.completed"' "$(ls -t ~/kirsch-m6-test/data/sessions/*/*.jsonl | head -1)"
+```
+
+You should see one line, which carries `"ok":false` and the fixed text. The crew saw:
+
+```
+{"v":1,"type":"tool.completed","id":"toolu_cutoff_1","ok":false,"content":"not run: the reply was cut off at the output limit before this call was complete; send it again with smaller input, or split the work into smaller steps","truncated":false}
+```
+
+- [ ] m6-d6 step 3: the line has `"ok":false` and the content `not run: the reply was cut off at the output limit before this call was complete; send it again with smaller input, or split the work into smaller steps`.
+
+---
+
+*Test steps for m6-d7 to be added when it lands.*
 
 ---
 

@@ -389,6 +389,30 @@ func (te *toolExecutor) Invoke(ctx context.Context, c agent.ToolCall) agent.Tool
 	}
 }
 
+// Unrun implements agent.UnrunReporter. It finishes the card of a call the agent
+// answered without invoking it (a call of a reply cut off at the output limit):
+// the card is shown as failed with the result's content as its summary. It
+// reuses the app-side tool ID allocated for the call's EventToolCallStart, or
+// makes a card when there was none, as Invoke does.
+func (te *toolExecutor) Unrun(ctx context.Context, c agent.ToolCall, r agent.ResultBlock) {
+	target := describeToolCallInput(c.Input)
+
+	var id int64
+	if m, ok := ctx.Value(toolCallsKey{}).(map[string]int64); ok {
+		id = m[c.ID]
+	}
+	if id == 0 {
+		id = te.app.nextID.Add(1)
+		te.app.send(te.app.turnGen(ctx), tui.ToolStartedMsg{ID: id, Name: c.Name, Target: target})
+	}
+	te.app.send(te.app.turnGen(ctx), tui.ToolCompletedMsg{
+		ID: id, Name: c.Name, Target: target,
+		OK:        false,
+		ErrorKind: r.ErrorKind,
+		ErrorMsg:  r.Content,
+	})
+}
+
 // modelToolContent returns the text the model receives for a tool result. A
 // failed result leads with its "kind: message" error line, followed by any
 // Content the tool produced. The envelope keeps the error apart from Content,
