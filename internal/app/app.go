@@ -20,6 +20,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -518,6 +519,8 @@ type App struct {
 	// opMu serialises the operations that start or replace session work:
 	// Submit (through its inFlight.Add in RunTurn), ManualCompact (through
 	// its own inFlight.Add) and NewSession (cancel, inFlight.Wait, swap).
+	// ResumeLastSession holds it for its whole run, and SetMainEndpoint only
+	// tries it, returning ErrModelSwitchBusy when it is held.
 	// Holding it across a Submit means NewSession's Wait either sees that
 	// turn's Add or runs entirely before the Submit starts, so an Add can
 	// never race a Wait at zero. It is never held by a turn goroutine.
@@ -547,6 +550,19 @@ type App struct {
 	// compacting is set, so conv has one writer at a time.
 	turnsLive  int
 	compacting bool
+	// mainOverride names the main endpoint this run uses in place of
+	// cfg.MainEndpoint(), or is empty for none. SetStartupMainEndpoint (--model),
+	// SetMainEndpoint and ResumeLastSession (from a model_changed event) set it;
+	// the config is never written. It is protected by mu, a leaf lock: nothing
+	// takes another lock while holding mu, so mainEndpoint can be called with
+	// storeMu or opMu held. mainFromFlag reports that --model set it, which
+	// makes ResumeLastSession ignore the log's model_changed event. Also under
+	// mu.
+	mainOverride string
+	mainFromFlag bool
+	// getenv is the environment lookup SetGetenv sets. Key checks that take no
+	// getenv argument read it through envLookup. Nil means no key resolves.
+	getenv func(string) string
 
 	// Approval state: tracks pending approvals.
 	approveMu sync.Mutex
@@ -606,8 +622,9 @@ type App struct {
 	layout *session.Layout
 	// storeMu protects store and layout and the other fields marked below.
 	// Session files are created under it (ensureStore, NewSession), and Close
-	// takes it to set closed and abandon empty sessions, so a session file is
-	// never created while Close is between those steps and the lock release.
+	// takes it to set closed and abandon sessions that hold no content (see
+	// abandonEmpty), so a session file is never created while Close is between
+	// those steps and the lock release.
 	storeMu sync.Mutex
 
 	// lock guards against concurrent instances in the same workspace. Acquired
@@ -634,8 +651,9 @@ type App struct {
 	// Protected by storeMu.
 	currentSessionID string
 	// origin records how the live session was created (by ensureStore or
-	// NewSession), so an empty one can be abandoned cleanly (see
-	// abandonEmpty). Nil for a resumed session, which is never abandoned.
+	// NewSession), so a session that holds no content (zero bytes, or only
+	// model_changed lines) can be abandoned cleanly (see abandonEmpty). Nil for
+	// a resumed session, which is never abandoned.
 	// Protected by storeMu.
 	origin *sessionOrigin
 	// abandonMu serialises the session-file removals and index.json restores
@@ -1049,9 +1067,10 @@ func (a *App) AcquireLock() error {
 
 // Close cancels everything and waits, briefly, for in-flight tools. It then
 // closes the session store and abandons (see abandonEmpty) a session created
-// by this process that never received an event, and a /new session still
-// waiting to be installed. It releases the workspace lock after those files
-// are gone. Setting closed and the abandon steps run under storeMu, which
+// by this process that holds no content (a zero-byte file, or one holding only
+// model_changed lines), and a /new session still waiting to be installed. It
+// releases the workspace lock after those files are gone. Setting closed and
+// the abandon steps run under storeMu, which
 // NewSession and ensureStore also hold while they create a session file, so no
 // file they create can appear between those steps and the lock release. If
 // installSession is still closing and abandoning the session that /new
@@ -1079,9 +1098,10 @@ func (a *App) Close() {
 	a.storeMu.Lock()
 	a.closed = true
 	// C51: a /new session still waiting to be installed, then the live one,
-	// are abandoned if they never held an event. The pending one goes first so
-	// index.json is walked back through the chain in order. A session without
-	// an origin (a resumed one) is never abandoned.
+	// are abandoned if they hold no content (zero bytes, or only model_changed
+	// lines; see abandonEmpty). The pending one goes first so index.json is
+	// walked back through the chain in order. A session without an origin (a
+	// resumed one) is never abandoned.
 	if p := a.pending; p != nil {
 		a.pending = nil
 		_ = p.store.Close()
@@ -1164,6 +1184,7 @@ func (a *App) ensureStore() (*session.Store, *session.Layout, error) {
 	a.layout = layout
 	a.origin = origin
 	a.currentSessionID = sessionID
+	a.recordMainChoice(store)
 	// Reset token totals for the new session
 	a.sessionTokensIn = 0
 	a.sessionTokensOut = 0
@@ -1190,9 +1211,9 @@ type sessionOrigin struct {
 	prevID  string
 	prevAt  time.Time
 	hadPrev bool
-	// supersedes is the origin of the empty session this one replaced via
-	// /new, or nil. It lets abandonEmpty walk past a superseded session whose
-	// file has been removed to the entry before it.
+	// supersedes is the origin of the session this one replaced via /new when
+	// that one held no content, or nil. It lets abandonEmpty walk past a
+	// superseded session whose file has been removed to the entry before it.
 	supersedes *sessionOrigin
 }
 
@@ -1220,14 +1241,17 @@ func randomSessionID() string {
 	return hex.EncodeToString(b)
 }
 
-// abandonEmpty removes a session file that never received an event and, when
+// abandonEmpty removes a session file that holds no content and, when
 // index.json still points at it, puts the workspace's index entry back to what
 // it was before the session was created (see restorePoint). When the
-// workspace had no entry before, the entry is deleted. The store must already
-// be closed so its buffer is flushed: an empty file then really means no event
-// was written. A nil origin (a resumed session), a missing file or a non-empty
-// file is left alone. Errors are ignored: this is best-effort tidying on a path
-// (quit, /new) that must not fail or hang.
+// workspace had no entry before, the entry is deleted. A file holds no content
+// when it is zero bytes or when every line in it is a model_changed event
+// (session.HoldsOnlyModelChanged): a session opened under a main-endpoint
+// override writes that line first, and with nothing after it there is nothing
+// to resume. The store must already be closed so its buffer is flushed. A nil
+// origin (a resumed session), a missing file, an unreadable file or a file
+// with any other event is left alone. Errors are ignored: this is best-effort
+// tidying on a path (quit, /new) that must not fail or hang.
 func (a *App) abandonEmpty(layout *session.Layout, origin *sessionOrigin) {
 	a.abandonMu.Lock()
 	defer a.abandonMu.Unlock()
@@ -1241,8 +1265,14 @@ func (a *App) abandonEmptyLocked(layout *session.Layout, origin *sessionOrigin) 
 		return
 	}
 	info, err := os.Stat(origin.path)
-	if err != nil || info.Size() != 0 {
+	if err != nil {
 		return
+	}
+	if info.Size() != 0 {
+		onlyModel, err := session.HoldsOnlyModelChanged(origin.path)
+		if err != nil || !onlyModel {
+			return
+		}
 	}
 	if err := os.Remove(origin.path); err != nil {
 		return
@@ -1277,13 +1307,14 @@ func restoreIndexLocked(layout *session.Layout, origin *sessionOrigin) {
 }
 
 // restorePoint returns the index entry to put back when origin's session is
-// abandoned: origin's own previous entry, unless that entry names an empty
-// session that /new replaced and abandonEmpty has since removed, in which case
-// the entry before that one, and so on. If the entry that results names a
-// session file that no longer exists (another instance abandoned it), there is
-// nothing valid to restore and had is false, so the caller deletes the entry
-// rather than leave index.json pointing at a missing file. The caller holds
-// abandonMu, so a removal is not half done while this looks at the files.
+// abandoned: origin's own previous entry, unless that entry names a session
+// that held no content, which /new replaced and abandonEmpty has since
+// removed, in which case the entry before that one, and so on. If the entry
+// that results names a session file that no longer exists (another instance
+// abandoned it), there is nothing valid to restore and had is false, so the
+// caller deletes the entry rather than leave index.json pointing at a missing
+// file. The caller holds abandonMu, so a removal is not half done while this
+// looks at the files.
 func restorePoint(layout *session.Layout, origin *sessionOrigin) (id string, at time.Time, had bool) {
 	id, at, had = origin.prevID, origin.prevAt, origin.hadPrev
 	for s := origin.supersedes; s != nil && had && id == s.id; s = s.supersedes {
@@ -1397,14 +1428,14 @@ func (a *App) discardFailedCreate(layout *session.Layout, origin *sessionOrigin)
 //   - re-reads the project context and rebuilds the system prompt.
 //
 // The new session file and its index.json entry are written up front. If the
-// process quits before the session receives an event (during the wait, or
-// after /new with nothing sent), Close removes the empty file and puts
-// index.json back to the entry it replaced (abandonEmpty). An empty session
-// that /new replaces is removed the same way. A resumed session is never
-// removed. If Close has already run, NewSession returns errAppClosing (from
-// createSessionStore) before creating anything. If Close runs while NewSession
-// waits for the old turn, it abandons the parked session and NewSession returns
-// errAppClosing, installing nothing.
+// process quits while the file holds no content (during the wait, or after /new
+// with nothing sent; a file with only model_changed lines holds none), Close
+// removes the file and puts index.json back to the entry it replaced
+// (abandonEmpty). A session holding no content that /new replaces is removed
+// the same way. A resumed session is never removed. If Close has already run,
+// NewSession returns errAppClosing (from createSessionStore) before creating
+// anything. If Close runs while NewSession waits for the old turn, it abandons
+// the parked session and NewSession returns errAppClosing, installing nothing.
 //
 // The advisory lock is not released; this process keeps holding it.
 // NewSession holds opMu throughout, so Submit and ManualCompact cannot start
@@ -1418,14 +1449,14 @@ func (a *App) NewSession(getenv func(string) string) error {
 
 	// The closed check and the file creation (both in createSessionStore) and
 	// the parking below run under one storeMu hold. Close sets closed, abandons
-	// pending and live sessions under
-	// storeMu, and releases the workspace lock only after that. So Close either
-	// runs that section wholly before this one (closed is seen, no file is
-	// made) or wholly after it (Close finds the new session, parked or by then
-	// installed, and abandons it if it is still empty, while it still holds
-	// the lock). So an empty file this creates is never on disk once Close has
-	// released the lock. storeMu is held only for the file I/O here, as
-	// ensureStore holds it, never across the turn wait below.
+	// pending and live sessions under storeMu, and releases the workspace lock
+	// only after that. So Close either runs that section wholly before this one
+	// (closed is seen, no file is made) or wholly after it (Close finds the new
+	// session, parked or by then installed, and abandons it if it still holds
+	// no content, while it still holds the lock). So a file this creates that
+	// holds no content (zero bytes, or only model_changed lines) is never on
+	// disk once Close has released the lock. storeMu is held only for the file
+	// I/O here, as ensureStore holds it, never across the turn wait below.
 	a.storeMu.Lock()
 	store, layout, sessionID, origin, err := a.createSessionStore()
 	if err != nil {
@@ -1435,8 +1466,9 @@ func (a *App) NewSession(getenv func(string) string) error {
 		return err
 	}
 	// Park the new session where Close can see it: if the process quits while
-	// we wait below, Close abandons it instead of leaving an empty file that
-	// index.json points at (C51).
+	// we wait below, Close abandons it instead of leaving a file that holds no
+	// content (zero bytes, or only model_changed lines) with index.json
+	// pointing at it (C51).
 	a.pending = &pendingSession{store: store, layout: layout, origin: origin}
 	a.storeMu.Unlock()
 
@@ -1474,8 +1506,9 @@ func (a *App) NewSession(getenv func(string) string) error {
 //
 // It returns errAppClosing, installing nothing, if Close has already run;
 // Close has then dealt with the pending store itself. The old session is
-// abandoned (see abandonEmpty) if it was created by this process and never
-// received an event; a resumed session has no origin and is left alone.
+// abandoned (see abandonEmpty) if it was created by this process and holds no
+// content (zero bytes, or only model_changed lines); a resumed session has no
+// origin and is left alone.
 func (a *App) installSession(store *session.Store, layout *session.Layout, sessionID string, origin *sessionOrigin) error {
 	a.storeMu.Lock()
 	if a.closed {
@@ -1491,6 +1524,7 @@ func (a *App) installSession(store *session.Store, layout *session.Layout, sessi
 	a.layout = layout
 	a.origin = origin
 	a.currentSessionID = sessionID
+	a.recordMainChoice(store)
 	a.conv = &agent.Conversation{}
 	a.sessionTokensIn = 0
 	a.sessionTokensOut = 0
@@ -1542,7 +1576,14 @@ func (a *App) installSession(store *session.Store, layout *session.Layout, sessi
 // If the workspace has no recorded session, it returns session.ErrNoSession so
 // the caller can fall back to a fresh session. After Close it returns
 // errAppClosing and opens nothing.
+//
+// It holds opMu for its whole run, taken before storeMu as NewSession does, so
+// SetMainEndpoint (which only tries opMu) returns ErrModelSwitchBusy while the
+// session is being restored instead of setting an override the restore then
+// replaces. None of the functions it calls takes opMu.
 func (a *App) ResumeLastSession() error {
+	a.opMu.Lock()
+	defer a.opMu.Unlock()
 	a.storeMu.Lock()
 	defer a.storeMu.Unlock()
 
@@ -1594,6 +1635,7 @@ func (a *App) ResumeLastSession() error {
 	}
 
 	a.restoreGrants(path)
+	restored, choiceNotice := a.restoreMainChoice(path, store)
 
 	a.conv = conv
 	a.store = store
@@ -1606,7 +1648,7 @@ func (a *App) ResumeLastSession() error {
 	a.sessionTokensRead = 0
 	a.sessionTokensWrite = 0
 	a.sessionCostUSD = 0
-	modelID := a.cfg.Provider.Endpoints[a.cfg.MainEndpoint()].Model
+	modelID := a.cfg.Provider.Endpoints[a.mainEndpoint()].Model
 	if totals, err := session.LoadUsageTotals(path); err != nil {
 		a.log.Debug("failed to load session usage", "error", err)
 	} else {
@@ -1627,15 +1669,22 @@ func (a *App) ResumeLastSession() error {
 	}
 
 	items := a.transcriptToItems(transcript)
-	a.sendAsyncSequence([]tea.Msg{
+	msgs := []tea.Msg{
 		tui.NoticeMsg{Text: "session resumed"},
 		tui.TranscriptLoadedMsg{Items: items, Recovered: store.Recovered()},
-		sessionUsageMsgFor(
-			a.sessionTokensIn, a.sessionTokensOut,
-			a.sessionTokensRead, a.sessionTokensWrite,
-			a.sessionCostUSD, a.catalog.Lookup(modelID),
-		),
-	})
+	}
+	if choiceNotice != "" {
+		msgs = append(msgs, tui.NoticeMsg{Text: choiceNotice})
+	}
+	if restored {
+		msgs = append(msgs, a.modelChangedMsg(a.mainEndpoint()))
+	}
+	msgs = append(msgs, sessionUsageMsgFor(
+		a.sessionTokensIn, a.sessionTokensOut,
+		a.sessionTokensRead, a.sessionTokensWrite,
+		a.sessionCostUSD, a.catalog.Lookup(modelID),
+	))
+	a.sendAsyncSequence(msgs)
 	return nil
 }
 
@@ -1774,25 +1823,230 @@ func (a *App) transcriptToItems(trans session.Transcript) []tui.Item {
 	return items
 }
 
+// mainEndpoint returns the endpoint that plays the main role for this run: the
+// session override when one is set, otherwise cfg.MainEndpoint(). Every reader
+// of the main role on the request path, in /status, in onboarding, in usage
+// pricing and in fallback resolution goes through it, so inside the App
+// cfg.MainEndpoint is called only here.
+func (a *App) mainEndpoint() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.mainOverride != "" {
+		return a.mainOverride
+	}
+	return a.cfg.MainEndpoint()
+}
+
+// SetGetenv sets the environment lookup that envLookup returns. Called once from
+// cmd/kirsch/main.go before the session starts; with none set, no key resolves.
+func (a *App) SetGetenv(getenv func(string) string) { a.getenv = getenv }
+
+// envLookup returns the lookup SetGetenv set, or one that finds nothing.
+func (a *App) envLookup() func(string) string {
+	if a.getenv == nil {
+		return func(string) string { return "" }
+	}
+	return a.getenv
+}
+
+// SetStartupMainEndpoint makes name the main endpoint for this run, as --model
+// does. It checks only that the endpoint exists: a missing key is reported by
+// the first Submit, as for a configured main. Because the flag was given, a
+// resumed session's model_changed event does not override it. The choice is
+// written to the session log as model_changed when the session store opens, for
+// a new session and a resumed one. Call it before the TUI reads
+// ActiveModelInfo.
+func (a *App) SetStartupMainEndpoint(name string) error {
+	if _, ok := a.cfg.Provider.Endpoints[name]; !ok {
+		return fmt.Errorf("--model: unknown endpoint %q", name)
+	}
+	a.mu.Lock()
+	a.mainOverride = name
+	a.mainFromFlag = true
+	a.mu.Unlock()
+	return nil
+}
+
+// ErrModelSwitchBusy is returned by SetMainEndpoint while a turn, a compaction
+// or another session operation that holds opMu is running.
+var ErrModelSwitchBusy = errors.New("cannot switch model while a turn or session operation is running")
+
+// Choice is one endpoint ModelChoices offers: its name, its model id, and
+// whether it is the endpoint the session uses as main.
+type Choice struct {
+	Endpoint string
+	Model    string
+	Current  bool
+}
+
+// ModelChoices lists every endpoint whose API key resolves through the lookup
+// SetGetenv set (the one SetMainEndpoint checks, so a listed endpoint is one
+// SetMainEndpoint accepts on key grounds), sorted by endpoint name, with the
+// current main endpoint marked.
+func (a *App) ModelChoices() []Choice {
+	getenv := a.envLookup()
+	current := a.mainEndpoint()
+	names := make([]string, 0, len(a.cfg.Provider.Endpoints))
+	for name := range a.cfg.Provider.Endpoints {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	var out []Choice
+	for _, name := range names {
+		ep := a.cfg.Provider.Endpoints[name]
+		if key, _ := ep.ResolveKey(getenv); key == "" {
+			continue
+		}
+		out = append(out, Choice{Endpoint: name, Model: ep.Model, Current: name == current})
+	}
+	return out
+}
+
+// SetMainEndpoint makes name the main endpoint for the rest of this run; the
+// config file is not written. It returns ErrModelSwitchBusy while a turn, a
+// compaction or another session operation is running (opMu is held by it or by
+// a Submit being started, turnsLive is above zero, or compacting is set), an
+// error naming the endpoint when it does not exist, and an error naming its key
+// variables when its key does not resolve through the lookup SetGetenv set (nil
+// means none resolves). Naming the endpoint already in use returns nil and does
+// nothing else (no event, no message); that test runs after the opMu try, the
+// existence check and the key check, and before the turn and compaction check.
+// Otherwise it sets the override under mu, in the same hold as the busy check
+// so a turn cannot start between them (a turn starts only under opMu), records
+// model_changed when a session store is open, and sends the TUI a
+// ModelChangedMsg followed by the onboarding refresh for the new endpoint
+// (onboardingRefreshMsg). With no store open, ensureStore records the choice
+// when it opens one.
+func (a *App) SetMainEndpoint(name string) error {
+	if !a.opMu.TryLock() {
+		return ErrModelSwitchBusy
+	}
+	defer a.opMu.Unlock()
+
+	ep, ok := a.cfg.Provider.Endpoints[name]
+	if !ok {
+		return fmt.Errorf("unknown endpoint %q", name)
+	}
+	if key, _ := ep.ResolveKey(a.envLookup()); key == "" {
+		return fmt.Errorf("no API key for endpoint %q (set %s or %s)", name, "KIRSCH_"+ep.APIKeyEnv, ep.APIKeyEnv)
+	}
+
+	// Switching to the endpoint already in use changes nothing, so it writes no
+	// event and sends no message. opMu is held, and every write to the override
+	// outside this function is made before the TUI starts or under opMu, so the
+	// answer cannot go stale before the set below.
+	if name == a.mainEndpoint() {
+		return nil
+	}
+
+	a.mu.Lock()
+	if a.compacting || a.turnsLive > 0 {
+		a.mu.Unlock()
+		return ErrModelSwitchBusy
+	}
+	a.mainOverride = name
+	a.mu.Unlock()
+
+	a.storeMu.Lock()
+	store := a.store
+	a.storeMu.Unlock()
+	if store != nil {
+		store.RecordModelChanged(name, ep.Model)
+	}
+	// opMu is held, so NewSession cannot bump the generation under us: the
+	// message is fenced to the generation read here.
+	a.sendAsyncSequenceFenced(a.currentGen(), []tea.Msg{a.modelChangedMsg(name), a.onboardingRefreshMsg(name)})
+	return nil
+}
+
+// modelChangedMsg builds the status-bar update for endpoint name: its model's
+// catalog id and context window.
+func (a *App) modelChangedMsg(name string) tui.ModelChangedMsg {
+	info := a.catalog.Lookup(a.cfg.Provider.Endpoints[name].Model)
+	return tui.ModelChangedMsg{Endpoint: name, Model: info.ID, ContextWindow: info.ContextWindow}
+}
+
+// recordMainChoice writes model_changed to store when a session override is
+// set, so a session opened under an override says so and resume can restore it.
+// With no override nothing is written, which keeps an empty session a
+// zero-byte file. A session whose only content is this line is still abandoned
+// (see abandonEmpty). It takes mu, so a caller may hold storeMu.
+func (a *App) recordMainChoice(store *session.Store) {
+	a.mu.Lock()
+	name := a.mainOverride
+	a.mu.Unlock()
+	if name == "" {
+		return
+	}
+	store.RecordModelChanged(name, a.cfg.Provider.Endpoints[name].Model)
+}
+
+// restoreMainChoice sets the override from the last model_changed event of the
+// session log at path. It returns whether it applied the event, and a notice
+// for the transcript when it could not.
+//
+// With --model given, the flag wins: the event is not read, and the flag's
+// endpoint is written to store as a new model_changed line (recordMainChoice).
+// This is the only path that writes to store. Otherwise the event is applied
+// only if its endpoint still exists and its key resolves through the lookup
+// SetGetenv set; applying it sets the override and writes nothing, since the
+// log already holds the event. If the endpoint is gone or keyless the override
+// stays as it was ([models].main when nothing set it), nothing is written and
+// the notice is returned. A log with no event, or one that cannot be read,
+// changes nothing, writes nothing and returns no notice.
+func (a *App) restoreMainChoice(path string, store *session.Store) (applied bool, notice string) {
+	a.mu.Lock()
+	fromFlag := a.mainFromFlag
+	a.mu.Unlock()
+	if fromFlag {
+		a.recordMainChoice(store)
+		return false, ""
+	}
+	choice, ok, err := session.LoadModelChoice(path)
+	if err != nil {
+		a.log.Debug("failed to load session model choice", "error", err)
+		return false, ""
+	}
+	if !ok {
+		return false, ""
+	}
+	ep, exists := a.cfg.Provider.Endpoints[choice.Endpoint]
+	if !exists {
+		return false, fmt.Sprintf(resumeModelNotice, choice.Endpoint, "no such endpoint", a.mainEndpoint())
+	}
+	if key, _ := ep.ResolveKey(a.envLookup()); key == "" {
+		return false, fmt.Sprintf(resumeModelNotice, choice.Endpoint, "no API key", a.mainEndpoint())
+	}
+	a.mu.Lock()
+	a.mainOverride = choice.Endpoint
+	a.mu.Unlock()
+	return true, ""
+}
+
+// resumeModelNotice is the transcript notice for a resumed session whose last
+// model_changed endpoint cannot be used. The arguments are the endpoint the log
+// named, the reason, and the endpoint that stays in use.
+const resumeModelNotice = "this session last used %s, which is unavailable (%s); using %s"
+
 // ActiveModelInfo returns the model name and context window for the active
 // endpoint as plain TUI status fields (tui.Status), so the catalog lookup runs
 // here. The forbidden map in internal/arch/imports_test.go bars internal/tui
 // from importing internal/model and internal/provider.
 func (a *App) ActiveModelInfo() tui.Status {
-	epName := a.cfg.MainEndpoint()
+	epName := a.mainEndpoint()
 	ep, ok := a.cfg.Provider.Endpoints[epName]
 	if !ok {
 		return tui.Status{}
 	}
 	info := a.catalog.Lookup(ep.Model)
-	return tui.Status{Model: info.ID, ContextWindow: info.ContextWindow}
+	return tui.Status{Endpoint: epName, Model: info.ID, ContextWindow: info.ContextWindow}
 }
 
 // StatusInfo returns the plain facts the /status command needs. It never
 // exposes the API key value, only the name of the variable that supplied it,
 // and it reports only the proxy hostname, stripping any userinfo. ui-spec §6.
 func (a *App) StatusInfo(getenv func(string) string) tui.StatusInfoMsg {
-	epName := a.cfg.MainEndpoint()
+	epName := a.mainEndpoint()
 	ep, ok := a.cfg.Provider.Endpoints[epName]
 	if !ok {
 		return tui.StatusInfoMsg{}
@@ -1882,10 +2136,21 @@ func proxyHost(getenv func(string) string) string {
 // API key, an unknown model, or (for opencode) the ADR 0008 data-flow notice.
 // It is safe to call from outside the Bubble Tea event loop.
 func (a *App) CheckOnboarding(getenv func(string) string) {
-	epName := a.cfg.MainEndpoint()
+	msg, say, ok := a.onboardingFor(a.mainEndpoint(), getenv)
+	if !ok || !say {
+		return
+	}
+	a.sendAsyncSequence([]tea.Msg{msg})
+}
+
+// onboardingFor works out the onboarding state for endpoint epName, with the
+// key resolved through getenv. ok is false when the endpoint is not in the
+// config. say is false for a fully configured non-opencode endpoint (a key, a
+// known model), which has nothing to tell the user.
+func (a *App) onboardingFor(epName string, getenv func(string) string) (msg tui.OnboardingStateMsg, say, ok bool) {
 	ep, ok := a.cfg.Provider.Endpoints[epName]
 	if !ok {
-		return
+		return tui.OnboardingStateMsg{}, false, false
 	}
 
 	key, _ := ep.ResolveKey(getenv)
@@ -1894,19 +2159,27 @@ func (a *App) CheckOnboarding(getenv func(string) string) {
 		a.log.Warn("unknown model, using conservative fallback", "model", ep.Model, "endpoint", epName)
 	}
 
-	msg := tui.OnboardingStateMsg{
+	msg = tui.OnboardingStateMsg{
 		NoAPIKey:     key == "",
 		KeyVars:      [2]string{"KIRSCH_" + ep.APIKeyEnv, ep.APIKeyEnv},
 		UnknownModel: !info.Known,
 		Endpoint:     epName,
 	}
+	say = msg.NoAPIKey || msg.UnknownModel || msg.Endpoint == "opencode"
+	return msg, say, true
+}
 
-	// Nothing to say for a fully configured non-opencode endpoint.
-	if !msg.NoAPIKey && !msg.UnknownModel && msg.Endpoint != "opencode" {
-		return
+// onboardingRefreshMsg is the message SetMainEndpoint sends so the empty-session
+// onboarding follows the new main endpoint: the state onboardingFor works out
+// when it has something to say, and tui.OnboardingClearMsg when it does not, so
+// a hint left over from the previous main is removed. The key is resolved
+// through the lookup SetGetenv set.
+func (a *App) onboardingRefreshMsg(epName string) tea.Msg {
+	msg, say, ok := a.onboardingFor(epName, a.envLookup())
+	if !ok || !say {
+		return tui.OnboardingClearMsg{}
 	}
-
-	a.sendAsyncSequence([]tea.Msg{msg})
+	return msg
 }
 
 // Submit starts a real model-driven turn from the user's composer text.
@@ -1949,7 +2222,7 @@ func (a *App) Submit(userText string, getenv func(string) string) {
 		return
 	}
 
-	epName := a.cfg.MainEndpoint()
+	epName := a.mainEndpoint()
 	ep, ok := a.cfg.Provider.Endpoints[epName]
 	if !ok {
 		a.sendAsyncSequenceFenced(gen, []tea.Msg{tui.TurnErrorMsg{
@@ -3210,7 +3483,7 @@ func (a *App) GetActiveModel(getenv func(string) string) agent.Model {
 // activeModel is GetActiveModel for a caller that holds the generation its
 // messages are fenced to.
 func (a *App) activeModel(getenv func(string) string, gen uint64) agent.Model {
-	epName := a.cfg.MainEndpoint()
+	epName := a.mainEndpoint()
 	ep, ok := a.cfg.Provider.Endpoints[epName]
 	if !ok {
 		return nil
@@ -3402,7 +3675,7 @@ func (a *App) ManualCompact(getenv func(string) string) tui.ManualCompactMsg {
 			Detail:  "no active model available",
 		}
 	}
-	ep := a.cfg.Provider.Endpoints[a.cfg.MainEndpoint()]
+	ep := a.cfg.Provider.Endpoints[a.mainEndpoint()]
 	maxTokens := min(a.modelInfo(ep.Model).MaxOutput, outputReserve)
 
 	a.storeMu.Lock()

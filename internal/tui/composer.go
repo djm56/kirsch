@@ -457,7 +457,7 @@ func parseSlash(v string) (cmd, args string, ok bool) {
 // session-ending command is the one command a reader should not have to guess
 // the spelling of.
 var SlashCommands = []string{
-	"help", "status", "diff", "files", "approvals", "new", "compact", "quit", "exit", "copy",
+	"help", "status", "diff", "files", "approvals", "new", "model", "compact", "quit", "exit", "copy",
 }
 
 // completeSlash completes a unique prefix, returning the completion and whether

@@ -150,7 +150,7 @@ tagline             "v0.1.3-dev · terminal-native coding agent"  dim       245 
  · Add input validation to Divide and cover it with a test
  · Where is the session lock taken?
  ──────────────────────────────────────────────────────────────────────────────
- claude-sonnet-5-5 · idle · 0 tok
+ anthropic/claude-sonnet-5-5 · idle · 0 tok
  ──────────────────────────────────────────────────────────────────────────────
  > Ask anything (Enter to send, /help for help)
 ```
@@ -166,7 +166,7 @@ wordmark            both block rows                              accent    117  
 tagline             "v0.1.3-dev · terminal-native coding agent"  dim       245  #8a8a8a
 lead_in             "Ask anything. Three things to try:"         muted     248  #a8a8a8
 suggestions         the three "· …" lines                        dim       245  #8a8a8a
-status.bar          "claude-sonnet-5-5 · idle · 0 tok"            muted     248  #a8a8a8
+status.bar          "anthropic/claude-sonnet-5-5 · idle · 0 tok"  muted     248  #a8a8a8
 composer.prompt     ">"                                          accent    117  #87d7ff
 composer.placeholder "Ask anything (Enter to send, …)"           dim       245  #8a8a8a
 separators          both full-width "─" rules                    border    244  #808080
@@ -199,7 +199,7 @@ separators          both full-width "─" rules                    border    244
  panic fires before validation can return an error. ▌                          ┃
                                                                                ┃
  ──────────────────────────────────────────────────────────────────────────────
- claude-sonnet-5-5 · ⠋ running go test · 12.4k tok
+ anthropic/claude-sonnet-5-5 · ⠋ running go test · 12.4k tok
  ──────────────────────────────────────────────────────────────────────────────
  >                                                (input disabled, Esc cancels)
 ```
@@ -219,7 +219,7 @@ tool.status.ok      "✓ ok"                                   success   120  #8
 tool.status.running "running"                                muted     248  #a8a8a8
 assistant.text      the two wrapped lines                    text      253  #dadada
 cursor              "▌"                                      dim       245  #8a8a8a
-status.model        "claude-sonnet-5-5 · "                     muted     248  #a8a8a8
+status.model        "anthropic/claude-sonnet-5-5 · "           muted     248  #a8a8a8
 status.spinner      "⠋"                                      accent    117  #87d7ff
 status.verb+tokens  "running go test · 12.4k tok"            muted     248  #a8a8a8
 composer.prompt     ">" (disabled state)                     dim       245  #8a8a8a
@@ -251,7 +251,7 @@ composer.prompt     ">" (disabled state)                     dim       245  #8a8
  ┃ └──────────────────────────────────────────────────────────────────────────┘┃
                                                                                ┃
  ──────────────────────────────────────────────────────────────────────────────
- claude-sonnet-5-5 · ⠙ awaiting approval · 14.1k tok
+ anthropic/claude-sonnet-5-5 · ⠙ awaiting approval · 14.1k tok
  ──────────────────────────────────────────────────────────────────────────────
  >
 ```
@@ -275,7 +275,7 @@ action.reject       "[n]"                                    error     203  #ff5
 action.diff         "[d]"                                    accent    117  #87d7ff
 action.labels       "approve" "reject" "view diff"           text      253  #dadada
 status.spinner      "⠙"                                      accent    117  #87d7ff
-status.rest        "claude-sonnet-5-5 · awaiting approval · …" muted     248  #a8a8a8
+status.rest        "anthropic/claude-sonnet-5-5 · awaiting approval · …" muted     248  #a8a8a8
 ```
 
 - Three actions only. `[a]` is **never** offered for `apply_patch`. §4.
@@ -302,7 +302,7 @@ status.rest        "claude-sonnet-5-5 · awaiting approval · …" muted     248
  ┃ └──────────────────────────────────────────────────────────────────────────┘┃
                                                                                ┃
  ──────────────────────────────────────────────────────────────────────────────
- claude-sonnet-5-5 · ⠹ awaiting approval · 16.8k tok · 1 grant
+ anthropic/claude-sonnet-5-5 · ⠹ awaiting approval · 16.8k tok · 1 grant
  ──────────────────────────────────────────────────────────────────────────────
  >
 ```
@@ -348,7 +348,7 @@ status.grants       "1 grant"                                muted     248  #a8a
  ┃ └─────└────────────────────────────────────────────────────────────┘───────┘
 
  ──────────────────────────────────────────────────────────────────────────────
- claude-sonnet-5-5 · ⠸ awaiting approval · 14.1k tok
+ anthropic/claude-sonnet-5-5 · ⠸ awaiting approval · 14.1k tok
  ──────────────────────────────────────────────────────────────────────────────
  >
 ```
@@ -419,16 +419,16 @@ status+composer     unchanged, still live                    muted     248  #a8a
          │                                      Esc       close       │
          │ browsing                                                   │
          │ ↑/↓           select card/reply      commands              │
-         │ PgUp/PgDn j/k scroll                 /help  /status        │
-         │ Enter         toggle preview         /diff  /files         │
-         │ d             diff / content         /approvals  /new      │
+         │ PgUp/PgDn j/k scroll                 /help  /status  /diff │
+         │ Enter         toggle preview         /files  /approvals    │
+         │ d             diff / content         /new  /model          │
          │ g/G End       top / bottom, re-pin   /compact  /quit       │
          │ c             copy reply             /exit  /copy          │
          ├────────────────────────────────────────────────────────────┤
          │ kirsch v0.1.3-dev · Esc or ? closes                        │
          └────────────────────────────────────────────────────────────┘
  ──────────────────────────────────────────────────────────────────────────────
- claude-sonnet-5-5 · idle · 12.4k tok
+ anthropic/claude-sonnet-5-5 · idle · 12.4k tok
  ──────────────────────────────────────────────────────────────────────────────
  >
 
@@ -488,7 +488,7 @@ BACKGROUND CELLS    header row behind the overlay            dim       245  #8a8
  ┃   ‹10 of 4,176 lines — d full output · Enter collapse›
 
  ──────────────────────────────────────────────────────────────────────────────
- claude-sonnet-5-5 · idle · 22.9k tok · 1 grant
+ anthropic/claude-sonnet-5-5 · idle · 22.9k tok · 1 grant
  ──────────────────────────────────────────────────────────────────────────────
  > ▌
 ```
@@ -532,7 +532,7 @@ NOTE                captured output is NOT syntax-coloured; ANSI is stripped (§
  └────────────────────────────────────────────────────────────────────────────┘┃
                                                                                ┃
  ──────────────────────────────────────────────────────────────────────────────
- claude-sonnet-5-5 · idle · 31.2k tok                       ⚠ recovered session
+ anthropic/claude-sonnet-5-5 · idle · 31.2k tok             ⚠ recovered session
  ──────────────────────────────────────────────────────────────────────────────
  > ▌
 ```
@@ -546,7 +546,7 @@ error.border        "┌ ─ ┐ │ └ ┘" of the error card          error  
 error.title         "provider_error"                         error     203  #ff5f5f
 error.message       "anthropic: 503 after 3 retries — …"     text      253  #dadada
 error.hint          "Enter to expand · the turn is still …"  muted     248  #a8a8a8
-status.left         "claude-sonnet-5-5 · idle · 31.2k tok"    muted     248  #a8a8a8
+status.left         "anthropic/claude-sonnet-5-5 · idle · 31.2k tok" muted     248  #a8a8a8
 status.warning      "⚠ recovered session"                    warning   215  #ffaf5f
 NOTE                the error card sets NO background — border and title only
 ```
@@ -572,7 +572,7 @@ NOTE                the error card sets NO background — border and title only
  ▾ git_diff · 2 files changed · 8ms · ✓ ok
                                                                         ↓ 3 new
  ──────────────────────────────────────────────────────────────────────────────
- claude-sonnet-5-5 · ⠼ thinking · 28.0k tok
+ anthropic/claude-sonnet-5-5 · ⠼ thinking · 28.0k tok
  ──────────────────────────────────────────────────────────────────────────────
  > also check the second-instance path            (input disabled, Esc cancels)
 ```
@@ -613,7 +613,7 @@ cursor              "▌"                                      dim       245  #8
  scrolling in v0.1. ▌                  ┃
                                        ┃
  ──────────────────────────────────────
- claude-sonnet-5-5 · ⠋ thinking
+ sonnet-5-5 · ⠋ thinking
  ──────────────────────────────────────
  >        (input disabled, Esc cancels)
 ```
@@ -635,7 +635,7 @@ cursor              "▌"                                      dim       245  #8
  2 lines
 
  ──────────────────────────────────────
- claude-sonnet-5-5 · idle
+ anthropic/claude-sonnet-5-5 · idle
  ──────────────────────────────────────
  > ▌
 ```
@@ -648,7 +648,7 @@ header.wordmark     "Kirsch" (row 1, 40-col form only)       accent    117  #87d
 header.title        "my-project" (row 2, branch dropped)     accent    117  #87d7ff
 too_narrow.notice   "terminal too narrow"                    dim       245  #8a8a8a
 status.spinner      "⠋"                                      accent    117  #87d7ff
-status.rest         "sonnet-5 · thinking" / "idle"           muted     248  #a8a8a8
+status.rest         "sonnet-5-5 · thinking" / "idle"         muted     248  #a8a8a8
 status.warning      "⚠" (38-col form, glyph only)            warning   215  #ffaf5f
 tool.status.ok      "✓" (glyph only, label dropped)          success   120  #87ff87
 NOTE                no token changes at any width — only which SPANS are emitted.
@@ -680,7 +680,7 @@ NOTE                no token changes at any width — only which SPANS are emitt
  | +--------------------------------------------------------------------------+#
                                                                                #
  ------------------------------------------------------------------------------
- claude-sonnet-5-5 . \ awaiting approval . 14.1k tok
+ anthropic/claude-sonnet-5-5 . \ awaiting approval . 14.1k tok
  ------------------------------------------------------------------------------
  >
 ```
@@ -743,7 +743,7 @@ NOTE                this screen is the golden-test fixture. Compare Kirsch's str
 
 
  ──────────────────────────────────────────────────────────────────────────────
- unknown-model · idle · 0 tok
+ opencode/unknown-model · idle · 0 tok
  ──────────────────────────────────────────────────────────────────────────────
  > Ask anything (Enter to send, /help for help)
  ↑↓ history · ⇧↑/Tab cards · /help
@@ -759,7 +759,7 @@ header.dirty        "●"                                      warning   215  #f
 wordmark            both block rows                          accent    117  #87d7ff
 tagline             "v0.1.3-dev · terminal-native coding agent"  dim   245  #8a8a8a
 onboarding.notice   every "· …" notice line                    dim       245  #8a8a8a
-status.bar          "unknown-model · idle · 0 tok"             muted     248  #a8a8a8
+status.bar          "opencode/unknown-model · idle · 0 tok"    muted     248  #a8a8a8
 composer.prompt     ">"                                      accent    117  #87d7ff
 composer.placeholder "Ask anything (Enter to send, /help for help)" dim   245  #8a8a8a
 separators          both full-width "─" rules                    border    244  #808080
@@ -807,7 +807,7 @@ hint                "↑↓ history · ⇧↑/Tab cards · /help"        muted  
    }
 
  ──────────────────────────────────────────────────────────────────────────────
- claude-sonnet-5-5 · idle · 15.2k tok
+ anthropic/claude-sonnet-5-5 · idle · 15.2k tok
  ──────────────────────────────────────────────────────────────────────────────
  > ▌
  ↑↓ history · ⇧↑/Tab cards · /help
@@ -869,7 +869,7 @@ separators          the full-width "─" rules                 border    244  #8
  Checked the second-instance path. The tests pass on main.                     │
                                                                         ↓ 4 new│
  ──────────────────────────────────────────────────────────────────────────────
- claude-sonnet-5-5 · ⠼ thinking · 28.0k tok
+ anthropic/claude-sonnet-5-5 · ⠼ thinking · 28.0k tok
  ──────────────────────────────────────────────────────────────────────────────
  >                                                (input disabled, Esc cancels)
 ```
@@ -920,7 +920,7 @@ stays blank.
          │ j/k scroll · g/G top/bottom · Esc close                    │
          └────────────────────────────────────────────────────────────┘
  ──────────────────────────────────────────────────────────────────────────────
- claude-sonnet-5-5 · ⠸ thinking · 14.1k tok
+ anthropic/claude-sonnet-5-5 · ⠸ thinking · 14.1k tok
  ──────────────────────────────────────────────────────────────────────────────
  >                                                (input disabled, Esc cancels)
 ```
@@ -955,7 +955,7 @@ modal.footer        "j/k scroll · g/G top/bottom · Esc close"   muted   248  #
  ┃ └─────│ j/k scroll · g/G top/bottom · Esc back to approval         │───────┘
          └────────────────────────────────────────────────────────────┘
  ──────────────────────────────────────────────────────────────────────────────
- claude-sonnet-5-5 · ⠸ awaiting approval · 14.1k tok
+ anthropic/claude-sonnet-5-5 · ⠸ awaiting approval · 14.1k tok
  ──────────────────────────────────────────────────────────────────────────────
  >
 ```
@@ -995,6 +995,67 @@ modal.footer        "j/k scroll · g/G top/bottom · Esc back to approval" muted
   file name and the `+1 −1` carry `borderFocus`.
 - The cells beside each box are the transcript behind the open modal, dimmed, as screen 05
   shows. The box's contents are normative.
+
+---
+
+## 16 · Model picker (/model)
+
+```text 80×16
+ Kirsch ───────────────────────────────────────────────────────────────────────
+ my-project ─ main ●
+         ┌─ model ────────────────────────────────────────────────────┐
+ ── you ─│   anthropic/claude-sonnet-5-5 (current)                    │────────
+ Fix the │ > opencode/minimax-m3                                      │
+         │   openrouter/deepseek-v4                                   │
+         ├────────────────────────────────────────────────────────────┤
+         │ ↑↓ select · Enter apply · Esc cancel                       │
+         └────────────────────────────────────────────────────────────┘
+
+
+
+ ──────────────────────────────────────────────────────────────────────────────
+ anthropic/claude-sonnet-5-5 · idle · 0 tok
+ ──────────────────────────────────────────────────────────────────────────────
+ >
+```
+
+**Colours**
+
+```text
+modal.border        "┌ ─ ┐ │ ├ ┤ └ ┘" of the modal      borderFocus 117  #87d7ff
+modal.title         "model"                                  borderFocus 117  #87d7ff
+picker.selected     "> opencode/minimax-m3"                  accent      117  #87d7ff
+picker.row          every row but the selected one, with     text        253  #dadada
+                    "(current)" when that row is the current
+                    one; on the selected row "(current)" is
+                    accent with the rest of the row
+modal.footer        "↑↓ select · Enter apply · Esc cancel"   muted       248  #a8a8a8
+BACKGROUND CELLS    every cell not owned by the modal        dim         245  #8a8a8a
+status+composer     unchanged, still live                    muted       248  #a8a8a8
+```
+
+- One row per endpoint whose API key resolves, named `endpoint/model`, in endpoint-name
+  order. The main endpoint in use carries `(current)`; the selected row carries `>` in front
+  of it, and the two can be the same row. Opening the picker selects the current row.
+- `Up` and `Down` (and `k` and `j`) move the selection and stop at the ends. `Enter` applies
+  the selected endpoint and closes the picker; `Esc` closes it with no change. Any error from
+  the switch is shown as a notice with the error's own text, and the status bar changes
+  through the model-changed message when it succeeds. Amendment 108.
+- `/model` opens no picker when no endpoint has a key; it shows a notice instead. A single
+  choice still opens the picker. The composer is disabled while a turn or a compaction is
+  running, so `/model` cannot be typed then. If one starts after the picker opened, Enter shows
+  the App's busy error (`cannot switch model while a turn or session operation is running`) as
+  a notice.
+- At the heights where the frame has no body rows, Up, Down, `j`, `k` and Enter do nothing and
+  only `Esc` and `Ctrl+C` close the picker, which is all the footer then offers. A resize with
+  the picker open scrolls the list to show the selected row. A row too long for the box has its
+  label cut with the truncation glyph, and ` (current)` stays whole after it.
+- The status bar shows `endpoint/model`, because the app always sets the endpoint: the
+  screens here read `anthropic/claude-sonnet-5-5`, and screen 12 reads
+  `opencode/unknown-model`. At 40 columns screen 10's bar falls to the family because the
+  full label no longer fits.
+- The modal is drawn by the same box as `/help`: a picker row is one display row, cut at the
+  text width, never wrapped.
 
 ---
 

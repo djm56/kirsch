@@ -47,7 +47,7 @@
  I found the issue in... ▌                        streaming assistant
 
  ──────────────────────────────────────────────   separator rule
- claude-sonnet-5 · ⠋ thinking · 12.4k tok         ③ status bar (1 line)
+ anthropic/claude-sonnet-5-5 · ⠋ thinking · 12.4k tok   ③ status bar (1 line)
  ──────────────────────────────────────────────   separator rule
  > _                                              ④ composer (1–5 lines)
 ^                                              ^
@@ -191,7 +191,7 @@ the band relocates it rather than removing it.
 ### 2.3 Status bar
 
 ```
-left   <model> · <state> · <tokens> [· <n grants>]
+left   <endpoint>/<model> · <state> · <tokens> [· <n grants>]
 right  [⚠ warnings]
 ```
 
@@ -812,6 +812,7 @@ trimmed, unparsed, except for `/copy` (below).
 | `/files` | Notice listing files touched this session |
 | `/approvals` | Notice listing active session grants; offers to clear (confirm prompt) |
 | `/new` | New session; confirm if a turn is in flight |
+| `/model` | Picker of the endpoints whose key resolves, as `endpoint/model` (m6-d9, amendment 108); notice instead when none has a key; the composer is disabled while a turn or compaction runs, so a switch refused then (the App's busy error) is shown as a notice after Enter in a picker opened earlier |
 | `/compact` | Manual compaction (plan §6.4); notice confirms, status bar shows `compacting` |
 | `/quit` | Quit |
 | `/exit` | Quit — an alias of `/quit`, sharing one arm rather than a second behaviour |
@@ -1271,6 +1272,7 @@ implementation renders:
 | 16 | (v0.1.5, amendment 103) Scrollbar drawn, transcript overflowing and unpinned | [14](kirsch-ui-screens.md#14--scrollbar-transcript-overflowing-unpinned) |
 | 17 | (v0.1.5, amendment 103) Content modal with a wrapped `read_file` line | [15](kirsch-ui-screens.md#15--long-lines-wrap-in-the-modal) |
 | 18 | (v0.1.5, amendment 103) Approval-diff modal with a wrapped hunk header and a wrapped code line | [15](kirsch-ui-screens.md#15--long-lines-wrap-in-the-modal), grid 15b |
+| 19 | (m6-d9, amendment 108) The `/model` picker open | [16](kirsch-ui-screens.md#16--model-picker-model) |
 
 Every state in the table has a grid; screen 12 was drawn in Milestone 3 before its
 golden file was captured (plan §11, amendment 24). Screen 13 is generated from

@@ -23,9 +23,9 @@
          │                                      Esc       close       │
  ┃ · mode│ browsing                                                   │pic.com
  ┃ · key │ ↑/↓           select card/reply      commands              │1 ·
- ┃ sessio│ PgUp/PgDn j/k scroll                 /help  /status        │e
-         │ Enter         toggle preview         /diff  /files         │
-         │ d             diff / content         /approvals  /new      │
+ ┃ sessio│ PgUp/PgDn j/k scroll                 /help  /status  /diff │e
+         │ Enter         toggle preview         /files  /approvals    │
+         │ d             diff / content         /new  /model          │
          │ g/G End       top / bottom, re-pin   /compact  /quit       │
          │ c             copy reply             /exit  /copy          │
          ├────────────────────────────────────────────────────────────┤

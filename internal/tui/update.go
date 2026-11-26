@@ -298,6 +298,12 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
 		m.relayout(m.layout())
+		if m.modal != nil && m.modal.Kind == ModalPicker {
+			// A resize changes the body height the picker draws, so the
+			// stored offset may no longer show the selected row. Keys re-run
+			// this, but the picker is on screen before the next one.
+			m.keepSelectionInView(m.layout())
+		}
 		return m, nil
 
 	case spinnerTickMsg:
@@ -451,6 +457,11 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.relayout(m.layout())
 		return m, nil
 
+	case OnboardingClearMsg:
+		m.onboarding = nil
+		m.relayout(m.layout())
+		return m, nil
+
 	case StatusWarningMsg:
 		m.status.Warnings = append(m.status.Warnings, msg.Text)
 		m.relayout(m.layout())
@@ -488,6 +499,15 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case UsageMsg:
 		m.status.Tokens = msg.InputTokens + msg.OutputTokens + msg.CacheReadTokens + msg.CacheWriteTokens
+		m.relayout(m.layout())
+		return m, nil
+
+	case ModelChangedMsg:
+		m.status.Endpoint = msg.Endpoint
+		m.status.Model = msg.Model
+		m.status.Family = deriveFamily(msg.Model)
+		m.status.ContextWindow = msg.ContextWindow
+		m.status.EstimatedTokens = 0
 		m.relayout(m.layout())
 		return m, nil
 
@@ -1222,7 +1242,8 @@ func (m Model) keyConfirm(k tea.KeyMsg, lay Layout) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// keyModal scrolls the open modal. ui-spec §4.
+// keyModal handles a key in the open modal. A picker's key goes to keyPicker;
+// any other modal scrolls. ui-spec §4.
 //
 // Home and End sit alongside g/G rather than being left to them. The pair used
 // to be unreachable on macOS Terminal, where both arrive as SS3 — which is why
@@ -1244,6 +1265,9 @@ func (m Model) keyConfirm(k tea.KeyMsg, lay Layout) (tea.Model, tea.Cmd) {
 // handler, so it gets the same clamps; its lines never wrap, so its rows are its
 // lines.
 func (m Model) keyModal(k tea.KeyMsg, lay Layout) (tea.Model, tea.Cmd) {
+	if m.modal.Kind == ModalPicker {
+		return m.keyPicker(k, lay)
+	}
 	_, bodyH := m.modalExtent(lay)
 	page := maxInt(1, bodyH)
 	// scroll moves the offset: clamp, step, clamp. to receives the clamped offset
@@ -1766,6 +1790,8 @@ func (m Model) runSlash(cmd, args string, lay Layout) (tea.Model, tea.Cmd) {
 			text += " " + m.gly.Bullet + " " + DataFlowNotice
 		}
 		m.notice(text)
+	case "model":
+		m.modelCommand()
 	case "diff":
 		if m.GetDiff == nil {
 			m.notice("working tree diff not available")
@@ -1821,6 +1847,112 @@ func (m Model) runSlash(cmd, args string, lay Layout) (tea.Model, tea.Cmd) {
 	m.scroll.repin() // re-pin: a slash command is a request, so its answer is shown
 	m.relayout(lay)
 	return m, later
+}
+
+// The notices /model shows when it does not open the picker, and when Enter
+// finds no route to the App.
+const (
+	modelBusyNotice      = "cannot switch model while a turn or compaction is running"
+	noModelChoicesNotice = "no model to switch to: no endpoint has an API key set"
+	noModelSwitchNotice  = "model switching is not available"
+)
+
+// modelCommand is /model. While busy (a turn, or a compaction, which sets busy
+// too) it shows modelBusyNotice and opens nothing. With no choices it shows
+// noModelChoicesNotice. Otherwise it opens the picker with the current
+// endpoint's row selected, or the first row when none is marked current. One
+// choice still opens the picker.
+func (m *Model) modelCommand() {
+	if m.busy.Active {
+		m.notice(modelBusyNotice)
+		return
+	}
+	var picks []ModelChoice
+	if m.ModelChoices != nil {
+		picks = m.ModelChoices()
+	}
+	if len(picks) == 0 {
+		m.notice(noModelChoicesNotice)
+		return
+	}
+	lines := make([]string, len(picks))
+	sel := 0
+	for i, p := range picks {
+		lines[i] = SanitizeSingleLine(p.Endpoint + "/" + p.Model)
+		if p.Current {
+			sel = i
+		}
+	}
+	m.openModal(ModalState{Kind: ModalPicker, Title: "model", Lines: lines, Picks: picks, Sel: sel})
+	m.keepSelectionInView(m.layout())
+}
+
+// keepSelectionInView moves the picker's scroll offset the least that shows the
+// selected row. A picker line is one display row, so a row's index is its
+// offset. The layout is the one the modal is drawn in, which has the overlay
+// flag set, so modalExtent reads the body height the box will draw.
+func (m *Model) keepSelectionInView(lay Layout) {
+	_, bodyH := m.modalExtent(lay)
+	if bodyH < 1 {
+		return
+	}
+	switch {
+	case m.modal.Sel < m.modal.Off:
+		m.modal.Off = m.modal.Sel
+	case m.modal.Sel >= m.modal.Off+bodyH:
+		m.modal.Off = m.modal.Sel - bodyH + 1
+	}
+}
+
+// keyPicker handles a key in the /model picker. Up and Down move the selection
+// (k and j as in other modals) and keep it on screen; Enter applies it; Esc and
+// Ctrl+C close the picker with no change. Every other key does nothing.
+//
+// At the rung where the height ladder draws no body (modalExtent reports a body
+// height below one), no row is on screen, so Up, Down, j, k and Enter do
+// nothing and only Esc and Ctrl+C act. The footer at that rung names Esc and no
+// other key.
+//
+// Enter closes the picker and calls SetMainEndpoint with the selected endpoint.
+// An error from it, ErrModelSwitchBusy included, is shown as a notice with the
+// error's own text; on success nothing is shown here, because the App's
+// ModelChangedMsg updates the status bar.
+func (m Model) keyPicker(k tea.KeyMsg, lay Layout) (tea.Model, tea.Cmd) {
+	md := m.modal
+	switch k.Type {
+	case tea.KeyEsc, tea.KeyCtrlC:
+		m.closeModal()
+		return m, nil
+	}
+	if _, bodyH := m.modalExtent(lay); bodyH < 1 {
+		return m, nil
+	}
+	switch k.Type {
+	case tea.KeyUp:
+		md.Sel = maxInt(0, md.Sel-1)
+	case tea.KeyDown:
+		md.Sel = minInt(len(md.Picks)-1, md.Sel+1)
+	case tea.KeyEnter:
+		pick := md.Picks[md.Sel]
+		m.closeModal()
+		if m.SetMainEndpoint == nil {
+			m.notice(noModelSwitchNotice)
+		} else if err := m.SetMainEndpoint(pick.Endpoint); err != nil {
+			m.notice(err.Error())
+		}
+		m.scroll.repin()
+		m.relayout(m.layout())
+		return m, nil
+	default:
+		switch string(k.Runes) {
+		case "k":
+			md.Sel = maxInt(0, md.Sel-1)
+		case "j":
+			md.Sel = minInt(len(md.Picks)-1, md.Sel+1)
+		}
+	}
+	m.keepSelectionInView(lay)
+	return m, nil
 }
 
 // applyDiffResult shows a finished /diff: an error or clean-tree notice, or the

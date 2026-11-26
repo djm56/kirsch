@@ -8,6 +8,7 @@ import (
 
 // Status is the status bar's data. ui-spec §2.3.
 type Status struct {
+	Endpoint        string   // endpoint name, e.g. "anthropic"; the status bar shows "Endpoint/Model" when it is set
 	Model           string   // e.g. "claude-sonnet-5-5"
 	Family          string   // precomputed for the truncation ladder; derived from Model if empty
 	Tokens          int      // last call's total tokens; shown only while no session totals exist (SessionTokens* all zero)
@@ -40,6 +41,9 @@ const outputReserve = 4096
 //	wide layout, no session totals: model, state, last call's "N tok", grants
 //	then, at every width:
 //	  no tokens, grants → no tokens, no grants → family only → bare spinner
+//
+// "model" in every rung above is "endpoint/model" when Status.Endpoint is set,
+// and the bare model otherwise; the family-only rung is always the bare family.
 //
 // Narrower than the wide layout no token figure is shown. The per-call figure
 // (Status.Tokens) is never a fallback once session totals exist.
@@ -145,21 +149,28 @@ func (m Model) statusRow(lay Layout) string {
 		return variant{p, s}
 	}
 
+	// The model segment names the endpoint as well when the status carries
+	// one. The family-only rung below keeps the bare family.
+	label := m.status.Model
+	if m.status.Endpoint != "" {
+		label = m.status.Endpoint + "/" + m.status.Model
+	}
+
 	candidates := []variant{}
 	if lay.ShowTokens {
 		if hasSessionTokens {
 			candidates = append(candidates,
-				build(m.status.Model, tokensDetailCost, true),
-				build(m.status.Model, tokensDetail, true),
-				build(m.status.Model, tokensSessionSum, true),
+				build(label, tokensDetailCost, true),
+				build(label, tokensDetail, true),
+				build(label, tokensSessionSum, true),
 			)
 		} else {
-			candidates = append(candidates, build(m.status.Model, tokensLastCall, true))
+			candidates = append(candidates, build(label, tokensLastCall, true))
 		}
 	}
 	candidates = append(candidates,
-		build(m.status.Model, tokensNone, true),
-		build(m.status.Model, tokensNone, false),
+		build(label, tokensNone, true),
+		build(label, tokensNone, false),
 		build(m.status.Family, tokensNone, false),
 	)
 

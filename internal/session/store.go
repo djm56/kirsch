@@ -273,6 +273,20 @@ func (s *Store) RecordFallbackUsed(from, to, model, reason string, ok bool) {
 	s.postLine(line)
 }
 
+// RecordModelChanged writes a model_changed event.
+//
+// endpoint is the main endpoint's name and model is that endpoint's model id.
+// This package decides nothing about when it is written: the caller records
+// each choice, and LoadModelChoice returns the last one in the file.
+func (s *Store) RecordModelChanged(endpoint, model string) {
+	line, err := marshalModelChanged(endpoint, model)
+	if err != nil {
+		s.report(err)
+		return
+	}
+	s.postLine(line)
+}
+
 // postLine enqueues a single JSONL line for the writer goroutine.
 func (s *Store) postLine(line []byte) {
 	if len(line) == 0 {

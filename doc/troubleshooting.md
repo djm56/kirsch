@@ -950,6 +950,47 @@ therefore finish above it. The cap limits the start of a turn, not its end.
 
 ---
 
+### /model shows no endpoints, or kirsch resume uses a different model
+
+**What you see.** The notice depends on the situation:
+
+When `/model` shows this notice, no list opens:
+
+```text
+no model to switch to: no endpoint has an API key set
+```
+
+`/model` lists only the endpoints whose API key is set. With none set, there is
+nothing to choose.
+
+When `kirsch resume` uses a model other than the one you expected, a notice in the
+transcript explains why:
+
+```text
+this session last used <endpoint>, which is unavailable (<reason>); using <main>
+```
+
+Kirsch then uses `<main>`, which is `[models].main` for the session. The reason is
+`no such endpoint` when the endpoint is no longer in your config, or `no API key`
+when its key variable is not set in the shell you started Kirsch from.
+
+**What to do.**
+
+- For the empty list, set the endpoint's key variable in the shell you start
+  Kirsch from, then start Kirsch again. [No API key](#no-api-key) has the variable
+  names. `kirsch doctor` shows a `key` line for each endpoint, and it says
+  `no key found` where a key is missing.
+- For the resume notice with `no API key`, set the key in that shell, then run
+  `kirsch resume` again. Nothing is written when the notice shows, so the recorded
+  choice still stands and the resume restores it.
+- For `no such endpoint`, the name is no longer under `[provider]` in your config.
+  Add it back, or pick another endpoint with `/model`.
+- To change the default for every start, edit `[models].main` in your global config
+  file. `--model` on the command line picks the endpoint for that start and for the
+  session it resumes, and a later `kirsch resume` keeps it.
+
+---
+
 ## If the report does not explain it
 
 Run `kirsch doctor` and read the `fail` lines first. Fix each one, then run

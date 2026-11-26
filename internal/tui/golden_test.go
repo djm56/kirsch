@@ -378,8 +378,28 @@ func scenarios() []scenario {
 			m.frame = 3 // ⠸
 		}},
 
+		// Screen 16: the /model picker over a short transcript. The modal is
+		// opened directly rather than through /model, because Build runs before
+		// the window size is known. The second row is selected and the first is
+		// the current main; modelCommand alone would open on the current row.
+		{Screen: "16", Unicode: true, Build: func(m *Model) {
+			m.tr.Append(Item{Kind: KindUser, Text: &TextBlock{
+				Lines: []string{"Fix the Divide validation"},
+			}})
+			m.openModal(ModalState{
+				Kind: ModalPicker, Title: "model",
+				Lines: []string{"anthropic/claude-sonnet-5-5", "opencode/minimax-m3", "openrouter/deepseek-v4"},
+				Picks: []ModelChoice{
+					{Endpoint: "anthropic", Model: "claude-sonnet-5-5", Current: true},
+					{Endpoint: "opencode", Model: "minimax-m3"},
+					{Endpoint: "openrouter", Model: "deepseek-v4"},
+				},
+				Sel: 1,
+			})
+		}},
+
 		{Screen: "12", Unicode: true, Build: func(m *Model) {
-			m.status = Status{Model: "unknown-model", Family: "unknown"}
+			m.status = Status{Endpoint: "opencode", Model: "unknown-model", Family: "unknown"}
 			m.onboarding = &OnboardingState{
 				NoAPIKey:     true,
 				KeyVars:      [2]string{"KIRSCH_OPENCODE_API_KEY", "OPENCODE_API_KEY"},
@@ -421,7 +441,7 @@ func buildScenario(t *testing.T, sc scenario, g grid) string {
 		Version: fixtureVersion,
 		Caps:    Caps{Colour: sc.Colour, Unicode: sc.Unicode},
 		Session: SessionInfo{Project: "my-project", Branch: "main", Dirty: true},
-		Status:  Status{Model: "claude-sonnet-5-5", Family: "sonnet-5-5"},
+		Status:  Status{Endpoint: "anthropic", Model: "claude-sonnet-5-5", Family: "sonnet-5-5"},
 	})
 	if sc.Build != nil {
 		sc.Build(&m)

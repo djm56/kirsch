@@ -15,18 +15,27 @@ const (
 	ModalContent ModalKind = iota + 1
 	ModalDiff
 	ModalHelp
+	// ModalPicker is the /model list. Its lines are one row each, like help's,
+	// and the key handler is keyPicker rather than the scrolling one.
+	ModalPicker
 )
 
-// ModalState is an open modal. One modal serves both the content and diff jobs.
-// ui-spec §4.1.
+// ModalState is an open modal, whatever its Kind. ui-spec §4.1.
 type ModalState struct {
 	Kind    ModalKind
 	Title   string
-	Source  ItemID // the card it was opened from; zero for /diff and /help
+	Source  ItemID // the card it was opened from; zero when no card opened it
 	Lines   []string
 	Added   int
 	Removed int
 	Off     int // the modal's own scroll offset in display rows, never the transcript's
+
+	// Picks and Sel belong to ModalPicker: Picks is what Enter can apply, in
+	// the order of Lines, and Sel is the index of the selected pick. Lines
+	// holds each pick's "endpoint/model" label, so the row counts and the
+	// scroll range read it as they read any modal's lines.
+	Picks []ModelChoice
+	Sel   int
 
 	// Highlighting source. ui-spec §4.1. Path is the target path of the
 	// read_file card the modal was opened from, and ReadFile says it was. WorkTree
@@ -244,10 +253,10 @@ func modalFrameFor(lay Layout) modalFrame {
 
 // modalSizing is the one place the modal's extent is worked out: its frame, the
 // display rows each source line takes at the frame's text width, their total, and
-// the body height the box draws. A help line is always one row; a content or diff
-// line takes as many rows as modalRowCount says. The counts come from rowCounts,
-// so wrapping every line is paid for again only when the text width or the lines
-// change; counts is the cache's slice and is not to be written to.
+// the body height the box draws. A help or picker line is always one row; any
+// other line takes as many rows as modalRowCount says. The counts come from
+// rowCounts, so wrapping every line is paid for again only when the text width
+// or the lines change; counts is the cache's slice and is not to be written to.
 //
 // bodyH is 0 where the ladder draws no body and where it draws only a notice. At
 // the rungs with a body, the box is as tall as the rows need, which is total
@@ -270,11 +279,10 @@ func (m Model) modalSizing(lay Layout) (fr modalFrame, counts []int, total, body
 }
 
 // modalExtent returns the open modal's total display rows and the height of the
-// body it draws in lay. Both come from modalSizing, which is the single source
-// of the extent. keyModal is the only production caller, for the scroll range;
-// modalBox calls modalSizing directly. At the rungs where the ladder draws no
-// body or only a notice, bodyH is 0 and totalRows is still the display-row
-// count.
+// body it draws in lay. It discards the rest of what modalSizing returns, so a
+// key handler reads the same extent the box is drawn from. At the rungs where
+// the ladder draws no body or only a notice, bodyH is 0 and totalRows is still
+// the display-row count.
 func (m Model) modalExtent(lay Layout) (totalRows, bodyH int) {
 	_, _, totalRows, bodyH = m.modalSizing(lay)
 	return totalRows, bodyH
@@ -396,13 +404,15 @@ func (m Model) modalBox(lay Layout) (box []string, top, left int) {
 //
 // scrollable is false at the rung where the height ladder has withdrawn the body
 // altogether. A footer offering "j/k scroll · g/G top/bottom" over zero body rows
-// names three bindings that do nothing, and an inert binding is worse than a
-// short footer: it is the row the user trusts when the frame has stopped making
-// sense. So that rung starts one variant down, at the exit key alone. The help
-// family does not read `scrollable`; it reads `clipped` and names the scroll
-// keys only when the body shows fewer rows than the content has. `clipped` is
-// computed as `showBody && …`, so it is already false at the rung where the
-// body is withdrawn.
+// names bindings that do nothing, and an inert binding is worse than a short
+// footer: it is the row the user trusts when the frame has stopped making sense.
+// So at that rung the picker's list starts at "<exit> cancel", leaving out the
+// select and apply keys, and the list of a modal that is neither picker nor
+// help starts at its exit span, "<exit> close" or "<exit> back to approval",
+// leaving out the scroll keys. The help family does not read `scrollable`; it
+// reads `clipped` and names the scroll keys only when the body shows fewer rows
+// than the content has. `clipped` is computed as `showBody && …`, so it is
+// already false at the rung where the body is withdrawn.
 //
 // Every literal naming the exit key comes from modalExit, including the floors.
 // Spelling it twice is how the footer and the notice row would come to disagree
@@ -410,6 +420,25 @@ func (m Model) modalBox(lay Layout) (box []string, top, left int) {
 func (m Model) modalFooters(md *ModalState, scrollable bool, clipped bool) []string {
 	dot := " " + m.gly.Bullet + " "
 	key := m.modalExit(md)
+	if md.Kind == ModalPicker {
+		upDown := "↑↓"
+		if !m.gly.Unicode {
+			upDown = "Up/Down"
+		}
+		full := []string{
+			upDown + " select" + dot + "Enter apply" + dot + key + " cancel",
+			upDown + " select" + dot + "Enter apply" + dot + key,
+			"Enter apply" + dot + key,
+			key + " cancel",
+			key,
+		}
+		if !scrollable {
+			// No body rows are drawn, and keyPicker ignores every key but Esc
+			// and Ctrl+C at this rung, so only the exit key is named.
+			return full[3:]
+		}
+		return full
+	}
 	if md.Kind == ModalHelp {
 		if clipped {
 			return []string{
@@ -553,8 +582,8 @@ func runsSlice(runs []mdRun, from, to int) mdRow {
 // part of the line's first cell, and on a later row as a blank, so the line's cells
 // take inner on the first row and inner-1 on the others. Every other diff line is
 // flush on every row.
-// A help line never reaches this function: modalRowCount and modalRows return it
-// as one row first (see the guard in the switch below).
+// A help line or a picker line never reaches this function: modalRowCount and
+// modalRows return it as one row first (see the guards in the switch below).
 func (md *ModalState) wrapWidths(trunc, raw string, idx, inner int) (first, rest int) {
 	switch md.Kind {
 	case ModalContent:
@@ -563,6 +592,9 @@ func (md *ModalState) wrapWidths(trunc, raw string, idx, inner int) (first, rest
 		if md.diffIsCode(trunc, raw, idx) {
 			return inner, inner - 1
 		}
+	case ModalPicker:
+		// Guard only, as for help: a picker line is one row at any width because
+		// pickerRow cuts it.
 	case ModalHelp:
 		// Guard only. modalRowCount and modalRows both return for a help line before
 		// they reach here, so this case is never taken. A help line is one row at any
@@ -572,9 +604,9 @@ func (md *ModalState) wrapWidths(trunc, raw string, idx, inner int) (first, rest
 }
 
 // modalRowCount is how many display rows source line idx takes at text width
-// inner. A help line is always one.
+// inner. A help line or a picker line is always one.
 func (md *ModalState) modalRowCount(trunc, raw string, idx, inner int) int {
-	if md.Kind == ModalHelp {
+	if md.Kind == ModalHelp || md.Kind == ModalPicker {
 		return 1
 	}
 	first, rest := md.wrapWidths(trunc, raw, idx, inner)
@@ -621,6 +653,9 @@ func (md *ModalState) rowCounts(trunc string, inner int) (counts []int, total in
 func (m Model) modalRows(md *ModalState, raw string, idx, inner int) []string {
 	if md.Kind == ModalHelp {
 		return []string{m.styleHelpLine(raw, inner)}
+	}
+	if md.Kind == ModalPicker {
+		return []string{m.pickerRow(md, raw, idx, inner)}
 	}
 	trunc := m.gly.Trunc
 	first, rest := md.wrapWidths(trunc, raw, idx, inner)
@@ -684,9 +719,9 @@ func (m Model) overlayModal(rows []string, lay Layout) []string {
 //
 // The box sits at the foot of the transcript region, not below it. ui-spec §4.3
 // calls the confirm prompt a modal and puts it inside §4, so Layout invariant 3
-// binds it exactly as it binds the content, diff and help modals: the region is
-// what an overlay may overwrite, and the status bar and composer are what it may
-// not. Anchoring it to the frame's rule/status/rule band instead — which is what
+// binds it exactly as it binds every modal: the region is what an overlay may
+// overwrite, and the status bar and composer are what it may not. Anchoring it
+// to the frame's rule/status/rule band instead — which is what
 // `lay.H - lay.ComposerH - 3` did — put the prompt over the status bar at every
 // size, which is the one thing invariant 3 exists to forbid. Bottom-aligning it
 // keeps it where it reads best, immediately above the composer it is asking
@@ -851,9 +886,7 @@ func helpLines() []string {
 	for _, c := range SlashCommands {
 		cmds = append(cmds, "/"+c)
 	}
-	for i := 0; i < len(cmds); i += 2 {
-		right = append(right, strings.Join(cmds[i:minInt(i+2, len(cmds))], "  "))
-	}
+	right = append(right, packHelpCommands(cmds, helpCmdsWidth)...)
 
 	n := maxInt(len(left), len(right))
 	out := make([]string, 0, n)
@@ -872,6 +905,36 @@ func helpLines() []string {
 		out = append(out, pad(l, helpColWidth)+r)
 	}
 	return out
+}
+
+// helpCmdsWidth is the cells a row of the help overlay's commands list may take:
+// what the right-hand column has at the 80-column layout, where the modal is 62
+// cells wide, its text area is 58 and the column starts at helpColWidth. A row
+// longer than the space it has is cut by styleHelpLine, so the packing keeps
+// rows within this.
+const helpCmdsWidth = 21
+
+// packHelpCommands joins cmds, in order, into rows of at most width cells, with
+// a double space between commands, starting a new row when the next command
+// does not fit. A command wider than width stands alone on its row.
+func packHelpCommands(cmds []string, width int) []string {
+	var rows []string
+	row := ""
+	for _, c := range cmds {
+		switch {
+		case row == "":
+			row = c
+		case cellWidth(row)+2+cellWidth(c) <= width:
+			row += "  " + c
+		default:
+			rows = append(rows, row)
+			row = c
+		}
+	}
+	if row != "" {
+		rows = append(rows, row)
+	}
+	return rows
 }
 
 // helpColWidth is where the right-hand column starts.
@@ -898,6 +961,36 @@ func helpColumn(keyW int, groups ...string) []string {
 		}
 	}
 	return out
+}
+
+// pickerRow draws line idx of a picker: a ">" in front of the selected row and
+// blanks of the same width in front of the others, the label, and " (current)"
+// after the pick that is the session's main endpoint. The marker and the word
+// carry both facts without colour. The selected row is drawn whole in the accent
+// colour; any other row, the current one included, in the text colour.
+//
+// The row is cut to inner cells, so it is one display row. When it is too long
+// the label is cut and " (current)" is kept whole. Where inner leaves the label
+// no cell, the whole row is cut from the end instead.
+func (m Model) pickerRow(md *ModalState, label string, idx, inner int) string {
+	prefix := "  "
+	if idx == md.Sel {
+		prefix = "> "
+	}
+	suffix := ""
+	if idx < len(md.Picks) && md.Picks[idx].Current {
+		suffix = " (current)"
+	}
+	var text string
+	if room := inner - cellWidth(prefix) - cellWidth(suffix); room >= 1 {
+		text = prefix + truncEnd(label, room, m.gly.Trunc) + suffix
+	} else {
+		text = truncEnd(prefix+label+suffix, inner, m.gly.Trunc)
+	}
+	if idx == md.Sel {
+		return m.sty.Accent(text)
+	}
+	return m.sty.Text(text)
 }
 
 // styleHelpLine colours a help row: section headings warning, bindings muted.

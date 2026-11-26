@@ -116,6 +116,7 @@ Flags:
   --new               start a fresh session even when a previous session exists
   --debug             write a structured debug log
   --budget-usd <n>    cap this run's session cost in US dollars; 0 means no cap
+  --model <name>      use this endpoint (or endpoint/model) as main for this run
   --json              print the models list as JSON (kirsch models only)
   --version           print the version and exit
   --help, -h          show this help and exit
@@ -157,6 +158,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 	flagNew := fs.Bool("new", false, "start a fresh session even when a previous session exists")
 	flagDebug := fs.Bool("debug", false, "write a structured debug log")
 	flagBudget := fs.String("budget-usd", "", "cap this run's session cost in US dollars; 0 means no cap")
+	flagModel := fs.String("model", "", "use this endpoint (or endpoint/model) as main for this run")
 	flagVersion := fs.Bool("version", false, "print the version and exit")
 	flagJSON := fs.Bool("json", false, "print the models list as JSON (kirsch models only)")
 
@@ -248,6 +250,22 @@ func run(args []string, stdout, stderr io.Writer) error {
 			return err
 		}
 	}
+	// --model picks the main endpoint for this run and is checked here, after
+	// Validate and before anything starts, so a bad value stops the start. It is
+	// applied to the App below and never written to the config. A flag given
+	// with an empty value is set, so it is an error.
+	modelSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "model" {
+			modelSet = true
+		}
+	})
+	modelEndpoint := ""
+	if modelSet {
+		if modelEndpoint, err = config.ResolveModelFlag(cfg, *flagModel); err != nil {
+			return err
+		}
+	}
 	// The model catalog: the embedded table with the user's models.toml laid
 	// over it. A file that does not load stops the start, as a bad config.toml
 	// does; the error names the file.
@@ -273,7 +291,14 @@ func run(args []string, stdout, stderr io.Writer) error {
 
 	a := app.New(ws, cfg, log)
 	a.SetCatalog(catalog)
+	a.SetGetenv(os.Getenv)
 	defer a.Close()
+	if modelSet {
+		// Before tui.New reads ActiveModelInfo, so the status bar starts on it.
+		if err := a.SetStartupMainEndpoint(modelEndpoint); err != nil {
+			return err
+		}
+	}
 
 	info := a.WorkspaceInfo()
 	m := tui.New(tui.Options{
@@ -470,6 +495,18 @@ func wireCallbacks(m *tui.Model, a *app.App, log *telemetry.Logger) {
 	m.StatusInfo = func() tui.StatusInfoMsg {
 		return a.StatusInfo(os.Getenv)
 	}
+	// ModelChoices wires the /model picker to the endpoints whose key resolves,
+	// as App.ModelChoices lists them.
+	m.ModelChoices = func() []tui.ModelChoice {
+		var out []tui.ModelChoice
+		for _, c := range a.ModelChoices() {
+			out = append(out, tui.ModelChoice{Endpoint: c.Endpoint, Model: c.Model, Current: c.Current})
+		}
+		return out
+	}
+	// SetMainEndpoint wires the picker's Enter to App.SetMainEndpoint. Its error
+	// text is what the TUI shows.
+	m.SetMainEndpoint = a.SetMainEndpoint
 	// GetDiff wires the /diff command to read the working tree.
 	m.GetDiff = func() tui.DiffResult {
 		return a.GetDiff()

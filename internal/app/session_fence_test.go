@@ -630,6 +630,7 @@ var knownUnfenced = map[string]string{
 var fencedCallers = map[string][]string{
 	"App.Submit":                {"gen", "currentGen()"},
 	"App.ClearGrants":           {"currentGen()"},
+	"App.SetMainEndpoint":       {"currentGen()"},
 	"App.RunTurn":               {"gen"},
 	"App.flushStore":            {"gen"},
 	"App.recordCompactionUsage": {"gen"},

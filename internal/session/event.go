@@ -44,6 +44,10 @@ const (
 	// eventTypeFallbackUsed is the JSONL type recording one attempt to answer a
 	// request from the fallback endpoint. Resume ignores it.
 	eventTypeFallbackUsed = "fallback_used"
+	// eventTypeModelChanged is the JSONL type recording the main endpoint
+	// the session is using. The functions in model_choice.go read it; Resume
+	// ignores it.
+	eventTypeModelChanged = "model_changed"
 )
 
 // baseEvent carries fields present on every JSONL line.
@@ -110,6 +114,14 @@ type fallbackUsedEvent struct {
 	Model  string `json:"model"`
 	Reason string `json:"reason"`
 	OK     bool   `json:"ok"`
+}
+
+// modelChangedEvent records the main endpoint a session is using and that
+// endpoint's model id at the time.
+type modelChangedEvent struct {
+	baseEvent
+	Endpoint string `json:"endpoint"`
+	Model    string `json:"model"`
 }
 
 // toolCompletedEvent records the result of a tool call.
@@ -389,6 +401,15 @@ func marshalFallbackUsed(from, to, model, reason string, ok bool) ([]byte, error
 		Model:     model,
 		Reason:    reason,
 		OK:        ok,
+	})
+}
+
+// marshalModelChanged returns a JSONL line for a model_changed event.
+func marshalModelChanged(endpoint, model string) ([]byte, error) {
+	return marshalLine(modelChangedEvent{
+		baseEvent: baseEvent{Version: eventVersion, Type: eventTypeModelChanged},
+		Endpoint:  endpoint,
+		Model:     model,
 	})
 }
 

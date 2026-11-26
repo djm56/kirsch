@@ -7,6 +7,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"math"
@@ -605,6 +606,50 @@ func ApplyBudgetFlag(cfg *Config, raw string) error {
 	}
 	cfg.Session.MaxCostUSD = v
 	return nil
+}
+
+// ResolveModelFlag returns the endpoint name that the text of --model selects.
+// The text is an endpoint name, or "endpoint/model" where model is exactly the
+// model that endpoint is configured with. An exact endpoint name is tried
+// first. Otherwise each endpoint name is tried in sorted order as a prefix of
+// the text followed by "/", and the rest must equal that endpoint's model; the
+// rest is everything after the prefix, so a model id that itself holds a "/"
+// resolves. A prefix whose model does not match is skipped and the next
+// endpoint is tried. If none matches, the error is the model mismatch for the
+// first endpoint whose name was a prefix, or the unknown-endpoint error when no
+// endpoint name was. Text that is empty or only whitespace is an error too.
+// Every error names --model. It reads cfg and changes nothing; call it after
+// cfg.Validate.
+func ResolveModelFlag(cfg Config, raw string) (string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return "", errors.New("--model: value is empty")
+	}
+	if _, ok := cfg.Provider.Endpoints[raw]; ok {
+		return raw, nil
+	}
+	names := make([]string, 0, len(cfg.Provider.Endpoints))
+	for name := range cfg.Provider.Endpoints {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	var mismatch error
+	for _, name := range names {
+		rest, ok := strings.CutPrefix(raw, name+"/")
+		if !ok {
+			continue
+		}
+		want := cfg.Provider.Endpoints[name].Model
+		if rest == want {
+			return name, nil
+		}
+		if mismatch == nil {
+			mismatch = fmt.Errorf("--model: %q is not the model of endpoint %q (%s)", rest, name, want)
+		}
+	}
+	if mismatch != nil {
+		return "", mismatch
+	}
+	return "", fmt.Errorf("--model: unknown endpoint %q", raw)
 }
 
 // ExpandHome replaces a leading ~ with home. Path-valued keys only.

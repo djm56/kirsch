@@ -81,6 +81,15 @@ type OnboardingState struct {
 	Endpoint     string    // active endpoint kind, e.g. "opencode" or "anthropic"
 }
 
+// ModelChoice is one row of the /model picker: an endpoint name, the model id
+// configured for it, and whether it is the session's main endpoint. internal/app
+// builds the list; internal/tui only shows it.
+type ModelChoice struct {
+	Endpoint string
+	Model    string
+	Current  bool
+}
+
 // DiffResult is what the GetDiff callback returns for /diff. A clean tree is
 // empty Lines with empty Err. Truncated reports that Lines was cut to CapBytes;
 // CapBytes is the cap that applied (zero when unknown).
@@ -171,6 +180,14 @@ type Model struct {
 	// ManualCompact runs a manual compaction to completion and returns its real
 	// outcome. It blocks, so the TUI calls it only from a tea.Cmd.
 	ManualCompact func() ManualCompactMsg
+	// ModelChoices lists the endpoints /model offers, in the order to show them.
+	// Nil, or an empty answer, means there is nothing to pick.
+	ModelChoices func() []ModelChoice
+	// SetMainEndpoint switches the session to the named endpoint and returns
+	// the App's refusal when it cannot. It does not block, so the TUI calls it
+	// from the key handler. Nil means no route is wired; an Enter in the picker
+	// then shows the notice noModelSwitchNotice.
+	SetMainEndpoint func(name string) error
 
 	projectTypes []string
 	toolCards    map[int64]ItemID // app-side tool id → transcript card

@@ -138,6 +138,12 @@ type OnboardingStateMsg struct {
 	Endpoint     string // active endpoint kind, e.g. "opencode" or "anthropic"
 }
 
+// OnboardingClearMsg removes the onboarding state, so the empty-session screen
+// shows no key hint and no data-flow notice. internal/app sends it after a main
+// endpoint switch when the new main needs nothing said; OnboardingStateMsg
+// replaces the state when it does.
+type OnboardingClearMsg struct{}
+
 // AssistantTextDeltaMsg appends a fragment to a streaming assistant text block.
 // BlockID is an opaque int64 owned by the adapter; the TUI correlates it to a
 // transcript ItemID. ui-spec §3.2.
@@ -182,6 +188,16 @@ type SessionUsageMsg struct {
 	CostUSD    float64
 	CostState  string // "unknown", "flat", "per_token"
 	ModelKnown bool
+}
+
+// ModelChangedMsg reports that the session now uses another main endpoint. The
+// status bar takes the endpoint name, the model id and the model's context
+// window from it, and derives the family from Model as New does. It carries
+// plain strings and an int so internal/tui imports no model package.
+type ModelChangedMsg struct {
+	Endpoint      string
+	Model         string
+	ContextWindow int
 }
 
 // BudgetMsg carries the estimated token count and model context window so the

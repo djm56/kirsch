@@ -28,12 +28,21 @@ kirsch --new                 # start a fresh session even when a previous sessio
 kirsch --workspace ~/code/x  # run against a directory you name
 kirsch --debug               # also write a structured debug log
 kirsch --budget-usd 5        # cap this run's session cost at $5; 0 means no cap
+kirsch --model anthropic     # use one endpoint as main, recorded in the session (or anthropic/<its model>)
 ```
 
 `kirsch resume` picks up the most recent session for this workspace, including
 its session grants. If another Kirsch is already running in the workspace, it
 starts a fresh session instead and says so. `kirsch --new` starts a fresh
 session even when a previous session exists.
+
+`--model` takes an endpoint name, or `endpoint/model` where the model is the one
+that endpoint is configured with. Anything else stops the start with an error
+naming `--model`. It does not write the config file. The choice is recorded in the
+session, so a later `kirsch resume` of that session restores it unless you have
+switched since. When you resume a session with `--model`, the flag wins over the
+model the session last used. [Switching model mid-session](#switching-model-mid-session)
+covers the rest.
 
 Kirsch works inside one directory and never outside it — the **workspace**. With
 no flag it is the enclosing Git repository; `--workspace` names one explicitly.
@@ -128,7 +137,7 @@ refused with every other command.
  I found the issue in... ▌                        streaming assistant
 
  ──────────────────────────────────────────────   separator rule
- claude-sonnet-5 · ⠋ thinking · in 12.4k out 980 cache 8.9k/1.2k · $0.04   status bar
+ anthropic/claude-sonnet-5-5 · ⠋ thinking · in 12.4k out 980 cache 8.9k/1.2k · $0.04   status bar
  ──────────────────────────────────────────────   separator rule
  > _                                              composer
 ```
@@ -144,11 +153,11 @@ first row carries a rule.
 **Transcript.** Everything that has been said and done, oldest at the top. It
 takes whatever rows the rest of the frame does not need.
 
-**Status bar.** Model, current state, session token totals and cost, and any
-active session grants. Persistent warnings, for example a recovered session or
-another Kirsch running in the same workspace, sit at the right. No narrowing
-step removes them, but on a very narrow terminal a long one is cut at the right
-edge.
+**Status bar.** Endpoint and model as `endpoint/model`, current state, session
+token totals and cost, and any active session grants. Persistent warnings, for
+example a recovered session or another Kirsch running in the same workspace,
+sit at the right. No narrowing step removes them, but on a very narrow terminal
+a long one is cut at the right edge.
 
 **Composer.** One row to start, growing as you add lines up to a fixed maximum
 height. Past that maximum the composer scrolls up and down to keep the line you
@@ -515,6 +524,46 @@ says what to do when the notice appears.
 
 ---
 
+## Switching model mid-session
+
+`/model` opens a list of the endpoints that have an API key set, one row each,
+shown as `endpoint/model`. The current endpoint is marked `(current)`. Up and
+Down move the selection, and so do `k` and `j`. Enter switches to the selected
+endpoint. Esc and Ctrl+C close the list with no change. When no endpoint has its
+key set, `/model` shows a notice instead of a list:
+
+```text
+no model to switch to: no endpoint has an API key set
+```
+
+The status bar shows the endpoint and model in use after a switch. The switch
+stays in effect for the rest of the run, including after `/new`. A start with
+`--new` uses `[models].main` again.
+
+**What is recorded.** Each switch, and each `--model` choice, is written to the
+session file as a `model_changed` line. `/model` and `--model` never write the
+config file. To change the default, edit `[models].main`.
+
+**On resume.** `kirsch resume` restores the last recorded choice when that
+endpoint still exists and has an API key. Otherwise Kirsch keeps `[models].main`
+and shows a notice in the transcript, for example:
+
+```text
+this session last used <endpoint>, which is unavailable (<reason>); using <main>
+```
+
+The reason says why the endpoint cannot be used. Nothing is written when the
+notice shows, so the recorded choice still stands. Set the key and resume again to
+restore it. [Troubleshooting](troubleshooting.md#model-shows-no-endpoints-or-kirsch-resume-uses-a-different-model)
+says what to check.
+
+**A session that holds only a switch.** A session this run started, whose file
+holds nothing but `model_changed` lines, counts as empty. Kirsch removes its file
+when you quit, as it does for any empty session. A resumed session is never
+removed this way.
+
+---
+
 ## Slash commands
 
 Type `/` at the start of a single line. A command must be the whole line:
@@ -530,6 +579,7 @@ stack trace is never mistaken for one. `Tab` completes a unique prefix. `/c` and
 | `/files` | A notice listing the files changed by approved patches this session. A resumed session starts this list empty and does not rebuild it from the earlier transcript |
 | `/approvals` | Lists active session grants, and offers to clear them |
 | `/new` | Start a new session — confirms first if a turn is running |
+| `/model` | Open the model picker. It lists the endpoints that have an API key set, as `endpoint/model`. Up and Down (or `k` and `j`) choose, Enter switches, Esc or Ctrl+C cancels. While a turn or a compaction is running the composer is disabled, so `/model` cannot be typed. See [Switching model mid-session](#switching-model-mid-session) |
 | `/compact` | Compact the conversation history |
 | `/quit` | Quit |
 | `/exit` | Quit — the same thing, spelt the other way |
@@ -571,8 +621,8 @@ nothing. `/copy code` and `/copy code N` look only at the last reply. To copy a
 code block from an older reply, select that reply and press `c`, which copies
 the whole reply.
 
-**`/copy` is refused while a turn is running**, like every other slash command.
-`c` works from Browsing.
+**`/copy` cannot be typed while a turn is running**, like every other slash
+command, because the composer is disabled then. `c` works from Browsing.
 
 **Two routes.** Kirsch sends the text two ways. It hands it to the clipboard tool
 on the computer Kirsch runs on, and it waits up to 3 seconds for that tool. It
