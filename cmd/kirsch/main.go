@@ -115,6 +115,7 @@ Flags:
   --workspace <path>  workspace root (defaults to the enclosing Git repository)
   --new               start a fresh session even when a previous session exists
   --debug             write a structured debug log
+  --budget-usd <n>    cap this run's session cost in US dollars; 0 means no cap
   --json              print the models list as JSON (kirsch models only)
   --version           print the version and exit
   --help, -h          show this help and exit
@@ -155,6 +156,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 	flagWorkspace := fs.String("workspace", "", "workspace root (defaults to the enclosing Git repository)")
 	flagNew := fs.Bool("new", false, "start a fresh session even when a previous session exists")
 	flagDebug := fs.Bool("debug", false, "write a structured debug log")
+	flagBudget := fs.String("budget-usd", "", "cap this run's session cost in US dollars; 0 means no cap")
 	flagVersion := fs.Bool("version", false, "print the version and exit")
 	flagJSON := fs.Bool("json", false, "print the models list as JSON (kirsch models only)")
 
@@ -231,6 +233,20 @@ func run(args []string, stdout, stderr io.Writer) error {
 	}
 	if err := cfg.Validate(); err != nil {
 		return err
+	}
+	// --budget-usd overrides [session] max_cost_usd. It comes after Validate so
+	// that an invalid config value is reported, not silently replaced. A flag
+	// given with an empty value is set and does not parse, so it is an error.
+	budgetSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "budget-usd" {
+			budgetSet = true
+		}
+	})
+	if budgetSet {
+		if err := config.ApplyBudgetFlag(&cfg, *flagBudget); err != nil {
+			return err
+		}
 	}
 	// The model catalog: the embedded table with the user's models.toml laid
 	// over it. A file that does not load stops the start, as a bad config.toml

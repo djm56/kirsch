@@ -1824,6 +1824,7 @@ func (a *App) StatusInfo(getenv func(string) string) tui.StatusInfoMsg {
 	tokensIn := int(a.sessionTokensIn)
 	tokensOut := int(a.sessionTokensOut)
 	tokensCache := int(a.sessionTokensRead + a.sessionTokensWrite)
+	spentUSD := a.sessionCostUSD
 	compactionPct := -1
 	// A window no larger than outputReserve has no budget to measure against;
 	// compactPercent would report 0%, which reads as "nothing used".
@@ -1832,6 +1833,7 @@ func (a *App) StatusInfo(getenv func(string) string) tui.StatusInfoMsg {
 	}
 	a.storeMu.Unlock()
 	contextFile, contextSize := a.contextState()
+	budget := costCapStatusLine(a.cfg.Session.MaxCostUSD, spentUSD, a.modelInfo(ep.Model).Pricing)
 
 	return tui.StatusInfoMsg{
 		Endpoint:           epName,
@@ -1848,6 +1850,7 @@ func (a *App) StatusInfo(getenv func(string) string) tui.StatusInfoMsg {
 		TokensCache:        tokensCache,
 		CompactionPercent:  compactionPct,
 		ActiveGrants:       grantsCount,
+		Budget:             budget,
 	}
 }
 
@@ -2016,6 +2019,23 @@ func (a *App) Submit(userText string, getenv func(string) string) {
 	a.lastEstimatedTokens = estimated
 	a.lastContextWindow = info.ContextWindow
 	a.storeMu.Unlock()
+
+	// The session cost cap is checked here, once, before the turn starts: the
+	// spent figure is read under storeMu, and a refused turn returns before
+	// RunTurn, so nothing reaches the provider and the session file gets neither
+	// a user.message nor a turn.started. Later rounds of a running turn are not
+	// checked. The TUI has already marked itself busy and cleared the composer,
+	// so the refusal ends with a TurnCompleteMsg, which is what makes it idle.
+	a.storeMu.Lock()
+	spent := a.sessionCostUSD
+	a.storeMu.Unlock()
+	if refused, estimate := costCapCheck(a.cfg.Session.MaxCostUSD, spent, info, estimated); refused {
+		a.sendAsyncSequenceFenced(gen, []tea.Msg{
+			tui.NoticeMsg{Text: costCapNotice(spent, a.cfg.Session.MaxCostUSD, estimate)},
+			tui.TurnCompleteMsg{},
+		})
+		return
+	}
 
 	a.sendAsyncSequenceFenced(gen, []tea.Msg{tui.BudgetMsg{
 		EstimatedTokens: estimated,

@@ -1153,3 +1153,56 @@ func TestRunStartFailsOnMalformedModelsToml(t *testing.T) {
 		t.Errorf("run = %v, want an error naming %s", err, path)
 	}
 }
+
+// TestRunStartRefusesBadBudget drives run() with no subcommand, the normal
+// start, against a real repository. Each row is a start that must stop with an
+// error naming where the bad value came from, before the TUI is built: a flag
+// that is negative, not a number or empty, and a negative config value, which a
+// valid flag must not hide (the config value is checked before the flag is
+// applied). Entry point is run's own start path; nothing is stubbed.
+func TestRunStartRefusesBadBudget(t *testing.T) {
+	repo := gitRepoOrSkip(t)
+	for _, tc := range []struct {
+		name    string
+		config  string
+		args    []string
+		wantErr string
+	}{
+		{"negative flag", "", []string{"--budget-usd=-1"}, "--budget-usd"},
+		{"flag that is not a number", "", []string{"--budget-usd=lots"}, "--budget-usd"},
+		{"empty flag value", "", []string{"--budget-usd="}, "--budget-usd"},
+		{"negative config value", "[session]\nmax_cost_usd = -2\n", nil, "[session] max_cost_usd"},
+		{"negative config value with a valid flag", "[session]\nmax_cost_usd = -2\n", []string{"--budget-usd=5"}, "[session] max_cost_usd"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfgHome := isolatedEnv(t)
+			if tc.config != "" {
+				path := filepath.Join(cfgHome, "kirsch", "config.toml")
+				if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte(tc.config), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var stdout, stderr bytes.Buffer
+			err := run(append([]string{"--workspace", repo}, tc.args...), &stdout, &stderr)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("run = %v, want an error naming %s", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// TestUsageTextListsBudgetFlag: entry point run with --help. The help text names
+// --budget-usd.
+func TestUsageTextListsBudgetFlag(t *testing.T) {
+	t.Chdir(t.TempDir())
+	var stdout, stderr bytes.Buffer
+	if err := run([]string{"--help"}, &stdout, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(stdout.String(), "--budget-usd <n>") {
+		t.Errorf("help lacks --budget-usd:\n%s", stdout.String())
+	}
+}

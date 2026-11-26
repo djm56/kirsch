@@ -243,6 +243,7 @@ type StatusInfoMsg struct {
 	TokensCache        int    // cumulative cache tokens (read + write) for this session
 	CompactionPercent  int    // estimated budget consumption as a percentage, or -1 if not yet computed
 	ActiveGrants       int    // number of active session grants, or 0 if none
+	Budget             string // the budget line, already worded by the app; empty to omit it
 }
 
 // DiffResultMsg delivers the outcome of the /diff command's GetDiff call, which

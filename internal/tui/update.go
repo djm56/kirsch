@@ -1742,6 +1742,11 @@ func (m Model) runSlash(cmd, args string, lay Layout) (tea.Model, tea.Cmd) {
 		// Token totals: in out cache
 		parts = append(parts, "tokens in "+itoa(info.TokensIn)+" out "+itoa(info.TokensOut)+" cache "+itoa(info.TokensCache))
 
+		// Budget line: worded by the app, shown as given when it is not empty
+		if info.Budget != "" {
+			parts = append(parts, "budget "+info.Budget)
+		}
+
 		// Compaction percent
 		if info.CompactionPercent >= 0 {
 			parts = append(parts, "compaction "+itoa(info.CompactionPercent)+"%")

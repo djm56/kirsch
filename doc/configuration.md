@@ -5,10 +5,10 @@ default, so Kirsch runs with no configuration file at all. This page lists
 every key, what it does, and where it may be set.
 
 > **What this page covers.** The config file locations, the order in which
-> the layers apply, the key reference, and the rules for secrets. Kirsch
-> reads no configuration from command-line flags in v0.1. Options such as
-> `--new`, `--debug`, and `--workspace` change one run and set no key on
-> this page.
+> the layers apply, the key reference, and the rules for secrets. Command-line
+> flags set no key on this page except `--budget-usd`, which overrides
+> `session.max_cost_usd` for one run. Options such as `--new`, `--debug`, and
+> `--workspace` change one run and set no key on this page.
 
 ---
 
@@ -38,14 +38,18 @@ before it.
 3. **Project file.** Accepted only for `context.project_files`. Every other
    key in it is ignored, with a warning that names the key. The warning goes
    to the [debug log](#debug-log).
+4. **Command-line flag.** Only `--budget-usd`, and only for
+   `session.max_cost_usd`. It applies to one run, after the files are read, so
+   it overrides the value from the global file. No other flag sets a key on
+   this page.
 
 The main endpoint is `[models].main` when it is set, and `[provider].default`
 when it is not. When both are set and name different endpoints, `[models].main`
 wins. See [`[models]`](#models) in the key reference.
 
-Command-line flags are not a configuration layer. Kirsch reads no
-configuration from command-line flags in v0.1, and no key on this page can
-be set that way.
+Command-line flags are a configuration layer for one key only.
+`--budget-usd` sets `session.max_cost_usd` for one run. No other key on this
+page can be set from a flag.
 
 ## What the project file may set
 
@@ -194,6 +198,7 @@ does not turn that prompt off.
 |---|---|---|---|---|
 | `session.storage_dir` | `~/.local/share/kirsch/sessions` | A path. Only `~` and a path that starts with `~/` expand to your home folder. A relative path is taken from the folder you start Kirsch in. | Global | The folder for session data. Session logs go in `<folder>/sessions/<workspace-hash>`, one folder per workspace, and `index.json` and `usage.json` sit directly in `<folder>`. If the path ends in a folder named `sessions`, Kirsch treats that folder as the sessions folder and uses its parent as `<folder>`. |
 | `session.auto_resume` | `true` | `true` or `false` | Global | When `true`, starting Kirsch resumes the most recent session for this workspace. If there is none, Kirsch starts a new session and shows the notice `no previous session — starting fresh`. If the resume fails for another reason, the notice says so and gives the reason. When `false`, or when another Kirsch is already running in this workspace, Kirsch starts a new session. The `--new` option on the command line also starts a new session. |
+| `session.max_cost_usd` | `0` (no cap) | A number of dollars, zero or more. A negative number, `nan` or `inf` stops Kirsch at start. | Global | A cap on what the session may spend. Before a turn starts, Kirsch estimates that turn's first request: its estimated input tokens at the model's input rate, plus the model's maximum output at its output rate. It refuses the turn if the session's cost so far plus that estimate is over the cap. Later requests of a turn, and compaction, are not checked, so a turn that starts under the cap can finish above it. The cap applies only to models priced per token; a flat-rate or unknown model is never refused. `/status` shows the budget line. The `--budget-usd` option on the command line sets the cap for one run and overrides this key. A project config cannot set it. |
 
 **Worked example, with the default.** Session logs go in
 `~/.local/share/kirsch/sessions/<hash>`, one folder per workspace, where

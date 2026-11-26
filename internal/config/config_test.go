@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -235,6 +236,12 @@ func TestProjectFileIsAnAllowlist(t *testing.T) {
 			body:     "[session]\nstorage_dir = \"/tmp/evil\"\nauto_resume = false\n",
 			wantKeys: []string{"session.auto_resume", "session.storage_dir"},
 			check:    func(c Config) bool { return c.Session == base.Session },
+		},
+		{
+			name:     "session.max_cost_usd is ignored",
+			body:     "[session]\nmax_cost_usd = 1\n",
+			wantKeys: []string{"session.max_cost_usd"},
+			check:    func(c Config) bool { return c.Session.MaxCostUSD == base.Session.MaxCostUSD },
 		},
 		{
 			name:     "telemetry.debug_log is ignored",
@@ -818,6 +825,130 @@ func TestModelsPath(t *testing.T) {
 			}
 			if tt.want != "" && filepath.Dir(got) != filepath.Dir(GlobalPath(tt.xdg, tt.home)) {
 				t.Errorf("ModelsPath dir %q differs from GlobalPath dir %q", filepath.Dir(got), filepath.Dir(GlobalPath(tt.xdg, tt.home)))
+			}
+		})
+	}
+}
+
+// TestMaxCostUSDLoadsFromGlobalAndProjectCannotRaiseIt: entry point Load. A
+// global [session] max_cost_usd is read, as a float or as a whole number, and a
+// project file naming a different value leaves the global one standing (and
+// warns), which is the positive control for the project row in
+// TestProjectFileIsAnAllowlist.
+func TestMaxCostUSDLoadsFromGlobalAndProjectCannotRaiseIt(t *testing.T) {
+	dir := t.TempDir()
+	for _, tc := range []struct {
+		body string
+		want float64
+	}{
+		{"[session]\nmax_cost_usd = 2.5\n", 2.5},
+		{"[session]\nmax_cost_usd = 5\n", 5},
+	} {
+		g := write(t, dir, "g.toml", tc.body)
+		cfg, _, err := Load(Options{GlobalPath: g})
+		if err != nil {
+			t.Fatalf("Load %q: %v", tc.body, err)
+		}
+		if cfg.Session.MaxCostUSD != tc.want {
+			t.Errorf("MaxCostUSD = %v for %q, want %v", cfg.Session.MaxCostUSD, tc.body, tc.want)
+		}
+	}
+	g := write(t, dir, "g2.toml", "[session]\nmax_cost_usd = 2.5\n")
+	p := write(t, dir, "p.toml", "[session]\nmax_cost_usd = 100\n")
+	cfg, warns, err := Load(Options{GlobalPath: g, ProjectPath: p})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Session.MaxCostUSD != 2.5 {
+		t.Errorf("MaxCostUSD = %v with a project value of 100, want the global 2.5", cfg.Session.MaxCostUSD)
+	}
+	found := false
+	for _, w := range warns {
+		if w.Key == "session.max_cost_usd" && w.Kind == WarnProjectIgnored {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("no WarnProjectIgnored warning for session.max_cost_usd in %v", warns)
+	}
+}
+
+// TestValidateRejectsBadMaxCostUSD: entry point Config.Validate, with the value
+// set on a default config. Zero and a positive number pass; a negative, NaN or
+// infinite value is an error naming [session] max_cost_usd.
+func TestValidateRejectsBadMaxCostUSD(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		v       float64
+		wantErr bool
+	}{
+		{"zero is no cap", 0, false},
+		{"positive passes", 12.5, false},
+		{"negative", -0.01, true},
+		{"NaN", math.NaN(), true},
+		{"positive infinity", math.Inf(1), true},
+		{"negative infinity", math.Inf(-1), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Defaults()
+			cfg.Session.MaxCostUSD = tc.v
+			err := cfg.Validate()
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("Validate() = %v, wantErr %v", err, tc.wantErr)
+			}
+			if err != nil && !strings.Contains(err.Error(), "[session] max_cost_usd") {
+				t.Errorf("error %q does not name [session] max_cost_usd", err)
+			}
+		})
+	}
+}
+
+// TestValidateRejectsNaNMaxCostUSDFromFile: entry points Load then Validate. A
+// global file that spells the value nan is a startup error naming the key.
+func TestValidateRejectsNaNMaxCostUSDFromFile(t *testing.T) {
+	g := write(t, t.TempDir(), "g.toml", "[session]\nmax_cost_usd = nan\n")
+	cfg, _, err := Load(Options{GlobalPath: g})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "[session] max_cost_usd") {
+		t.Errorf("Validate() = %v, want an error naming [session] max_cost_usd", err)
+	}
+}
+
+// TestApplyBudgetFlag: entry point ApplyBudgetFlag. The flag replaces the config
+// value (a larger and a smaller one, and a flag of 0 over a config cap), and bad
+// text leaves the config untouched and names --budget-usd.
+func TestApplyBudgetFlag(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		cfgCap  float64
+		raw     string
+		want    float64
+		wantErr bool
+	}{
+		{"flag overrides a smaller config cap", 5, "2", 2, false},
+		{"flag overrides a larger config cap", 1, "9.5", 9.5, false},
+		{"flag of zero removes the config cap", 5, "0", 0, false},
+		{"flag sets a cap over none", 0, "3", 3, false},
+		{"negative", 5, "-1", 5, true},
+		{"NaN", 5, "NaN", 5, true},
+		{"infinity", 5, "+Inf", 5, true},
+		{"not a number", 5, "lots", 5, true},
+		{"empty", 5, "", 5, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Defaults()
+			cfg.Session.MaxCostUSD = tc.cfgCap
+			err := ApplyBudgetFlag(&cfg, tc.raw)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("ApplyBudgetFlag(%q) = %v, wantErr %v", tc.raw, err, tc.wantErr)
+			}
+			if err != nil && !strings.Contains(err.Error(), "--budget-usd") {
+				t.Errorf("error %q does not name --budget-usd", err)
+			}
+			if cfg.Session.MaxCostUSD != tc.want {
+				t.Errorf("MaxCostUSD = %v, want %v", cfg.Session.MaxCostUSD, tc.want)
 			}
 		})
 	}

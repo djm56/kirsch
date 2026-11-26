@@ -161,3 +161,47 @@ func TestStatusWarningRendersWithGlyph(t *testing.T) {
 		t.Errorf("status row missing expected text %q.\nGot: %q", expectedText, statusRow)
 	}
 }
+
+// TestStatusCommandRendersBudgetLine: entry point runSlash("status"). The budget
+// line is drawn as "budget <text>" with the app's wording unchanged, for each
+// wording the app produces, and is left out when the field is empty.
+func TestStatusCommandRendersBudgetLine(t *testing.T) {
+	for _, tc := range []struct {
+		budget string
+		want   string
+	}{
+		{"$1.20 of $5.00", "budget $1.20 of $5.00"},
+		{"$5.00 cap not applied — flat-rate endpoint", "budget $5.00 cap not applied — flat-rate endpoint"},
+		{"$5.00 cap not applied — cost unknown", "budget $5.00 cap not applied — cost unknown"},
+		{"none", "budget none"},
+	} {
+		m := New(Options{
+			Version: "0.1.0",
+			Caps:    Caps{Colour: false, Unicode: true},
+			Status:  Status{Model: "claude-sonnet-5-5"},
+		})
+		budget := tc.budget
+		m.StatusInfo = func() StatusInfoMsg {
+			return StatusInfoMsg{Endpoint: "anthropic", Budget: budget, CompactionPercent: -1}
+		}
+		out, _ := m.runSlash("status", "", Layout{TermW: 160, ContentW: 156, Pad: 2, H: 30, ShowTranscript: true, TranscriptH: 20})
+		text := flatten(strings.Join(out.(Model).plainLines, "\n"))
+		if !strings.Contains(text, tc.want) {
+			t.Errorf("/status output lacks %q:\n%s", tc.want, text)
+		}
+	}
+
+	// Omission check: with the field empty no budget segment appears. The rows
+	// above show the segment when the field is set, and the endpoint check below
+	// shows the line itself was rendered.
+	m := New(Options{Version: "0.1.0", Caps: Caps{Colour: false, Unicode: true}, Status: Status{Model: "claude-sonnet-5-5"}})
+	m.StatusInfo = func() StatusInfoMsg { return StatusInfoMsg{Endpoint: "anthropic", CompactionPercent: -1} }
+	out, _ := m.runSlash("status", "", Layout{TermW: 160, ContentW: 156, Pad: 2, H: 30, ShowTranscript: true, TranscriptH: 20})
+	text := flatten(strings.Join(out.(Model).plainLines, "\n"))
+	if strings.Contains(text, "budget") {
+		t.Errorf("/status output has a budget segment for an empty field:\n%s", text)
+	}
+	if !strings.Contains(text, "endpoint anthropic") {
+		t.Errorf("/status output lacks the endpoint segment, so the omission check proves nothing:\n%s", text)
+	}
+}

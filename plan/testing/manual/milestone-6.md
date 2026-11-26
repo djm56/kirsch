@@ -1564,7 +1564,196 @@ When you finish, stop the copy with Ctrl-C.
 
 Covers: m6-d8 (budget cap).
 
-*Test steps to be added when m6-d8 lands.*
+### m6-d8 — Budget cap
+
+**Technical checks (crew)**
+
+Run these from the top folder of Kirsch. Each command names its expected result.
+The outputs were captured on 2026-11-26 with Go 1.26.11 (the toolchain in `go.mod`),
+on the working tree that holds the m6-d8 changes, before the m6-d8 commit. Before the
+operator steps, `bin/kirsch` was rebuilt with `npm run build`.
+
+1. `go test -count=1 -run 'CostCap|Budget|MaxCostUSD|SubmitRefuses|SubmitRuns|SubmitDoesNotRefuse|StatusInfoBudget' ./internal/app/ ./internal/config/ ./cmd/kirsch/`
+   Expected: a line starting `ok` for each package named, no line starting `FAIL`, then the prompt returns.
+
+   ```
+   ok  	github.com/djm56/kirsch/internal/app	3.657s
+   ok  	github.com/djm56/kirsch/internal/config	1.586s
+   ok  	github.com/djm56/kirsch/cmd/kirsch	2.367s
+   ```
+
+2. `go test -count=1 -run 'StatusCommandRendersBudgetLine' ./internal/tui/`
+   Expected: a line starting `ok`, no line starting `FAIL`, then the prompt returns.
+
+   ```
+   ok  	github.com/djm56/kirsch/internal/tui	0.578s
+   ```
+
+3. `go test -count=1 ./internal/arch/`
+   Expected: a line starting `ok`, no line starting `FAIL`, then the prompt returns.
+
+   ```
+   ok  	github.com/djm56/kirsch/internal/arch	1.550s
+   ```
+
+**Fake endpoint**
+
+The steps use `scripts/m6-fake-endpoint.py` with one copy on port 8789, in its own
+Terminal tab, from the kirsch folder. If a copy from m6-d6 or m6-d7 is still running on
+8789, stop it with Ctrl-C first.
+
+```bash
+python3 scripts/m6-fake-endpoint.py --port 8789 --sequence 200 --text "Budget check reply from the fake endpoint."
+```
+
+The copy prints a line for each request it answers, in the form
+`request N: status 200, Retry-After not sent`. The model name the steps use,
+`fake-model`, is not in Kirsch's built-in catalog. Its cost is unknown, so the cap is
+not applied to it. The steps add a catalog row for it, as a test row, so the cap can
+apply.
+
+**Your steps (operator)**
+
+**Execution context for this section.** As in m6-d7, run the steps in a Terminal in
+which you have sourced `scripts/m6-test-env.sh`. Sourcing the setup script rewrites
+`config.toml` and deletes `models.toml`, so write both files below after you source it,
+and do not source the script again between steps.
+
+Before step 1, in the Kirsch tab, run:
+
+```bash
+source scripts/m6-test-env.sh
+cat > ~/kirsch-m6-test/config/kirsch/config.toml <<'EOF'
+[session]
+storage_dir = "~/kirsch-m6-test/data"
+
+[provider.fake]
+base_url = "http://127.0.0.1:8789/v1"
+auth = "x-api-key"
+api_key_env = "FAKE_ENDPOINT_KEY"
+model = "fake-model"
+
+[models]
+main = "fake"
+EOF
+cat > ~/kirsch-m6-test/config/kirsch/models.toml <<'EOF'
+[[model]]
+id = "fake-model"
+context_window = 200000
+max_output = 4096
+pricing = "per_token"
+input_per_mtok = 100
+output_per_mtok = 100
+cache_read_per_mtok = 0
+cache_write_per_mtok = 0
+unverified = true
+EOF
+export FAKE_ENDPOINT_KEY=key-m6d8-check
+cd ~/kirsch-m6-test/repo
+```
+
+The key variable needs only a non-empty value; the fake does not check it. The rates in
+the `models.toml` row are high on purpose, so the estimate for a first request is over
+the small caps below. They are test figures, not prices. The amount after `up to` depends
+on the size of the prompt, so your figure will differ from the crew's.
+
+**Step 1 — a cap below the estimate.** In the Kirsch tab, run
+`"$KIRSCH_BIN" --new --budget-usd 0.10`. Type `budget step one message`, press Enter,
+and wait. The notice appears at once. The screen read (blank rows and the top of the
+screen left out):
+
+```
+ ── you ───────
+ budget step one message
+
+ · budget cap reached — $0.00 spent of $0.10; this turn could cost up to $0.56
+```
+
+The composer is empty again, and the copy's tab prints no new line.
+
+- [ ] m6-d8 step 1: the notice reads `budget cap reached — $0.00 spent of $0.10; this turn could cost up to` followed by an amount, the copy's tab prints no new line, and the composer is empty. Type `/quit`, then Enter.
+
+**Step 2 — a cap above the estimate.** Run `"$KIRSCH_BIN" --new --budget-usd 50`.
+Type `budget step two message`, press Enter, and wait for the reply. Then type
+`/status` and press Enter. The screen read (the session ID is shown as `<id>`):
+
+```
+ ── you ───────
+ budget step two message
+ Budget check reply from the fake endpoint.
+ · model fake-model · endpoint fake · base_url 127.0.0.1 · key source FAKE_ENDPOINT_KEY · context
+ none · branch master · dirty 1 · session <id> · tokens in 5
+ out 9 cache 0 · budget $0.00 of $50.00 · compaction 0% · grants none
+```
+
+- [ ] m6-d8 step 2: the reply arrives, the copy's tab prints a new line for the request, and the `/status` line reads `budget $0.00 of $50.00`. The spent figure is the cost of this turn at the rates above, rounded to cents, so yours may differ in the cents. Type `/quit`, then Enter.
+
+**Step 3 — no cap.** Run `"$KIRSCH_BIN" --new`, with no `--budget-usd`. Type `/status`
+and press Enter. The screen read ends:
+
+```
+ out 0 cache 0 · budget none · compaction — · grants none
+```
+
+- [ ] m6-d8 step 3: the `/status` line reads `budget none`, and the copy's tab prints no new line. Type `/quit`, then Enter.
+
+**Step 4 — a flat-rate model.** In the Kirsch tab, run this, which rewrites the
+`fake-model` row to flat pricing and starts Kirsch with a small cap:
+
+```bash
+cat > ~/kirsch-m6-test/config/kirsch/models.toml <<'EOF'
+[[model]]
+id = "fake-model"
+context_window = 200000
+max_output = 4096
+pricing = "flat"
+unverified = true
+EOF
+"$KIRSCH_BIN" --new --budget-usd 0.10
+```
+
+Type `budget step four message`, press Enter, and wait for the reply. Then type
+`/status` and press Enter. The screen read ends:
+
+```
+ ── you ───────
+ budget step four message
+ Budget check reply from the fake endpoint.
+ ...
+ out 9 cache 0 · budget $0.10 cap not applied — flat-rate endpoint · compaction 0% · grants none
+```
+
+- [ ] m6-d8 step 4: the reply arrives, the copy's tab prints a new line for the request, and the `/status` line reads `budget $0.10 cap not applied — flat-rate endpoint`. Type `/quit`, then Enter.
+
+**Step 5 — a negative value at startup.** In the Kirsch tab, run
+`"$KIRSCH_BIN" --new --budget-usd -1`. Kirsch stops at once and returns to the prompt,
+and the screen read is this line:
+
+```
+kirsch: --budget-usd: must not be negative, got -1
+```
+
+Then run `echo $?`. It prints `1`.
+
+- [ ] m6-d8 step 5: the line above appears, and `echo $?` prints `1`.
+
+When you finish, stop the copy with Ctrl-C.
+
+**Not observed by the crew**
+
+- **Up-arrow recovery of the refused text.** Not observed by the crew. The crew saw the
+  composer empty after the refusal, and it did not press Up.
+- **Later requests of a running turn, and compaction, against the cap.** Not observed by
+  the crew. The steps under a cap send only the first request of each turn; the fake log
+  shows no request after it.
+- **A project file that sets `max_cost_usd`.** Not observed by the crew. The steps did
+  not write a project file, and the debug-log warning was not read.
+- **`kirsch doctor` and `kirsch models` with `--budget-usd`.** Not observed by the crew.
+  Those commands do not read the flag (carried item S4 in *Open from m6-d8*).
+- **Widths other than 100 columns.** Not observed by the crew. The crew set 100 columns
+  and 30 rows with `stty`.
+- **A real Terminal window.** Not observed by the crew. The crew ran Kirsch through a
+  pseudo-terminal and read the screen with a terminal emulator.
 
 ---
 

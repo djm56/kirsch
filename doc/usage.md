@@ -27,6 +27,7 @@ kirsch resume                # resume the most recent session for this workspace
 kirsch --new                 # start a fresh session even when a previous session exists
 kirsch --workspace ~/code/x  # run against a directory you name
 kirsch --debug               # also write a structured debug log
+kirsch --budget-usd 5        # cap this run's session cost at $5; 0 means no cap
 ```
 
 `kirsch resume` picks up the most recent session for this workspace, including
@@ -465,6 +466,52 @@ and `fake2` is the fallback. When the fallback fails too, it reads
 fallback's error. The notice is shown in the live session only, not again when you
 resume. [Troubleshooting](troubleshooting.md#when-main-fails-and-a-fallback-answers)
 says what to check.
+
+---
+
+## Capping what a session spends
+
+Set a cap in your global config file, or for one run on the command line:
+
+```toml
+[session]
+max_cost_usd = 5
+```
+
+```bash
+kirsch --budget-usd 5        # this run only; overrides max_cost_usd; 0 means no cap
+```
+
+With no cap set, nothing is refused. A project file cannot set the cap. Kirsch
+ignores the key there and writes a warning to the debug log.
+
+Before a turn starts, Kirsch estimates what the turn's first request could cost:
+its input at the model's input rate, plus the model's maximum output at its
+output rate. If the session's spending so far plus that estimate is over the cap,
+the turn does not start. A total equal to the cap is allowed. The notice reads,
+for example:
+
+```
+· budget cap reached — $4.90 spent of $5.00; this turn could cost up to $0.30
+```
+
+Nothing is sent to the model, and the refused turn is not recorded in the
+session. Your message stays in the transcript, and the composer is empty again.
+
+`/status` shows the budget line:
+
+| Line | Meaning |
+|---|---|
+| `budget $1.20 of $5.00` | A cap applies: the session's spending so far, of the cap. |
+| `budget $5.00 cap not applied — flat-rate endpoint` | The model is flat-rate, so the cap is never checked. |
+| `budget $5.00 cap not applied — cost unknown` | The model has no known cost, so the cap is never checked. |
+| `budget none` | No cap is set. |
+
+A running turn is not stopped. The estimate is checked once, before the turn
+starts. Later requests in the same turn, and compaction, are not checked, so a
+turn that started under the cap can end above it.
+[Troubleshooting](troubleshooting.md#kirsch-says-the-budget-cap-is-reached)
+says what to do when the notice appears.
 
 ---
 

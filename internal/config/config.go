@@ -9,6 +9,7 @@ package config
 import (
 	"fmt"
 	"maps"
+	"math"
 	"net/netip"
 	"net/url"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/BurntSushi/toml"
@@ -105,6 +107,11 @@ type ContextConfig struct {
 type SessionConfig struct {
 	StorageDir string `toml:"storage_dir"`
 	AutoResume bool   `toml:"auto_resume"`
+	// MaxCostUSD is the session cost cap in US dollars. Zero means no cap.
+	// It is global only: mergeProjectFile never reads it, because a repository
+	// is untrusted input and must not be able to set what a session may spend.
+	// Validate rejects a negative, NaN or infinite value.
+	MaxCostUSD float64 `toml:"max_cost_usd"`
 }
 
 // UIConfig governs how the TUI draws. It is global only: mergeProjectFile
@@ -570,6 +577,36 @@ func ApplyFlags(cfg *Config, f *Config) {
 	}
 }
 
+// ValidateCostCap reports whether v can be a session cost cap: zero (no cap) or
+// a positive finite number of dollars. A negative, NaN or infinite value is an
+// error. The caller names the source (the config key or the flag) around it.
+func ValidateCostCap(v float64) error {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return fmt.Errorf("must be a finite number, got %v", v)
+	}
+	if v < 0 {
+		return fmt.Errorf("must not be negative, got %v", v)
+	}
+	return nil
+}
+
+// ApplyBudgetFlag sets cfg.Session.MaxCostUSD from the text of --budget-usd,
+// replacing whatever the config files gave, including a cap of zero. Text that
+// does not parse as a number, or that ValidateCostCap refuses, is an error that
+// names --budget-usd. Call it after cfg.Validate, so that a bad config value is
+// reported as one rather than being overridden unseen.
+func ApplyBudgetFlag(cfg *Config, raw string) error {
+	v, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+	if err != nil {
+		return fmt.Errorf("--budget-usd: %q is not a number", raw)
+	}
+	if err := ValidateCostCap(v); err != nil {
+		return fmt.Errorf("--budget-usd: %w", err)
+	}
+	cfg.Session.MaxCostUSD = v
+	return nil
+}
+
 // ExpandHome replaces a leading ~ with home. Path-valued keys only.
 func ExpandHome(path, home string) string {
 	if path == "~" {
@@ -667,6 +704,11 @@ func ValidateBaseURL(raw string) error {
 
 // Validate reports configuration that parses but cannot be honoured.
 func (c Config) Validate() error {
+	// Validate [session].max_cost_usd: zero or a positive finite number.
+	if err := ValidateCostCap(c.Session.MaxCostUSD); err != nil {
+		return fmt.Errorf("[session] max_cost_usd: %w", err)
+	}
+
 	// Validate provider.default
 	if _, ok := c.Provider.Endpoints[c.Provider.Default]; !ok {
 		return fmt.Errorf("provider.default = %q; endpoint does not exist", c.Provider.Default)

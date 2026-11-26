@@ -922,6 +922,32 @@ helps more than pressing `y` again: name the file or the value you want, say wha
 output should show, or say what to do when a call gives the same result. For the
 card's keys, see [usage.md](usage.md#the-approval-model).
 
+### Kirsch says the budget cap is reached
+
+**What it means.** The notice reads `budget cap reached — $<spent> spent of
+$<cap>; this turn could cost up to $<estimate>`. Kirsch did not start the turn.
+It estimated what the turn's first request could cost, and the session's
+spending so far plus that estimate is over the cap. Nothing was sent to the
+model, and the refused turn is not kept in the session. Your message stays in
+the transcript. The notice never appears for a flat-rate model or one whose cost
+is unknown, because the cap is not applied to those.
+
+**What to do.**
+
+- To allow more spending in this session, run `kirsch --budget-usd <amount>`
+  for one run, or raise `max_cost_usd` in your global config file. A value of
+  `0` removes the cap.
+- To start the count again, start a new session with `/new`, or run
+  `kirsch --new`. A new session starts with nothing spent.
+- To see where the session stands, type `/status`. The budget segment shows the
+  spending so far and the cap.
+
+**Why a turn can end above the cap.** The check runs once, before a turn starts,
+and it uses an estimate. The input figure is a rough count from the size of the
+text, and the output figure is the model's maximum. Later requests in the same
+turn, and compaction, are not checked. A turn that started under the cap can
+therefore finish above it. The cap limits the start of a turn, not its end.
+
 ---
 
 ## If the report does not explain it
