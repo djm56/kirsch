@@ -1,6 +1,6 @@
 # Kirsch
 
-> **Status: v0.1.0 is the first release. v0.1.2 is the current release (output limit, cut-off notice and scroll keys; see [`CHANGELOG.md`](CHANGELOG.md)). See the [v0.1.2 release page](https://github.com/djm56/kirsch/releases/tag/v0.1.2). While `plan/` remains, the items carried after the release are in plan/PROGRESS.md.** Kirsch runs real model turns against a repository: it reads, lists, searches and diffs the workspace through its tools, proposes small reviewable patches (every patch waits for your approval), and runs commands under a policy (exact-match allowlist, session-scoped grants, or explicit approval — shells always ask). Every turn is recorded to a durable local JSONL session log, and `kirsch resume` (or auto-resume on launch) restores the transcript and session-scoped grants. A second instance in the same workspace is detected and degraded gracefully (fresh start, status-bar warning, grants disabled). Long conversations are compacted to stay within the context window, and `/compact` does so on demand. The slash commands work on real session state, the status bar shows session token and cost totals, and the system prompt asks the agent to end each task that took actions with a final-task report. The authoritative build spec is [`plan/spec/kirsch-plan.md`](plan/spec/kirsch-plan.md); progress is tracked in [`plan/PROGRESS.md`](plan/PROGRESS.md).
+> **Status: v0.1.0 is the first release. v0.1.5 is the current release (replies rendered as markdown with highlighted code, copying replies and code blocks, a transcript scrollbar, and long lines wrapped in modals; see [`CHANGELOG.md`](CHANGELOG.md)). See the [v0.1.5 release page](https://github.com/djm56/kirsch/releases/tag/v0.1.5). While `plan/` remains, the items carried after the release are in plan/PROGRESS.md.** Kirsch runs real model turns against a repository: it reads, lists, searches and diffs the workspace through its tools, proposes small reviewable patches (every patch waits for your approval), and runs commands under a policy (exact-match allowlist, session-scoped grants, or explicit approval — shells always ask). Every turn is recorded to a durable local JSONL session log, and `kirsch resume` (or auto-resume on launch) restores the transcript and session-scoped grants. A second instance in the same workspace is detected and degraded gracefully (fresh start, status-bar warning, grants disabled). Long conversations are compacted to stay within the context window, and `/compact` does so on demand. The slash commands work on real session state, the status bar shows session token and cost totals, and the system prompt asks the agent to end each task that took actions with a final-task report. The authoritative build spec is [`plan/spec/kirsch-plan.md`](plan/spec/kirsch-plan.md); progress is tracked in [`plan/PROGRESS.md`](plan/PROGRESS.md).
 >
 > Developer path, from a clone of the repository (for a built binary, see [Install](#install)):
 > ```
@@ -22,7 +22,7 @@ It works inside a Git repository, where it can:
 
 ## Install
 
-> **v0.1.0 is the first release.** [`doc/install.md`](doc/install.md) covers installing from a release archive on the [releases page](https://github.com/djm56/kirsch/releases), installing with `go install github.com/djm56/kirsch/cmd/kirsch@v0.1.1`, and building from a clone. v0.1.1 is the current release: it is v0.1.0 built with Go 1.26.11, which fixes the standard-library advisory GO-2026-6859. Upgrade from v0.1.0; see [`CHANGELOG.md`](CHANGELOG.md). The user documentation is at **[maidens.co.za/kirsch/docs/](https://maidens.co.za/kirsch/docs/)**.
+> **v0.1.0 is the first release.** [`doc/install.md`](doc/install.md) covers installing from a release archive on the [releases page](https://github.com/djm56/kirsch/releases), installing with `go install github.com/djm56/kirsch/cmd/kirsch@v0.1.5`, and building from a clone. v0.1.5 is the current release; upgrade from any earlier version. See [`CHANGELOG.md`](CHANGELOG.md) for what changed in each release. The user documentation is at **[maidens.co.za/kirsch/docs/](https://maidens.co.za/kirsch/docs/)**.
 
 These are the commands for building from a clone, from the *Build from source* section of [`doc/install.md`](doc/install.md):
 
@@ -115,15 +115,13 @@ or someone using it?* Building → `plan/`. Using → `doc/`.
 
 ## Progress
 
-Milestone 4 (the real task loop + sessions) was operator-accepted on 2026-10-23 and tagged `m4`. Milestone 5 (polish and release) ends with the `v0.1.0` tag. While `plan/` remains, live status and the items carried after the release are in [`plan/PROGRESS.md`](plan/PROGRESS.md).
+Milestone 4 (the real task loop + sessions) was operator-accepted on 2026-10-23 and tagged `m4`. Milestone 5 (polish and release) ended with the `v0.1.0` tag on 2026-11-17. v0.1.1, v0.1.2 and v0.1.5 followed; v0.1.5 (2026-11-24) is the current release. While `plan/` remains, live status and the items carried after the release are in [`plan/PROGRESS.md`](plan/PROGRESS.md).
 
 ## What works today
 
-This is what v0.1.0 does. The screenshots were taken on the build made just before the tag, so the start screen and the /help overlay show the version as `v0.1.0-dev`.
+This is what v0.1.0 does; the later releases add to it (see [`CHANGELOG.md`](CHANGELOG.md)). The screenshots were taken on the build made just before the v0.1.0 tag, so the start screen and the /help overlay show the version as `v0.1.0-dev`.
 
 ![Kirsch start screen showing the KIRSCH title, version line, provider notice and the typing line with its placeholder text](doc/images/start-screen.png)
-
-![Kirsch approval card for the command echo demo, with the choices approve, approve for session, reject and detail](doc/images/approval-card.png)
 
 ![Kirsch /help overlay listing the keys and slash commands](doc/images/help-overlay.png)
 

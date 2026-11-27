@@ -143,7 +143,7 @@ go install github.com/djm56/kirsch/cmd/kirsch@latest
 Or install one release, by tag:
 
 ```bash
-go install github.com/djm56/kirsch/cmd/kirsch@v0.1.1
+go install github.com/djm56/kirsch/cmd/kirsch@v0.1.5
 ```
 
 The binary goes to `$(go env GOBIN)` when `GOBIN` is set. Otherwise it goes to
@@ -153,7 +153,7 @@ The version text depends on what you built from:
 
 | You installed | `kirsch --version` prints |
 |---|---|
-| A release tag, such as `@v0.1.1`, or `@latest`, which is the newest release | The tag without its leading `v`, such as `kirsch 0.1.1` |
+| A release tag, such as `@v0.1.5`, or `@latest`, which is the newest release | The tag without its leading `v`, such as `kirsch 0.1.5` |
 | Anything else, such as a branch (`@main`) or a commit | A development version ending in `-dev`, such as `kirsch 0.1.3-dev` |
 
 Go records a commit as a pseudo-version, which is not a release tag, so a
