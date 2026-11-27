@@ -557,6 +557,7 @@ reading `c copies replies only`, as step 5 leaves it.
    - [ ] The browsing block has no `?` row.
 3. Read the right column. Its last row in the commands list should read `/exit  /copy`.
    Backed by `plan/testing/manual/captures/v0.1.3/s11-help-open.txt`, which shows `/exit  /copy` as the last row of its commands column. Its backdrop differs from your run as in step 1.
+   *Text updated for m6-d12 (2026-11-27). That capture was regenerated and now ends its commands column `/exit  /copy  /reload`; the sentence above records what it showed in v0.1.3 and is left as written, as is the tick below.*
    - [ ] The last commands row reads `/exit  /copy`.
 4. Press `?`. The help box closes, and you stay in Browsing.
    Backed by `plan/testing/manual/captures/v0.1.3/s11-help-closed-hint.txt`, which is the frame after the second `?` and then `c`. It shows no `help` box, and its key-hint row is the Browsing row, `↑↓ select · Enter preview · d detail · Tab/Esc prompt`, so Browsing is still on. Its backdrop differs from your run as in step 1.

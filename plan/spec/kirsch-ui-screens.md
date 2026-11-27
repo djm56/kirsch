@@ -190,7 +190,7 @@ separators          both full-width "─" rules                    border    244
  Kirsch ───────────────────────────────────────────────────────────────────────
  my-project ─ main ●
  ── you ───────────────────────────────────────────────────────────────────────│
- Fix the Divide validation                                                     ┃
+ │ Fix the Divide validation                                                   ┃
                                                                                ┃
  ▾ read_file calc/divide.go · 4ms · ✓ ok                                       ┃
  ◐ run_command go test ./... · running                                         ┃
@@ -210,6 +210,7 @@ separators          both full-width "─" rules                    border    244
 header.*            as screen 01
 speaker.rule        "── you ───…"                            border    244  #808080
 speaker.label       "you"                                    muted     248  #a8a8a8
+user.gutter         "│" (first row of a line, ui-spec §3.1)   border    244  #808080
 user.text           "Fix the Divide validation"              text      253  #dadada
 tool.glyph          "▾" (preview/collapsed toggle)           accent    117  #87d7ff
 tool.glyph.running  "◐"                                      accent    117  #87d7ff
@@ -334,7 +335,7 @@ status.grants       "1 grant"                                muted     248  #a8a
  Kirsch ───────────────────────────────────────────────────────────────────────
  my-project ─ main ●
  ── you ─┌─ calc/divide.go ─────────────────────────────────── +12 −4 ┐────────
- Fix the │ @@ -12,7 +12,15 @@ func Divide(a, b float64) (float64, err │
+ │ Fix th│ @@ -12,7 +12,15 @@ func Divide(a, b float64) (float64, err │
          │ or) {                                                      │
  ▾ search│  func Divide(a, b float64) (float64, error) {              │
          │ -    return a / b, nil                                     │
@@ -423,7 +424,7 @@ status+composer     unchanged, still live                    muted     248  #a8a
          │ Enter         toggle preview         /files  /approvals    │
          │ d             diff / content         /new  /model          │
          │ g/G End       top / bottom, re-pin   /compact  /quit       │
-         │ c             copy reply             /exit  /copy          │
+         │ c             copy reply             /exit  /copy  /reload │
          ├────────────────────────────────────────────────────────────┤
          │ kirsch v0.1.3-dev · Esc or ? closes                        │
          └────────────────────────────────────────────────────────────┘
@@ -787,7 +788,7 @@ hint                "↑↓ history · ⇧↑/Tab cards · /help"        muted  
  my-project ─ main ●
 
  ── you ───────────────────────────────────────────────────────────────────────
- Why does Divide panic?
+ │ Why does Divide panic?
 
  ## Why it panics
 
@@ -821,6 +822,7 @@ hint                "↑↓ history · ⇧↑/Tab cards · /help"        muted  
 header.*            as screen 01
 speaker.rule        "── you ───…"                            border    244  #808080
 speaker.label       "you"                                    muted     248  #a8a8a8
+user.gutter         "│" (first row of a line, ui-spec §3.1)   border    244  #808080
 user.text           "Why does Divide panic?"                 text      253  #dadada
 heading             "## Why it panics"              accent 117 #87d7ff + BOLD
 body.text           the paragraph and "for the rules."       text      253  #dadada
@@ -913,7 +915,7 @@ stays blank.
  my-project ─ main ●
          ┌─ calc/divide.go ───────────────────────────────────────────┐
  ── you ─│    1 40      if b == 0 {                                   │────────
- Fix the │    2 41          return 0, ErrDivideByZero                 │
+ │ Fix th│    2 41          return 0, ErrDivideByZero                 │
          │    3 42      }                                             │
  ▾ read_f│    4 43      if err := validateDivisor(b); err != nil && s │
          │      trings.Contains(message, "divide by zero") { return 0 │
@@ -946,7 +948,7 @@ modal.footer        "j/k scroll · g/G top/bottom · Esc close"   muted   248  #
 ```text 80×16
  Kirsch ───────────────────────────────────────────────────────────────────────
  my-project ─ main ●
- Fix the ┌─ calc/divide.go ──────────────────────────────────── +1 −1 ┐
+ │ Fix th┌─ calc/divide.go ──────────────────────────────────── +1 −1 ┐
          │ @@ -12,7 +12,15 @@ func Divide(a, b float64) (float64, err │
  ┃ ┌─ app│ or) {                                                      │───────┐
  ┃ │ appl│      func Divide(a, b float64) (float64, error) {          │       │
@@ -1007,7 +1009,7 @@ modal.footer        "j/k scroll · g/G top/bottom · Esc back to approval" muted
  my-project ─ main ●
          ┌─ model ────────────────────────────────────────────────────┐
  ── you ─│   anthropic/claude-sonnet-5-5 (current)                    │────────
- Fix the │ > opencode/minimax-m3                                      │
+ │ Fix th│ > opencode/minimax-m3                                      │
          │   openrouter/deepseek-v4                                   │
          ├────────────────────────────────────────────────────────────┤
          │ ↑↓ select · Enter apply · Esc cancel                       │
@@ -1096,6 +1098,9 @@ Nothing sets a default background. `codeBg` and `selectionBg` apply only inside 
 | Success | `✓ ok` | `[ok]` |
 | Failure | `✗` | `[err]` |
 | Selection gutter (corrected, amendment 102) | `┃` | `\|` |
+| User block, first row of a line (m6-d12, amendment 111) | `│` | `\|` |
+| User block, soft-wrapped row (m6-d12, amendment 111) | `┆` | `:` |
+| User block, hard-broken row (m6-d12, amendment 111) | `┼` | `+` |
 | Dirty worktree | `●` | `*` |
 | Warning | `⚠` | `!` |
 | Notice bullet | `·` | `.` |

@@ -6,6 +6,8 @@ import (
 
 	"github.com/mattn/go-runewidth"
 	"github.com/rivo/uniseg"
+
+	"github.com/djm56/kirsch/internal/command"
 )
 
 // ModalKind selects how a modal's body is rendered.
@@ -878,7 +880,10 @@ func (m Model) confirmRow(prompt string, w int) string {
 // golden and TestHelpBindingRowsMatchAmendment101 pin the rendered rows to the
 // spec, not to the handlers: nothing mechanical ties a row to the key it
 // describes.
-func helpLines() []string {
+//
+// The custom commands, if any are passed, follow the two columns as their own
+// section; see customHelpLines.
+func helpLines(custom ...command.Command) []string {
 	left := helpColumn(13, "composing", "browsing")
 	right := helpColumn(9, "approval", "modal")
 	right = append(right, "", "commands")
@@ -903,6 +908,45 @@ func helpLines() []string {
 			continue
 		}
 		out = append(out, pad(l, helpColWidth)+r)
+	}
+	return append(out, customHelpLines(custom)...)
+}
+
+// helpCustomWidth is the cells a row of the custom commands list may take: the
+// 58-cell text area of the modal at 80 columns (see helpCmdsWidth).
+const helpCustomWidth = 58
+
+// customHelpLines lists the custom commands below the two columns, after the
+// built-ins, one row each: "/name  description", with " (project)" after a
+// project command. Names and descriptions come from files, so they are
+// sanitised as single lines. A row is kept within helpCustomWidth cells by
+// cutting the name, if it alone would not leave room for the tag, and then the
+// description, each with "⋯"; the source tag is never cut. A description gets
+// no room when the name and tag leave less than one cell beside the two-cell
+// gap, and is left out then. The loader limits names to command.MaxNameLen, so
+// the name is cut only for a command that did not come through it. The
+// widths are those of the 80-column modal; styleHelpLine cuts the tail of a row
+// that is wider than the modal it is drawn in. No custom commands gives no
+// rows, not an empty heading.
+func customHelpLines(custom []command.Command) []string {
+	if len(custom) == 0 {
+		return nil
+	}
+	out := []string{"", "custom commands"}
+	for _, c := range custom {
+		tag := ""
+		if c.Source == command.SourceProject {
+			tag = " (project)"
+		}
+		head := "/" + SanitizeSingleLine(c.Name)
+		head = truncEnd(head, maxInt(helpCustomWidth-cellWidth(tag), 1), "⋯")
+		row := head
+		if desc := SanitizeSingleLine(c.Description); desc != "" {
+			if room := helpCustomWidth - cellWidth(head) - cellWidth(tag) - 2; room >= 1 {
+				row += "  " + truncEnd(desc, room, "⋯")
+			}
+		}
+		out = append(out, row+tag)
 	}
 	return out
 }
@@ -1006,7 +1050,7 @@ func (m Model) styleHelpLine(raw string, inner int) string {
 			return m.sty.Warning(body)
 		}
 	}
-	if trimmed == "commands" {
+	if trimmed == "commands" || trimmed == "custom commands" {
 		return m.sty.Warning(body)
 	}
 	return m.sty.Muted(body)

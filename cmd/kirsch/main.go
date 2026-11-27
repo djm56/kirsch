@@ -14,6 +14,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"runtime/debug"
 	"strings"
@@ -23,6 +24,7 @@ import (
 
 	"github.com/djm56/kirsch/internal/app"
 	"github.com/djm56/kirsch/internal/clipboard"
+	"github.com/djm56/kirsch/internal/command"
 	"github.com/djm56/kirsch/internal/config"
 	"github.com/djm56/kirsch/internal/doctor"
 	"github.com/djm56/kirsch/internal/model"
@@ -314,6 +316,12 @@ func run(args []string, stdout, stderr io.Writer) error {
 		}
 	}
 
+	// Custom Markdown commands load from both directories at start; the same
+	// loader is /reload's route, so a reload reads exactly what start did.
+	globalCmds, projectCmds := commandDirs(ws.Root, os.Getenv("XDG_CONFIG_HOME"), home)
+	loadCommands := commandLoader(globalCmds, projectCmds, ws.Root)
+	customCommands, commandWarnings := loadCommands()
+
 	info := a.WorkspaceInfo()
 	m := tui.New(tui.Options{
 		Version:        ver,
@@ -324,9 +332,11 @@ func run(args []string, stdout, stderr io.Writer) error {
 			Branch:  info.Branch,
 			Dirty:   info.Dirty,
 		},
-		Status: a.ActiveModelInfo(),
+		Status:   a.ActiveModelInfo(),
+		Commands: customCommands,
 	})
 	wireCallbacks(&m, a, log)
+	m.Reload = loadCommands
 
 	// Input is normalised on the way in so that terminals which encode Home and
 	// End as SS3 — macOS Terminal among them — reach Bubble Tea as the CSI forms
@@ -358,9 +368,42 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	announcePolicyNotices(a, log, policyNotices)
+	announceCommandWarnings(a, log, commandWarnings)
 
 	_, err = p.Run()
 	return err
+}
+
+// commandDirs returns the global and project custom command directories:
+// $XDG_CONFIG_HOME/kirsch/commands or <home>/.config/kirsch/commands, and
+// <wsRoot>/.kirsch/commands. The global one is empty when neither the XDG
+// directory nor a home is known, which command.Load skips. The environment is
+// read by run, not here.
+func commandDirs(wsRoot, xdgConfigHome, home string) (global, project string) {
+	if g := config.GlobalPath(xdgConfigHome, home); g != "" {
+		global = filepath.Join(filepath.Dir(g), "commands")
+	}
+	return global, filepath.Join(wsRoot, ".kirsch", "commands")
+}
+
+// commandLoader returns a function that runs command.Load on the two
+// directories with the workspace root, which the loader checks the project
+// directory against, and the TUI's built-in names. run calls it once at start
+// and gives the same function to the TUI as its Reload route.
+func commandLoader(globalDir, projectDir, wsRoot string) func() ([]command.Command, []string) {
+	return func() ([]command.Command, []string) {
+		return command.Load(globalDir, projectDir, wsRoot, tui.SlashCommands)
+	}
+}
+
+// announceCommandWarnings writes each custom command load warning to the debug
+// log and queues it to the TUI as a transcript notice, in order. The program
+// must be attached first, which is why run calls it after startupPostAttach.
+func announceCommandWarnings(a *app.App, log *telemetry.Logger, warnings []string) {
+	for _, w := range warnings {
+		log.Warn("commands", "detail", w)
+		a.SendNotice(w)
+	}
 }
 
 // loadStartConfig loads the global and project config for ws, with home as the

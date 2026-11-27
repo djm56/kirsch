@@ -164,8 +164,8 @@ func fill(r string, w int) string {
 }
 
 // wrap soft-wraps s to w cells, preserving spacing. There is no horizontal
-// scrolling in v0.1, so everything that does not fit wraps. ui-spec §3.1,
-// §3.2 and §7.3.
+// scrolling in v0.1, so everything that does not fit wraps. ui-spec §3.2 and
+// §7.3. A user block's text is split by wrapUser instead (ui-spec §3.1).
 //
 // Leading spaces and runs of interior spaces are kept exactly. A line breaks
 // at a space where one fits; only a word wider than w is hard-broken (at w

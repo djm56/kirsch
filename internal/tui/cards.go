@@ -106,6 +106,14 @@ func box(indent int, title string, body []string, outer int, edge Style, ctx ren
 	return out
 }
 
+// renderUser draws a user block: the "you" rule, then each stored line split
+// into rows by wrapUser. Every text row starts with a marker in the block's
+// gutter column, then one space, then the text: Glyphs.UserLine on the first
+// row of a stored line, UserWrap on a row that continues it after a dropped
+// space, and UserBreak on a row that continues it with nothing dropped. The
+// text is wrapped to ctx.W less that gutter, and to at least one cell. An
+// empty text row is drawn as the marker alone. The rule row has no marker.
+// ui-spec §3.1.
 func renderUser(t *TextBlock, ctx renderCtx) []string {
 	label := " you "
 	rule := ctx.G.Sep + ctx.G.Sep
@@ -115,9 +123,15 @@ func renderUser(t *TextBlock, ctx renderCtx) []string {
 		head += ctx.Sty.Border(fill(ctx.G.Sep, n))
 	}
 	out := []string{head}
+	gw := userGutterW(ctx.G)
 	for _, ln := range t.Lines {
-		for _, w := range wrap(ctx.G.Fold(ln), ctx.W) {
-			out = append(out, ctx.Sty.Text(w))
+		for _, r := range wrapUser(ctx.G.Fold(ln), ctx.W-gw) {
+			mark := ctx.Sty.Border(pad(userMark(ctx.G, r.kind), gw-1))
+			if r.text == "" {
+				out = append(out, mark)
+				continue
+			}
+			out = append(out, mark+" "+ctx.Sty.Text(r.text))
 		}
 	}
 

@@ -648,7 +648,8 @@ on without the flag.
 
                                                   transcript (fills)
  ── you ───────────────────────
- Fix the Divide validation
+ │ Fix the Divide validation, and
+ ┆ add a test for b == 0
 
  ▸ read_file calc/divide.go · 4ms · ok            tool card (collapsed)
 

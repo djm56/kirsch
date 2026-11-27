@@ -69,6 +69,11 @@ var forbidden = map[string][]string{
 	"internal/model": {
 		"internal",
 	},
+	// The command loader is a leaf: callers pass the directories and the
+	// built-in names in, so the one prefix "internal" bans every package of ours.
+	"internal/command": {
+		"internal",
+	},
 	"internal/session": {
 		"internal/tui",
 		"internal/provider",
@@ -220,6 +225,9 @@ func TestGuardedPackagesAreReal(t *testing.T) {
 	}
 	if !exists["internal/model"] {
 		t.Error("internal/model not found; the rule table or the module path is wrong")
+	}
+	if !exists["internal/command"] {
+		t.Error("internal/command not found; the rule table or the module path is wrong")
 	}
 	if !exists["internal/doctor"] {
 		t.Error("internal/doctor not found; the rule table or the module path is wrong")

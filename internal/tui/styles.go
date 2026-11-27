@@ -240,6 +240,14 @@ type Glyphs struct {
 	Caret     string // ▌ / _
 	CaretAlt  string // ▐ / #  — the caret's stand-in, see caretFor in composer.go
 	Gutter    string // ┃ / |
+	// UserLine, UserWrap and UserBreak mark each text row of a user block in
+	// its own column, left of the text (renderUser, userblock.go): the first
+	// row of a stored line, a row that continues it after a dropped space, and
+	// a row that continues it with nothing dropped. The three differ in the
+	// ASCII table as in the Unicode one.
+	UserLine  string // │ / |
+	UserWrap  string // ┆ / :
+	UserBreak string // ┼ / +
 	Bullet    string // · / .
 	MdBullet  string // • / -  (list bullet in a rendered reply)
 	Sep       string // ─ / -  (header fill and separator rules)
@@ -272,7 +280,8 @@ func NewGlyphs(unicode bool) Glyphs {
 			Collapsed: ">", Expanded: "v", Running: "*", Pending: ".",
 			OK: "[ok]", Err: "[err]", Cancelled: "[canc]", Trunc: "...",
 			Dirty: "*", Warn: "!", New: "v", Caret: "_", CaretAlt: "#",
-			Gutter: "|",
+			Gutter:   "|",
+			UserLine: "|", UserWrap: ":", UserBreak: "+",
 			Bullet: ".", MdBullet: "-", Sep: "-",
 			BarTrack: "|", BarThumb: "#",
 			BoxTL: "+", BoxTR: "+", BoxBL: "+", BoxBR: "+",
@@ -286,7 +295,8 @@ func NewGlyphs(unicode bool) Glyphs {
 		Collapsed: "▸", Expanded: "▾", Running: "◐", Pending: "◌",
 		OK: "✓", Err: "✗", Cancelled: "⊘", Trunc: "⋯",
 		Dirty: "●", Warn: "⚠", New: "↓", Caret: "▌", CaretAlt: "▐",
-		Gutter: "┃",
+		Gutter:   "┃",
+		UserLine: "│", UserWrap: "┆", UserBreak: "┼",
 		Bullet: "·", MdBullet: "•", Sep: "─",
 		BarTrack: "│", BarThumb: "┃",
 		BoxTL: "┌", BoxTR: "┐", BoxBL: "└", BoxBR: "┘",

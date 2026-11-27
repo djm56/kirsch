@@ -12,12 +12,12 @@
  my-project ─ main ●
          ┌─ help ─────────────────────────────────────────────────────┐
  ── you ─│ composing                            approval              │────────
- say hell│ Enter         send                   y         approve     │
+ │ say he│ Enter         send                   y         approve     │
          │ Shift+Enter   newline (or Ctrl+J)    a         + session   │
  Hello, i│ ↑/↓           history                n         reject      │
          │ Shift+↑       cards                  d         detail      │
  ── you ─│ Tab           complete /cmd · cards                        │────────
- say good│ Esc           cancel turn            modal                 │
+ │ say go│ Esc           cancel turn            modal                 │
          │ Ctrl+G        bottom, re-pin         j/k ↑/↓   scroll      │
  Goodbye,│ PgUp/PgDn     scroll                 g/G       top/bottom  │
          │                                      Esc       close       │
@@ -27,7 +27,7 @@
          │ Enter         toggle preview         /files  /approvals    │
          │ d             diff / content         /new  /model          │
          │ g/G End       top / bottom, re-pin   /compact  /quit       │
-         │ c             copy reply             /exit  /copy          │
+         │ c             copy reply             /exit  /copy  /reload │
          ├────────────────────────────────────────────────────────────┤
          │ kirsch v0.1.5-dev · Esc or ? closes                        │
          └────────────────────────────────────────────────────────────┘

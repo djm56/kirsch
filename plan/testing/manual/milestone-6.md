@@ -2001,7 +2001,350 @@ When you finish, stop the fake copies with Ctrl-C, and type `/quit` if Kirsch is
 - **Auto-resume on a plain start.** Not observed by the crew. The crew used `kirsch resume` and `kirsch --new`.
 - **Widths other than 100 columns.** Not observed by the crew.
 
-*Test steps to be added when m6-d12 lands.*
+### m6-d12 — Markdown slash commands
+
+**Technical checks (crew)**
+
+Run these from the top folder of Kirsch. Each command names its expected result.
+The outputs were captured on 2026-11-27 with go1.26.11 (the toolchain in `go.mod`),
+on the working tree that holds the m6-d12 changes, before the m6-d12 commit. The go
+test runs use an empty scratch `HOME` and no XDG variables, so they did not touch your
+real data or config folders.
+
+1. `go version`
+   Expected: the version named in `go.mod`.
+
+   ```
+   go version go1.26.11 darwin/arm64
+   ```
+
+2. `grep -n '^const Max\|^const tabStop' internal/command/command.go internal/command/display.go`
+   Expected: each limit with the value the table under *Limits* in `doc/usage.md` gives,
+   and the tab stop of 4.
+
+   ```
+   internal/command/display.go:19:const MaxLineWidth = 2000
+   internal/command/display.go:26:const tabStop = 4
+   internal/command/display.go:43:const MaxClusterRunes = 4
+   internal/command/display.go:47:const MaxBlankLines = 2
+   internal/command/command.go:24:const MaxFileBytes = 32768
+   internal/command/command.go:33:const MaxCommandFiles = 64
+   internal/command/command.go:39:const MaxNameLen = 32
+   internal/command/command.go:43:const MaxFileWarnings = 3
+   internal/command/command.go:48:const MaxWarnings = 20
+   ```
+
+3. The loader and project-rule tests in `internal/command` and the tab test in `internal/tui`:
+
+   ```bash
+   SCRATCH=$(mktemp -d)
+   env -u XDG_DATA_HOME -u XDG_CONFIG_HOME -u XDG_STATE_HOME HOME="$SCRATCH" \
+     GOCACHE="$(go env GOCACHE)" GOMODCACHE="$(go env GOMODCACHE)" GOPATH="$(go env GOPATH)" \
+     go test -count=1 -v -run 'TestNameRule|TestFrontmatter|TestPrecedence|TestSymlinkedDirectories|TestProjectPathAncestorSymlink|TestSizeCap|TestFileCap$|TestBodyRefusals|TestClusterCapRefusesSomeText|TestSelectorAfterAnyWideBase|TestProjectBodyMustBeASCII|TestProjectCarriageReturnAdvice|TestProjectDescriptionMustBeASCII|TestExpandTabsMatchTranscript|TestMarksAroundTab' \
+     ./internal/command/ ./internal/tui/ | grep -E '^(--- |ok|FAIL|PASS|panic)'
+   ```
+
+   Expected: each named test prints `--- PASS`, both packages print `ok`, and no line
+   starts with `FAIL` or `panic`.
+
+   ```
+   --- PASS: TestProjectBodyMustBeASCII (0.02s)
+   --- PASS: TestProjectCarriageReturnAdvice (0.00s)
+   --- PASS: TestProjectDescriptionMustBeASCII (0.01s)
+   --- PASS: TestNameRule (0.01s)
+   --- PASS: TestFrontmatter (0.00s)
+   --- PASS: TestPrecedence (0.00s)
+   --- PASS: TestSizeCap (0.00s)
+   --- PASS: TestSymlinkedDirectories (0.00s)
+   --- PASS: TestProjectPathAncestorSymlink (0.00s)
+   --- PASS: TestBodyRefusals (0.08s)
+   --- PASS: TestClusterCapRefusesSomeText (0.00s)
+   --- PASS: TestSelectorAfterAnyWideBase (0.00s)
+   --- PASS: TestMarksAroundTab (0.00s)
+   --- PASS: TestFileCap (0.03s)
+   --- PASS: TestFrontmatterWarningEchoIsBounded (0.00s)
+   ok  	github.com/djm56/kirsch/internal/command	0.845s
+   --- PASS: TestExpandTabsMatchTranscript (0.00s)
+   ok  	github.com/djm56/kirsch/internal/tui	0.550s
+   ```
+
+4. The custom-command, help, reload and user-block tests in `internal/tui`:
+
+   ```bash
+   SCRATCH=$(mktemp -d)
+   env -u XDG_DATA_HOME -u XDG_CONFIG_HOME -u XDG_STATE_HOME HOME="$SCRATCH" \
+     GOCACHE="$(go env GOCACHE)" GOMODCACHE="$(go env GOMODCACHE)" GOPATH="$(go env GOPATH)" \
+     go test -count=1 -v -run 'TestCustomCommandSubmitsExpansion|TestBuiltinWinsOverCustomCommand|TestReloadCommand|TestHelpListsCustomCommands|TestHelpCustomRowKeepsSourceTag|TestCompletionIncludesCustomCommands|TestUserBlockShowsWhatSubmitReceives|TestUserBlockDrawingIsInjective|TestUserBlockSpecExample|TestUserBlockRowKinds|TestCustomCommandEmptyExpansionRefused|TestHostileArgumentsRefused' \
+     ./internal/tui/ | grep -E '^(--- |ok|FAIL|PASS|panic)'
+   ```
+
+   Expected: as in check 3.
+
+   ```
+   --- PASS: TestCustomCommandSubmitsExpansion (0.00s)
+   --- PASS: TestBuiltinWinsOverCustomCommand (0.00s)
+   --- PASS: TestCustomCommandEmptyExpansionRefused (0.00s)
+   --- PASS: TestHelpListsCustomCommands (0.00s)
+   --- PASS: TestHelpCustomRowKeepsSourceTag (0.00s)
+   --- PASS: TestCompletionIncludesCustomCommands (0.00s)
+   --- PASS: TestReloadCommand (0.00s)
+   --- PASS: TestHostileArgumentsRefused (0.00s)
+   --- PASS: TestUserBlockShowsWhatSubmitReceives (0.00s)
+   --- PASS: TestUserBlockDrawingIsInjective (3.89s)
+   --- PASS: TestUserBlockRowKinds (0.00s)
+   --- PASS: TestUserBlockSpecExample (0.00s)
+   ok  	github.com/djm56/kirsch/internal/tui	4.180s
+   ```
+
+**Your steps (operator)**
+
+**Execution context for this section.** Each start runs in the Kirsch tab, in a Terminal
+where you have sourced `scripts/m6-test-env.sh` from the Kirsch folder, without a pipe.
+The script sets `XDG_CONFIG_HOME` and `XDG_STATE_HOME` inside `~/kirsch-m6-test`. It does
+not set `XDG_DATA_HOME` or `HOME`, so this section sets `XDG_DATA_HOME` itself, and each
+launch of Kirsch gets a `HOME` inside the same folder. The Terminal's own `HOME` is not
+changed. Kirsch runs in `~/kirsch-m6-test/repo`, a Git repository, which is its workspace.
+Model requests go to the fake endpoint, started in a second tab from the Kirsch folder with
+`python3 scripts/m6-fake-endpoint.py --port 8789 --sequence 200 --text "Fake one reply: the main endpoint answered."`.
+Nothing here reaches a real provider. The steps were written against the code and the
+checks in part 1. The crew did not run them on a screen.
+
+**Setup (run once, in the Kirsch tab, after sourcing):**
+
+```bash
+source scripts/m6-test-env.sh
+export XDG_DATA_HOME="$HOME/kirsch-m6-test/share"
+mkdir -p "$XDG_DATA_HOME" "$HOME/kirsch-m6-test/home" \
+  "$XDG_CONFIG_HOME/kirsch/commands" "$HOME/kirsch-m6-test/repo/.kirsch/commands"
+unset ANTHROPIC_API_KEY KIRSCH_ANTHROPIC_API_KEY
+export FAKE_ENDPOINT_KEY=key-m6d12-check
+cat >> "$XDG_CONFIG_HOME/kirsch/config.toml" <<'EOF'
+[provider.fake]
+base_url = "http://127.0.0.1:8789/v1"
+auth = "x-api-key"
+api_key_env = "FAKE_ENDPOINT_KEY"
+model = "fake-model"
+
+[models]
+main = "fake"
+EOF
+cd "$HOME/kirsch-m6-test/repo"
+```
+
+**Before each launch of Kirsch**, run this in the Kirsch tab:
+
+```bash
+echo "$XDG_CONFIG_HOME"
+echo "$XDG_STATE_HOME"
+echo "$XDG_DATA_HOME"
+echo "$HOME/kirsch-m6-test/home"
+```
+
+The first three lines must end in `kirsch-m6-test/config`, `kirsch-m6-test/state` and
+`kirsch-m6-test/share`, and the fourth in `kirsch-m6-test/home`, which is the `HOME`
+the launch line gives Kirsch. If any line does not point into `~/kirsch-m6-test`, stop,
+and do not start Kirsch.
+
+**Launch** (the same line for every step):
+
+```bash
+env HOME="$HOME/kirsch-m6-test/home" "$KIRSCH_BIN" --new
+```
+
+Wait until the status bar reads `fake/fake-model · idle`.
+
+**Step 1 — a global command with `$ARGUMENTS`.** Before the launch, run in the Kirsch tab:
+
+```bash
+cat > "$XDG_CONFIG_HOME/kirsch/commands/greet.md" <<'EOF'
+---
+description: Say hello to someone
+---
+Say hello to $ARGUMENTS in one sentence.
+EOF
+```
+
+Launch, type `/greet Ada`, and press Enter. The transcript shows a user block whose text
+row reads `│ Say hello to Ada in one sentence.` The command name is not sent as a
+message. The reply `Fake one reply: the main endpoint answered.` follows.
+
+- [ ] m6-d12 step 1a: the user block reads `Say hello to Ada in one sentence.` after the `│` marker. Not observed on screen. Automated cover: `TestCustomCommandSubmitsExpansion`.
+- [ ] m6-d12 step 1b: no message reads `/greet Ada`. Not observed on screen. Automated cover: `TestCustomCommandSubmitsExpansion`.
+
+Type `/quit`, then Enter.
+
+**Step 2 — a project command shows `(project)` in `/help`.** Before the launch, run in the
+Kirsch tab:
+
+```bash
+cat > "$HOME/kirsch-m6-test/repo/.kirsch/commands/review.md" <<'EOF'
+---
+description: Review the staged change
+---
+Review the staged change for bugs. Focus on: $ARGUMENTS
+EOF
+```
+
+Launch, type `/help`, and press Enter. Scroll the overlay down with the arrow keys if
+the `custom commands` heading is below the first screen. The section reads:
+
+```
+custom commands
+/greet  Say hello to someone
+/review  Review the staged change (project)
+```
+
+- [ ] m6-d12 step 2a: a `custom commands` heading sits below the two columns. Not observed on screen. Automated cover: `TestHelpListsCustomCommands`.
+- [ ] m6-d12 step 2b: the `/review` row ends `(project)`. Not observed on screen. Automated cover: `TestHelpCustomRowKeepsSourceTag`.
+- [ ] m6-d12 step 2c: the `/greet` row has no `(project)`. Not observed on screen. Automated cover: `TestHelpListsCustomCommands`.
+
+Press Esc to close the overlay, type `/quit`, then Enter.
+
+**Step 3 — precedence: built-in over global, global over project.** Before the launch, run
+in the Kirsch tab:
+
+```bash
+cat > "$XDG_CONFIG_HOME/kirsch/commands/review.md" <<'EOF'
+---
+description: Global review
+---
+Global review of: $ARGUMENTS
+EOF
+cat > "$XDG_CONFIG_HOME/kirsch/commands/help.md" <<'EOF'
+---
+description: Not the help screen
+---
+This file must not replace /help.
+EOF
+```
+
+Launch. The transcript shows two notices at start, with the paths in full:
+
+- `project command file "…/repo/.kirsch/commands/review.md" skipped: /review is already taken by global command file "…/commands/review.md"`
+- `global command file "…/commands/help.md" skipped: /help is already taken by built-in /help`
+
+Type `/review Ada` and press Enter. The user block reads `│ Global review of: Ada`. Then type
+`/help` and press Enter. The help overlay opens, and the text of `help.md` is not shown.
+
+- [ ] m6-d12 step 3a: the project notice reads `/review is already taken by global command file`. Not observed on screen. Automated cover: `TestPrecedence`.
+- [ ] m6-d12 step 3b: the built-in notice reads `/help is already taken by built-in /help`. Not observed on screen. Automated cover: `TestBuiltinWinsOverCustomCommand`.
+- [ ] m6-d12 step 3c: `/review Ada` shows `│ Global review of: Ada`, not the project body. Not observed on screen. Automated cover: `TestPrecedence`.
+- [ ] m6-d12 step 3d: `/help` opens the help overlay, and no message is sent. Not observed on screen. Automated cover: `TestBuiltinWinsOverCustomCommand`.
+
+Press Esc, type `/quit`, then Enter.
+
+**Step 4 — `/reload` after adding a file.** Launch Kirsch with no file added. Type
+`/later` and press Enter. The hint reads `unknown command /later`.
+
+In a second Terminal tab, do not source the script again, because sourcing rewrites
+`config.toml`. Run the full path instead:
+
+```bash
+cat > "$HOME/kirsch-m6-test/config/kirsch/commands/later.md" <<'EOF'
+---
+description: Say something short
+---
+Say one short sentence about the weather.
+EOF
+```
+
+Back in Kirsch, type `/reload` and press Enter. The notice reads `reloaded` followed by a
+count one higher than before the file was added. Then type `/later` and press Enter.
+
+- [ ] m6-d12 step 4a: before `/reload`, `/later` gives `unknown command /later`. Not observed on screen. Automated cover: `TestReloadCommand`.
+- [ ] m6-d12 step 4b: after `/reload`, the notice reads `reloaded` with a count one higher. Not observed on screen. Automated cover: `TestReloadCommand`.
+- [ ] m6-d12 step 4c: `/later` shows `│ Say one short sentence about the weather.`. Not observed on screen. Automated cover: `TestCustomCommandSubmitsExpansion`.
+
+Type `/quit`, then Enter.
+
+**Step 5 — a project file with `é` is refused, with the ASCII advice.** Launch Kirsch. In
+the second tab, run:
+
+```bash
+cat > "$HOME/kirsch-m6-test/repo/.kirsch/commands/cafe.md" <<'EOF'
+---
+description: Describe the café menu
+---
+Describe the café menu in one line.
+EOF
+```
+
+Back in Kirsch, type `/reload` and press Enter. A notice reads
+`project command file "…/cafe.md" skipped: line N has a character outside printable ASCII (U+00E9); project commands must be ASCII; put it in your global commands folder to use other characters`,
+where N is the line that holds the `é` in the description. Type `/cafe` and press Enter.
+
+- [ ] m6-d12 step 5a: the notice names `cafe.md`, reads `has a character outside printable ASCII (U+00E9)`, and ends `put it in your global commands folder to use other characters`. Not observed on screen. Automated cover: `TestProjectDescriptionMustBeASCII`.
+- [ ] m6-d12 step 5b: `/cafe` gives `unknown command /cafe`, and no message is sent. Not observed on screen. Automated cover: `TestUnknownCommandHintUnchangedWithCustoms`.
+
+**Step 6 — a CRLF project file.** In the second tab, run:
+
+```bash
+printf '%s\r\n' '---' 'description: Say hi to the team' '---' 'Say hi to the team.' > "$HOME/kirsch-m6-test/repo/.kirsch/commands/hi.md"
+```
+
+In Kirsch, type `/reload` and press Enter. A notice reads
+`project command file "…/hi.md" skipped: line N has a carriage return (U+000D), which Windows (CRLF) line endings put at the end of every line; save the file with Unix (LF) line endings`.
+
+- [ ] m6-d12 step 6a: the notice names `hi.md` and reads `has a carriage return (U+000D)`. Not observed on screen. Automated cover: `TestProjectCarriageReturnAdvice`.
+- [ ] m6-d12 step 6b: the notice ends with `save the file with Unix (LF) line endings`, and does not tell you to move the file. Not observed on screen. Automated cover: `TestProjectCarriageReturnAdvice`.
+
+**Step 7 — a tab-indented body arrives as spaces.** In the second tab, run:
+
+```bash
+printf '---\ndescription: Explain a build recipe\n---\nExplain this recipe:\n\tgo build ./...\n\t\tgo test ./...\n' > "$HOME/kirsch-m6-test/config/kirsch/commands/recipe.md"
+```
+
+In Kirsch, type `/reload`, press Enter, then type `/recipe` and press Enter. The user
+block reads:
+
+```
+── you ───────────────────
+│ Explain this recipe:
+│     go build ./...
+│         go test ./...
+```
+
+The `go build` row has five spaces between the marker and `go`: the one space after the
+marker, then four. The `go test` row has nine. The tabs were sent as spaces.
+
+- [ ] m6-d12 step 7a: the `go build` row has five spaces between the marker and `go`. Not observed on screen. Automated cover: `TestExpand`, `TestExpandTabsMatchTranscript`.
+- [ ] m6-d12 step 7b: the `go test` row has nine spaces between the marker and `go`. Not observed on screen. Automated cover: `TestExpandTabsMatchTranscript`.
+
+**Step 8 — gutter markers on a long wrapped message.** In the composer, type the line below
+and press Enter. It has a run of 120 `x` characters with no space, so the wrap has to cut
+inside it:
+
+```
+Summarise this in one sentence for a reviewer who has not read the code: the gutter marks each row of my message so the rows can be read back, and a long word such as xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx is cut at the edge
+```
+
+The user block starts with `│ Summarise`. The row after the soft wrap starts with `┆ `.
+The run of `x` characters is cut at the right edge, and its next row starts with `┼ x`.
+
+- [ ] m6-d12 step 8a: the first row reads `│ Summarise`. Not observed on screen. Automated cover: `TestUserBlockRowKinds`.
+- [ ] m6-d12 step 8b: a row after a soft wrap starts with `┆ `. Not observed on screen. Automated cover: `TestUserBlockDrawingIsInjective`.
+- [ ] m6-d12 step 8c: the `x` run continues on a row that starts with `┼ x`. Not observed on screen. Automated cover: `TestUserBlockDrawingIsInjective`.
+
+Type `/quit`, then Enter. The `/help` listing is covered by steps 2 and 3.
+
+When you finish, type `/quit` in Kirsch if it is still open, run `unset XDG_DATA_HOME`, and
+then `m6_done`. `m6_done` prints the line that would delete the test folder; running that
+line is your call.
+
+**Not observed by the crew**
+
+- **Every step on a screen.** The crew did not run these steps on a pseudo-terminal. The automated checks in part 1 cover the same rules, and the screen text above is what those rules produce.
+- **What the model received.** The fake endpoint does not log request bodies, so no step shows the model's side of the tab step.
+- **Symlinked command files and folders, the file-count limit and the name-length limit.** Covered by automated checks only. No step here sets them up.
+- **A global file with CRLF line endings.** Its refusal names the carriage return and ends `which a command may not hold`. Covered by `TestBodyRefusals` only.
+- **Tab completion of a custom name.** Covered by `TestCompletionIncludesCustomCommands` only.
+- **A typed message with a line break inside it.**
+- **Wide characters in a user block.** The space-run and wide-character edges are open; see *Open from m6-d12* in `plan/PROGRESS.md`.
+- **The ASCII glyphs**, in a terminal that is not UTF-8.
+- **Widths other than 100 columns.**
+- **A `kirsch trust` step for a project command.** No step asks for one, and none is asked for, because whether project commands should need trust is open (D3).
+
+*End of m6-d12 section.*
 
 ---
 

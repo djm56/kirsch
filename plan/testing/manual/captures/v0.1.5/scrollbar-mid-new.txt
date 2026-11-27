@@ -12,7 +12,7 @@
  Step 14: the zero check in Divide runs after the division.                    │
                                                                                │
  ── you ───────────────────────────────────────────────────────────────────────│
- And where is it called from?                                                  │
+ │ And where is it called from?                                                │
                                                                                ┃
  Step 1: the zero check in Divide runs after the division.                     ┃
  Step 2: the zero check in Divide runs after the division.                     ┃

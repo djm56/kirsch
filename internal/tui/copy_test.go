@@ -640,8 +640,11 @@ func TestSlashCompletionWithCopy(t *testing.T) {
 	if got, unique := completeSlash("cop"); !unique || got != "copy" {
 		t.Errorf("completeSlash(\"cop\") = %q, %v; want copy, true", got, unique)
 	}
-	if last := SlashCommands[len(SlashCommands)-1]; last != "copy" {
-		t.Errorf("last slash command = %q, want copy", last)
+	// /copy was appended after /exit and /reload after it (amendment 111), so the
+	// order is what is pinned, not /copy being last.
+	n := len(SlashCommands)
+	if SlashCommands[n-2] != "copy" || SlashCommands[n-1] != "reload" {
+		t.Errorf("last slash commands = %q, want copy, reload", SlashCommands[n-2:])
 	}
 }
 

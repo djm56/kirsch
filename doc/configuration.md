@@ -23,6 +23,8 @@ Each may be missing; a missing file is not an error.
 | Global | `~/.config/kirsch/config.toml` | Used otherwise. |
 | Project | `.kirsch/config.toml` at the workspace root | The workspace is the enclosing Git repository, or the directory named with `--workspace`. |
 | Global | `$XDG_CONFIG_HOME/kirsch/models.toml`, else `~/.config/kirsch/models.toml` | Optional. Adds or replaces model rows; see [The model catalog](#the-model-catalog). |
+| Global | `commands` folder beside `config.toml` (`$XDG_CONFIG_HOME/kirsch/commands`, else `~/.config/kirsch/commands`) | Optional. Your own slash commands, one `.md` file each; see [Custom slash commands](usage.md#custom-slash-commands). |
+| Project | `.kirsch/commands` at the workspace root | Optional. This repository's slash commands, one `.md` file each; see [Custom slash commands](usage.md#custom-slash-commands). |
 
 The project file is read from the repository you are working in. Read the
 [project file rules](#what-the-project-file-may-set) before you rely on it.

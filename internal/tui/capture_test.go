@@ -1954,7 +1954,7 @@ var capCues = []capCue{
 	{state: "s10-c-tab-x", frame: []string{`(?m)^ > /cx▌`}},
 	{state: "s10-co-tab", frame: []string{`(?m)^ > /co▌`}},
 	{state: "s10-cop-tab", frame: []string{`(?m)^ > /copy▌`}},
-	{state: "s11-help-open", frame: []string{`┌─ help`, `Esc or \? closes`, `c +copy reply`, `/exit  /copy`}, notFrame: []string{`↓ \d+ more`}},
+	{state: "s11-help-open", frame: []string{`┌─ help`, `Esc or \? closes`, `c +copy reply`, `/exit  /copy  /reload +│`}, notFrame: []string{`↓ \d+ more`}},
 	{state: "s11-help-closed-hint", frame: []string{`c copies replies only`}, notFrame: []string{`┌─ help`}},
 
 	{

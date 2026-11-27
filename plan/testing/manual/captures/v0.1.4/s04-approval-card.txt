@@ -12,8 +12,8 @@
  my-project ─ main ●
  
  ── you ───────────────────────────────────────────────────────────────────────
- Add a new file notes.go with package main and a function func Hello() string
- that returns "hi". Propose it with apply_patch and wait for my approval.
+ │ Add a new file notes.go with package main and a function func Hello() string
+ ┆ that returns "hi". Propose it with apply_patch and wait for my approval.
  
  ◐ apply_patch · running
  

@@ -12,8 +12,8 @@
  my-project ─ main ●
  
  ── you ───────────────────────────────────────────────────────────────────────
- Reply with only two code fences. The first is tagged postgresql and the second
- is tagged sql. Each holds the line SELECT 1;
+ │ Reply with only two code fences. The first is tagged postgresql and the
+ ┆ second is tagged sql. Each holds the line SELECT 1;
  
    SELECT 1;
  

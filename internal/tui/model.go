@@ -1,10 +1,12 @@
 // Package tui renders Kirsch's terminal interface.
 //
-// The package imports one internal package, internal/clipboard: a leaf of text
-// functions and a result type that itself imports no internal package. The real
-// copy routes (the host clipboard tool, the terminal) are supplied from
-// cmd/kirsch through Model.Copy. architecture.md §3 rule 2 forbids tui from
-// importing provider, tool, workspace and agent, and internal/arch enforces it.
+// The internal packages this package imports are leaves that import no internal
+// package themselves: internal/clipboard, text functions and a result type, and
+// internal/command, the custom Markdown command loader. The real copy routes
+// (the host clipboard tool, the terminal) are supplied from cmd/kirsch through
+// Model.Copy, and the command directories through Model.Reload.
+// architecture.md §3 rule 2 forbids tui from importing provider, tool,
+// workspace and agent, and internal/arch enforces it.
 package tui
 
 import (
@@ -15,6 +17,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 
 	"github.com/djm56/kirsch/internal/clipboard"
+	"github.com/djm56/kirsch/internal/command"
 )
 
 // BaseMode is the resting focus: the composer, or the transcript.
@@ -118,6 +121,9 @@ type Options struct {
 	// RenderMarkdown draws a finished assistant reply as markdown (config key
 	// ui.render_markdown, ui-spec §3.2). The zero value draws every reply plain.
 	RenderMarkdown bool
+
+	// Commands are the custom Markdown commands loaded at start. Nil means none.
+	Commands []command.Command
 }
 
 // Model is the root Bubble Tea model.
@@ -162,6 +168,10 @@ type Model struct {
 
 	comp Composer
 
+	// custom is the loaded custom Markdown commands, sorted by name. /reload
+	// replaces it with what Reload returns.
+	custom []command.Command
+
 	// Callbacks into internal/app. Function fields rather than an interface
 	// so the TUI depends on behaviour it names itself and cannot be handed a
 	// package it is forbidden to import.
@@ -191,6 +201,12 @@ type Model struct {
 	// from the key handler. Nil means no route is wired; an Enter in the picker
 	// then shows the notice noModelSwitchNotice.
 	SetMainEndpoint func(name string) error
+	// Reload re-reads the custom command directories and returns the commands
+	// and the warnings, a list bounded by command.MaxWarnings plus one summary
+	// line, each naming what it is about. It reads small files and does not
+	// block on the network, so /reload calls it from the key handler. Nil means
+	// no route is wired, and /reload shows noReloadNotice.
+	Reload func() ([]command.Command, []string)
 
 	projectTypes []string
 	toolCards    map[int64]ItemID // app-side tool id → transcript card
@@ -291,6 +307,7 @@ func New(o Options) Model {
 		sess:           o.Session,
 		status:         o.Status,
 		onboarding:     o.Onboarding,
+		custom:         o.Commands,
 		comp:           newComposer(),
 		now:            o.Now,
 	}

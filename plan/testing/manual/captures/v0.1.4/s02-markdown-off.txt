@@ -10,11 +10,11 @@
 === frame ===
  Kirsch ───────────────────────────────────────────────────────────────────────
  my-project ─ main ●
- Reply with only this markdown: a heading `# Heading check`; a blank line; a   │
- paragraph with **bold words**, `inline code` and ~~struck words~~; a blank    │
- line; two bullets, `- first item` and `- second item`; a blank line; a go code│
- fence containing `func f() int { return 1 }`. Do not wrap the whole reply in a│
- code fence.                                                                   ┃
+ │ Reply with only this markdown: a heading `# Heading check`; a blank line; a │
+ ┆ paragraph with **bold words**, `inline code` and ~~struck words~~; a blank  │
+ ┆ line; two bullets, `- first item` and `- second item`; a blank line; a go   │
+ ┆ code fence containing `func f() int { return 1 }`. Do not wrap the whole    │
+ ┆ reply in a code fence.                                                      ┃
                                                                                ┃
  # Heading check                                                               ┃
                                                                                ┃

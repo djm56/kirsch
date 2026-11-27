@@ -10,7 +10,7 @@
  my-project ─ main ●
                                                                                ┃
  ── you ───────────────────────────────────────────────────────────────────────┃
- Why does Divide panic on zero?                                                ┃
+ │ Why does Divide panic on zero?                                              ┃
                                                                                ┃
  Step 1: the zero check in Divide runs after the division.                     ┃
  Step 2: the zero check in Divide runs after the division.                     │

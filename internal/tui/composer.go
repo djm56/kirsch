@@ -6,6 +6,8 @@ import (
 
 	"github.com/charmbracelet/bubbles/textarea"
 	"github.com/rivo/uniseg"
+
+	"github.com/djm56/kirsch/internal/command"
 )
 
 // Placeholder is the composer's empty-state text. ui-spec §2.
@@ -450,24 +452,32 @@ func parseSlash(v string) (cmd, args string, ok bool) {
 	return parts[0], "", true
 }
 
-// SlashCommands is the v0.1 command set. ui-spec §6.
+// SlashCommands is the built-in command set. ui-spec §6. Custom Markdown
+// commands (internal/command) are listed after these, and a custom file can
+// never take one of these names.
 //
 // /exit is an alias of /quit, not a second behaviour: the two share one arm in
 // runSlash. Both are listed because quitting has no key binding any more, and a
 // session-ending command is the one command a reader should not have to guess
 // the spelling of.
 var SlashCommands = []string{
-	"help", "status", "diff", "files", "approvals", "new", "model", "compact", "quit", "exit", "copy",
+	"help", "status", "diff", "files", "approvals", "new", "model", "compact", "quit", "exit", "copy", "reload",
 }
 
-// completeSlash completes a unique prefix, returning the completion and whether
-// exactly one candidate matched.
-func completeSlash(prefix string) (string, bool) {
+// completeSlash completes a unique prefix over the built-ins and the custom
+// commands, returning the completion and whether exactly one candidate matched.
+func completeSlash(prefix string, custom ...command.Command) (string, bool) {
 	var match string
 	n := 0
 	for _, c := range SlashCommands {
 		if strings.HasPrefix(c, prefix) {
 			match = c
+			n++
+		}
+	}
+	for _, c := range custom {
+		if strings.HasPrefix(c.Name, prefix) {
+			match = c.Name
 			n++
 		}
 	}

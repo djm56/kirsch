@@ -12,12 +12,12 @@
  my-project ─ main ●
  
  ── you ───────────────────────────────────────────────────────────────────────
- say hello in one sentence
+ │ say hello in one sentence
  
  Hello, it is good to meet you.
  
  ── you ───────────────────────────────────────────────────────────────────────
- say goodbye in one sentence
+ │ say goodbye in one sentence
  
  ┃ Goodbye, and take care.
  

@@ -12,7 +12,7 @@
  my-project ─ main ●
          ┌─ read_file hello.go ───────────────────────────────────────┐
  ── you ─│    1 1   package main                                      │────────
- Use read│    2 2                                                     │
+ │ Use re│    2 2                                                     │
          │    3 3   func main() {                                     │
  ┃ ▾ read│    4 4       println("hi")                                 │
  ┃   ┌───│    5 5   }                                                 │───────┐

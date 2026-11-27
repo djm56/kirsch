@@ -140,7 +140,8 @@ refused with every other command.
 
                                                   transcript (fills)
  ── you ───────────────────────
- Fix the Divide validation
+ │ Fix the Divide validation, and
+ ┆ add a test for b == 0
 
  ▸ read_file calc/divide.go · 4ms · ok            tool card (collapsed)
 
@@ -162,6 +163,14 @@ first row carries a rule.
 
 **Transcript.** Everything that has been said and done, oldest at the top. It
 takes whatever rows the rest of the frame does not need.
+
+**Your messages.** Every row of a message you sent starts with a marker and one
+space, and the text follows. The marker says how the row joins the one above it.
+`│` starts a line you wrote. `┆` continues the line after a space that the wrap
+dropped. `┼` continues it with nothing dropped, which happens when the text has no
+space to break at in the row, such as a long word. In ASCII mode the markers are
+`|`, `:` and `+`. A blank line is drawn as the marker alone. Replies, notices and
+error cards have no marker.
 
 **Status bar.** Endpoint and model as `endpoint/model`, current state, session
 token totals and cost, and any active session grants. Persistent warnings, for
@@ -666,9 +675,147 @@ stack trace is never mistaken for one. `Tab` completes a unique prefix. `/c` and
 | `/copy` | Copy the last reply's text to the clipboard. See [Copying](#copying) |
 | `/copy code` | Copy the last code block in the last reply |
 | `/copy code N` | Copy code block N, counted from 1, in the last reply |
+| `/reload` | Read the custom command folders again, and report what it found. See [Custom slash commands](#custom-slash-commands) |
 
 An unknown command produces a dim hint under the composer, never an error card,
-and is **never sent to the model**.
+and is **never sent to the model**. A name that matches a custom command is run as
+that command instead; see [Custom slash commands](#custom-slash-commands).
+
+---
+
+## Custom slash commands
+
+You can add your own slash commands as Markdown files. Typing one sends its
+expansion to the model as a message. The expansion is shown in the transcript as
+the message you sent, and it goes through the same checks, budget, approvals and
+session record as anything you type. A custom command adds no permission: a tool
+call it leads to still goes through the approval model.
+
+### Where the files go
+
+| Folder | Commands it holds | Tag in `/help` |
+|---|---|---|
+| `$XDG_CONFIG_HOME/kirsch/commands`, or `~/.config/kirsch/commands` when `XDG_CONFIG_HOME` is unset or empty | Your own, for every project | none |
+| `.kirsch/commands` at the top of the workspace | This repository's | `(project)` |
+
+A folder that does not exist is not an error. A project folder is read only when it
+sits inside the workspace and no folder on the way down to it is a symlink.
+
+A command's name is its file name without `.md`, in lower case, so `Fix.md` is
+`/fix`. A name is ASCII letters, digits and hyphens, starts with a letter, and is at
+most `MaxNameLen` characters (see [the limits](#limits)). A file whose name breaks
+this is skipped, with a warning that names it.
+
+### The file
+
+```markdown
+---
+description: Explain a Go error
+---
+Explain this error in plain words and suggest one fix: $ARGUMENTS
+```
+
+- The optional frontmatter is the block between a first line of `---` and the next
+  `---` line. Only `description` is read, and `/help` shows it. Any other key is
+  ignored, with a warning that names its line. The value may be wrapped in one pair
+  of double or single quotes.
+- A blank line, or a line starting with `#`, inside the frontmatter is skipped
+  without a warning.
+- A frontmatter block that is never closed is not frontmatter. The whole file is
+  the body, and a warning says so.
+- The body is the rest of the file, after the frontmatter.
+
+### Arguments
+
+`$ARGUMENTS` in the body is replaced by whatever you type after the name, with the
+spaces at both ends removed. Every `$ARGUMENTS` in the body gets the same text. With
+no `$ARGUMENTS` in the body, anything you typed goes after the body, after a blank
+line. With nothing typed, `$ARGUMENTS` becomes empty.
+
+For example, with a body of `Say hello to $ARGUMENTS.`, typing `/greet Ada` sends
+`Say hello to Ada.`. An expansion that is only spaces is not sent, and a notice
+says so.
+
+### Precedence
+
+A built-in command wins over everything. A custom file named like a built-in, such
+as `/help` or `/reload`, is skipped with a warning. Global commands come next, so a
+project file with the same name as a global one is skipped, and the warning names
+both. Within one folder, files are read in name order, and a second file with the
+same name in lower case (for example `Fix.md` and `fix.md` on a case-sensitive
+disk) is skipped.
+
+Composer completion takes a unique prefix over the built-in and custom names
+together.
+
+### `/reload`
+
+`/reload` reads both folders again. It replaces the custom commands with what it
+finds, then shows `reloaded <N> custom commands`, and one line for each warning.
+Use it after you add, change or remove a file. Nothing is reloaded on its own.
+
+### Project files are ASCII
+
+Repository content is held to a stricter rule. A project command's body and
+description may hold only printable ASCII (the characters from space to `~`), tabs
+and line breaks. Any other character skips the file, and the warning names the line
+and the character, for example `é` as `U+00E9`. It ends by telling you to put the
+file in your global commands folder to use other characters. Move the file there,
+or take the character out.
+
+A file saved with Windows (CRLF) line endings has a carriage return at the end of
+every line, so it is skipped with advice to save it with Unix (LF) line endings.
+Global files are refused for a carriage return too, by the rule in the next
+section.
+
+Kirsch does not ask you to trust project command files before they load. A command
+runs only when you type its name, and it then sends its expansion as a message, as
+described above.
+
+### Global files and arguments use the Unicode rule
+
+A global command, and the arguments you type, may hold most text in any script. The
+check refuses these, and a file or argument that holds one is skipped, or not sent,
+with a warning or notice that names the character:
+
+- invisible characters, such as a zero-width joiner (U+200D), and other format
+  characters;
+- control characters, a carriage return included;
+- spaces other than the ordinary space, such as a no-break space (U+00A0);
+- private-use characters and unassigned code points;
+- one displayed character built from more than `MaxClusterRunes` code points. Some
+  text in Burmese, Tibetan and Quranic Arabic is built that way, so it is refused. Write
+  it in a form with shorter clusters, or leave it out of the command.
+
+### Tabs become spaces
+
+Every tab in a command, global or project, is sent as spaces. Each tab becomes the
+spaces up to the next four-column tab stop, and the spaces at the end of each line
+are removed. A Makefile recipe, or any snippet that needs real tabs, reaches the
+model with spaces instead. If the model must see the tabs, put the snippet in a file
+in the workspace and ask Kirsch to read it.
+
+### Symlinks
+
+A command file that is a symlink is skipped, in either folder. A project `.kirsch`
+folder or `commands` folder that is a symlink, or any folder on the way to them, is
+refused with a warning that names the link. The global folder may be a symlink.
+
+### Limits
+
+| Limit | Value | What it bounds |
+|---|---|---|
+| `MaxFileBytes` | 32768 bytes | The size of one command file. A larger file is skipped |
+| `MaxCommandFiles` | 64 | `.md` files read from one folder, skipped ones included. The rest are not read, and a warning says so |
+| `MaxNameLen` | 32 characters | A command name |
+| `MaxFileWarnings` | 3 | Frontmatter warnings shown for one file, then one line counts the rest |
+| `MaxWarnings` | 20 | Warnings shown at load, in all, then one line counts the rest |
+| `MaxLineWidth` | 2000 cells | The width of one line of a body or an expansion, with tabs expanded |
+| `MaxBlankLines` | 2 | Blank lines in a row, in a body or an expansion |
+| `MaxClusterRunes` | 4 code points | Code points in one displayed character, for global files and arguments |
+
+The names are the Go constants in `internal/command`. The table gives their values
+at this release.
 
 ---
 

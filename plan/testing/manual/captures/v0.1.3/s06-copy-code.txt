@@ -12,13 +12,13 @@
  my-project ─ main ●
                                                                                │
  ── you ───────────────────────────────────────────────────────────────────────│
- say goodbye in one sentence                                                   │
+ │ say goodbye in one sentence                                                 │
                                                                                │
  Goodbye, and take care.                                                       ┃
                                                                                ┃
  ── you ───────────────────────────────────────────────────────────────────────┃
- Write two short Go functions. Put each in its own fenced code block with the  ┃
- language tag go. Put one sentence of plain text between the two blocks.       ┃
+ │ Write two short Go functions. Put each in its own fenced code block with the┃
+ ┆ language tag go. Put one sentence of plain text between the two blocks.     ┃
                                                                                ┃
    func One() int { return 1 }                                                 ┃
                                                                                ┃

@@ -40,7 +40,7 @@
 
                                                   ② transcript (fills)
  ── you ──────────────────────
- Fix the Divide validation
+ │ Fix the Divide validation
 
  ▸ read_file calc/divide.go · 4ms · ok            tool card (collapsed)
 
@@ -315,11 +315,50 @@ dropped**; at narrow widths they are the entire reason the bar exists.
 
 ```
 ── you ─────────────────────────
-Fix the Divide validation
+│ Fix the Divide validation, and
+┆ add a test for b == 0
+│
+│ Then run go test.
 ```
 
-Verbatim, soft-wrapped. Slash-command invocations render the same way; their
-result appears as a system notice or a card.
+Verbatim, soft-wrapped, with a gutter (m6-d12, amendment 111 (3)). Every text row
+of a user block starts with a marker, then one space, then the text; the rule row
+has none. The marker says how the row joins the one above it:
+
+| Row | Unicode | ASCII |
+|---|---|---|
+| First row of a line | `│` | `\|` |
+| Continues the line after one space, which is not drawn (soft wrap) | `┆` | `:` |
+| Continues the line with nothing left out (hard break) | `┼` | `+` |
+
+The injectivity proof behind these markers, `TestUserBlockDrawingIsInjective`, uses
+the ASCII set only. In Unicode mode, telling `│`, `┆` and `┼` apart depends on the
+font.
+
+The text is wrapped to the width less the gutter. A line breaks at the first space
+of a run of spaces that follows other text; that one space is not drawn, and the
+rest of the run starts the next row, so a run's length can be counted. Leading
+spaces are kept in full, however wide. Where no such space fits, the row is cut at
+the full text width and nothing is left out; a row cut that way ends in a space
+only when it is all spaces. An empty line is drawn as the marker alone. Assistant
+text, notices, error cards and onboarding are wrapped as before, with no gutter
+(§3.2 and the sections after it).
+
+A built-in slash command is not shown as a message; its result appears as a system
+notice, a modal or a card. A custom command (m6-d12, amendment 111) is shown as a
+user message holding its expansion, not the `/name` line. The text stored in that
+message equals the string sent to the model; tabs in the command reach both as the
+spaces the transcript draws for them (§6). For a project command, whose body must be
+printable ASCII (§6), the drawing is one-to-one: the sent text can be read back from
+the screen, so no two distinct strings sent draw alike. This holds at a text width of
+at least one column, which the transcript always has, since it is shown only from 40
+columns. It assumes the font draws distinct ASCII characters distinctly; characters a
+font draws alike, such as `l`, `I` and `1`, or `O` and `0`, are outside it.
+`TestUserBlockDrawingIsInjective` shows it (amendment 111 (3) gives its bounds). A
+global command and typed arguments are the operator's own text and keep the residuals
+amendment 111 (3) lists. In ASCII mode the render stage folds some non-ASCII glyphs to
+ASCII stand-ins before drawing; that is visible, and cannot touch a project command,
+which holds none.
 
 ### 3.2 Assistant message
 
@@ -646,7 +685,11 @@ terminal for the full-help overlay is 80×28. From v0.1.2 the left column is 17 
 the same as the right, so the overlay keeps this minimum (amendment 100).
 From v0.1.3 (amendment 101) the browsing block's movement row reads
 `select card/reply`, its `?  help` row is replaced by `c  copy reply`, and the
-commands column's last row is `/exit  /copy`. The left column keeps its height,
+commands column's last row is `/exit  /copy`; from m6-d12 (amendment 111) it is
+`/exit  /copy  /reload`, and any custom commands follow the two columns under a
+`custom commands` heading, one row each, `/name  description`, with `(project)`
+after a project command; a row is kept within the modal's text width by cutting the description, and the name too if it alone would leave no room for the tag, never the tag. That section makes the overlay taller only when custom
+commands exist, and a taller overlay scrolls like any modal. The left column keeps its height,
 so the minimum stays 80×28. `?` is still bound, and the footer's `Esc or ?
 closes` names it.
 
@@ -819,6 +862,46 @@ trimmed, unparsed, except for `/copy` (below).
 | `/copy` | Copies the last assistant reply's source text (v0.1.3, amendment 101) |
 | `/copy code` | Copies the last fenced code block in the last assistant reply (v0.1.3, amendment 101) |
 | `/copy code N` | Copies block N, counted from 1, in the last assistant reply (v0.1.3, amendment 101) |
+| `/reload` | Re-reads the custom command directories; notice `reloaded <N> custom commands`, then one notice per warning (m6-d12, amendment 111) |
+| `/name args` | A custom Markdown command (m6-d12, amendment 111), see below. Only a name that is not a built-in reaches it |
+
+**Custom commands (m6-d12, amendment 111).** A `.md` file in `~/.config/kirsch/commands`
+(or `$XDG_CONFIG_HOME/kirsch/commands`) or in `<workspace>/.kirsch/commands` is a command
+named for the file, lower-cased. The line `/name args` is expanded by replacing every
+`$ARGUMENTS` in the file's body with the arguments, or, when the body has none and arguments
+were given, appending them after a blank line. Each tab in the expansion becomes the spaces
+the transcript draws for it and spaces at the end of a line are removed, since neither
+difference can be seen; the trimmed result is shown in the transcript as the user's message
+and is the one string sent. A project command's body and description are repository
+content and must be printable ASCII, U+0020 to U+007E, with tabs and newlines
+(`command.FirstNonASCII`); any other character refuses the file with a warning naming
+the line and the character as U+XXXX and ending `project commands must be ASCII; put it
+in your global commands folder to use other characters`, except a carriage return, whose
+warning says the file has Windows (CRLF) line endings and should be saved with Unix (LF)
+ones. A global command's body, and
+every expansion, which holds the typed arguments, is held instead to
+`command.FirstUndisplayable`, the rule for the operator's own text. In short:
+each rune must be a tab, or a graphic
+character that is not a format character and is in none of the refused sets
+`command.runeProblem` tests; a text or emoji selector (U+FE0E, U+FE0F) is accepted only
+where `command.selectorAllowed` allows it, directly after a non-ASCII base with width or as part of
+a keycap, and every other variation selector is refused; a user-perceived character may
+hold at most `command.MaxClusterRunes` code points and must have width, a cap that also
+refuses some ordinary text in scripts such as Burmese and Tibetan. Under both rules a
+line may be no wider than the transcript's limit with tabs expanded, and no more than
+`command.MaxBlankLines` blank lines may stand in a row. Width is measured with East
+Asian width off. Amendment 111 (3) states both rules, what the project rule
+guarantees, and the residual channels of the operator-text rule, which are accepted
+because that text is the operator's own. `TestEveryCodePointProjectRule` is a proof
+over the project rule's rune set; `TestEveryCodePoint` is a regression net over the
+operator-text rule, not a proof. A refused file is skipped with a warning
+naming it and the line, and refused
+arguments give the notice `/name was not sent: ` and the reason. The typed name is matched in
+ASCII lower case, so `/Fix` runs `Fix.md`. An expansion that is only whitespace is
+refused with the notice `/name expands to nothing, so nothing was sent`. A built-in always
+wins, then a global file, then a project file; a skipped file is reported as a transcript
+notice at start and on `/reload`. The rules for names, frontmatter and loading are in
+amendment 111.
 
 **Source text and payload (v0.1.3, amendment 101).** A reply's **source text** is the
 text as the model sent it, markdown source included, before the screen sanitiser
@@ -921,9 +1004,12 @@ Copies in flight: the result of the most recent copy wins, and an older result t
 arrives later is ignored.
 
 Unknown `/command` → a dim inline hint under the composer, not an error card,
-and **never sent to the model**. `Tab` completes a unique prefix. `/copy` is appended
-last in the command list, so `/exit  /copy` is the last row of the help overlay's
-commands column. `/c` and `/co` are now ambiguous between `/compact` and `/copy`, and complete
+and **never sent to the model**. A `/command` that is neither a built-in nor a custom
+command is unknown; a custom command is sent, but as its expansion and never as the
+`/name` line. `Tab` completes a unique prefix over the built-ins and the custom commands.
+`/copy` was appended last in the command list, and from amendment 111 `/reload` is
+appended after it, so `/exit  /copy  /reload` is the last row of the help overlay's
+commands column. `/c` and `/co` are ambiguous between `/compact` and `/copy`, and complete
 nothing.
 
 ## 7. Edge Cases
@@ -1181,6 +1267,9 @@ licence for it to be unreadable.
 | Composer caret | `▌` | `_` |
 | Composer caret, over its own glyph | `▐` | `#` |
 | Selection gutter | `┃` | `\|` |
+| User block, first row of a line (m6-d12, amendment 111) | `│` | `\|` |
+| User block, soft-wrapped row (m6-d12, amendment 111) | `┆` | `:` |
+| User block, hard-broken row (m6-d12, amendment 111) | `┼` | `+` |
 | Box drawing | `┌─┐│└┘` | `+-+\|+ +` |
 | Bullet (notices) | `·` | `.` |
 | Dash in notice text | `—` | `-` |

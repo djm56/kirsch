@@ -1142,6 +1142,42 @@ always asks. [Command splitting](usage.md#command-splitting) has the rules.
 
 ---
 
+### My project command is skipped
+
+**What you see.** You added a file to `.kirsch/commands` in the project, but
+`/name` says `unknown command`, or `/help` does not list it. The transcript shows
+a notice that names the file and says why it was skipped. Run `/reload` after you
+fix the file.
+
+Find the notice's words in the table:
+
+| The notice says | Why | What to do |
+|---|---|---|
+| `has a character outside printable ASCII (U+00E9); project commands must be ASCII` | A project file holds a character that is not plain ASCII, such as `é`, a curly quote, a dash, or a letter from another script | Take the character out of the project file, or move the file to your global commands folder |
+| `has a carriage return (U+000D), which Windows (CRLF) line endings put at the end of every line` | The file was saved with Windows line endings | Save it with Unix (LF) line endings. Your editor's line-ending setting does this |
+| `is a symlink` | The `.kirsch` or `commands` folder, or a folder on the way to it, is a symlink | Replace the link with the real folder |
+| `not a regular file` | The `.md` file is a symlink, or some other kind of entry | Replace the link with a real copy of the file |
+| `has more than 64 .md files; the rest were not read` | More than `MaxCommandFiles` `.md` files are in the folder, and the rest are not read | Move the files you do not use out of the folder. A command you use often can go in the global folder |
+| `the name must be ASCII letters, digits and hyphens` | The file name, before `.md`, has a space, an underscore, a dot, or a non-ASCII letter, or starts with a digit or hyphen, or is longer than `MaxNameLen` characters | Rename the file. A name is letters, digits and hyphens, starting with a letter, at most 32 characters |
+
+A global command file is held to the Unicode rule in [Custom slash commands](usage.md#global-files-and-arguments-use-the-unicode-rule) instead, and its
+notice names the character or the carriage return it found.
+
+### My command's tabs turned into spaces
+
+**What you see.** A tab-indented snippet, such as a Makefile recipe, reaches the
+model with spaces where you had tabs. The transcript shows spaces too.
+
+This is intended. Kirsch sends each tab as the spaces up to the next four-column
+stop, and removes the spaces at the end of each line, so a tab and the spaces it
+draws as look the same to the model. A command cannot carry a real tab.
+
+To keep the tabs, put the snippet in a file in the workspace, and ask Kirsch to
+read the file with `read_file`. The file's contents reach the model as they are.
+See [Tabs become spaces](usage.md#tabs-become-spaces).
+
+---
+
 ## If the report does not explain it
 
 Run `kirsch doctor` and read the `fail` lines first. Fix each one, then run

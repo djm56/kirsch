@@ -835,9 +835,10 @@ func TestTrustRefusesRecordInsideWorkspace(t *testing.T) {
 // TestRunWiresStartThroughSharedFunctions reads main.go's syntax tree; it does
 // not run run(), which would start the TUI, so it checks the shape of the wiring
 // and not its behaviour. It asserts that run() calls loadStartConfig, buildApp
-// and announcePolicyNotices, and that app.New is called nowhere in main.go
-// except inside buildApp, so run() cannot build the App without the trust
-// decision the other tests drive through startup. A function that calls
+// and announcePolicyNotices (and, for the custom commands, commandDirs,
+// commandLoader and announceCommandWarnings), and that app.New is called nowhere
+// in main.go except inside buildApp, so run() cannot build the App without the
+// trust decision the other tests drive through startup. A function that calls
 // something else with the same selector would pass this; that is the gap.
 func TestRunWiresStartThroughSharedFunctions(t *testing.T) {
 	fset := token.NewFileSet()
@@ -871,7 +872,7 @@ func TestRunWiresStartThroughSharedFunctions(t *testing.T) {
 			return true
 		})
 	}
-	for _, want := range []string{"loadStartConfig", "buildApp", "announcePolicyNotices"} {
+	for _, want := range []string{"loadStartConfig", "buildApp", "announcePolicyNotices", "commandDirs", "commandLoader", "announceCommandWarnings"} {
 		if !calls["run"][want] {
 			t.Errorf("run() does not call %s", want)
 		}

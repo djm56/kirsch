@@ -276,7 +276,10 @@ func rowsContaining(t *testing.T, view, first, last string) []string {
 // TestTranscriptWrapsIndentedLines drives an indented line wider than the
 // frame through the real renderUser (cards.go) and renderAssistant paths via
 // appendBlock + View, at width 40. The first row keeps its indent and every
-// continuation row starts at column 0 with text.
+// continuation row starts at column 0 with text. A user block's rows carry
+// its gutter first: UserLine on the first row and UserWrap on each
+// continuation, since every break here is at a single space; the gutter is
+// checked and removed before the text is measured.
 func TestTranscriptWrapsIndentedLines(t *testing.T) {
 	const indent = "      " // 6 spaces
 	line := indent + "w1aa w2bb w3cc w4dd w5ee w6ff w7gg w8hh w9ii"
@@ -292,6 +295,17 @@ func TestTranscriptWrapsIndentedLines(t *testing.T) {
 				t.Fatalf("kind %v: row %d has no frame margin: %q", kind, i, r)
 			}
 			rows[i] = r[1:]
+			if kind != KindUser {
+				continue
+			}
+			mark := m.gly.UserWrap
+			if i == 0 {
+				mark = m.gly.UserLine
+			}
+			if !strings.HasPrefix(rows[i], mark+" ") {
+				t.Fatalf("user row %d does not start with the gutter %q: %q", i, mark, rows[i])
+			}
+			rows[i] = strings.TrimPrefix(rows[i], mark+" ")
 		}
 		if len(rows) < 2 {
 			t.Fatalf("kind %v: line was not wrapped, rows=%q", kind, rows)

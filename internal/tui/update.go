@@ -1,6 +1,8 @@
 package tui
 
 import (
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"strings"
@@ -9,6 +11,8 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/term"
 	"github.com/muesli/cancelreader"
+
+	"github.com/djm56/kirsch/internal/command"
 )
 
 // approvalReleaseHint is shown when the approval card is released.
@@ -922,7 +926,7 @@ func (m Model) keyComposing(k tea.KeyMsg, lay Layout) (tea.Model, tea.Cmd) {
 		if strings.HasPrefix(value, "/") && !strings.ContainsAny(value, " \t\n") {
 			// Try to complete a unique prefix.
 			cmd := strings.TrimPrefix(value, "/")
-			if full, unique := completeSlash(cmd); unique {
+			if full, unique := completeSlash(cmd, m.custom...); unique {
 				m.comp.SetValue("/" + full)
 				return m, nil
 			}
@@ -1142,7 +1146,7 @@ func (m Model) keyBrowsing(k tea.KeyMsg, lay Layout) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case "?":
-		m.openModal(ModalState{Kind: ModalHelp, Title: "help", Lines: helpLines()})
+		m.openModal(ModalState{Kind: ModalHelp, Title: "help", Lines: helpLines(m.custom...)})
 		return m, nil
 	}
 	return m, nil
@@ -1176,7 +1180,7 @@ func (m Model) keyApproval(k tea.KeyMsg, lay Layout) (tea.Model, tea.Cmd) {
 
 	// Help: show help modal, armed or released.
 	if string(k.Runes) == "?" {
-		m.openModal(ModalState{Kind: ModalHelp, Title: "help", Lines: helpLines()})
+		m.openModal(ModalState{Kind: ModalHelp, Title: "help", Lines: helpLines(m.custom...)})
 		return m, nil
 	}
 
@@ -1643,13 +1647,29 @@ func (m Model) submit(lay Layout) (tea.Model, tea.Cmd) {
 		m.comp.Reset()
 		return m.runSlash(cmd, args, lay)
 	}
-	m.appendBlock(Item{Kind: KindUser, Text: &TextBlock{Lines: SanitizeLines(v)}})
 	m.comp.addHistory(v)
 	m.comp.Reset()
+	return m.sendUser(v, lay)
+}
+
+// sendUser shows text as the user's message and hands it to Submit, and starts
+// the busy state. It is the tail of an ordinary submit and of a custom command,
+// so both take the same path. The text is trimmed once and that one value is
+// both shown and sent; the user block holds it as SanitizeLines returns it. For
+// a custom command the text is command.Expand's result, which holds no tab and
+// nothing command.FirstUndisplayable refuses (and, for a project command, a
+// body that command.FirstNonASCII accepts); TestUserBlockShowsWhatSubmitReceives,
+// TestAcceptedScriptsRoundTrip and TestProjectCommandRoundTrip show the user
+// block equal to it. Typed text is shown as sanitised. Wrapping, and the
+// ASCII-mode glyph folding the render stage applies, change how the stored text
+// is drawn, not what is stored.
+func (m Model) sendUser(text string, lay Layout) (tea.Model, tea.Cmd) {
+	text = strings.TrimSpace(text)
+	m.appendBlock(Item{Kind: KindUser, Text: &TextBlock{Lines: SanitizeLines(text)}})
 	m.scroll.repin() // re-pin: sending returns to the bottom
 	m.busy = Busy{Active: true, Verb: "thinking"}
 	if m.Submit != nil {
-		m.Submit(strings.TrimSpace(v))
+		m.Submit(text)
 	}
 	m.relayout(lay)
 	return m, nil
@@ -1696,7 +1716,7 @@ func (m Model) runSlash(cmd, args string, lay Layout) (tea.Model, tea.Cmd) {
 	var later tea.Cmd // set by an arm whose answer arrives later as a message
 	switch cmd {
 	case "help":
-		m.openModal(ModalState{Kind: ModalHelp, Title: "help", Lines: helpLines()})
+		m.openModal(ModalState{Kind: ModalHelp, Title: "help", Lines: helpLines(m.custom...)})
 	case "quit", "exit":
 		return m, tea.Quit
 	case "new":
@@ -1854,7 +1874,30 @@ func (m Model) runSlash(cmd, args string, lay Layout) (tea.Model, tea.Cmd) {
 			later = tea.Batch(func() tea.Msg { return compactFn() }, m.tickSpinnerOnce())
 		}
 
+	case "reload":
+		m.reloadCommands()
+
 	default:
+		// A custom Markdown command is looked up only here, after every
+		// built-in arm has missed, so a custom file cannot take a built-in's
+		// name. The typed name is matched in ASCII lower case, as file names
+		// are folded. Its expansion is sent as the user's message, and the
+		// transcript shows that same string.
+		if c, ok := m.findCustom(asciiLower(cmd)); ok {
+			text, err := command.Expand(c, args)
+			if err == nil {
+				return m.sendUser(text, lay)
+			}
+			if errors.Is(err, command.ErrEmptyExpansion) {
+				m.notice("/" + c.Name + " expands to nothing, so nothing was sent")
+			} else {
+				// The body fails its source's rule, or the arguments or
+				// their join with the body fail the operator-text rule;
+				// nothing was submitted.
+				m.notice("/" + c.Name + " was not sent: " + err.Error())
+			}
+			break
+		}
 		// Unknown commands get a dim inline hint, never an error card, and are
 		// never sent to the model. ui-spec §6.
 		m.setHint("unknown command /"+cmd, false)
@@ -1863,6 +1906,47 @@ func (m Model) runSlash(cmd, args string, lay Layout) (tea.Model, tea.Cmd) {
 	m.scroll.repin() // re-pin: a slash command is a request, so its answer is shown
 	m.relayout(lay)
 	return m, later
+}
+
+// asciiLower lower-cases the ASCII letters of s and leaves every other rune
+// alone. Custom names are ASCII, so the typed name is folded the same way and a
+// letter that only lower-cases to ASCII, such as the Kelvin sign, does not match.
+func asciiLower(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r >= 'A' && r <= 'Z' {
+			return r + ('a' - 'A')
+		}
+		return r
+	}, s)
+}
+
+// findCustom returns the custom command named name.
+func (m Model) findCustom(name string) (command.Command, bool) {
+	for _, c := range m.custom {
+		if c.Name == name {
+			return c, true
+		}
+	}
+	return command.Command{}, false
+}
+
+// noReloadNotice is what /reload shows when no Reload route is wired.
+const noReloadNotice = "custom commands are not available"
+
+// reloadCommands runs /reload: it replaces the custom commands with what Reload
+// returns, then shows "reloaded N custom commands" and one notice per warning,
+// in the order Reload gave them.
+func (m *Model) reloadCommands() {
+	if m.Reload == nil {
+		m.notice(noReloadNotice)
+		return
+	}
+	cmds, warnings := m.Reload()
+	m.custom = cmds
+	m.notice(fmt.Sprintf("reloaded %d custom commands", len(cmds)))
+	for _, w := range warnings {
+		m.notice(w)
+	}
 }
 
 // The notices /model shows when it does not open the picker, and when Enter
