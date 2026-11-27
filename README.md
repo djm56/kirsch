@@ -136,8 +136,9 @@ go run ./cmd/kirsch
 Kirsch opens on a real repository, shows its project name, branch and dirty
 state, and runs real model turns: the agent investigates (read, list, search,
 diff), proposes small unified-diff patches — every patch waits for your approval
-— and runs verification commands under the policy (exact-match allowlist,
-session grant, or explicit approval; shells always ask). Every path crosses a
+— and runs verification commands under the policy (a built-in allowlist and your
+`[policy] allow` entries, session grant, or explicit approval; shells and runners
+always ask). Every path crosses a
 containment check, and the path denylist (`.env`, `*.pem`, `*.key`, `.git/**`,
 `.kirsch/**`) is enforced in one place. Every turn is recorded to the local JSONL
 session log; quit mid-task and `kirsch resume` (or auto-resume) restores the

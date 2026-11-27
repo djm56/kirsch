@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/go-git/go-git/v5/plumbing/format/gitignore"
+	"golang.org/x/text/cases"
 )
 
 // Violation is returned when a path escapes the workspace or hits the
@@ -282,12 +283,30 @@ func contained(p, root string) bool {
 
 // checkDenylist refuses paths that no tool may touch.
 //
-// Matching is case-insensitive, and that is a correctness requirement rather
-// than leniency. macOS and Windows filesystems are case-insensitive by default,
-// so `.ENV` and `.env` name the same bytes on disk — a case-sensitive denylist
-// is simply bypassable there by changing the spelling, and macOS is a supported
-// platform (plan §1). Found by FuzzResolveNeverEscapes; see plan §11
-// amendment 51.
+// Each segment, and the base name, is compared after full Unicode case folding
+// (foldName), and that is a correctness requirement rather than leniency. A
+// case-insensitive filesystem resolves a name by case folding, so on it `.ENV`
+// and `.env` name the same bytes on disk, and a denylist that compares bytes, or
+// folds less than the filesystem does, is bypassable there by changing the
+// spelling. macOS is a supported platform (plan §1). Found by
+// FuzzResolveNeverEscapes; see plan §11 amendment 51.
+//
+// ASCII-only or strings.ToLower folding is not enough. Probed on APFS
+// (2026-11-27): `.kirſch/config.toml` (U+017F, long s) and `server.Key`
+// (U+212A, Kelvin sign) each opened the same file as `.kirsch/config.toml` and
+// `server.key`. strings.ToLower maps the Kelvin sign to k but leaves the long s
+// as it is; ASCII-only folding misses both. The same probe stat'ed the name
+// q<c>q for every code point c from U+0080 to U+10FFFF, against files named
+// q<s>q for the empty s and every one- to three-byte substring s of the denied
+// names, and matched those two code points and no others; foldName maps each to
+// the ASCII letter APFS matched.
+//
+// No Unicode normalisation is applied, because none can alias a denied name:
+// they are all ASCII, and the only code points whose canonical decomposition is
+// ASCII (golang.org/x/text/unicode/norm NFD, checked over every code point) are
+// U+212A (to K, which folding already handles), U+037E (to ;) and U+1FEF (to `),
+// and neither ; nor ` appears in a denied name. The APFS probe above agrees: no
+// other code point matched.
 //
 // On a case-sensitive filesystem this refuses a file genuinely named `.ENV`
 // that is distinct from `.env`. That is the right trade: declining to read an
@@ -304,21 +323,33 @@ func checkDenylist(rel string) error {
 
 	segments := strings.Split(rel, "/")
 	for _, seg := range segments {
-		lower := strings.ToLower(seg)
+		folded := foldName(seg)
 		for _, prefix := range denyPrefixes {
-			if lower == prefix {
+			if folded == prefix {
 				return &Violation{Path: rel, Reason: prefix + "/ is never readable"}
 			}
 		}
 	}
 
-	base := strings.ToLower(segments[len(segments)-1])
+	base := foldName(segments[len(segments)-1])
 	for _, pattern := range denyPatterns {
 		if ok, _ := path.Match(pattern, base); ok {
 			return &Violation{Path: rel, Reason: "matches the denied pattern " + pattern}
 		}
 	}
 	return nil
+}
+
+// foldName returns name after full Unicode case folding (golang.org/x/text/cases
+// Fold), the form checkDenylist compares. Every entry in denyPrefixes and
+// denyPatterns is ASCII and lower case, which folding leaves unchanged, so the
+// entries are compared as written; TestDenyEntriesAreFoldedASCII pins that.
+//
+// internal/policy folds shell names the same way (shellKey). The two are kept as
+// separate one-line helpers rather than a shared package: each package states
+// its own rule, and neither imports the other.
+func foldName(name string) string {
+	return cases.Fold().String(name)
 }
 
 // IsViolation reports whether err is a containment or denylist refusal.

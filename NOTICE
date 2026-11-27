@@ -24,6 +24,7 @@ https://pkg.go.dev/github.com/charmbracelet/bubbletea?tab=licenses.
 - github.com/muesli/termenv — Copyright (c) 2019 Christian Muehlhaeuser. MIT License.
 - github.com/rivo/uniseg — Copyright (c) 2019 Oliver Kuederle. MIT License.
 - github.com/yuin/goldmark — Copyright (c) 2019 Yusuke Inuzuka. MIT License.
+- golang.org/x/text — Copyright 2009 The Go Authors. BSD 3-Clause License.
 
 Indirect dependencies, the modules that the direct ones depend on, carry their
 own licences in their modules.

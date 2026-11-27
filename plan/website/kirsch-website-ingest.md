@@ -42,7 +42,7 @@ Kirsch is a full-screen terminal app that works inside a Git repository. It read
 ### 3.4 What v0.1.0 does (feature list)
 - Investigate code: read, list, search files, and diff.
 - Propose patches; every patch waits for your approval.
-- Run commands under a policy: exact-match allowlist, session-scoped grants, or explicit approval. Shell commands always ask.
+- Run commands under a policy: a built-in allowlist and your `[policy] allow` entries, session-scoped grants, or explicit approval. Shells and runners always ask.
 - Durable session log; `kirsch resume` or auto-resume on launch restores the transcript and session grants.
 - Long conversations are compacted to fit the context window; `/compact` does it on demand.
 - Status bar with session token counts and cost.
@@ -267,8 +267,9 @@ go run ./cmd/kirsch
 Kirsch opens on a real repository, shows its project name, branch and dirty
 state, and runs real model turns: the agent investigates (read, list, search,
 diff), proposes small unified-diff patches — every patch waits for your approval
-— and runs verification commands under the policy (exact-match allowlist,
-session grant, or explicit approval; shells always ask). Every path crosses a
+— and runs verification commands under the policy (a built-in allowlist and your
+`[policy] allow` entries, session grant, or explicit approval; shells and runners
+always ask). Every path crosses a
 containment check, and the path denylist (`.env`, `*.pem`, `*.key`, `.git/**`,
 `.kirsch/**`) is enforced in one place. Every turn is recorded to the local JSONL
 session log; quit mid-task and `kirsch resume` (or auto-resume) restores the
@@ -765,7 +766,7 @@ that on the way in, so both pairs work; `g`/`G` are the belt to that braces.
 | Key | Action |
 |---|---|
 | `y` | Approve, this once |
-| `a` | Approve and grant for the rest of the session — `run_command` only |
+| `a` | Approve and grant for the rest of the session — `run_command` only, and not for a command with more than one part (see [Command splitting](usage.md#command-splitting)) |
 | `n` | Reject |
 | `d` | Open the detail or diff |
 | `?` | Help overlay |
@@ -919,8 +920,10 @@ U+200E, U+200F, U+202A–U+202E and U+2066–U+2069) become `·` too.
 ## The approval model
 
 A patch appears as a card and waits, and no setting turns that off. A command
-runs without a card when it is exactly one of the built-in allowlist commands,
-with no further arguments, or when a session grant covers it. Every other
+runs without a card when it matches the built-in allowlist exactly, with no
+further arguments, or one of your `[policy] allow` entries, or when a session
+grant covers it. A command joined to another with `&&`, `||`, `;`, `|` or a
+newline needs each part to qualify; see [Command splitting](usage.md#command-splitting). Every other
 command appears as a card and waits, unless
 `policy.require_approval_for_commands` is `false` in your configuration; shells
 and runners wait even then (see [`configuration.md`](configuration.md)). Check
@@ -1041,11 +1044,16 @@ be set that way.
 
 ## What the project file may set
 
-A project file may set `context.project_files` and nothing else. A
-repository is untrusted input, and a project file overrides the global one,
-so anything it could set, a hostile repository could set. Kirsch therefore
-ignores every other key in a project file and names each ignored key in a
-warning. That warning is written to the [debug log](#debug-log).
+A project file may set these keys and no others: `context.project_files`;
+`policy.allow`, whose entries apply only once you trust that exact file (see
+[Allow entries and project trust](configuration.md#allow-entries-and-project-trust)); the
+`[policy]` values that only tighten, `require_approval_for_patches` and
+`require_approval_for_commands` when `true`, and `allow_session_scoped_grants`
+when `false`. `policy.env_passthrough` and `policy.default_command_timeout_seconds`
+are ignored whatever their value. A repository is untrusted input, and a project
+file overrides the global one, so Kirsch ignores every other key in a project
+file, in any table, and names each ignored key in a warning. That warning is
+written to the [debug log](#debug-log).
 
 The rules for `context.project_files` itself are in the
 [context table](#context). In short, each entry must be a relative path
@@ -1119,9 +1127,9 @@ names a different one.
 | Key | Default | Valid values | Scope | What it does |
 |---|---|---|---|---|
 | `policy.default_command_timeout_seconds` | `60` | A whole number from `1` to `300` | Global | The timeout for a command the agent runs, when the agent names no timeout of its own. |
-| `policy.require_approval_for_patches` | `true` | `true` or `false` | Global | Whether applying a file change asks for your approval first. In this version every file change asks, whatever this is set to. See below. |
-| `policy.require_approval_for_commands` | `true` | `true` or `false` | Global | Whether running a command asks for your approval first. Some commands always ask. See below. |
-| `policy.allow_session_scoped_grants` | `true` | `true` or `false` | Global | Whether an approval can be granted for the rest of the session, not only once. Only commands can be granted: a file change and a shell are never granted. Grants are also off while another Kirsch is running in the same workspace. |
+| `policy.require_approval_for_patches` | `true` | `true` or `false` | Global; a project file may set `true` | Whether applying a file change asks for your approval first. In this version every file change asks, whatever this is set to. See below. |
+| `policy.require_approval_for_commands` | `true` | `true` or `false` | Global; a project file may set `true` | Whether running a command asks for your approval first. Some commands always ask. See below. |
+| `policy.allow_session_scoped_grants` | `true` | `true` or `false` | Global; a project file may set `false` | Whether an approval can be granted for the rest of the session, not only once. Only commands can be granted: a file change and a shell are never granted. Grants are also off while another Kirsch is running in the same workspace. |
 | `policy.env_passthrough` | `[]` | A list of variable names | Global | Extra environment variables passed to commands the agent runs, on top of `PATH`, `HOME`, and `LANG`. Names ending in `_TOKEN`, `_KEY`, or `_SECRET`, and names starting with `AWS_`, are removed even when listed. The match is case-sensitive: only the upper-case forms are matched, so a listed `my_token` reaches the command, and other secret-looking names, such as `GITHUB_PAT`, are not matched either. |
 
 The 300-second limit applies to every command. A timeout above 300 is refused,
@@ -1131,19 +1139,32 @@ command that is then refused. Kirsch still starts with a larger value here, but
 then every command that names no timeout of its own is refused. Keep this
 setting at 300 or below.
 
-**Command approvals.** `require_approval_for_commands` governs commands outside
-a short built-in allowlist. Kirsch decides each command in this order:
+**Command approvals.** `require_approval_for_commands` governs commands that
+neither the built-in allowlist nor your allow entries cover. Kirsch decides
+each command in this order:
 
-1. Shells and runners always ask, even when the setting is `false`. The
-   complete set is `sh`, `bash`, `zsh`, `dash`, `env`, `xargs`, and `nohup`,
-   matched by file name, so `/bin/bash` counts too. Other shells, such as
-   `fish`, `ksh`, and `csh`, and interpreters, such as `python`, are not in
-   this set. They are treated like any other command: with the setting
-   `false`, they run without asking.
-2. The built-in allowlist runs without asking. It matches exact commands only,
-   with nothing after them. The complete list is `go build`, `go test`,
-   `git diff`, `git log`, and `ls`, and nothing else. So `go test ./...` and
-   `ls -la` still ask.
+1. Shells and runners always ask, even when the setting is `false`. They form
+   a named set: shells, and programs that run another command from their
+   arguments, such as `sh`, `env`, `xargs`, `timeout`, `sudo` and `ssh`. A
+   program is matched by its base name after full Unicode case folding, so
+   `/bin/bash` and `BASH` both count. A shell that follows `&&`, `||`, `;`,
+   `|` or a newline asks too. A renamed copy of a shell, and an interpreter
+   that can run code, such as `python` or `make`, is not caught. It is treated
+   like any other command, and with the setting `false` it runs without asking.
+2. The built-in allowlist runs without asking, and so does any entry in
+   `[policy] allow`. The built-in entries match exact commands only, with
+   nothing after them. The built-in list is `go build`, `go test`, `git diff`,
+   `git log`, and `ls`. So `go test ./...` and `ls -la` still ask, unless an
+   allow entry covers them.
+3. A command joined to another with `&&`, `||`, `;`, `|` or a newline runs
+   without asking only when each part matches on its own. See
+   [Command splitting](usage.md#command-splitting).
+4. Any other command asks when the setting is `true`, unless a session grant
+   covers it. When the setting is `false`, every other command runs without
+   asking.
+
+The allow entries, their refusals and the trust rules for a project file are
+in [Allow entries and project trust](configuration.md#allow-entries-and-project-trust).
 3. Any other command asks when the setting is `true`, unless a session grant
    covers it. When the setting is `false`, every other command runs without
    asking.
@@ -1205,6 +1226,8 @@ never writes to the screen, so it cannot disturb the display.
 Warnings about configuration and project context go only to this log. With the
 log off, a warning such as an ignored key in a project file, or a context file
 that was refused, is not shown anywhere. Turn the log on to see those warnings.
+The one exception is the start-up notice that a project file's allow entries
+are not in use, which is also shown in the transcript.
 [Using Kirsch](usage.md#starting-it) describes the same log.
 
 ## Startup checks
@@ -1437,14 +1460,22 @@ know. It may be a typo, or a setting that a newer Kirsch understands. Kirsch
 ignores it. Correct the spelling if the setting was meant to take effect.
 
 ```text
-warn  config: <file>: key "<key>" ignored (a project config may set only [context].project_files)
+warn  config: <file>: key "<key>" ignored (a project config may set only [context].project_files, policy.allow and tightening [policy] values)
 ```
 
-This appears when the project file sets a key other than
-`context.project_files`. Kirsch ignores the key. A project file may set only
-that setting. To change any other setting, put it in your global file. The
-same text appears when the project file holds a table Kirsch does not
-recognise. In that case `<key>` is the table's name.
+This appears when the project file sets a key that a project file may not
+set. Kirsch ignores the key. A project file may set `context.project_files`,
+`policy.allow` (once you trust the file), and the `[policy]` values that only
+tighten. To change any other setting, put it in your global file. The same text
+appears when the project file holds a table Kirsch does not recognise. In that
+case `<key>` is the table's name.
+
+A project value that would loosen the policy has its own line, with the text
+after the key saying why:
+
+```text
+warn  config: <file>: key "policy.require_approval_for_commands" = false would loosen the global policy; ignored
+```
 
 ```text
 warn  config: <file>: context.project_files must be a list of strings; ignored
@@ -2014,29 +2045,36 @@ limits, which the next section lists.
 - **Changes need your approval.** The file tools apply a patch only after you
   approve it.
 - **Commands need a policy decision.** By default, a command runs only if it is
-  on the built-in allowlist, a session grant you gave covers it, or you approve
-  it. The approval prompt shows the full command. Kirsch runs the command
+  on the built-in allowlist or in your `[policy] allow` entries, a session grant
+  you gave covers it, or you approve it. A project file's allow entries count
+  only after you trust that file. A command joined to another with `&&`, `||`,
+  `;`, `|` or a newline runs without asking only when each part qualifies on its
+  own. The approval prompt shows the full command. Kirsch runs the command
   directly, without a shell.
 - **Paths stay inside the workspace.** Kirsch refuses paths outside the
   workspace root, including paths that reach outside through a symlink. It also
   refuses `.env` files, key files such as `*.pem`, and the `.git/` and `.kirsch/`
-  directories. The match ignores case.
+  directories. The match uses full Unicode case folding, which is how APFS, the
+  macOS filesystem, resolves names. That was probed on APFS on 2026-11-27. Other
+  filesystems were not probed.
 - **Commands do not receive secret-named variables.** Before a command runs,
   Kirsch removes environment variables whose names end in `_TOKEN`, `_KEY` or
   `_SECRET`, or start with `AWS_`. It removes them even when they are on the
   passthrough list.
 - **Credentials stay out of config files.** Kirsch refuses to load a config file
-  that holds a credential-shaped key. A project's config file can set only the
-  list of context files. Its other settings, including the debug log, the
-  providers and the policy, are ignored.
+  that holds a credential-shaped key. A project's config file can set the list
+  of context files, its allow entries once you trust that file, and the policy
+  values that only tighten. Its other settings, including the debug log and the
+  providers, are ignored.
 - **Remote endpoints are checked.** A base URL that uses plain `http` must point
   at a loopback address. A base URL that carries a user name or password is
   refused. Kirsch does not follow redirects from the provider.
 
 ## Known limits
 
-- **A command that runs can write files.** Your approval, or the built-in
-  allowlist, is the only check on what a command does. The allowlist runs
+- **A command that runs can write files.** Your approval, or the allowlist, is
+  the only check on what a command does. The allowlist is the built-in entries
+  plus any allow entries in your configuration. The built-in entries run
   `go build`, `go test`, `git diff`, `git log` and `ls` without asking, each
   exactly as written with nothing after it, and `go test` runs the workspace's
   own test code. A command that runs can write anywhere your account can,
@@ -2044,12 +2082,20 @@ limits, which the next section lists.
   file tools refuse those paths, but a shell command is not limited that way.
 - **Commands run with your privileges.** Kirsch does not sandbox them. The
   allowlist and the approval prompt are the controls.
+- **The path denylist does not cover command output.** The file tools refuse
+  the denied paths. `git_diff` gives its path to git as a pathspec, so a
+  pathspec such as `:(top).env` can name a file the denylist would refuse. With
+  no path, or through the allowlisted `git diff`, git can print tracked `.env`,
+  `*.key` and `.kirsch/` content. This is a known gap, and the decision on it is
+  open.
 - **Command approval can be turned off.** Setting
   `policy.require_approval_for_commands` to `false` in your global configuration
-  lets every command run without asking, except shells and runners (`sh`,
-  `bash`, `zsh`, `dash`, `env`, `xargs` and `nohup`), which always ask. Other
-  shells and interpreters, such as `fish` or `python`, are not in that set. A
-  project's configuration cannot change this setting.
+  lets every command run without asking, except shells and runners, which always
+  ask. Shells and runners form a named set: shells, and programs that run another
+  command from their arguments, such as `env`, `xargs`, `timeout` and `ssh`. A
+  program is matched by its base name after full Unicode case folding. A renamed
+  copy of a shell, and an interpreter such as `python` or `make`, is not caught.
+  A project's configuration cannot set this to `false`.
 - **Environment filtering works on names.** A variable whose name does not match
   one of the patterns above is passed through when it is on the passthrough list,
   even if its value is a secret. The patterns are matched case-sensitively, so a

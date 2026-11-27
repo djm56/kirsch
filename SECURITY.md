@@ -37,29 +37,36 @@ limits, which the next section lists.
 - **Changes need your approval.** The file tools apply a patch only after you
   approve it.
 - **Commands need a policy decision.** By default, a command runs only if it is
-  on the built-in allowlist, a session grant you gave covers it, or you approve
-  it. The approval prompt shows the full command. Kirsch runs the command
+  on the built-in allowlist or in your `[policy] allow` entries, a session grant
+  you gave covers it, or you approve it. A project file's allow entries count
+  only after you trust that file. A command joined to another with `&&`, `||`,
+  `;`, `|` or a newline runs without asking only when each part qualifies on its
+  own. The approval prompt shows the full command. Kirsch runs the command
   directly, without a shell.
 - **Paths stay inside the workspace.** Kirsch refuses paths outside the
   workspace root, including paths that reach outside through a symlink. It also
   refuses `.env` files, key files such as `*.pem`, and the `.git/` and `.kirsch/`
-  directories. The match ignores case.
+  directories. The match uses full Unicode case folding, which is how APFS, the
+  macOS filesystem, resolves names. That was probed on APFS on 2026-11-27. Other
+  filesystems were not probed.
 - **Commands do not receive secret-named variables.** Before a command runs,
   Kirsch removes environment variables whose names end in `_TOKEN`, `_KEY` or
   `_SECRET`, or start with `AWS_`. It removes them even when they are on the
   passthrough list.
 - **Credentials stay out of config files.** Kirsch refuses to load a config file
-  that holds a credential-shaped key. A project's config file can set only the
-  list of context files. Its other settings, including the debug log, the
-  providers and the policy, are ignored.
+  that holds a credential-shaped key. A project's config file can set the list
+  of context files, its allow entries once you trust that file, and the policy
+  values that only tighten. Its other settings, including the debug log and the
+  providers, are ignored.
 - **Remote endpoints are checked.** A base URL that uses plain `http` must point
   at a loopback address. A base URL that carries a user name or password is
   refused. Kirsch does not follow redirects from the provider.
 
 ## Known limits
 
-- **A command that runs can write files.** Your approval, or the built-in
-  allowlist, is the only check on what a command does. The allowlist runs
+- **A command that runs can write files.** Your approval, or the allowlist, is
+  the only check on what a command does. The allowlist is the built-in entries
+  plus any allow entries in your configuration. The built-in entries run
   `go build`, `go test`, `git diff`, `git log` and `ls` without asking, each
   exactly as written with nothing after it, and `go test` runs the workspace's
   own test code. A command that runs can write anywhere your account can,
@@ -67,12 +74,20 @@ limits, which the next section lists.
   file tools refuse those paths, but a shell command is not limited that way.
 - **Commands run with your privileges.** Kirsch does not sandbox them. The
   allowlist and the approval prompt are the controls.
+- **The path denylist does not cover command output.** The file tools refuse
+  the denied paths. `git_diff` gives its path to git as a pathspec, so a
+  pathspec such as `:(top).env` can name a file the denylist would refuse. With
+  no path, or through the allowlisted `git diff`, git can print tracked `.env`,
+  `*.key` and `.kirsch/` content. This is a known gap, and the decision on it is
+  open.
 - **Command approval can be turned off.** Setting
   `policy.require_approval_for_commands` to `false` in your global configuration
-  lets every command run without asking, except shells and runners (`sh`,
-  `bash`, `zsh`, `dash`, `env`, `xargs` and `nohup`), which always ask. Other
-  shells and interpreters, such as `fish` or `python`, are not in that set. A
-  project's configuration cannot change this setting.
+  lets every command run without asking, except shells and runners, which always
+  ask. Shells and runners form a named set: shells, and programs that run another
+  command from their arguments, such as `env`, `xargs`, `timeout` and `ssh`. A
+  program is matched by its base name after full Unicode case folding. A renamed
+  copy of a shell, and an interpreter such as `python` or `make`, is not caught.
+  A project's configuration cannot set this to `false`.
 - **Environment filtering works on names.** A variable whose name does not match
   one of the patterns above is passed through when it is on the passthrough list,
   even if its value is a secret. The patterns are matched case-sensitively, so a

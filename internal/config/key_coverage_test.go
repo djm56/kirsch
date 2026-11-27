@@ -51,13 +51,13 @@ func documentedKeys(t *testing.T) (sections, keys []string) {
 	ct := reflect.TypeOf(Config{})
 	for i := 0; i < ct.NumField(); i++ {
 		section := ct.Field(i).Tag.Get("toml")
-		if section == "" {
+		if section == "" || section == "-" { // "-" marks a runtime-only field, not a key
 			continue
 		}
 		sections = append(sections, section)
 		st := ct.Field(i).Type
 		for j := 0; j < st.NumField(); j++ {
-			if k := st.Field(j).Tag.Get("toml"); k != "" {
+			if k := st.Field(j).Tag.Get("toml"); k != "" && k != "-" {
 				keys = append(keys, section+"."+k)
 			}
 		}

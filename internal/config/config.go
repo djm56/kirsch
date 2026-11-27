@@ -7,6 +7,8 @@
 package config
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"maps"
@@ -24,6 +26,7 @@ import (
 	"github.com/BurntSushi/toml"
 
 	"github.com/djm56/kirsch/internal/model"
+	"github.com/djm56/kirsch/internal/policy"
 )
 
 // Config is the full v0.1 configuration. Blocks that nothing consumes until
@@ -37,6 +40,13 @@ type Config struct {
 	Session   SessionConfig   `toml:"session"`
 	UI        UIConfig        `toml:"ui"`
 	Telemetry TelemetryConfig `toml:"telemetry"`
+
+	// ProjectConfigSHA256 is the SHA-256, in lower-case hex, of the exact bytes
+	// of the project config file. mergeProjectFile sets it only when that file
+	// holds at least one accepted policy.allow entry, because the hash exists
+	// to be trusted (see PolicyConfig.ProjectAllow); it is empty otherwise.
+	// No file sets it.
+	ProjectConfigSHA256 string `toml:"-"`
 }
 
 // ProviderConfig selects the active endpoint and configures every endpoint.
@@ -98,6 +108,37 @@ type PolicyConfig struct {
 	RequireApprovalForCommands   bool     `toml:"require_approval_for_commands"`
 	AllowSessionScopedGrants     bool     `toml:"allow_session_scoped_grants"`
 	EnvPassthrough               []string `toml:"env_passthrough"`
+
+	// Allow lists extra command allowlist entries from the global file, in the
+	// form policy.ParseAllow reads. mergeFile drops each entry ParseAllow
+	// refuses and warns, so every entry here parses.
+	Allow []string `toml:"allow"`
+
+	// ProjectAllow lists the accepted policy.allow entries of the project file,
+	// in canonical form. mergeProjectFile never merges them into Allow: they
+	// apply only when the project file's content is trusted, and the trust check
+	// reads the environment, which this package does not. Set only from the
+	// project file.
+	ProjectAllow []string `toml:"-"`
+
+	// ProjectAllowTrusted is set by the caller, never by this package or a
+	// file: true means the caller found the project file's hash (see
+	// Config.ProjectConfigSHA256) trusted for this workspace, so ProjectAllow
+	// applies.
+	ProjectAllowTrusted bool `toml:"-"`
+}
+
+// AllowEntries returns the entries the policy is built from: Allow, then
+// ProjectAllow only when ProjectAllowTrusted is set. Every entry in either list
+// parses, so a refusal from ParseAllow here cannot happen for a config that
+// came from Load; a hand-built Config may still carry one, and it is dropped.
+func (p PolicyConfig) AllowEntries() []policy.AllowEntry {
+	raw := append([]string(nil), p.Allow...)
+	if p.ProjectAllowTrusted {
+		raw = append(raw, p.ProjectAllow...)
+	}
+	entries, _ := policy.ParseAllow(raw)
+	return entries
 }
 
 // ContextConfig governs project-context injection (consumed from M3).
@@ -188,6 +229,9 @@ const (
 	// was supplied by the global file or a flag rather than the built-in value,
 	// and the two name different endpoints.
 	WarnModelsMainOverridesDefault
+	// WarnAllowRefused: a policy.allow entry was refused (see policy.ParseAllow)
+	// and dropped. Msg names the entry and the reason.
+	WarnAllowRefused
 )
 
 // Warning is a non-fatal configuration problem. Unknown keys produce these;
@@ -206,8 +250,8 @@ func (w Warning) String() string {
 		if w.Msg != "" {
 			return fmt.Sprintf("%s: %s", w.File, w.Msg)
 		}
-		return fmt.Sprintf("%s: key %q ignored (a project config may set only [context].project_files)", w.File, w.Key)
-	case WarnModelsMainOverridesDefault:
+		return fmt.Sprintf("%s: key %q ignored (a project config may set only [context].project_files, policy.allow and tightening [policy] values)", w.File, w.Key)
+	case WarnModelsMainOverridesDefault, WarnAllowRefused:
 		return fmt.Sprintf("%s: %s", w.File, w.Msg)
 	case WarnUnknownKey:
 		if w.Key != "" {
@@ -404,6 +448,11 @@ func mergeFile(cfg *Config, path string) ([]Warning, error) {
 		warns = append(warns, Warning{File: path, Key: key.String(), Kind: WarnUnknownKey})
 	}
 
+	// Keep only the allow entries policy.ParseAllow accepts; warn for the rest.
+	var allowWarns []Warning
+	cfg.Policy.Allow, allowWarns = checkAllow(cfg.Policy.Allow, path)
+	warns = append(warns, allowWarns...)
+
 	// Convert provider.unknown entries to warnings and clear the slice
 	if cfg.Provider.unknown != nil {
 		for _, key := range cfg.Provider.unknown {
@@ -416,8 +465,18 @@ func mergeFile(cfg *Config, path string) ([]Warning, error) {
 }
 
 // mergeProjectFile decodes a project config file over cfg. It enforces an
-// allowlist: only [context].project_files is permitted. All other keys are
-// ignored with a warning.
+// allowlist of keys; every other key is ignored with a warning.
+//
+// The keys it takes are [context].project_files and these [policy] keys:
+//   - allow: parsed with policy.ParseAllow into cfg.Policy.ProjectAllow, never
+//     into cfg.Policy.Allow, and cfg.ProjectConfigSHA256 is set from the file's
+//     exact bytes. Whether the entries apply is the caller's trust decision.
+//   - require_approval_for_patches and require_approval_for_commands, only when
+//     true.
+//   - allow_session_scoped_grants, only when false.
+//
+// A value of those three that would loosen the global policy gets a warning, as
+// do the other [policy] keys (env_passthrough, default_command_timeout_seconds).
 func mergeProjectFile(cfg *Config, path string) ([]Warning, error) {
 	// The path is supplied by the caller, which is the only component allowed
 	// to read the environment (see Options). Nothing model- or
@@ -444,6 +503,10 @@ func mergeProjectFile(cfg *Config, path string) ([]Warning, error) {
 	}
 
 	var warns []Warning
+	// Refusal warnings for policy.allow entries. They are appended after the
+	// warnings are sorted and de-duplicated by key, because every one of them
+	// shares the key policy.allow.
+	var allowRefusals []Warning
 
 	// Known top-level config sections
 	knownSections := map[string]bool{
@@ -456,8 +519,11 @@ func mergeProjectFile(cfg *Config, path string) ([]Warning, error) {
 		"telemetry": true,
 	}
 
-	// Only [context].project_files is allowed. Walk all leaf keys and warn about
-	// everything else (except Hash-type keys, which are table headers).
+	// Walk every leaf key of the project file. context.project_files is merged
+	// here and the keys in projectPolicyKeys are handed to
+	// mergeProjectPolicyKey, which merges the ones the doc comment above names
+	// and warns about the rest. Every other key is warned about and ignored,
+	// except Hash-type keys, which are table headers.
 	for _, keyPath := range md.Keys() {
 		keyStr := keyPath.String()
 
@@ -493,6 +559,11 @@ func mergeProjectFile(cfg *Config, path string) ([]Warning, error) {
 			continue
 		}
 
+		if w, handled := mergeProjectPolicyKey(cfg, keyStr, decoded, path, data, &allowRefusals); handled {
+			warns = append(warns, w...)
+			continue
+		}
+
 		// Skip Hash-type keys (table headers)
 		if md.Type(keyPath...) == "Hash" {
 			continue
@@ -524,7 +595,128 @@ func mergeProjectFile(cfg *Config, path string) ([]Warning, error) {
 		}
 	}
 
-	return deduped, nil
+	return append(deduped, allowRefusals...), nil
+}
+
+// projectPolicyKeys are the [policy] keys mergeProjectFile handles in
+// mergeProjectPolicyKey; every other key under [policy] takes the generic
+// ignore warning.
+var projectPolicyKeys = map[string]bool{
+	"policy.allow":                           true,
+	"policy.require_approval_for_patches":    true,
+	"policy.require_approval_for_commands":   true,
+	"policy.allow_session_scoped_grants":     true,
+	"policy.env_passthrough":                 true,
+	"policy.default_command_timeout_seconds": true,
+}
+
+// mergeProjectPolicyKey applies one [policy] key of a project file to cfg, per
+// the rules on mergeProjectFile. handled is false when keyStr is not one of
+// projectPolicyKeys, and nothing was done. data is the file's bytes, hashed for
+// cfg.ProjectConfigSHA256 when policy.allow yields an entry; refusals collects
+// the warnings for refused entries.
+func mergeProjectPolicyKey(cfg *Config, keyStr string, decoded map[string]any, path string, data []byte, refusals *[]Warning) (warns []Warning, handled bool) {
+	if !projectPolicyKeys[keyStr] {
+		return nil, false
+	}
+	leaf := strings.TrimPrefix(keyStr, "policy.")
+	var val any
+	if table, ok := decoded["policy"].(map[string]any); ok {
+		val = table[leaf]
+	}
+	ignored := func(msg string) []Warning {
+		return []Warning{{File: path, Key: keyStr, Kind: WarnProjectIgnored, Msg: msg}}
+	}
+
+	switch keyStr {
+	case "policy.allow":
+		list, ok := toStringList(val)
+		if !ok {
+			return ignored("policy.allow must be a list of strings; ignored"), true
+		}
+		accepted, refused := policy.ParseAllow(list)
+		for _, e := range accepted {
+			cfg.Policy.ProjectAllow = append(cfg.Policy.ProjectAllow, e.String())
+		}
+		for _, r := range refused {
+			*refusals = append(*refusals, allowRefusedWarning(path, r))
+		}
+		if len(cfg.Policy.ProjectAllow) > 0 {
+			sum := sha256.Sum256(data)
+			cfg.ProjectConfigSHA256 = hex.EncodeToString(sum[:])
+		}
+		return nil, true
+
+	case "policy.require_approval_for_patches", "policy.require_approval_for_commands":
+		b, ok := val.(bool)
+		if !ok {
+			return ignored(fmt.Sprintf("key %q must be a boolean; ignored", keyStr)), true
+		}
+		if !b {
+			return ignored(fmt.Sprintf("key %q = false would loosen the global policy; ignored", keyStr)), true
+		}
+		if keyStr == "policy.require_approval_for_patches" {
+			cfg.Policy.RequireApprovalForPatches = true
+		} else {
+			cfg.Policy.RequireApprovalForCommands = true
+		}
+		return nil, true
+
+	case "policy.allow_session_scoped_grants":
+		b, ok := val.(bool)
+		if !ok {
+			return ignored(fmt.Sprintf("key %q must be a boolean; ignored", keyStr)), true
+		}
+		if b {
+			return ignored(fmt.Sprintf("key %q = true would loosen the global policy; ignored", keyStr)), true
+		}
+		cfg.Policy.AllowSessionScopedGrants = false
+		return nil, true
+	}
+
+	// env_passthrough and default_command_timeout_seconds: a project may not set
+	// either, whatever the value.
+	return ignored(fmt.Sprintf("key %q would loosen the global policy and a project config may not set it; ignored", keyStr)), true
+}
+
+// toStringList reads a decoded TOML array of strings. ok is false when v is not
+// an array or any element is not a string.
+func toStringList(v any) (list []string, ok bool) {
+	items, isList := v.([]any)
+	if !isList {
+		return nil, false
+	}
+	for _, item := range items {
+		s, isString := item.(string)
+		if !isString {
+			return nil, false
+		}
+		list = append(list, s)
+	}
+	return list, true
+}
+
+// allowRefusedWarning words the warning for one policy.allow entry that
+// policy.ParseAllow refused.
+func allowRefusedWarning(path string, r policy.AllowRefusal) Warning {
+	return Warning{
+		File: path, Key: "policy.allow", Kind: WarnAllowRefused,
+		Msg: fmt.Sprintf("policy.allow entry %q refused: %s", r.Entry, r.Reason),
+	}
+}
+
+// checkAllow keeps the entries policy.ParseAllow accepts, in canonical form, and
+// returns a warning for each one it refuses. It returns nil for nil or empty
+// input, so an unset key leaves the config as Defaults built it.
+func checkAllow(entries []string, path string) (kept []string, warns []Warning) {
+	accepted, refused := policy.ParseAllow(entries)
+	for _, e := range accepted {
+		kept = append(kept, e.String())
+	}
+	for _, r := range refused {
+		warns = append(warns, allowRefusedWarning(path, r))
+	}
+	return kept, warns
 }
 
 // checkSecrets refuses a config file that carries a credential.

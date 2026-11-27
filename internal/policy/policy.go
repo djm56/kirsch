@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+
+	"golang.org/x/text/cases"
 )
 
 // Grant validation errors.
@@ -18,6 +20,7 @@ var (
 	ErrShellGrantForbidden  = errors.New("shells cannot be granted")
 	ErrPatchGrantForbidden  = errors.New("patches can never be approved for session")
 	ErrOperationUnspecified = errors.New("operation type cannot be unspecified")
+	ErrCompoundGrant        = errors.New("commands with several segments or unmatchable parts cannot be granted")
 )
 
 // Operation describes the type of operation for which approval is being sought.
@@ -52,7 +55,7 @@ type allowlistEntry struct {
 // are protected by the mutex. ForPatch and CanApproveForSession do not access the mutex.
 type Policy struct {
 	mu sync.RWMutex
-	// allowlist holds default command patterns that are allowed.
+	// allowlist holds the built-in command patterns and the extra entries given to New.
 	allowlist []allowlistEntry
 	// allowSessionScopedGrants controls whether Grant() is enabled (config: allow_session_scoped_grants).
 	// Set during New() and never written after; no lock needed for reads.
@@ -68,17 +71,23 @@ type Policy struct {
 	grants [][]string
 }
 
-// New creates a Policy with the default allowlist and the three policy settings
-// sourced from global configuration.
-func New(allowSessionScopedGrants, requireApprovalForPatches, requireApprovalForCommands bool) *Policy {
+// New creates a Policy with the built-in allowlist, the three policy settings
+// sourced from configuration, and any extra allow entries. Extra entries come
+// from ParseAllow and are added after the built-in ones; they never replace
+// them. The allowlist is fixed from here on.
+func New(allowSessionScopedGrants, requireApprovalForPatches, requireApprovalForCommands bool, extra ...AllowEntry) *Policy {
+	allowlist := []allowlistEntry{
+		{prefix: []string{"go", "build"}, extendable: false},
+		{prefix: []string{"go", "test"}, extendable: false},
+		{prefix: []string{"git", "diff"}, extendable: false},
+		{prefix: []string{"git", "log"}, extendable: false},
+		{prefix: []string{"ls"}, extendable: false},
+	}
+	for _, e := range extra {
+		allowlist = append(allowlist, allowlistEntry(e))
+	}
 	return &Policy{
-		allowlist: []allowlistEntry{
-			{prefix: []string{"go", "build"}, extendable: false},
-			{prefix: []string{"go", "test"}, extendable: false},
-			{prefix: []string{"git", "diff"}, extendable: false},
-			{prefix: []string{"git", "log"}, extendable: false},
-			{prefix: []string{"ls"}, extendable: false},
-		},
+		allowlist:                  allowlist,
 		allowSessionScopedGrants:   allowSessionScopedGrants,
 		requireApprovalForPatches:  requireApprovalForPatches,
 		requireApprovalForCommands: requireApprovalForCommands,
@@ -88,38 +97,75 @@ func New(allowSessionScopedGrants, requireApprovalForPatches, requireApprovalFor
 
 // ForCommand decides whether a command is allowed, requires user approval, or
 // is denied. It returns the decision and a human-readable reason.
+//
+// A shell as argv[0], or as the element right after any separator element
+// (see leadsShell), always asks, whatever the settings and whether or not the
+// argv can be split. That check walks argv itself and does not depend on
+// splitArgv. Past it, when command approval is not required, anything else is
+// allowed, including a command splitArgv calls unmatchable. Otherwise an
+// unmatchable command asks, and a matchable one is allowed only when every
+// segment is matched by an allowlist entry or a session grant.
 func (p *Policy) ForCommand(argv []string) (Decision, string) {
-	// Shells always require approval, never allowed
-	if isShell(argv) {
+	// A shell leading argv or any segment always asks, before any split.
+	if leadsShell(argv) {
 		return DecisionAskUser, "shell commands require approval"
 	}
 
-	// Check allowlist
-	for _, entry := range p.allowlist {
-		if matchesPattern(entry.prefix, entry.extendable, argv) {
-			return DecisionAllow, "matched allowlist"
+	segments, unmatchable := splitArgv(argv)
+	if unmatchable {
+		if !p.requireApprovalForCommands {
+			return DecisionAllow, "command approval not required"
 		}
+		return DecisionAskUser, "command has an operator or construct that cannot be matched per segment"
 	}
 
-	// If command approval is disabled, allow everything else past the allowlist.
+	// If command approval is disabled, allow everything else.
 	if !p.requireApprovalForCommands {
 		return DecisionAllow, "command approval not required"
 	}
 
-	// Check session grants (only if enabled)
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 
-	if p.allowSessionScopedGrants {
-		for _, grant := range p.grants {
-			if matchesPattern(grant, true, argv) { // grants always extend
-				return DecisionAllow, "matched session grant"
-			}
+	usedGrant := false
+	for _, seg := range segments {
+		if p.matchesAllowlist(seg) {
+			continue
+		}
+		if p.matchesGrant(seg) {
+			usedGrant = true
+			continue
+		}
+		return DecisionAskUser, "not in allowlist or grants"
+	}
+	if usedGrant {
+		return DecisionAllow, "matched session grant"
+	}
+	return DecisionAllow, "matched allowlist"
+}
+
+// matchesAllowlist reports whether one segment matches any allowlist entry.
+func (p *Policy) matchesAllowlist(seg []string) bool {
+	for _, entry := range p.allowlist {
+		if matchesPattern(entry.prefix, entry.extendable, seg) {
+			return true
 		}
 	}
+	return false
+}
 
-	// Default: ask user
-	return DecisionAskUser, "not in allowlist or grants"
+// matchesGrant reports whether one segment matches a session grant. The caller
+// must hold p.mu for reading.
+func (p *Policy) matchesGrant(seg []string) bool {
+	if !p.allowSessionScopedGrants {
+		return false
+	}
+	for _, grant := range p.grants {
+		if matchesPattern(grant, true, seg) { // grants always extend
+			return true
+		}
+	}
+	return false
 }
 
 // ForPatch decides whether a patch may be applied. If requireApprovalForPatches
@@ -153,7 +199,7 @@ func (p *Policy) CanApproveForSession(op Operation) bool {
 
 // validateGrant checks whether an argv would be accepted by Grant. It returns
 // nil if all checks pass, or an error describing the first validation failure.
-// This function enforces the seven validation rules that both CanGrant and Grant
+// This function enforces the validation rules that both CanGrant and Grant
 // must apply, so the logic is defined in exactly one place.
 func (p *Policy) validateGrant(op Operation, argv []string) error {
 	// Refuse unspecified operations
@@ -186,9 +232,15 @@ func (p *Policy) validateGrant(op Operation, argv []string) error {
 		return ErrBareWildcard
 	}
 
-	// Refuse shells
+	// Refuse a shell as argv[0]; checked before the compound check so a shell
+	// with a compound argv reports ErrShellGrantForbidden.
 	if isShell(argv) {
 		return ErrShellGrantForbidden
+	}
+
+	// Refuse compound or unmatchable argv: a grant is one command prefix.
+	if segments, unmatchable := splitArgv(argv); unmatchable || len(segments) > 1 {
+		return ErrCompoundGrant
 	}
 
 	return nil
@@ -203,11 +255,11 @@ func (p *Policy) CanGrant(op Operation, argv []string) bool {
 }
 
 // Grant records a session-scoped grant for a command prefix. It returns an
-// error if the operation is not a command, or if the prefix is invalid
-// (bare wildcard, empty, or a shell). argv is copied to prevent the caller
-// from mutating a granted prefix after the fact. This function enforces the
-// ground rule that patches can never be approved for session — it refuses
-// patch-originated grants at the enforcement point, not in the caller.
+// error for anything validateGrant refuses; CanGrant reports the same verdict
+// as a bool. argv is copied to prevent the caller from mutating a granted
+// prefix after the fact. This function enforces the ground rule that patches
+// can never be approved for session — it refuses patch-originated grants at
+// the enforcement point, not in the caller.
 func (p *Policy) Grant(op Operation, argv []string) error {
 	if err := p.validateGrant(op, argv); err != nil {
 		return err
@@ -243,35 +295,80 @@ func (p *Policy) ClearGrants() {
 	p.grants = make([][]string, 0)
 }
 
-// isShell checks if a command (first argv element) is a shell or shell runner.
-// It detects direct shell invocations (sh, bash, zsh, etc.) by basename,
-// absolute paths to shells, and shell runners (env, xargs, nohup).
-// It does NOT catch deliberately renamed or symlinked shells (e.g., cp /bin/bash ./mytool).
+// shellNames is the always-ask set: the base names, each in the form shellKey
+// returns, that isShell treats as a shell, or as a runner that starts the
+// command named in its own arguments (and so can start a shell). It is a named
+// set, not a test of what a program does. Add a name here to widen what isShell
+// catches; TestShellNamesAreFoldedASCII requires every name to be lower-case
+// ASCII letters, digits and hyphens, and already folded.
+//
+// The g-prefixed names are the GNU coreutils and findutils builds Homebrew
+// installs beside the BSD tools on macOS (gtimeout, gxargs and so on).
+var shellNames = map[string]bool{
+	// Shells.
+	"sh": true, "bash": true, "rbash": true, "zsh": true, "rzsh": true,
+	"dash": true, "ash": true, "ksh": true, "mksh": true, "pdksh": true,
+	"oksh": true, "loksh": true, "yash": true, "posh": true, "hush": true,
+	"fish": true, "csh": true, "tcsh": true, "elvish": true, "nu": true,
+	"pwsh": true, "powershell": true, "xonsh": true, "osh": true, "ysh": true,
+	// Multi-call binaries whose first argument can be a shell.
+	"busybox": true, "toybox": true,
+	// Runners: each runs the command given in its arguments.
+	"env": true, "genv": true, "xargs": true, "gxargs": true,
+	"nohup": true, "gnohup": true, "timeout": true, "gtimeout": true,
+	"nice": true, "gnice": true, "stdbuf": true, "gstdbuf": true,
+	"chroot": true, "gchroot": true, "time": true, "gtime": true,
+	"exec": true, "command": true, "setsid": true, "setpriv": true,
+	"sudo": true, "doas": true, "su": true, "runuser": true, "pkexec": true,
+	"unshare": true, "nsenter": true, "ionice": true, "taskset": true,
+	"chrt": true, "flock": true, "watch": true, "script": true,
+	"arch": true, "caffeinate": true, "sandbox-exec": true,
+	"xcrun": true, "parallel": true, "strace": true, "expect": true,
+	// Terminal multiplexers start a shell, or the command in their arguments,
+	// in a new window.
+	"tmux": true, "screen": true,
+	// ssh runs the command in its arguments on another host, through that
+	// host's shell.
+	"ssh": true,
+}
+
+// shellKey returns name in the form isShell compares: name after full Unicode
+// case folding (golang.org/x/text/cases Fold). Folding is applied whatever the
+// filesystem, so on a case-sensitive one it can only make more names ask.
+//
+// Full folding rather than ASCII or strings.ToLower, because a case-insensitive
+// filesystem resolves names by full folding. Probed on APFS on 2026-11-27:
+// in a scratch folder holding files named fish, stdbuf, bash and ksh, the names
+// "ﬁsh" (U+FB01, fi ligature), "ﬆdbuf" (U+FB06, st ligature), "baſh"
+// (U+017F, long s) and "Ksh" (U+212A, Kelvin sign) each had the same inode as
+// the ASCII name; and /bin/baſh, /bin/Ksh and /usr/bin/ﬆdbuf each ran bash,
+// ksh and stdbuf. Each of the four folds to its name in shellNames.
+// strings.ToLower folds only the Kelvin sign of the four.
+//
+// No Unicode normalisation is applied. Every name in shellNames is lower-case
+// ASCII letters, digits and hyphens, and already folded
+// (TestShellNamesAreFoldedASCII pins both). The code points whose canonical
+// decomposition is ASCII are U+212A (to K), U+037E (to ;) and U+1FEF (to `),
+// checked over every code point with golang.org/x/text/unicode/norm: the first
+// folds to k already, and no name contains ; or `.
+func shellKey(name string) string {
+	return cases.Fold().String(name)
+}
+
+// isShell reports whether the first argv element names a shell or a runner (see
+// shellNames). The element may be a bare name or a path; only its base name
+// counts, compared by shellKey.
+//
+// shellNames is a named set, so isShell does NOT catch a shell or runner it
+// does not name: a renamed or symlinked copy (cp /bin/bash ./mytool), a shell
+// or runner missing from the set, or an interpreter or tool that can run code
+// or other commands (python, perl, make, find -exec) -- those reach the
+// allowlist or approval like any other command.
 func isShell(argv []string) bool {
 	if len(argv) == 0 {
 		return false
 	}
-
-	cmd := argv[0]
-	basename := filepath.Base(cmd)
-
-	// Define the set of shell names and runners by basename
-	shells := map[string]bool{
-		"sh":    true,
-		"bash":  true,
-		"zsh":   true,
-		"dash":  true,
-		"env":   true,
-		"xargs": true,
-		"nohup": true,
-	}
-
-	// Check if the basename is a known shell or runner
-	if shells[basename] {
-		return true
-	}
-
-	return false
+	return shellNames[shellKey(filepath.Base(argv[0]))]
 }
 
 // matchesPattern checks if argv matches an allowlist/grant pattern.

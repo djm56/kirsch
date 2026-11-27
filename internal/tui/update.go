@@ -1772,6 +1772,11 @@ func (m Model) runSlash(cmd, args string, lay Layout) (tea.Model, tea.Cmd) {
 			parts = append(parts, "budget "+info.Budget)
 		}
 
+		// Project policy: worded by the app, shown as given when it is not empty
+		if info.ProjectPolicy != "" {
+			parts = append(parts, info.ProjectPolicy)
+		}
+
 		// Compact role: where the summary request goes, worded here from the
 		// app's facts; omitted when the app names no endpoint.
 		if info.CompactEndpoint != "" {

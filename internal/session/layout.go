@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -39,13 +40,46 @@ const timestampLayout = "20060102T150405"
 //
 // It follows the XDG-adjacent location shown in plan §7 line 367, resolving
 // the user's home directory with os.UserHomeDir. Session files live under
-// <root>/sessions; index.json and usage.json live directly at <root>.
+// <root>/sessions; the metadata files live directly at <root>.
 func DefaultStateRoot() (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", fmt.Errorf("resolve home directory: %w", err)
 	}
 	return filepath.Join(home, ".local", "share", "kirsch"), nil
+}
+
+// StateRoot returns the data root for a configured [session] storage_dir.
+//
+// An empty storageDir gives DefaultStateRoot. Otherwise a leading "~" is
+// expanded with os.UserHomeDir, the path is made absolute and cleaned, and a
+// final "sessions" element is dropped, because the default storage_dir is
+// <root>/sessions and the root is its parent. Both the session store and the
+// trust record find the data root through this function.
+func StateRoot(storageDir string) (string, error) {
+	if storageDir == "" {
+		return DefaultStateRoot()
+	}
+
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("resolve home directory: %w", err)
+	}
+	dir := storageDir
+	if dir == "~" || strings.HasPrefix(dir, "~"+string(os.PathSeparator)) {
+		dir = filepath.Join(home, strings.TrimPrefix(dir, "~"))
+	}
+
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", fmt.Errorf("resolve session storage dir: %w", err)
+	}
+	abs = filepath.Clean(abs)
+
+	if filepath.Base(abs) == "sessions" {
+		return filepath.Dir(abs), nil
+	}
+	return abs, nil
 }
 
 // Canonicalize returns an absolute, cleaned workspace path.

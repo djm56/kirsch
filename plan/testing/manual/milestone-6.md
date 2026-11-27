@@ -432,8 +432,10 @@ You should see this `config` warning. The path before the colon is your project
 file, `…/kirsch-m6-test/repo/.kirsch/config.toml`:
 
 ```
-warn  config: …/kirsch-m6-test/repo/.kirsch/config.toml: key "models.main" ignored (a project config may set only [context].project_files)
+warn  config: …/kirsch-m6-test/repo/.kirsch/config.toml: key "models.main" ignored (a project config may set only [context].project_files, policy.allow and tightening [policy] values)
 ```
+
+*Text updated for m6-d11 (2026-11-27). The warning captured for m6-d2 ended `(a project config may set only [context].project_files)`. `kirsch doctor` now prints the ending above for this file. The ticks in this step are unchanged.*
 
 The `model` line still names the opencode endpoint, because the project file was
 ignored:
@@ -451,7 +453,8 @@ grep 'models.main' ~/kirsch-m6-test/state/kirsch/debug.log
 ```
 
 The `grep` prints one line that contains `"msg":"config"` and ends with
-`key \"models.main\" ignored (a project config may set only [context].project_files)"}`.
+`key \"models.main\" ignored (a project config may set only [context].project_files, policy.allow and tightening [policy] values)"}`.
+*Text updated for m6-d11 (2026-11-27), as above. The m6-d2 capture ended `(a project config may set only [context].project_files)"}`. The debug-log line now ends as shown here, with `msg` set to `config`, as the crew saw on 2026-11-27.*
 The setup already sets `XDG_STATE_HOME` to `~/kirsch-m6-test/state`, so the log is
 written there. Leave it set for the later steps. The debug log is off in normal
 runs, so the warning is not shown on screen during a start without `KIRSCH_DEBUG=1`.
@@ -2160,7 +2163,178 @@ When you finish, stop the two fake copies with Ctrl-C, and type `/quit` if Kirsc
 - **The opencode data-flow notice with `compact` set to opencode.** Not observed by the crew.
 - **Widths other than 100 columns.** Not observed by the crew.
 
-*Test steps to be added when m6-d11 and m6-d13 land.*
+### m6-d11 — per-project policy and command splitting
+
+**Technical checks (crew)**
+
+Run these from the top folder of Kirsch. Each command names its expected result.
+The outputs were captured on 2026-11-27 with Go 1.26.11 (the toolchain in `go.mod`),
+on the working tree that holds the m6-d11 changes, before the m6-d11 commit. The go
+test runs used a scratch `HOME`, so they did not touch your real data or config folders.
+
+1. `go test -count=1 -run 'Allow|Trust|Split|Shell|Fold|Denylist|ProjectPolicy|Grant' ./internal/policy/ ./internal/config/ ./internal/session/ ./internal/workspace/ ./internal/tool/ ./cmd/kirsch/`
+   Expected: a line starting `ok` for each package named, no line starting `FAIL`, no line reading `[no tests to run]`, then the prompt returns.
+
+   ```
+   ok  	github.com/djm56/kirsch/internal/policy	0.543s
+   ok  	github.com/djm56/kirsch/internal/config	1.450s
+   ok  	github.com/djm56/kirsch/internal/session	1.169s
+   ok  	github.com/djm56/kirsch/internal/workspace	1.964s
+   ok  	github.com/djm56/kirsch/internal/tool	2.576s
+   ok  	github.com/djm56/kirsch/cmd/kirsch	2.694s
+   ```
+
+   The same command with `-v` added printed 537 `--- PASS` lines, no `--- FAIL` line and no `no tests to run` line, so the pass is not an empty run.
+
+2. `go test -count=1 ./internal/arch/`
+   Expected: a line starting `ok`, no line starting `FAIL`, then the prompt returns.
+
+   ```
+   ok  	github.com/djm56/kirsch/internal/arch	1.970s
+   ```
+
+**Fake endpoint**
+
+The steps use the fake on port 8789, the same copy the m6-d10 steps used, started with `python3 scripts/m6-fake-endpoint.py --port 8789 --sequence 200 --text "Fake one reply: the main endpoint answered."` from the kirsch folder. None of these steps sends a model request. The `/status` and `kirsch trust` commands do not call the model.
+
+**Your steps (operator)**
+
+**Execution context for this section.** Each start runs in the Kirsch tab, in a Terminal in which you have sourced `scripts/m6-test-env.sh` (without a pipe). Sourcing the setup script rewrites `config.toml`, so run the setup block once, after sourcing, and again before step 4. The project file is `repo/.kirsch/config.toml`, inside the practice repository. Kirsch is started in that repository, so its workspace is the practice repository.
+
+Before the setup block, in the Kirsch tab, run:
+
+```bash
+source scripts/m6-test-env.sh
+unset ANTHROPIC_API_KEY KIRSCH_ANTHROPIC_API_KEY
+export FAKE_ENDPOINT_KEY=key-m6d11-check
+cat > ~/kirsch-m6-test/config/kirsch/config.toml <<'EOF'
+[session]
+storage_dir = "~/kirsch-m6-test/data"
+
+[provider.fake]
+base_url = "http://127.0.0.1:8789/v1"
+auth = "x-api-key"
+api_key_env = "FAKE_ENDPOINT_KEY"
+model = "fake-model"
+
+[models]
+main = "fake"
+EOF
+mkdir -p ~/kirsch-m6-test/repo/.kirsch
+cat > ~/kirsch-m6-test/repo/.kirsch/config.toml <<'EOF'
+[policy]
+allow = ["echo *"]
+EOF
+cd ~/kirsch-m6-test/repo
+```
+
+The allow entry `echo *` is harmless: it lets `echo` and its arguments run without a card, once the file is trusted. The key variable needs only a non-empty value; the fake does not check it.
+
+**Before each launch of Kirsch or `kirsch trust`**, run this in the Kirsch tab:
+
+```bash
+echo "$XDG_CONFIG_HOME"
+echo "$XDG_STATE_HOME"
+echo "$(cd ~/kirsch-m6-test/data && pwd -P)"
+grep -n storage_dir ~/kirsch-m6-test/config/kirsch/config.toml
+```
+
+The first line must end in `kirsch-m6-test/config`, the second in `kirsch-m6-test/state`, the third in `kirsch-m6-test/data`, and the grep must print the `storage_dir` line that the setup block wrote for the step. If any of the first three does not point into `~/kirsch-m6-test`, stop, and do not start Kirsch.
+
+**Step 1 — a project allow entry is not trusted at first.** Run `"$KIRSCH_BIN" --new`. Wait until the status bar reads `fake/fake-model · idle`. The crew saw this start notice, in the transcript above the composer:
+
+```
+ · project policy not trusted: run kirsch trust to use 1 allow entries from .kirsch/config.toml
+```
+
+The notice says `1 allow entries` for one entry. The code does not change the word for a count of one. Type `/status` and press Enter. The crew's screen read contains this card line, with the session id and the dirty count left out:
+
+```
+ out 0 cache 0 · budget none · project policy not trusted · compact fake/fake-model · compaction —
+```
+
+- [ ] m6-d11 step 1a: the start notice reads `project policy not trusted: run kirsch trust to use 1 allow entries from .kirsch/config.toml`. Crew-observed.
+- [ ] m6-d11 step 1b: `/status` shows `project policy not trusted` between `budget none` and `compact`. Crew-observed.
+
+Type `/quit`, then Enter.
+
+**Step 2 — `kirsch trust` records the entry, and the next start applies it.** In the Kirsch tab, run `cd ~/kirsch-m6-test/repo && "$KIRSCH_BIN" trust`. The crew's transcript reads, with the path shortened to `…`:
+
+```
+project config: …/kirsch-m6-test/repo/.kirsch/config.toml
+  echo *
+trust these entries? [y/N] y
+trusted 1 allow entries from …/kirsch-m6-test/repo/.kirsch/config.toml
+```
+
+Type `y` and press Enter where the prompt waits. Then run `ls -l ~/kirsch-m6-test/data/trust.json`. The crew's listing begins `-rw-------`, so only your account can read the file.
+
+- [ ] m6-d11 step 2a: the prompt lists `echo *` and reads `trust these entries? [y/N]`. Crew-observed.
+- [ ] m6-d11 step 2b: after `y`, the line reads `trusted 1 allow entries from …`. Crew-observed.
+- [ ] m6-d11 step 2c: `trust.json` sits in `~/kirsch-m6-test/data`, and its mode is `-rw-------`. Crew-observed.
+
+Run `"$KIRSCH_BIN" --new` again, after the checks above. Wait for `fake/fake-model · idle`. The crew's screen read showed no `project policy` line at start, and this status card line:
+
+```
+ out 0 cache 0 · budget none · project policy trusted (1 entry) · compact fake/fake-model ·
+```
+
+- [ ] m6-d11 step 2d: the start shows no `project policy` notice. Crew-observed.
+- [ ] m6-d11 step 2e: `/status` shows `project policy trusted (1 entry)` between `budget none` and `compact`. Crew-observed.
+
+Type `/quit`, then Enter.
+
+**Step 3 — a changed file needs trust again.** In the Kirsch tab, run this to add one byte, a space, at the end of the project file, and count the bytes before and after:
+
+```bash
+wc -c < ~/kirsch-m6-test/repo/.kirsch/config.toml
+printf ' ' >> ~/kirsch-m6-test/repo/.kirsch/config.toml
+wc -c < ~/kirsch-m6-test/repo/.kirsch/config.toml
+```
+
+The crew's counts were 28, then 29. Run `"$KIRSCH_BIN" --new` and wait for `fake/fake-model · idle`. The crew's start notice was the one from step 1, with `not trusted` again:
+
+```
+ · project policy not trusted: run kirsch trust to use 1 allow entries from .kirsch/config.toml
+```
+
+- [ ] m6-d11 step 3a: the byte count goes from `28` to `29`. Crew-observed.
+- [ ] m6-d11 step 3b: the start notice is back, and reads `project policy not trusted`. Crew-observed.
+
+Type `/quit`, then Enter.
+
+**Step 4 — `kirsch trust` refuses when the data folder lies inside the workspace.** Run the setup block again, after sourcing, with `storage_dir` changed to a folder inside the practice repository. In the Kirsch tab, run:
+
+```bash
+cat > ~/kirsch-m6-test/config/kirsch/config.toml <<'EOF'
+[session]
+storage_dir = "~/kirsch-m6-test/repo/state-inside"
+EOF
+cd ~/kirsch-m6-test/repo && "$KIRSCH_BIN" trust; echo "exit $?"
+```
+
+The crew's run printed one line, shown here wrapped by the terminal's width. The text is one line:
+
+```
+kirsch: the trust record would be inside the workspace (…/kirsch-m6-test/repo/state-inside), nothing was recorded: set [session] storage_dir in the global config to a folder outside the workspace
+exit 1
+```
+
+- [ ] m6-d11 step 4a: the line starts `kirsch: the trust record would be inside the workspace` and the exit code is `1`. Crew-observed.
+- [ ] m6-d11 step 4b: `trust` asks no question, and `~/kirsch-m6-test/repo/state-inside` is not created. Crew-observed.
+
+Restore the test config with the block from the start of this section, so later steps start clean.
+
+**Not observed by the crew**
+
+- **A compound command that asks.** Not observed by the crew. The fake endpoint answers with `read_file` calls only, so it cannot request `run_command`, and no command was run through the approval card.
+- **`kirsch trust --yes`.** Not observed by the crew. The crew ran the prompt form only.
+- **`/status` with a project file that has no allow entries.** Not observed by the crew. Every start in these steps had one entry.
+- **The start notices for an unreadable trust record, a trust record that is unavailable, and an inside-workspace data folder at start.** Not observed by the crew. Step 4 showed the refusal from `kirsch trust` only. A start with an inside-workspace data folder would create session files in the practice repository, so the crew did not run one.
+- **Refused allow entries, as the operator sees them.** Not observed in a pty step. The crew saw the refusal line `warning: …: policy.allow entry "sh -c *" refused: a shell or runner cannot be allowlisted` on standard error from `kirsch trust`, in a run outside the pty.
+- **A real Terminal window.** Not observed by the crew. The crew ran Kirsch through a pseudo-terminal with the size set to 100 columns and 30 rows, answered the terminal's cursor and device queries, and read the screen from its output.
+
+*Test steps to be added when m6-d13 lands.*
 
 ---
 

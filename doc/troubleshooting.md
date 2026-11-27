@@ -185,14 +185,25 @@ know. It may be a typo, or a setting that a newer Kirsch understands. Kirsch
 ignores it. Correct the spelling if the setting was meant to take effect.
 
 ```text
-warn  config: <file>: key "<key>" ignored (a project config may set only [context].project_files)
+warn  config: <file>: key "<key>" ignored (a project config may set only [context].project_files, policy.allow and tightening [policy] values)
 ```
 
-This appears when the project file sets a key other than
-`context.project_files`. Kirsch ignores the key. A project file may set only
-that setting. To change any other setting, put it in your global file. The
+This appears when the project file sets a key that a project file may not
+set. Kirsch ignores the key. A project file may set `context.project_files`,
+`policy.allow` (once you trust the file, see
+[Allow entries and project trust](configuration.md#allow-entries-and-project-trust)),
+and the `[policy]` values that only tighten: `require_approval_for_patches` and
+`require_approval_for_commands` when `true`, and `allow_session_scoped_grants`
+when `false`. To change any other setting, put it in your global file. The
 same text appears when the project file holds a table Kirsch does not
 recognise. In that case `<key>` is the table's name.
+
+A project value that would loosen the policy has its own line, with the text
+after the key saying why, for example:
+
+```text
+warn  config: <file>: key "policy.require_approval_for_commands" = false would loosen the global policy; ignored
+```
 
 ```text
 warn  config: <file>: context.project_files must be a list of strings; ignored
@@ -1035,6 +1046,100 @@ when its key variable is not set in the shell you started Kirsch from.
   file. `--model` on the command line picks the endpoint for that start and for the
   session it resumes, and a later `kirsch resume` keeps it.
 
+### My project allow entries are ignored
+
+A project file's `[policy] allow` entries apply only after you trust that exact
+file. `/status` shows the state. When the project file has allow entries, it
+shows one of these parts, after the budget part:
+
+- `project policy trusted (1 entry)`, or `project policy trusted (<N> entries)`:
+  the entries apply.
+- `project policy not trusted`: the entries do not apply.
+
+When the project file has no allow entries, `/status` shows no project policy
+part. The start-up notices below are shown in the transcript, and each one is
+also written to the debug log.
+
+```text
+project policy not trusted: run kirsch trust to use <N> allow entries from .kirsch/config.toml
+```
+
+Run `kirsch trust` in the workspace, read the entries it lists, and answer `y`.
+The notice comes back after any change to the project file, because trust covers
+its exact bytes. See [Allow entries and project trust](configuration.md#allow-entries-and-project-trust).
+
+```text
+project policy trust record unreadable, nothing is trusted: <reason>
+```
+
+The trust record, `trust.json` in the data root, exists but cannot be read or
+parsed, so nothing is trusted. Look at the file. If it is damaged, move it aside
+and run `kirsch trust` again. The record holds one hash for each workspace.
+
+```text
+project policy trust record unavailable, nothing is trusted: <reason>
+```
+
+Kirsch could not resolve or check the data root, so nothing is trusted. The
+reason is the operating system's message, and it names the part of the path
+that failed. Fix that part, or set `[session] storage_dir` in your global config
+to a folder you can use.
+
+```text
+project policy trust record is inside the workspace, nothing is trusted
+```
+
+The data root is the workspace, or lies inside it. A patch could rewrite a
+record there, so Kirsch reads no record and writes none. Set `[session]
+storage_dir` in your global config to a folder outside the workspace. The
+global file is the only place this can be set, because `[session]` is global
+only. Then run `kirsch trust` again.
+
+`kirsch trust` refuses in the same case. It prints nothing and records nothing,
+and its error says the trust record would be inside the workspace, with the same
+remedy:
+
+```text
+kirsch: the trust record would be inside the workspace (<path>), nothing was recorded: set [session] storage_dir in the global config to a folder outside the workspace
+```
+
+Other `kirsch trust` lines:
+
+```text
+kirsch: trust record unavailable, nothing was recorded: <reason>
+nothing to trust: no project config at <path>
+nothing to trust: <path> has no policy.allow entries
+nothing trusted
+```
+
+`nothing trusted` follows any answer other than `y` or `Y`, and end of input.
+`trust record unavailable` means the data root could not be resolved or
+checked. Fix the part of the path the reason names.
+
+Kirsch refuses an allow entry, and does not use it, when the entry is empty, a
+bare `*`, led by a shell or runner, or could never match. The warning reads, for
+the entry in question:
+
+```text
+warning: <file>: policy.allow entry "<entry>" refused: <reason>
+```
+
+The reason is one of these:
+
+- `entry is empty`
+- `a bare "*" would allow every command`
+- `a shell or runner cannot be allowlisted`
+- `the entry contains a separator, operator, "$(", a backtick or "eval" and could never match`
+
+`kirsch trust` prints the refusal on standard error. The debug log and
+`kirsch doctor` show it too.
+
+If a command still asks after you added an entry, the entry may be refused, or
+the command may not match it on its own. A command joined to another with
+`&&`, `||`, `;`, `|` or a newline must match on every part. A command holding
+`$(`, a backtick or `eval` never matches. A shell at the start of any part
+always asks. [Command splitting](usage.md#command-splitting) has the rules.
+
 ---
 
 ## If the report does not explain it
@@ -1043,7 +1148,10 @@ Run `kirsch doctor` and read the `fail` lines first. Fix each one, then run
 doctor again. A `warn` line does not stop Kirsch, but it often explains
 behaviour that looks wrong.
 
-Config and project-context warnings do not show in the program. To see them,
+Config and project-context warnings do not show in the program, except the
+project policy notices in
+[My project allow entries are ignored](#my-project-allow-entries-are-ignored).
+To see the other warnings,
 turn on the debug log for one run with `kirsch --debug`, or with
 `KIRSCH_DEBUG=1`. The log is written under `$XDG_STATE_HOME/kirsch/debug.log`,
 or `~/.local/state/kirsch/debug.log`. See

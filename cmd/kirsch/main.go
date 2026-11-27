@@ -105,11 +105,13 @@ const usageText = `Usage:
   kirsch resume [flags]
   kirsch doctor [flags]
   kirsch models [--json]
+  kirsch trust [--yes]
 
 Commands:
   resume    resume the most recent session for this workspace
   doctor    check the installation and report problems
   models    list the global config's endpoints, their models and roles
+  trust     trust the policy.allow entries in this project's .kirsch/config.toml
 
 Flags:
   --workspace <path>  workspace root (defaults to the enclosing Git repository)
@@ -118,6 +120,7 @@ Flags:
   --budget-usd <n>    cap this run's session cost in US dollars; 0 means no cap
   --model <name>      use this endpoint (or endpoint/model) as main for this run
   --json              print the models list as JSON (kirsch models only)
+  --yes               trust without asking (kirsch trust only)
   --version           print the version and exit
   --help, -h          show this help and exit
 `
@@ -127,10 +130,12 @@ Flags:
 // the models list are answered here, before the workspace is detected and the
 // config loaded for a session; doctor does its own detection and loading, and
 // models loads its own config and does no detection. --json without models
-// returns an error before any of these but help. Help and the version return
-// nil unless the write fails. A doctor report with a failing check returns
-// errDoctorFailed; an error from writing the report is returned as it is.
-// models returns runModels' error.
+// returns an error before any of these but help, and so does --yes without
+// trust. Help and the version return nil unless the write fails. A doctor
+// report with a failing check returns errDoctorFailed; an error from writing
+// the report is returned as it is. models returns runModels' error. trust runs
+// after the workspace is detected and the config loaded and validated, and
+// returns runTrust's error; it starts no session.
 func run(args []string, stdout, stderr io.Writer) error {
 	ver := buildVersion()
 
@@ -148,6 +153,9 @@ func run(args []string, stdout, stderr io.Writer) error {
 		case "models":
 			subcommand = "models"
 			args = args[1:]
+		case "trust":
+			subcommand = "trust"
+			args = args[1:]
 		default:
 			return fmt.Errorf("unknown command %q", args[0])
 		}
@@ -161,6 +169,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 	flagModel := fs.String("model", "", "use this endpoint (or endpoint/model) as main for this run")
 	flagVersion := fs.Bool("version", false, "print the version and exit")
 	flagJSON := fs.Bool("json", false, "print the models list as JSON (kirsch models only)")
+	flagYes := fs.Bool("yes", false, "trust without asking (kirsch trust only)")
 
 	// The flag set writes into buf; where buf goes depends on the outcome below.
 	var buf strings.Builder
@@ -178,6 +187,9 @@ func run(args []string, stdout, stderr io.Writer) error {
 	}
 	if *flagJSON && subcommand != "models" {
 		return errors.New("--json is only valid with `kirsch models`")
+	}
+	if *flagYes && subcommand != "trust" {
+		return errors.New("--yes is only valid with `kirsch trust`")
 	}
 	if *flagVersion {
 		_, err := fmt.Fprintf(stdout, "kirsch %s\n", ver)
@@ -225,16 +237,15 @@ func run(args []string, stdout, stderr io.Writer) error {
 	// config and telemetry packages never consult the environment themselves,
 	// which is what keeps their tests hermetic.
 	home, _ := os.UserHomeDir()
-	cfg, warnings, err := config.Load(config.Options{
-		GlobalPath:  config.GlobalPath(os.Getenv("XDG_CONFIG_HOME"), home),
-		ProjectPath: config.ProjectPath(ws.Root),
-		HomeDir:     home,
-	})
+	cfg, warnings, err := loadStartConfig(ws, home)
 	if err != nil {
 		return err
 	}
-	if err := cfg.Validate(); err != nil {
-		return err
+	// `kirsch trust` needs the workspace and the loaded config, and nothing
+	// else: it never starts a session.
+	if subcommand == "trust" {
+		return runTrust(trustInput, stdout, stderr, cfg, warnings,
+			config.ProjectPath(ws.Root), ws.CanonicalRoot, *flagYes)
 	}
 	// --budget-usd overrides [session] max_cost_usd. It comes after Validate so
 	// that an invalid config value is reported, not silently replaced. A flag
@@ -289,7 +300,10 @@ func run(args []string, stdout, stderr io.Writer) error {
 		log = telemetry.Disabled()
 	}
 
-	a := app.New(ws, cfg, log)
+	// The project file's policy.allow entries apply only when its content is
+	// trusted; buildApp decides that before it builds the policy. The notices
+	// are shown once the program is attached, below.
+	a, policyNotices := buildApp(ws, &cfg, log)
 	a.SetCatalog(catalog)
 	a.SetGetenv(os.Getenv)
 	defer a.Close()
@@ -343,9 +357,38 @@ func run(args []string, stdout, stderr io.Writer) error {
 	if err := startupPostAttach(a, p, ver, initSession); err != nil {
 		return err
 	}
+	announcePolicyNotices(a, log, policyNotices)
 
 	_, err = p.Run()
 	return err
+}
+
+// loadStartConfig loads the global and project config for ws, with home as the
+// "~" expansion, and validates the result. Warnings are returned as Load gave
+// them. run and the start-up tests share it, so both read the config the same way.
+func loadStartConfig(ws *workspace.Workspace, home string) (config.Config, []config.Warning, error) {
+	cfg, warnings, err := config.Load(config.Options{
+		GlobalPath:  config.GlobalPath(os.Getenv("XDG_CONFIG_HOME"), home),
+		ProjectPath: config.ProjectPath(ws.Root),
+		HomeDir:     home,
+	})
+	if err != nil {
+		return config.Config{}, nil, err
+	}
+	if err := cfg.Validate(); err != nil {
+		return config.Config{}, nil, err
+	}
+	return cfg, warnings, nil
+}
+
+// buildApp decides whether the project file's policy.allow entries are trusted
+// (resolveProjectPolicy sets cfg.Policy.ProjectAllowTrusted) and only then
+// builds the App from cfg, so the policy is made with the trust state already
+// in place. It returns the App and the notices for announcePolicyNotices. run
+// and the start-up tests share it: the order here is the order of a real start.
+func buildApp(ws *workspace.Workspace, cfg *config.Config, log *telemetry.Logger) (*app.App, []string) {
+	notices := resolveProjectPolicy(cfg, ws.CanonicalRoot)
+	return app.New(ws, *cfg, log), notices
 }
 
 // chooseSessionInit returns the startup callback that creates or resumes the

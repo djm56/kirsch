@@ -35,9 +35,11 @@ before it.
 
 1. **Built-in defaults.** The values in the key reference below.
 2. **Global file.** Your personal settings.
-3. **Project file.** Accepted only for `context.project_files`. Every other
-   key in it is ignored, with a warning that names the key. The warning goes
-   to the [debug log](#debug-log).
+3. **Project file.** Accepts `context.project_files`, the tightening values in
+   `[policy]`, and `policy.allow`, which applies only once you trust that exact
+   file. Every other key in it is ignored, with a warning that names the key.
+   The warning goes to the [debug log](#debug-log). The rules are in
+   [What the project file may set](#what-the-project-file-may-set).
 4. **Command-line flag.** Only `--budget-usd`, and only for
    `session.max_cost_usd`. It applies to one run, after the files are read, so
    it overrides the value from the global file. No other flag sets a key on
@@ -53,14 +55,30 @@ page can be set from a flag.
 
 ## What the project file may set
 
-A project file may set `context.project_files` and nothing else. A
-repository is untrusted input, and a project file overrides the global one,
-so anything it could set, a hostile repository could set. Kirsch therefore
-ignores every other key in a project file and names each ignored key in a
-warning. That warning is written to the [debug log](#debug-log).
+A project file may set these keys and no others:
+
+- `context.project_files`, with the rules in the [context table](#context).
+- `policy.allow`. Its entries apply only after you trust that exact file. See
+  [Allow entries and project trust](#allow-entries-and-project-trust).
+- `policy.require_approval_for_patches` and `policy.require_approval_for_commands`,
+  taken only when they are `true`.
+- `policy.allow_session_scoped_grants`, taken only when it is `false`.
+
+The last two pairs can only tighten the policy, so they need no trust. A
+project file may not set `policy.env_passthrough` or
+`policy.default_command_timeout_seconds` at all, whatever the value. A value
+of the wrong type is ignored too. Each ignored key gets a warning that names
+it and says why.
+
+A repository is untrusted input, and a project file overrides the global one,
+so a value a project file could set freely, a hostile repository could set.
+Kirsch therefore ignores every other key in a project file, in any table, and
+names each ignored key in a warning. That warning is written to the
+[debug log](#debug-log).
 
 `[models]` is one of those ignored tables. It is global only: a project file
-may not choose which endpoint a turn goes to.
+may not choose which endpoint a turn goes to. `[session]` is global only too,
+so a project file cannot move the session store or the trust record.
 
 The rules for `context.project_files` itself are in the
 [context table](#context). In short, each entry must be a relative path
@@ -151,10 +169,11 @@ this table, `models.quick`, is checked and stored, and no request goes to it yet
 | Key | Default | Valid values | Scope | What it does |
 |---|---|---|---|---|
 | `policy.default_command_timeout_seconds` | `60` | A whole number from `1` to `300` | Global | The timeout for a command the agent runs, when the agent names no timeout of its own. |
-| `policy.require_approval_for_patches` | `true` | `true` or `false` | Global | Whether applying a file change asks for your approval first. In this version every file change asks, whatever this is set to. See below. |
-| `policy.require_approval_for_commands` | `true` | `true` or `false` | Global | Whether running a command asks for your approval first. Some commands always ask. See below. |
-| `policy.allow_session_scoped_grants` | `true` | `true` or `false` | Global | Whether an approval can be granted for the rest of the session, not only once. Only commands can be granted: a file change and a shell are never granted. Grants are also off while another Kirsch is running in the same workspace. |
+| `policy.require_approval_for_patches` | `true` | `true` or `false` | Global; a project file may set `true` | Whether applying a file change asks for your approval first. In this version every file change asks, whatever this is set to. See below. |
+| `policy.require_approval_for_commands` | `true` | `true` or `false` | Global; a project file may set `true` | Whether running a command asks for your approval first. Some commands always ask. See below. |
+| `policy.allow_session_scoped_grants` | `true` | `true` or `false` | Global; a project file may set `false` | Whether an approval can be granted for the rest of the session, not only once. Only commands can be granted: a file change and a shell are never granted. Grants are also off while another Kirsch is running in the same workspace. |
 | `policy.env_passthrough` | `[]` | A list of variable names | Global | Extra environment variables passed to commands the agent runs, on top of `PATH`, `HOME`, and `LANG`. Names ending in `_TOKEN`, `_KEY`, or `_SECRET`, and names starting with `AWS_`, are removed even when listed. The match is case-sensitive: only the upper-case forms are matched, so a listed `my_token` reaches the command, and other secret-looking names, such as `GITHUB_PAT`, are not matched either. |
+| `policy.allow` | `[]` | A list of commands, each written as words separated by spaces, with no quoting. A trailing ` *` lets the entry match longer commands; without it only that exact command matches. | Global; a project file's entries apply only once you trust that file | Commands that run without asking, added to the built-in ones. An entry is refused, with a warning, when it is empty, a bare `*`, led by a shell or runner, or could never match. See [Allow entries and project trust](#allow-entries-and-project-trust). |
 
 The 300-second limit applies to every command. A timeout above 300 is refused,
 whether the agent names it or it comes from `default_command_timeout_seconds`.
@@ -163,20 +182,27 @@ command that is then refused. Kirsch still starts with a larger value here, but
 then every command that names no timeout of its own is refused. Keep this
 setting at 300 or below.
 
-**Command approvals.** `require_approval_for_commands` governs commands outside
-a short built-in allowlist. Kirsch decides each command in this order:
+**Command approvals.** `require_approval_for_commands` governs commands that
+neither the built-in allowlist nor your allow entries cover. Kirsch decides
+each command in this order:
 
-1. Shells and runners always ask, even when the setting is `false`. The
-   complete set is `sh`, `bash`, `zsh`, `dash`, `env`, `xargs`, and `nohup`,
-   matched by file name, so `/bin/bash` counts too. Other shells, such as
-   `fish`, `ksh`, and `csh`, and interpreters, such as `python`, are not in
-   this set. They are treated like any other command: with the setting
-   `false`, they run without asking.
-2. The built-in allowlist runs without asking. It matches exact commands only,
-   with nothing after them. The complete list is `go build`, `go test`,
-   `git diff`, `git log`, and `ls`, and nothing else. So `go test ./...` and
-   `ls -la` still ask.
-3. Any other command asks when the setting is `true`, unless a session grant
+1. Shells and runners always ask, even when the setting is `false`. They form
+   a named set: shells, and programs that run another command from their
+   arguments, such as `sh`, `env`, `xargs`, `timeout`, `sudo` and `ssh`. A
+   program is matched by its base name after full Unicode case folding, so
+   `/bin/bash` and `BASH` both count. A shell that follows `&&`, `||`, `;`,
+   `|` or a newline asks too. A renamed copy of a shell, and an interpreter
+   that can run code, such as `python` or `make`, is not caught. It is treated
+   like any other command, and with the setting `false` it runs without asking.
+2. The built-in allowlist runs without asking, and so does any entry in
+   `[policy] allow`. The built-in entries match exact commands only, with
+   nothing after them. The built-in list is `go build`, `go test`, `git diff`,
+   `git log`, and `ls`. So `go test ./...` and `ls -la` still ask, unless an
+   allow entry covers them.
+3. A command joined to another with `&&`, `||`, `;`, `|` or a newline runs
+   without asking only when each part matches on its own. See
+   [Command splitting](usage.md#command-splitting).
+4. Any other command asks when the setting is `true`, unless a session grant
    covers it. When the setting is `false`, every other command runs without
    asking.
 
@@ -184,6 +210,83 @@ a short built-in allowlist. Kirsch decides each command in this order:
 but the code that applies file changes never checks it. In this version every
 file change asks for your approval, whatever the value. Setting it to `false`
 does not turn that prompt off.
+
+### Allow entries and project trust
+
+Allow entries add commands to the built-in allowlist. Global entries apply as
+soon as Kirsch starts. A project file's entries apply only after you trust
+that exact file.
+
+**Entry form.** An entry is words separated by spaces, with no quoting. The
+words are matched against the start of the command's argument list. So
+`go test` matches `go test` and nothing longer. A trailing ` *` makes the
+entry extendable: `go test *` matches `go test ./...` and
+`go test -run Parse ./internal/config`. A `*` anywhere but the end is an
+ordinary word.
+
+**Matching is per part.** When a command is joined with `&&`, `||`, `;`, `|`
+or a newline, each part must match an entry on its own. Exactness holds per
+part, so an exact entry matches a part only when that part is exactly the
+entry. A command that holds `$(`, a backtick or `eval` never matches, and it
+asks. See [Command splitting](usage.md#command-splitting).
+
+**Refused entries.** An entry is refused, with a warning, and is not used. The
+other entries still apply. An entry is refused when:
+
+- it is empty, or it is a bare `*`;
+- its first word is a shell or runner, such as `sh` or `env`. Such a command
+  always asks, so no entry can allow it;
+- it could never match: it holds `&&`, `||`, `;`, `|` or a newline inside a
+  word, or `$(`, a backtick or `eval`.
+
+The warning goes to the [debug log](#debug-log) and to `kirsch doctor`.
+`kirsch trust` also prints it on standard error.
+
+**Trusting a project's entries.** Run `kirsch trust` in the workspace:
+
+```bash
+kirsch trust            # lists the entries and asks
+kirsch trust --yes      # records trust without asking
+```
+
+`kirsch trust` prints the project file's path and each accepted entry, one per
+line, then asks `trust these entries? [y/N]`. Only `y` or `Y` records trust.
+Any other answer, and the end of input, records nothing and prints
+`nothing trusted`. When the project file is missing, or has no accepted
+entries, `kirsch trust` says there is nothing to trust and asks nothing.
+
+Trust is kept in `trust.json` in the data root. The data root is the folder
+above `sessions`, which is `~/.local/share/kirsch` by default. The record maps
+the workspace's resolved path to the SHA-256 of the project file's exact bytes.
+Kirsch writes it through a temporary file and a rename, with mode `0600`.
+
+**Change means trust again.** Trust covers one set of bytes. Changing the
+project file by any byte, including whitespace, stops its entries from
+applying. The next start shows the not-trusted notice, until you run
+`kirsch trust` again. Trust for one workspace does not carry to another.
+
+**What trust covers.** Trust covers the bytes of the project file and nothing
+else. It does not cover what a trusted entry runs. A trusted `make *`, for
+example, runs the repository's Makefile. Also, `kirsch trust --yes` can be
+run by any process running as your account, so the record does not guard
+against such a process.
+
+**The record must lie outside the workspace.** If the data root is the
+workspace, or lies inside it, a patch could rewrite the record. So Kirsch reads
+no record and writes none there. The start-up notice says:
+
+```text
+project policy trust record is inside the workspace, nothing is trusted
+```
+
+`kirsch trust` then asks nothing, records nothing, and exits with an error
+saying the trust record would be inside the workspace. Its remedy is to set
+`[session] storage_dir` in the global config to a folder outside the
+workspace. Kirsch decides whether a folder is inside by its file identity, not
+by comparing path text, so another spelling of the same folder, or a symlink
+to it, counts as inside.
+
+Tightening values in a project file need no trust. Only `policy.allow` does.
 
 ### `[context]`
 
@@ -309,6 +412,9 @@ never writes to the screen, so it cannot disturb the display.
 Warnings about configuration and project context go only to this log. With the
 log off, a warning such as an ignored key in a project file, or a context file
 that was refused, is not shown anywhere. Turn the log on to see those warnings.
+The one exception is the start-up notice that a project file's allow entries
+are not in use. It is also shown in the transcript, as described in
+[Allow entries and project trust](#allow-entries-and-project-trust).
 [Using Kirsch](usage.md#starting-it) describes the same log.
 
 ## Startup checks

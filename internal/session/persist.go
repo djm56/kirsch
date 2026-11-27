@@ -10,8 +10,8 @@ import (
 // readJSONFile unmarshals path into v. It returns the raw os error, including
 // os.IsNotExist, so callers can decide how to handle a missing file.
 func readJSONFile(path string, v any) error {
-	// #nosec G304 -- path is a caller-constructed state-root metadata file
-	// (index.json or usage.json), not user input.
+	// #nosec G304 -- path is a caller-constructed metadata file in the state
+	// root, built from the root and a fixed file name, not user input.
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return err
@@ -75,7 +75,7 @@ func writeJSONFile(path string, v any) error {
 	tmp = ""
 
 	// Fsync the directory so the rename is durable.
-	dirFile, err := os.Open(dirPath) // #nosec G304 -- parent directory of the Kirsch-owned write target (index.json or usage.json under the state root)
+	dirFile, err := os.Open(dirPath) // #nosec G304 -- parent directory of the Kirsch-owned write target, a metadata file under the state root
 	if err != nil {
 		return fmt.Errorf("open directory for fsync: %w", err)
 	}

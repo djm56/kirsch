@@ -173,7 +173,10 @@ func (t *SearchCode) searchRipgrep(ctx context.Context, in searchCodeInput) ([]M
 		args = append(args, "--glob", in.Glob)
 	}
 	// Kirsch's built-in ignores are passed explicitly so ripgrep and the Go
-	// walker exclude the same set; rg honours .gitignore natively.
+	// walker exclude the same set; rg honours .gitignore natively. These globs
+	// compare bytes, so a folded spelling such as .KIRSCH is not excluded by
+	// them: every hit then crosses excluded, which applies the workspace
+	// denylist with its full Unicode case folding.
 	for _, ig := range []string{".git", ".kirsch", "node_modules", "vendor"} {
 		args = append(args, "--glob", "!"+ig+"/**")
 	}

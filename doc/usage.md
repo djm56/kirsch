@@ -29,6 +29,8 @@ kirsch --workspace ~/code/x  # run against a directory you name
 kirsch --debug               # also write a structured debug log
 kirsch --budget-usd 5        # cap this run's session cost at $5; 0 means no cap
 kirsch --model anthropic     # use one endpoint as main, recorded in the session (or anthropic/<its model>)
+kirsch trust                 # list this project's policy.allow entries, ask, and record trust
+kirsch trust --yes           # the same, without asking
 ```
 
 `kirsch resume` picks up the most recent session for this workspace, including
@@ -43,6 +45,13 @@ session, so a later `kirsch resume` of that session restores it unless you have
 switched since. When you resume a session with `--model`, the flag wins over the
 model the session last used. [Switching model mid-session](#switching-model-mid-session)
 covers the rest.
+
+`kirsch trust` records that you trust the `policy.allow` entries in this
+workspace's `.kirsch/config.toml`. It prints the file's path and each entry,
+then asks. `--yes` skips the question. Trust covers the exact bytes of that
+file, so any change needs trust again. `--yes` can be run by any process of your
+account, so it does not stop a program you run. The rules are in
+[Allow entries and project trust](configuration.md#allow-entries-and-project-trust).
 
 Kirsch works inside one directory and never outside it — the **workspace**. With
 no flag it is the enclosing Git repository; `--workspace` names one explicitly.
@@ -258,7 +267,7 @@ that on the way in, so the pairs work; `g`/`G` are the belt to that braces.
 | Key | Action |
 |---|---|
 | `y` | Approve, this once |
-| `a` | Approve and grant for the rest of the session — `run_command` only |
+| `a` | Approve and grant for the rest of the session — `run_command` only, and not for a command with more than one part (see [Command splitting](#command-splitting)) |
 | `n` | Reject |
 | `d` | Open the detail or diff |
 | `?` | Help overlay |
@@ -645,7 +654,7 @@ stack trace is never mistaken for one. `Tab` completes a unique prefix. `/c` and
 | Command | What it does |
 |---|---|
 | `/help` | The help overlay |
-| `/status` | A notice summarising the session — for example the model, endpoint, branch, dirty count, token totals, the compact endpoint and model, and compaction level |
+| `/status` | A notice summarising the session — for example the model, endpoint, branch, dirty count, token totals, the compact endpoint and model, and compaction level. When the project file has `policy.allow` entries, it also shows the [project policy part](#project-policy-in-status) |
 | `/diff` | The unstaged working-tree diff, in a modal |
 | `/files` | A notice listing the files changed by approved patches this session. A resumed session starts this list empty and does not rebuild it from the earlier transcript |
 | `/approvals` | Lists active session grants, and offers to clear them |
@@ -777,9 +786,11 @@ become a dim `·`.
 ## The approval model
 
 A patch appears as a card and waits, and no setting turns that off. A command
-runs without a card when it is exactly one of the built-in allowlist commands,
-with no further arguments, or when a session grant covers it. Every other
-command appears as a card and waits, unless
+runs without a card when it matches the built-in allowlist exactly, with no
+further arguments, or one of your `[policy] allow` entries, or when a session
+grant covers it. A command joined to another with `&&`, `||`, `;`, `|` or a
+newline needs each part to qualify; see [Command splitting](#command-splitting).
+Every other command appears as a card and waits, unless
 `policy.require_approval_for_commands` is `false` in your configuration; shells
 and runners wait even then (see [`configuration.md`](configuration.md)). Check
 that setting when you expect a card and none appears:
@@ -829,6 +840,49 @@ running in the workspace, in which case a fresh session starts. A grant you
 clear with `/approvals` is recorded in the session log as cleared, so it stays
 cleared after `kirsch resume`. A new session, including one started with
 `/new`, starts with none.
+
+### Command splitting
+
+Kirsch runs a command with no shell, so it splits the command's argument list,
+not its text. The list is cut into parts at each element that is exactly `&&`,
+`||`, `;`, `|`, or a newline. Each part must match on its own: a built-in
+entry, an allow entry, or a session grant. With command approval on, the command
+runs without a card only when every part matches.
+
+A shell or runner always asks, whatever the setting. The rest of the list below
+asks while `policy.require_approval_for_commands` is `true`, its default. With
+the setting `false`, these commands run without asking, as they did before
+splitting was added:
+
+- a command holding `$(`, a backtick or `eval`;
+- a command with an operator or newline inside an argument, such as a grep
+  pattern `a|b`. This is a deliberate tightening: the pattern cannot be told
+  apart from a smuggled operator;
+- a command with an empty part, such as one with a leading, trailing or doubled
+  operator.
+
+A shell or runner at the start of the command, or of any part after an operator,
+always asks, so an allow entry never allows one. The rules are in
+[`configuration.md`](configuration.md#policy).
+
+**No session grant for a compound command.** The `a` option is not offered for a
+command with more than one part, or with an element Kirsch cannot split. A grant
+is one command prefix, so such a command can be approved only once, with `y`.
+
+### Project policy in `/status`
+
+When the project file has `policy.allow` entries, `/status` shows one part of
+the notice, placed after the budget part and before the compact part. It has
+three forms:
+
+- `project policy trusted (1 entry)` when one entry applies.
+- `project policy trusted (<N> entries)` when more than one applies. The form
+  reads `(<N> entries)` for every count other than one.
+- `project policy not trusted` when the file has entries and they do not apply.
+
+When the project file has no allow entries, the part is not shown. See
+[My project allow entries are ignored](troubleshooting.md#my-project-allow-entries-are-ignored)
+for what to do.
 
 ---
 

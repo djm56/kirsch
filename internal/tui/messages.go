@@ -268,6 +268,7 @@ type StatusInfoMsg struct {
 	CompactionPercent  int    // estimated budget consumption as a percentage, or -1 if not yet computed
 	ActiveGrants       int    // number of active session grants, or 0 if none
 	Budget             string // the budget line, already worded by the app; empty to omit it
+	ProjectPolicy      string // the project policy part, already worded by the app; empty to omit it
 	// CompactEndpoint and CompactModel name where compaction's summary request
 	// goes. CompactEndpoint is empty to omit the part. CompactUnusable is true
 	// when [models].compact names an endpoint that cannot be used, so main is

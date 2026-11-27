@@ -18,7 +18,6 @@ import (
 	"os"
 	"os/exec"
 	"path"
-	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
@@ -744,7 +743,7 @@ func New(ws *workspace.Workspace, cfg config.Config, log *telemetry.Logger) *App
 		cfg:              cfg,
 		log:              log,
 		reg:              tool.NewRegistry(),
-		pol:              policy.New(cfg.Policy.AllowSessionScopedGrants, cfg.Policy.RequireApprovalForPatches, cfg.Policy.RequireApprovalForCommands),
+		pol:              policy.New(cfg.Policy.AllowSessionScopedGrants, cfg.Policy.RequireApprovalForPatches, cfg.Policy.RequireApprovalForCommands, cfg.Policy.AllowEntries()...),
 		rootCtx:          ctx,
 		rootCancel:       cancel,
 		approvals:        make(map[int64]*approval),
@@ -1131,36 +1130,13 @@ func (a *App) Close() {
 // closeGrace bounds how long Close waits for in-flight tools.
 const closeGrace = 2 * time.Second
 
-// stateRoot returns the session layout root derived from cfg.Session.StorageDir.
-//
-// The default StorageDir is ~/.local/share/kirsch/sessions, but Layout expects
-// the parent of the sessions directory, so this function strips a trailing
-// "sessions" basename. A leading "~" is expanded with os.UserHomeDir so tests
-// that pass config.Defaults() unexpanded still get a usable path.
+// stateRoot returns the session layout root derived from cfg.Session.StorageDir
+// by session.StateRoot. The default StorageDir is ~/.local/share/kirsch/sessions
+// and Layout expects the parent of the sessions directory, which StateRoot
+// gives. A leading "~" is expanded with os.UserHomeDir there, so tests that
+// pass config.Defaults() unexpanded still get a usable path.
 func (a *App) stateRoot() (string, error) {
-	dir := a.cfg.Session.StorageDir
-	if dir == "" {
-		return session.DefaultStateRoot()
-	}
-
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", fmt.Errorf("resolve home directory: %w", err)
-	}
-	if dir == "~" || strings.HasPrefix(dir, "~"+string(os.PathSeparator)) {
-		dir = filepath.Join(home, strings.TrimPrefix(dir, "~"))
-	}
-
-	abs, err := filepath.Abs(dir)
-	if err != nil {
-		return "", fmt.Errorf("resolve session storage dir: %w", err)
-	}
-	abs = filepath.Clean(abs)
-
-	if filepath.Base(abs) == "sessions" {
-		return filepath.Dir(abs), nil
-	}
-	return abs, nil
+	return session.StateRoot(a.cfg.Session.StorageDir)
 }
 
 // ensureStore lazily creates the session store and layout for this App.
@@ -2117,6 +2093,25 @@ func (a *App) StatusInfo(getenv func(string) string) tui.StatusInfoMsg {
 		CompactionPercent:  compactionPct,
 		ActiveGrants:       grantsCount,
 		Budget:             budget,
+		ProjectPolicy:      projectPolicyStatus(a.cfg.Policy),
+	}
+}
+
+// projectPolicyStatus words the /status part for the project file's policy.allow
+// entries: "project policy trusted (1 entry)" or "project policy trusted (<N>
+// entries)" when they apply, "project policy not trusted" when the project file
+// has some and they do not, and "" when it has none.
+func projectPolicyStatus(p config.PolicyConfig) string {
+	n := len(p.ProjectAllow)
+	switch {
+	case n == 0:
+		return ""
+	case p.ProjectAllowTrusted && n == 1:
+		return "project policy trusted (1 entry)"
+	case p.ProjectAllowTrusted:
+		return fmt.Sprintf("project policy trusted (%d entries)", n)
+	default:
+		return "project policy not trusted"
 	}
 }
 

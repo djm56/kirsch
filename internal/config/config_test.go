@@ -181,9 +181,10 @@ func TestUserDefinedEndpointMustBeComplete(t *testing.T) {
 }
 
 // TestProjectFileIsAnAllowlist verifies that a project file can only change
-// [context].project_files. Every other key or table is ignored, leaves the
-// effective config unchanged, and produces a WarnProjectIgnored warning that
-// names the key, distinct from a WarnUnknownKey warning.
+// [context].project_files and the [policy] keys TestProjectPolicyKeys covers.
+// Every other key or table is ignored, leaves the effective config unchanged,
+// and produces a WarnProjectIgnored warning that names the key, distinct from a
+// WarnUnknownKey warning.
 func TestProjectFileIsAnAllowlist(t *testing.T) {
 	base := Defaults()
 	cases := []struct {
@@ -216,8 +217,8 @@ func TestProjectFileIsAnAllowlist(t *testing.T) {
 			check: func(c Config) bool { _, ok := c.Provider.Endpoints["mine"]; return !ok },
 		},
 		{
-			name: "policy keys are ignored",
-			body: "[policy]\nrequire_approval_for_commands = false\nrequire_approval_for_patches = false\nallow_session_scoped_grants = false\ndefault_command_timeout_seconds = 9999\nenv_passthrough = [\"X\"]\n",
+			name: "loosening policy keys are ignored",
+			body: "[policy]\nrequire_approval_for_commands = false\nrequire_approval_for_patches = false\nallow_session_scoped_grants = true\ndefault_command_timeout_seconds = 9999\nenv_passthrough = [\"X\"]\n",
 			wantKeys: []string{
 				"policy.allow_session_scoped_grants", "policy.default_command_timeout_seconds",
 				"policy.env_passthrough", "policy.require_approval_for_commands",
@@ -296,7 +297,7 @@ func TestProjectFileIsAnAllowlist(t *testing.T) {
 		})
 	}
 
-	if s := (Warning{File: "f", Key: "k", Kind: WarnProjectIgnored}).String(); !strings.Contains(s, "may set only [context].project_files") {
+	if s := (Warning{File: "f", Key: "k", Kind: WarnProjectIgnored}).String(); !strings.Contains(s, "may set only [context].project_files, policy.allow and tightening [policy] values") {
 		t.Errorf("ignore warning text = %q", s)
 	}
 }

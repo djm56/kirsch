@@ -66,6 +66,13 @@ func TestEveryPathTakingToolRefusesEscapes(t *testing.T) {
 		"id_rsa.key",
 		".git/config",
 		".kirsch/config.toml",
+		// Spellings that fold to a denied name by full Unicode case folding;
+		// on APFS each names the same file as the denied ASCII name it folds
+		// to. U+017F is the long s, U+212A the Kelvin sign.
+		".kir\u017fch/config.toml",
+		"server.\u212aey",
+		"id_r\u017fa.\u212aEY",
+		".ENV",
 		"/etc/passwd", // absolute: invalid input rather than a violation
 	}
 
@@ -811,11 +818,11 @@ func TestRunCommandExecPatternDocumentsPlatformGuarantee(t *testing.T) {
 }
 
 // TestRunCommandRenamedShellLimitationDocumented documents the known limitation
-// that policy.isShell matches by basename only and does not catch a renamed or
+// that policy.isShell matches by base name only (folding case) and does not catch a renamed or
 // copied shell (e.g., cp /bin/bash ./mytool). A renamed shell would be treated as
 // a regular command, subject to default policy (allowlist/grant checks) rather than
-// being rejected as a shell. This test asserts that behavior is unchanged and
-// documents the gap for visibility.
+// always asking and being refused a grant as a shell is. This test asserts that
+// behavior is unchanged and documents the gap for visibility.
 func TestRunCommandRenamedShellLimitationDocumented(t *testing.T) {
 	ws := newTestWorkspace(t)
 	conf := config.Defaults()
@@ -823,9 +830,10 @@ func TestRunCommandRenamedShellLimitationDocumented(t *testing.T) {
 	approver := newFakeApprover(policy.DecisionAllow)
 	tool := &RunCommand{WS: ws, Config: &conf, Policy: pol, Approver: approver}
 
-	// The basename check in policy.isShell does not catch renamed shells.
-	// This is documented in policy.go: "It does NOT catch deliberately renamed or
-	// symlinked shells (e.g., cp /bin/bash ./mytool)."
+	// policy.isShell compares the base name of argv[0] against a named set, so
+	// a shell under a name outside that set, such as a renamed or symlinked copy
+	// (cp /bin/bash ./mytool), is not recognised as a shell; isShell's docblock
+	// states the same limit.
 	// A renamed shell like "mytool" (which is really /bin/bash) will be treated as
 	// a regular command: it requires approval if not in the allowlist.
 	// This test records that gap.

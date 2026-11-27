@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/text/cases"
 )
 
 // Fuzzing the containment boundary.
@@ -33,6 +35,10 @@ func FuzzResolveNeverEscapes(f *testing.F) {
 		"./././././.env",
 		"sub/../../.env",
 		" .env", ".env ", ".ENV",
+		// Spellings that fold to a denied name by full Unicode case folding;
+		// APFS opens the denied file for the first two (plan §11 amendment 51).
+		".kir\u017fch/config.toml", "server.\u212aey", ".KIR\u017fCH/x",
+		"id_r\u017fa.\u212aEY", "a/../.\u212airsch/x",
 	}
 	for _, s := range seeds {
 		f.Add(s)
@@ -72,22 +78,49 @@ func FuzzResolveNeverEscapes(f *testing.F) {
 		}
 
 		// And it must not be something the denylist forbids, however the input
-		// spelled it. `./foo/../.env` is still `.env`.
+		// spelled it. `./foo/../.env` is still `.env`, and so is `.ENV`. The
+		// names are compared after full Unicode case folding, applied here
+		// with cases.Fold directly rather than through the package's foldName,
+		// so a weaker fold in the code under test is not mirrored by the
+		// oracle.
 		inside, relErr := filepath.Rel(ws.CanonicalRoot, clean)
 		if relErr != nil {
 			t.Fatalf("Resolve(%q) returned an unrelatable path %q", rel, got)
 		}
-		base := strings.ToLower(filepath.Base(inside))
-		if base == ".env" || strings.HasPrefix(base, ".env.") ||
-			strings.HasSuffix(base, ".pem") || strings.HasSuffix(base, ".key") {
-			t.Fatalf("Resolve(%q) allowed a denylisted file: %q", rel, inside)
+		if name := deniedByFolding(inside); name != "" {
+			t.Fatalf("Resolve(%q) allowed %q, which folds to the denied %s", rel, inside, name)
 		}
-		for _, seg := range strings.Split(filepath.ToSlash(inside), "/") {
-			if seg == ".git" || seg == ".kirsch" {
-				t.Fatalf("Resolve(%q) allowed a path through %s: %q", rel, seg, inside)
-			}
+		// The same property on the input: a relative path whose cleaned form
+		// folds to a denied name is refused, whatever the filesystem holds.
+		if name := deniedByFolding(rel); name != "" {
+			t.Fatalf("Resolve(%q) accepted a path that folds to the denied %s", rel, name)
 		}
 	})
+}
+
+// deniedByFolding is the fuzz oracle. It returns the denied name that p's
+// cleaned, slash-separated form reaches after full Unicode case folding -- a
+// segment folding to .git or .kirsch, or a base name folding to .env, a .env.*
+// name, or a name ending .pem or .key -- or "" when it reaches none. It is
+// written out independently of checkDenylist.
+func deniedByFolding(p string) string {
+	fold := cases.Fold()
+	segs := strings.Split(filepath.ToSlash(filepath.Clean(p)), "/")
+	for _, seg := range segs {
+		if f := fold.String(seg); f == ".git" || f == ".kirsch" {
+			return f + "/"
+		}
+	}
+	base := fold.String(segs[len(segs)-1])
+	switch {
+	case base == ".env", strings.HasPrefix(base, ".env."):
+		return ".env"
+	case strings.HasSuffix(base, ".pem"):
+		return "*.pem"
+	case strings.HasSuffix(base, ".key"):
+		return "*.key"
+	}
+	return ""
 }
 
 // FuzzResolveTerminates guards against the other failure mode. A path that
