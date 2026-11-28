@@ -121,6 +121,7 @@ Flags:
   --debug             write a structured debug log
   --budget-usd <n>    cap this run's session cost in US dollars; 0 means no cap
   --model <name>      use this endpoint (or endpoint/model) as main for this run
+  --agent <name>      use this agent profile for this run; "none" means no profile
   --json              print the models list as JSON (kirsch models only)
   --yes               trust without asking (kirsch trust only)
   --version           print the version and exit
@@ -169,6 +170,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 	flagDebug := fs.Bool("debug", false, "write a structured debug log")
 	flagBudget := fs.String("budget-usd", "", "cap this run's session cost in US dollars; 0 means no cap")
 	flagModel := fs.String("model", "", "use this endpoint (or endpoint/model) as main for this run")
+	flagAgent := fs.String("agent", "", "use this agent profile for this run; \"none\" means no profile")
 	flagVersion := fs.Bool("version", false, "print the version and exit")
 	flagJSON := fs.Bool("json", false, "print the models list as JSON (kirsch models only)")
 	flagYes := fs.Bool("yes", false, "trust without asking (kirsch trust only)")
@@ -279,6 +281,14 @@ func run(args []string, stdout, stderr io.Writer) error {
 			return err
 		}
 	}
+	// --agent is checked against the loaded profiles by startAgents, below. A
+	// flag given with an empty value is set, so it is an error there too.
+	agentSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "agent" {
+			agentSet = true
+		}
+	})
 	// The model catalog: the embedded table with the user's models.toml laid
 	// over it. A file that does not load stops the start, as a bad config.toml
 	// does; the error names the file.
@@ -316,6 +326,14 @@ func run(args []string, stdout, stderr io.Writer) error {
 		}
 	}
 
+	// Agent profiles load from the built-ins and both directories; --agent, when
+	// given, picks one, and an unknown name stops the start here, before the TUI
+	// is built. The warnings are shown as notices once the program is attached.
+	agentWarnings, err := startAgents(a, ws.Root, os.Getenv("XDG_CONFIG_HOME"), home, agentSet, *flagAgent)
+	if err != nil {
+		return err
+	}
+
 	// Custom Markdown commands load from both directories at start; the same
 	// loader is /reload's route, so a reload reads exactly what start did.
 	globalCmds, projectCmds := commandDirs(ws.Root, os.Getenv("XDG_CONFIG_HOME"), home)
@@ -336,7 +354,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 		Commands: customCommands,
 	})
 	wireCallbacks(&m, a, log)
-	m.Reload = loadCommands
+	m.Reload = reloader(loadCommands, a)
 
 	// Input is normalised on the way in so that terminals which encode Home and
 	// End as SS3 — macOS Terminal among them — reach Bubble Tea as the CSI forms
@@ -369,6 +387,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 	}
 	announcePolicyNotices(a, log, policyNotices)
 	announceCommandWarnings(a, log, commandWarnings)
+	announceAgentWarnings(a, log, agentWarnings)
 
 	_, err = p.Run()
 	return err
@@ -384,6 +403,48 @@ func commandDirs(wsRoot, xdgConfigHome, home string) (global, project string) {
 		global = filepath.Join(filepath.Dir(g), "commands")
 	}
 	return global, filepath.Join(wsRoot, ".kirsch", "commands")
+}
+
+// agentDirs returns the global and project agent profile directories:
+// $XDG_CONFIG_HOME/kirsch/agents or <home>/.config/kirsch/agents, and
+// <wsRoot>/.kirsch/agents. The global one is empty when neither the XDG
+// directory nor a home is known, which agent.LoadProfiles skips. It resolves the
+// global directory as commandDirs does the commands one. The environment is read
+// by run, not here.
+func agentDirs(wsRoot, xdgConfigHome, home string) (global, project string) {
+	if g := config.GlobalPath(xdgConfigHome, home); g != "" {
+		global = filepath.Join(filepath.Dir(g), "agents")
+	}
+	return global, filepath.Join(wsRoot, ".kirsch", "agents")
+}
+
+// startAgents points the App at the agent directories, loads the profiles and,
+// when agentSet is true, makes the profile called agentName the one in use
+// ("none" means no profile). It returns the loader's warnings, to be shown as
+// notices, and an error naming --agent and listing the known names when the name
+// is not one of them. run calls it before the TUI is built, so a bad name stops
+// the start, and the tests call it directly.
+func startAgents(a *app.App, wsRoot, xdgConfigHome, home string, agentSet bool, agentName string) ([]string, error) {
+	global, project := agentDirs(wsRoot, xdgConfigHome, home)
+	a.SetAgentDirs(global, project)
+	warnings := a.LoadProfiles()
+	if agentSet {
+		if err := a.SetStartupAgent(agentName); err != nil {
+			return nil, err
+		}
+	}
+	return warnings, nil
+}
+
+// reloader returns the function the TUI runs for /reload: commands' own reload,
+// then the agent profiles' (App.LoadProfiles), whose warnings follow the
+// commands'. A profile in use that no longer loads is dropped by that call and
+// one of those warnings says so.
+func reloader(commands func() ([]command.Command, []string), a *app.App) func() ([]command.Command, []string) {
+	return func() ([]command.Command, []string) {
+		cmds, warnings := commands()
+		return cmds, append(warnings, a.LoadProfiles()...)
+	}
 }
 
 // commandLoader returns a function that runs command.Load on the two
@@ -402,6 +463,17 @@ func commandLoader(globalDir, projectDir, wsRoot string) func() ([]command.Comma
 func announceCommandWarnings(a *app.App, log *telemetry.Logger, warnings []string) {
 	for _, w := range warnings {
 		log.Warn("commands", "detail", w)
+		a.SendNotice(w)
+	}
+}
+
+// announceAgentWarnings does for the agent profile load warnings what
+// announceCommandWarnings does for the commands': each goes to the debug log and
+// is queued to the TUI as a transcript notice, in order, after the program is
+// attached.
+func announceAgentWarnings(a *app.App, log *telemetry.Logger, warnings []string) {
+	for _, w := range warnings {
+		log.Warn("agents", "detail", w)
 		a.SendNotice(w)
 	}
 }
@@ -558,7 +630,8 @@ func wireCallbacks(m *tui.Model, a *app.App, log *telemetry.Logger) {
 	m.ResolveApproval = func(id int64, outcome tui.ApprovalOutcome) {
 		log.Debug("tui resolved approval", "id", id, "outcome", outcome)
 		appOutcome := tui.ToAppOutcome(outcome)
-		// Defensive: ToAppOutcome returns 0..ApprovalOutcomeCancelled by construction; this bound satisfies G115 and fails safe to Cancelled.
+		// Defensive: ToAppOutcome returns 0..ApprovalOutcomeCancelled by
+		// construction; this bound satisfies G115 and fails safe to Cancelled.
 		if appOutcome < 0 || appOutcome > int(app.ApprovalOutcomeCancelled) {
 			log.Error("invalid approval outcome from TUI", "value", appOutcome)
 			appOutcome = int(app.ApprovalOutcomeCancelled)
@@ -593,6 +666,18 @@ func wireCallbacks(m *tui.Model, a *app.App, log *telemetry.Logger) {
 	// SetMainEndpoint wires the picker's Enter to App.SetMainEndpoint. Its error
 	// text is what the TUI shows.
 	m.SetMainEndpoint = a.SetMainEndpoint
+	// AgentChoices wires the /agent picker to the profiles App.AgentChoices
+	// lists, "none" first. The TUI is given names and strings only.
+	m.AgentChoices = func() []tui.AgentChoice {
+		var out []tui.AgentChoice
+		for _, c := range a.AgentChoices() {
+			out = append(out, tui.AgentChoice{Name: c.Name, Source: c.Source, Description: c.Description, Current: c.Current})
+		}
+		return out
+	}
+	// SetAgent wires the picker's Enter to App.SetAgent. Its error text is what
+	// the TUI shows.
+	m.SetAgent = a.SetAgent
 	// GetDiff wires the /diff command to read the working tree.
 	m.GetDiff = func() tui.DiffResult {
 		return a.GetDiff()

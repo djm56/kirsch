@@ -287,6 +287,21 @@ func (s *Store) RecordModelChanged(endpoint, model string) {
 	s.postLine(line)
 }
 
+// RecordAgentChanged writes an agent_changed event.
+//
+// name is the agent profile's name, or "none" for no profile, and source is
+// where the profile came from ("built-in", "global" or "project"; empty for
+// none). This package decides nothing about when it is written: the caller
+// records each choice, and LoadAgentChoice returns the last one in the file.
+func (s *Store) RecordAgentChanged(name, source string) {
+	line, err := marshalAgentChanged(name, source)
+	if err != nil {
+		s.report(err)
+		return
+	}
+	s.postLine(line)
+}
+
 // postLine enqueues a single JSONL line for the writer goroutine.
 func (s *Store) postLine(line []byte) {
 	if len(line) == 0 {

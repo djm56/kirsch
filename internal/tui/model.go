@@ -96,6 +96,17 @@ type ModelChoice struct {
 	Current  bool
 }
 
+// AgentChoice is one row of the /agent picker: a profile's name, where it came
+// from ("built-in", "global" or "project"; empty for none), its description and
+// whether it is the profile in use. internal/app builds the list from the loaded
+// profiles; internal/tui sees only these strings and imports no agent package.
+type AgentChoice struct {
+	Name        string
+	Source      string
+	Description string
+	Current     bool
+}
+
 // DiffResult is what the GetDiff callback returns for /diff. A clean tree is
 // empty Lines with empty Err. Truncated reports that Lines was cut to CapBytes;
 // CapBytes is the cap that applied (zero when unknown).
@@ -201,11 +212,25 @@ type Model struct {
 	// from the key handler. Nil means no route is wired; an Enter in the picker
 	// then shows the notice noModelSwitchNotice.
 	SetMainEndpoint func(name string) error
-	// Reload re-reads the custom command directories and returns the commands
-	// and the warnings, a list bounded by command.MaxWarnings plus one summary
-	// line, each naming what it is about. It reads small files and does not
-	// block on the network, so /reload calls it from the key handler. Nil means
-	// no route is wired, and /reload shows noReloadNotice.
+	// AgentChoices lists the rows /agent offers: "none" first, then each profile,
+	// in the order to show them. Nil, or an empty answer, means there is nothing
+	// to pick.
+	AgentChoices func() []AgentChoice
+	// SetAgent switches the session to the named profile ("none" for no profile)
+	// and returns the App's refusal when it cannot. It does not wait for a turn
+	// to end, since a busy session is refused, and it makes no network call. It
+	// can write to disk: a switch that clears session grants flushes the session
+	// log (App.ClearGrants), a short local write that the TUI accepts in the key
+	// handler. Nil means no route is wired; an Enter in the picker then
+	// shows the notice noAgentSwitchNotice.
+	SetAgent func(name string) error
+	// Reload re-reads the custom command directories and returns the commands,
+	// and the warnings of that read and of any other reload the caller adds to
+	// it (cmd/kirsch adds the agent profiles'), each naming what it is about.
+	// Each loader bounds its own list at command.MaxWarnings plus one summary
+	// line. It reads small files and does not block on the network, so /reload
+	// calls it from the key handler. Nil means no route is wired, and /reload
+	// shows noReloadNotice.
 	Reload func() ([]command.Command, []string)
 
 	projectTypes []string
@@ -708,10 +733,10 @@ func (m Model) nothingSaidYet() bool {
 // rows are then exactly lay.TranscriptH rows: the onboarding (or empty-state)
 // rows, then the separator and the notice rows if there are any, then blank
 // padding. Otherwise ok is false, rows is nil, and transcriptRows draws the
-// region as it would for any other transcript. The answer is worked out afresh from the transcript and the
-// layout on every call; nothing latches it. A larger window can make notices
-// that stopped fitting fit again, and /new (resetForNewSession) empties the
-// transcript, so the onboarding can come back.
+// region as it would for any other transcript. The answer is worked out afresh
+// from the transcript and the layout on every call; nothing latches it. A
+// larger window can make notices that stopped fitting fit again, and /new
+// (resetForNewSession) empties the transcript, so the onboarding can come back.
 func (m Model) introRows(lay Layout) (rows []string, ok bool) {
 	h := lay.TranscriptH
 	if !lay.ShowTranscript || h <= 0 || !m.nothingSaidYet() {

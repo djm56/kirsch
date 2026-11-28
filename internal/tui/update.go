@@ -507,6 +507,11 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.relayout(m.layout())
 		return m, nil
 
+	case AgentChangedMsg:
+		m.status.Agent = SanitizeSingleLine(msg.Name)
+		m.relayout(m.layout())
+		return m, nil
+
 	case ModelChangedMsg:
 		m.status.Endpoint = msg.Endpoint
 		m.status.Model = msg.Model
@@ -1761,9 +1766,15 @@ func (m Model) runSlash(cmd, args string, lay Layout) (tea.Model, tea.Cmd) {
 		parts := []string{
 			"model " + m.status.Model,
 			"endpoint " + info.Endpoint,
-			"base_url " + info.BaseURLHost,
-			"key source " + info.KeySource,
 		}
+		// The active agent profile: omitted for none.
+		if info.Agent != "" {
+			parts = append(parts, "agent "+SanitizeSingleLine(info.Agent))
+		}
+		parts = append(parts,
+			"base_url "+info.BaseURLHost,
+			"key source "+info.KeySource,
+		)
 		if info.ProxyHost != "" {
 			parts = append(parts, "proxy "+info.ProxyHost)
 		}
@@ -1828,6 +1839,8 @@ func (m Model) runSlash(cmd, args string, lay Layout) (tea.Model, tea.Cmd) {
 		m.notice(text)
 	case "model":
 		m.modelCommand()
+	case "agent":
+		m.agentCommand()
 	case "diff":
 		if m.GetDiff == nil {
 			m.notice("working tree diff not available")
@@ -1987,6 +2000,55 @@ func (m *Model) modelCommand() {
 	m.keepSelectionInView(m.layout())
 }
 
+// The notices /agent shows when it does not open the picker, and when Enter
+// finds no route to the App.
+const (
+	agentBusyNotice     = "cannot switch agent while a turn or compaction is running"
+	noAgentsNotice      = "agent profiles are not available"
+	noAgentSwitchNotice = "agent switching is not available"
+)
+
+// agentCommand is /agent. While busy (a turn, or a compaction, which sets busy
+// too) it shows agentBusyNotice and opens nothing. With no route to the App, or no
+// rows, it shows noAgentsNotice. Otherwise it opens the picker with the profile in
+// use selected, or the first row when none is marked.
+//
+// A row reads "name  source  description", each part cleaned as a single line
+// (SanitizeSingleLine, which draws a tab as spaces) because the UI cannot tell
+// which of the strings came from files; pickerRow cuts the row to the modal's
+// width. The "none" row has no source, so it reads "none  no profile".
+func (m *Model) agentCommand() {
+	if m.busy.Active {
+		m.notice(agentBusyNotice)
+		return
+	}
+	var picks []AgentChoice
+	if m.AgentChoices != nil {
+		picks = m.AgentChoices()
+	}
+	if len(picks) == 0 {
+		m.notice(noAgentsNotice)
+		return
+	}
+	lines := make([]string, len(picks))
+	sel := 0
+	for i, p := range picks {
+		row := SanitizeSingleLine(p.Name)
+		if p.Source != "" {
+			row += "  " + SanitizeSingleLine(p.Source)
+		}
+		if p.Description != "" {
+			row += "  " + SanitizeSingleLine(p.Description)
+		}
+		lines[i] = row
+		if p.Current {
+			sel = i
+		}
+	}
+	m.openModal(ModalState{Kind: ModalPicker, Title: "agent", Lines: lines, Agents: picks, Sel: sel})
+	m.keepSelectionInView(m.layout())
+}
+
 // keepSelectionInView moves the picker's scroll offset the least that shows the
 // selected row. A picker line is one display row, so a row's index is its
 // offset. The layout is the one the modal is drawn in, which has the overlay
@@ -2004,19 +2066,21 @@ func (m *Model) keepSelectionInView(lay Layout) {
 	}
 }
 
-// keyPicker handles a key in the /model picker. Up and Down move the selection
-// (k and j as in other modals) and keep it on screen; Enter applies it; Esc and
-// Ctrl+C close the picker with no change. Every other key does nothing.
+// keyPicker handles a key in the /model picker, or the /agent picker when the
+// modal holds Agents. Up and Down move the selection (k and j as in other modals)
+// and keep it on screen; Enter applies it; Esc and Ctrl+C close the picker with no
+// change. Every other key does nothing.
 //
 // At the rung where the height ladder draws no body (modalExtent reports a body
 // height below one), no row is on screen, so Up, Down, j, k and Enter do
 // nothing and only Esc and Ctrl+C act. The footer at that rung names Esc and no
 // other key.
 //
-// Enter closes the picker and calls SetMainEndpoint with the selected endpoint.
-// An error from it, ErrModelSwitchBusy included, is shown as a notice with the
-// error's own text; on success nothing is shown here, because the App's
-// ModelChangedMsg updates the status bar.
+// Enter closes the picker and calls SetMainEndpoint with the selected endpoint,
+// or SetAgent with the selected agent's name. An error from it, ErrModelSwitchBusy
+// or ErrAgentSwitchBusy included, is shown as a notice with the error's own text;
+// on success nothing is shown here, because the App's ModelChangedMsg or
+// AgentChangedMsg updates the status bar.
 func (m Model) keyPicker(k tea.KeyMsg, lay Layout) (tea.Model, tea.Cmd) {
 	md := m.modal
 	switch k.Type {
@@ -2031,14 +2095,29 @@ func (m Model) keyPicker(k tea.KeyMsg, lay Layout) (tea.Model, tea.Cmd) {
 	case tea.KeyUp:
 		md.Sel = maxInt(0, md.Sel-1)
 	case tea.KeyDown:
-		md.Sel = minInt(len(md.Picks)-1, md.Sel+1)
+		md.Sel = minInt(md.pickCount()-1, md.Sel+1)
 	case tea.KeyEnter:
-		pick := md.Picks[md.Sel]
+		agentPick := len(md.Agents) > 0
+		var name string
+		if agentPick {
+			name = md.Agents[md.Sel].Name
+		} else {
+			name = md.Picks[md.Sel].Endpoint
+		}
 		m.closeModal()
-		if m.SetMainEndpoint == nil {
+		switch {
+		case agentPick && m.SetAgent == nil:
+			m.notice(noAgentSwitchNotice)
+		case agentPick:
+			if err := m.SetAgent(name); err != nil {
+				m.notice(err.Error())
+			}
+		case m.SetMainEndpoint == nil:
 			m.notice(noModelSwitchNotice)
-		} else if err := m.SetMainEndpoint(pick.Endpoint); err != nil {
-			m.notice(err.Error())
+		default:
+			if err := m.SetMainEndpoint(name); err != nil {
+				m.notice(err.Error())
+			}
 		}
 		m.scroll.repin()
 		m.relayout(m.layout())
@@ -2048,7 +2127,7 @@ func (m Model) keyPicker(k tea.KeyMsg, lay Layout) (tea.Model, tea.Cmd) {
 		case "k":
 			md.Sel = maxInt(0, md.Sel-1)
 		case "j":
-			md.Sel = minInt(len(md.Picks)-1, md.Sel+1)
+			md.Sel = minInt(md.pickCount()-1, md.Sel+1)
 		}
 	}
 	m.keepSelectionInView(lay)

@@ -317,10 +317,18 @@ type toolExecutor struct {
 }
 
 // Describe implements agent.Tools.
+//
+// The list is the registry's, less what the active agent profile withholds: it
+// holds exactly the names Profile.AllowedTools returns for the registry's names,
+// in the registry's order, and every name when no profile is active.
 func (te *toolExecutor) Describe() []agent.ToolSpec {
 	tools := te.app.reg.List()
+	offered := te.app.offeredTools()
 	out := make([]agent.ToolSpec, 0, len(tools))
 	for _, t := range tools {
+		if offered != nil && !offered[t.Name()] {
+			continue
+		}
 		out = append(out, agent.ToolSpec{
 			Name:        t.Name(),
 			Description: t.Description(),
@@ -331,6 +339,17 @@ func (te *toolExecutor) Describe() []agent.ToolSpec {
 }
 
 var _ agent.LoopApprover = (*toolExecutor)(nil)
+
+var _ agent.ToolRefuser = (*toolExecutor)(nil)
+
+// Refuses implements agent.ToolRefuser: it is true for a tool the registry holds
+// and the active agent profile withholds. A name the registry does not hold is
+// false whatever the profile says, so the agent loop answers it as an unknown
+// tool.
+func (te *toolExecutor) Refuses(name string) bool {
+	_, refused := te.app.refusal(name)
+	return refused
+}
 
 // loopRejectedNotice is the text of the notice card RunTurn sends when a turn
 // ends with agent.ErrLoopRejected.
@@ -414,7 +433,14 @@ func (te *toolExecutor) Invoke(ctx context.Context, c agent.ToolCall) agent.Tool
 	wait := &approvalWait{}
 	ctx = context.WithValue(ctx, approvalWaitKey{}, wait)
 	start := time.Now()
-	res := te.app.reg.Invoke(ctx, c.Name, c.Input)
+	var res tool.Result
+	if text, refused := te.app.refusal(c.Name); refused {
+		// A registered tool the active profile withholds: nothing runs, and the
+		// model is told why in the profile's own words.
+		res = tool.Fail(tool.KindPolicyDenied, "%s", text)
+	} else {
+		res = te.app.reg.Invoke(ctx, c.Name, c.Input)
+	}
 	elapsed := max(time.Since(start)-time.Duration(wait.ns.Load()), 0)
 
 	// Track touched files when apply_patch succeeds.
@@ -498,7 +524,14 @@ type App struct {
 	cfg config.Config
 	log *telemetry.Logger
 	reg *tool.Registry
-	pol *policy.Policy // Session grant policy
+	// pol is the policy every approval and command decision reads. It is replaced
+	// when the active agent profile changes the effective policy, so no reader may
+	// hold it: each reads it through policy(). polFlags are the flags it was built
+	// from. Both are protected by polMu. Tests that set pol directly do so before
+	// the App is used.
+	pol      *policy.Policy
+	polFlags agent.PolicyFlags
+	polMu    sync.RWMutex
 
 	program *tea.Program
 	// sendFn overrides delivery. Tests set it; production leaves it nil and
@@ -561,6 +594,20 @@ type App struct {
 	// mu.
 	mainOverride string
 	mainFromFlag bool
+	// profiles are the agent profiles LoadProfiles last read, sorted by name,
+	// and profile is the one in use, or nil for none. profileFromFlag reports
+	// that --agent chose it (SetStartupAgent), which makes ResumeLastSession
+	// ignore the log's agent_changed event, as mainFromFlag does for
+	// model_changed. All three are protected by mu, and profile is a copy, so a
+	// reload that replaces profiles does not change the one in use until
+	// LoadProfiles says so. agentGlobalDir and agentProjectDir are the
+	// directories LoadProfiles reads; SetAgentDirs sets them before the App is
+	// used.
+	profiles        []agent.Profile
+	profile         *agent.Profile
+	profileFromFlag bool
+	agentGlobalDir  string
+	agentProjectDir string
 	// getenv is the environment lookup SetGetenv sets. Key checks that take no
 	// getenv argument read it through envLookup. Nil means no key resolves.
 	getenv func(string) string
@@ -653,8 +700,8 @@ type App struct {
 	currentSessionID string
 	// origin records how the live session was created (by ensureStore or
 	// NewSession), so a session that holds no content (zero bytes, or only
-	// model_changed lines) can be abandoned cleanly (see abandonEmpty). Nil for
-	// a resumed session, which is never abandoned.
+	// model_changed and agent_changed lines) can be abandoned cleanly (see
+	// abandonEmpty). Nil for a resumed session, which is never abandoned.
 	// Protected by storeMu.
 	origin *sessionOrigin
 	// abandonMu serialises the session-file removals and index.json restores
@@ -662,10 +709,11 @@ type App struct {
 	// cannot interleave. Lock order is storeMu, then abandonMu: Close, and
 	// createSessionStore when the store open fails, take it while holding
 	// storeMu, and installSession takes it before it releases storeMu and holds
-	// it until the replaced session is closed and abandoned. Nothing that holds abandonMu takes storeMu. Because
-	// installSession has released storeMu by then, readers of the store do not
-	// wait on the old store's fsync; only a Close that runs at that moment does,
-	// holding storeMu, and so do readers queued behind that Close.
+	// it until the replaced session is closed and abandoned. Nothing that holds
+	// abandonMu takes storeMu. Because installSession has released storeMu by
+	// then, readers of the store do not wait on the old store's fsync; only a
+	// Close that runs at that moment does, holding storeMu, and so do readers
+	// queued behind that Close.
 	abandonMu sync.Mutex
 	// afterAbandonRemoveHook, when set, is called by abandonEmpty right after
 	// it removes a session file, before the index restore. Tests use it to
@@ -743,7 +791,6 @@ func New(ws *workspace.Workspace, cfg config.Config, log *telemetry.Logger) *App
 		cfg:              cfg,
 		log:              log,
 		reg:              tool.NewRegistry(),
-		pol:              policy.New(cfg.Policy.AllowSessionScopedGrants, cfg.Policy.RequireApprovalForPatches, cfg.Policy.RequireApprovalForCommands, cfg.Policy.AllowEntries()...),
 		rootCtx:          ctx,
 		rootCancel:       cancel,
 		approvals:        make(map[int64]*approval),
@@ -753,6 +800,8 @@ func New(ws *workspace.Workspace, cfg config.Config, log *telemetry.Logger) *App
 		conv:             &agent.Conversation{},
 		touchedFilesSeen: make(map[string]bool),
 	}
+	a.polFlags = a.configPolicyFlags()
+	a.pol = a.buildPolicy(a.polFlags)
 	a.modelInfo = func(id string) model.ModelInfo { return a.catalog.Lookup(id) }
 	a.reg.Register(&tool.ReadFile{WS: ws})
 	a.reg.Register(&tool.ListFiles{WS: ws})
@@ -760,7 +809,7 @@ func New(ws *workspace.Workspace, cfg config.Config, log *telemetry.Logger) *App
 	a.reg.Register(&tool.GitStatus{WS: ws})
 	a.reg.Register(&tool.GitDiff{WS: ws})
 	a.reg.Register(&tool.ApplyPatch{WS: ws, Approver: &approvalAdapter{app: a}})
-	a.reg.Register(&tool.RunCommand{WS: ws, Config: &a.cfg, Policy: a.pol, Approver: &approvalAdapter{app: a}, ProgressSink: nil})
+	a.reg.Register(&tool.RunCommand{WS: ws, Config: &a.cfg, Policy: appCommandPolicy{app: a}, Approver: &approvalAdapter{app: a}, ProgressSink: nil})
 	return a
 }
 
@@ -787,12 +836,12 @@ func (a *App) Registry() *tool.Registry { return a.reg }
 
 // Grants returns the list of active session-scoped command grants.
 // Each grant is a space-separated command prefix.
-func (a *App) Grants() []string { return a.pol.Grants() }
+func (a *App) Grants() []string { return a.policy().Grants() }
 
 // ClearGrants removes all active session-scoped command grants and records the
 // clear in the session log so a resumed session does not restore them.
 func (a *App) ClearGrants() {
-	a.pol.ClearGrants()
+	a.policy().ClearGrants()
 
 	a.storeMu.Lock()
 	store := a.store
@@ -986,11 +1035,19 @@ func (a *App) StartSession(getenv func(string) string) {
 	a.loadAndStoreSessionPrompt(getenv)
 }
 
-// promptState returns the session system prompt under promptMu.
+// promptState returns the session system prompt under promptMu, followed by the
+// active agent profile's section when there is one. The section is added here,
+// on every read, and never stored in systemPrompt, so a switch of profile
+// replaces it instead of adding a second and none leaves only the base prompt.
 func (a *App) promptState() string {
 	a.promptMu.Lock()
-	defer a.promptMu.Unlock()
-	return a.systemPrompt
+	base := a.systemPrompt
+	a.promptMu.Unlock()
+	p, ok := a.activeProfile()
+	if !ok {
+		return base
+	}
+	return strings.TrimRight(base, "\n") + "\n\n" + p.PromptSection()
 }
 
 // contextState returns the loaded project-context file and its size under
@@ -1069,7 +1126,7 @@ func (a *App) AcquireLock() error {
 // Close cancels everything and waits, briefly, for in-flight tools. It then
 // closes the session store and abandons (see abandonEmpty) a session created
 // by this process that holds no content (a zero-byte file, or one holding only
-// model_changed lines), and a /new session still waiting to be installed. It
+// model_changed and agent_changed lines), and a /new session still waiting to be installed. It
 // releases the workspace lock after those files are gone. Setting closed and
 // the abandon steps run under storeMu, which
 // NewSession and ensureStore also hold while they create a session file, so no
@@ -1100,7 +1157,7 @@ func (a *App) Close() {
 	a.closed = true
 	// C51: a /new session still waiting to be installed, then the live one,
 	// are abandoned if they hold no content (zero bytes, or only model_changed
-	// lines; see abandonEmpty). The pending one goes first so index.json is
+	// and agent_changed lines; see abandonEmpty). The pending one goes first so index.json is
 	// walked back through the chain in order. A session without an origin (a
 	// resumed one) is never abandoned.
 	if p := a.pending; p != nil {
@@ -1163,6 +1220,7 @@ func (a *App) ensureStore() (*session.Store, *session.Layout, error) {
 	a.origin = origin
 	a.currentSessionID = sessionID
 	a.recordMainChoice(store)
+	a.recordAgentChoice(store)
 	// Reset token totals for the new session
 	a.sessionTokensIn = 0
 	a.sessionTokensOut = 0
@@ -1221,15 +1279,16 @@ func randomSessionID() string {
 
 // abandonEmpty removes a session file that holds no content and, when
 // index.json still points at it, puts the workspace's index entry back to what
-// it was before the session was created (see restorePoint). When the
-// workspace had no entry before, the entry is deleted. A file holds no content
-// when it is zero bytes or when every line in it is a model_changed event
-// (session.HoldsOnlyModelChanged): a session opened under a main-endpoint
-// override writes that line first, and with nothing after it there is nothing
-// to resume. The store must already be closed so its buffer is flushed. A nil
-// origin (a resumed session), a missing file, an unreadable file or a file
-// with any other event is left alone. Errors are ignored: this is best-effort
-// tidying on a path (quit, /new) that must not fail or hang.
+// it was before the session was created (see restorePoint). When the workspace
+// had no entry before, the entry is deleted. A file holds no content when it is
+// zero bytes or when every line in it is a model_changed or an agent_changed
+// event (session.HoldsOnlyChoices): a session opened under a main-endpoint
+// override or an agent profile writes those lines first, and with nothing after
+// them there is nothing to resume. The store must already be closed so its
+// buffer is flushed. A nil origin (a resumed session), a missing file, an
+// unreadable file or a file with any other event is left alone. Errors are
+// ignored: this is best-effort tidying on a path (quit, /new) that must not
+// fail or hang.
 func (a *App) abandonEmpty(layout *session.Layout, origin *sessionOrigin) {
 	a.abandonMu.Lock()
 	defer a.abandonMu.Unlock()
@@ -1247,8 +1306,8 @@ func (a *App) abandonEmptyLocked(layout *session.Layout, origin *sessionOrigin) 
 		return
 	}
 	if info.Size() != 0 {
-		onlyModel, err := session.HoldsOnlyModelChanged(origin.path)
-		if err != nil || !onlyModel {
+		onlyChoices, err := session.HoldsOnlyChoices(origin.path)
+		if err != nil || !onlyChoices {
 			return
 		}
 	}
@@ -1407,7 +1466,7 @@ func (a *App) discardFailedCreate(layout *session.Layout, origin *sessionOrigin)
 //
 // The new session file and its index.json entry are written up front. If the
 // process quits while the file holds no content (during the wait, or after /new
-// with nothing sent; a file with only model_changed lines holds none), Close
+// with nothing sent; a file with only model_changed and agent_changed lines holds none), Close
 // removes the file and puts index.json back to the entry it replaced
 // (abandonEmpty). A session holding no content that /new replaces is removed
 // the same way. A resumed session is never removed. If Close has already run,
@@ -1432,8 +1491,8 @@ func (a *App) NewSession(getenv func(string) string) error {
 	// (closed is seen, no file is made) or wholly after it (Close finds the new
 	// session, parked or by then installed, and abandons it if it still holds
 	// no content, while it still holds the lock). So a file this creates that
-	// holds no content (zero bytes, or only model_changed lines) is never on
-	// disk once Close has released the lock. storeMu is held only for the file
+	// holds no content (zero bytes, or only model_changed and agent_changed
+	// lines) is never on disk once Close has released the lock. storeMu is held only for the file
 	// I/O here, as ensureStore holds it, never across the turn wait below.
 	a.storeMu.Lock()
 	store, layout, sessionID, origin, err := a.createSessionStore()
@@ -1445,8 +1504,8 @@ func (a *App) NewSession(getenv func(string) string) error {
 	}
 	// Park the new session where Close can see it: if the process quits while
 	// we wait below, Close abandons it instead of leaving a file that holds no
-	// content (zero bytes, or only model_changed lines) with index.json
-	// pointing at it (C51).
+	// content (zero bytes, or only model_changed and agent_changed lines) with
+	// index.json pointing at it (C51).
 	a.pending = &pendingSession{store: store, layout: layout, origin: origin}
 	a.storeMu.Unlock()
 
@@ -1485,8 +1544,8 @@ func (a *App) NewSession(getenv func(string) string) error {
 // It returns errAppClosing, installing nothing, if Close has already run;
 // Close has then dealt with the pending store itself. The old session is
 // abandoned (see abandonEmpty) if it was created by this process and holds no
-// content (zero bytes, or only model_changed lines); a resumed session has no
-// origin and is left alone.
+// content (zero bytes, or only model_changed and agent_changed lines); a resumed
+// session has no origin and is left alone.
 func (a *App) installSession(store *session.Store, layout *session.Layout, sessionID string, origin *sessionOrigin) error {
 	a.storeMu.Lock()
 	if a.closed {
@@ -1503,6 +1562,7 @@ func (a *App) installSession(store *session.Store, layout *session.Layout, sessi
 	a.origin = origin
 	a.currentSessionID = sessionID
 	a.recordMainChoice(store)
+	a.recordAgentChoice(store)
 	a.conv = &agent.Conversation{}
 	a.sessionTokensIn = 0
 	a.sessionTokensOut = 0
@@ -1532,7 +1592,7 @@ func (a *App) installSession(store *session.Store, layout *session.Layout, sessi
 	a.touchedFilesSeen = make(map[string]bool)
 	a.mu.Unlock()
 
-	a.pol.ClearGrants()
+	a.policy().ClearGrants()
 
 	// Last, so a late message from the old session is fenced out from here on.
 	// bumpGeneration also waits for any delivery of the old generation that is
@@ -1612,6 +1672,11 @@ func (a *App) ResumeLastSession() error {
 		a.log.Debug("failed to update session index", "error", err)
 	}
 
+	// The agent profile is restored before the grants are replayed, so they meet
+	// the policy that will decide: a careful or read-only profile's policy refuses
+	// a replayed grant, which restoreGrants logs and skips.
+	endpointBefore := a.mainEndpoint()
+	agentChanged, agentNotice := a.restoreAgentChoice(path, store)
 	a.restoreGrants(path)
 	restored, choiceNotice := a.restoreMainChoice(path, store)
 
@@ -1619,8 +1684,9 @@ func (a *App) ResumeLastSession() error {
 	a.store = store
 	a.layout = layout
 	a.currentSessionID = id
-	// Seed the totals from this session's own log. usage.json holds the totals of every
-	// session that uses the same data root, so it is not read here. A load error leaves the totals at zero.
+	// Seed the totals from this session's own log. usage.json holds the totals of
+	// every session that uses the same data root, so it is not read here. A load
+	// error leaves the totals at zero.
 	a.sessionTokensIn = 0
 	a.sessionTokensOut = 0
 	a.sessionTokensRead = 0
@@ -1654,7 +1720,13 @@ func (a *App) ResumeLastSession() error {
 	if choiceNotice != "" {
 		msgs = append(msgs, tui.NoticeMsg{Text: choiceNotice})
 	}
-	if restored {
+	if agentNotice != "" {
+		msgs = append(msgs, tui.NoticeMsg{Text: agentNotice})
+	}
+	if agentChanged {
+		msgs = append(msgs, a.agentChangedMsg())
+	}
+	if restored || a.mainEndpoint() != endpointBefore {
 		msgs = append(msgs, a.modelChangedMsg(a.mainEndpoint()))
 	}
 	msgs = append(msgs, sessionUsageMsgFor(
@@ -1685,7 +1757,7 @@ func (a *App) restoreGrants(path string) {
 			a.log.Debug("skipping unknown grant action", "action", g.Action)
 			continue
 		}
-		if err := a.pol.Grant(op, argv); err != nil {
+		if err := a.policy().Grant(op, argv); err != nil {
 			a.log.Debug("restored grant rejected by policy", "action", g.Action, "pattern", g.Pattern, "error", err)
 		}
 	}
@@ -1801,18 +1873,17 @@ func (a *App) transcriptToItems(trans session.Transcript) []tui.Item {
 	return items
 }
 
-// mainEndpoint returns the endpoint that plays the main role for this run: the
-// session override when one is set, otherwise cfg.MainEndpoint(). Every reader
-// of the main role on the request path, in /status, in onboarding, in usage
-// pricing and in fallback resolution goes through it, so inside the App
-// cfg.MainEndpoint is called only here.
+// mainEndpoint returns the endpoint that plays the main role for this run, in
+// this order: the session override when one is set; the quick role's endpoint
+// when the active agent profile names the quick role, which is [models].quick,
+// or the configured main when that is unset (model.Roles.Endpoint); otherwise
+// cfg.MainEndpoint(). Every reader of the main role on the request path, in
+// /status, in onboarding, in usage pricing and in fallback resolution goes
+// through it, so inside the App cfg.MainEndpoint is called only here.
 func (a *App) mainEndpoint() string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.mainOverride != "" {
-		return a.mainOverride
-	}
-	return a.cfg.MainEndpoint()
+	return a.endpointFor(a.mainOverride, a.profile)
 }
 
 // SetGetenv sets the environment lookup that envLookup returns. Called once from
@@ -1889,6 +1960,9 @@ func (a *App) ModelChoices() []Choice {
 // means none resolves). Naming the endpoint already in use returns nil and does
 // nothing else (no event, no message); that test runs after the opMu try, the
 // existence check and the key check, and before the turn and compaction check.
+// The exception is an endpoint that only the active agent profile's quick role
+// puts in use, with no override set: naming it is a choice that beats the
+// profile, so it is made like any other (profileChoosesMain).
 // Otherwise it sets the override under mu, in the same hold as the busy check
 // so a turn cannot start between them (a turn starts only under opMu), records
 // model_changed when a session store is open, and sends the TUI a
@@ -1910,10 +1984,11 @@ func (a *App) SetMainEndpoint(name string) error {
 	}
 
 	// Switching to the endpoint already in use changes nothing, so it writes no
-	// event and sends no message. opMu is held, and every write to the override
+	// event and sends no message, unless an agent profile is what puts it in use
+	// (see the doc comment). opMu is held, and every write to the override
 	// outside this function is made before the TUI starts or under opMu, so the
 	// answer cannot go stale before the set below.
-	if name == a.mainEndpoint() {
+	if name == a.mainEndpoint() && !a.profileChoosesMain() {
 		return nil
 	}
 
@@ -2009,7 +2084,9 @@ const resumeModelNotice = "this session last used %s, which is unavailable (%s);
 // ActiveModelInfo returns the model name and context window for the active
 // endpoint as plain TUI status fields (tui.Status), so the catalog lookup runs
 // here. The forbidden map in internal/arch/imports_test.go bars internal/tui
-// from importing internal/model and internal/provider.
+// from importing internal/model and internal/provider. Agent is the active agent
+// profile's name, and empty for none; the name is all of the profile the TUI is
+// given.
 func (a *App) ActiveModelInfo() tui.Status {
 	epName := a.mainEndpoint()
 	ep, ok := a.cfg.Provider.Endpoints[epName]
@@ -2017,7 +2094,7 @@ func (a *App) ActiveModelInfo() tui.Status {
 		return tui.Status{}
 	}
 	info := a.catalog.Lookup(ep.Model)
-	return tui.Status{Endpoint: epName, Model: info.ID, ContextWindow: info.ContextWindow}
+	return tui.Status{Endpoint: epName, Model: info.ID, ContextWindow: info.ContextWindow, Agent: a.agentName()}
 }
 
 // StatusInfo returns the plain facts the /status command needs. It never
@@ -2094,6 +2171,7 @@ func (a *App) StatusInfo(getenv func(string) string) tui.StatusInfoMsg {
 		ActiveGrants:       grantsCount,
 		Budget:             budget,
 		ProjectPolicy:      projectPolicyStatus(a.cfg.Policy),
+		Agent:              a.agentName(),
 	}
 }
 
@@ -3082,7 +3160,8 @@ func (a *App) adaptTurnEvent(ev agent.Event, textBlock, thinkingBlock *int64, ca
 		}
 
 	case agent.EventError:
-		// Turn returns the same error after the stream ends, so we surface it as TurnErrorMsg from the final return path rather than duplicating it here.
+		// Turn returns the same error after the stream ends, so we surface it as
+		// TurnErrorMsg from the final return path rather than duplicating it here.
 		return nil
 	}
 
@@ -3090,11 +3169,12 @@ func (a *App) adaptTurnEvent(ev agent.Event, textBlock, thinkingBlock *int64, ca
 }
 
 // turnEventMsgs returns the TUI messages for one agent event of a turn, in the
-// order RunTurn queues them (and the outbox delivers them): first what adaptTurnEvent makes, then the cut-off
-// notice when the event ends a message that stopped at the output limit. The
-// notice comes second so that the tool id adaptTurnEvent allocates for a
-// ToolCallStart is in callIDs when the tracker reads it. maxTokens is the limit
-// sent with the turn's requests (agent.Agent.MaxTokens).
+// order RunTurn queues them (and the outbox delivers them): first what
+// adaptTurnEvent makes, then the cut-off notice when the event ends a message
+// that stopped at the output limit. The notice comes second so that the tool id
+// adaptTurnEvent allocates for a ToolCallStart is in callIDs when the tracker
+// reads it. maxTokens is the limit sent with the turn's requests
+// (agent.Agent.MaxTokens).
 func (a *App) turnEventMsgs(ev agent.Event, textBlock, thinkingBlock *int64, callIDs map[string]int64, modelID string, cutOff *cutOffTracker, maxTokens int) []tea.Msg {
 	msgs := a.adaptTurnEvent(ev, textBlock, thinkingBlock, callIDs, modelID)
 	return append(msgs, cutOff.observe(ev, callIDs, maxTokens)...)
@@ -3186,9 +3266,10 @@ func turnErrorDetail(err error) string {
 // type AND the specific argv must be acceptable, and session grants must not
 // be disabled (e.g. by concurrent instance contention).
 func (a *App) canApproveForSession(op policy.Operation, argv []string) bool {
+	pol := a.policy() // read once, so both answers come from one policy
 	return !a.sessionGrantsDisabled &&
-		a.pol.CanApproveForSession(op) &&
-		a.pol.CanGrant(op, argv)
+		pol.CanApproveForSession(op) &&
+		pol.CanGrant(op, argv)
 }
 
 // Request asks the user for approval, blocking until the user responds or a
@@ -3314,7 +3395,7 @@ func (a *App) Resolve(id int64, outcome ApprovalOutcome) {
 	var grantErr error
 	if outcome == ApprovalOutcomeSession {
 		grantAttempted = true
-		if err := a.pol.Grant(app.operation, app.argv); err != nil {
+		if err := a.policy().Grant(app.operation, app.argv); err != nil {
 			// Record the grant error in the approval struct so Request can return it
 			// before the approval is deleted from the map.
 			a.approveMu.Lock()
@@ -3376,9 +3457,10 @@ func (a *App) Resolve(id int64, outcome ApprovalOutcome) {
 // the internal ApprovalOutcome type and the public policy.Decision return type.
 // The tool's apply_patch calls this method expecting policy.Decision back.
 // This method converts the internal ApprovalOutcome to the decision the tool expects:
-// - ApprovalOutcomeOnce → DecisionAllow (allow this operation once)
-// - ApprovalOutcomeSession → DecisionSession (allow and record a grant, or DecisionAllow if grant failed)
-// - ApprovalOutcomeDeny or ApprovalOutcomeCancelled → DecisionDeny (deny the operation)
+//   - ApprovalOutcomeOnce → DecisionAllow (allow this operation once)
+//   - ApprovalOutcomeSession → DecisionSession (allow and record a grant, or
+//     DecisionAllow if grant failed)
+//   - ApprovalOutcomeDeny or ApprovalOutcomeCancelled → DecisionDeny (deny the operation)
 func (a *App) RequestToolApproval(ctx context.Context, req tool.ApprovalRequest) policy.Decision {
 	// Convert tool.ApprovalRequest to app.ApprovalRequest, carrying over the
 	// invocation-mapped ID and the operation payload.
@@ -3390,7 +3472,8 @@ func (a *App) RequestToolApproval(ctx context.Context, req tool.ApprovalRequest)
 		Changes:     req.Changes,
 	}
 
-	// Get the approval outcome and any grant error (blocks until user responds or context is cancelled).
+	// Get the approval outcome and any grant error (blocks until user responds or
+	// context is cancelled).
 	outcome, grantErr := a.Request(ctx, appReq)
 
 	// If session approval was chosen, check if the grant actually succeeded.

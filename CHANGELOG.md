@@ -7,8 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Agent profiles.** A profile is a named Markdown preset, chosen with `--agent NAME` at start or with `/agent`. It can choose a model role, keep only some of the tools, apply the `careful` or `read-only` policy preset, and add instructions for the model. Profiles come from the built-in `review` profile, your global agents folder and the project's `.kirsch/agents`. A profile only ever tightens what the configuration allows. Its choice is recorded in the session and restored on resume, and the status bar and `/status` show the profile in use. Spec: plan amendment 112.
+
 ### Changed
 
+- **The model hears why a skipped tool call was not run.** A call that Kirsch does not run because an earlier call in the same reply failed, or because a profile removed a tool, is answered with the reason, rather than a bare result that did not say why. A skipped call after a refused one no longer reads as a refusal of its own. Spec: plan amendment 112 (6) and (13).
 - **Every message you send has a gutter.** Each row of a message you typed, or sent through a custom command, starts with a marker: `│` for the first row of a line, `┆` for a row that continues the line after a space the wrap dropped, and `┼` for a row that continues it with nothing dropped. Where Unicode is not available the markers are `|`, `:` and `+`. Replies and notices are unchanged. Spec: ui-spec §3.1; plan amendment 111 (13).
 
 ## [0.1.5] — 2026-11-24

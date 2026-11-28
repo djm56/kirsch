@@ -55,7 +55,8 @@ type allowlistEntry struct {
 // are protected by the mutex. ForPatch and CanApproveForSession do not access the mutex.
 type Policy struct {
 	mu sync.RWMutex
-	// allowlist holds the built-in command patterns and the extra entries given to New.
+	// allowlist holds the command patterns that pre-approve a command: the built-in
+	// ones and the extra entries given to New, or nothing for NewWithoutAllowlist.
 	allowlist []allowlistEntry
 	// allowSessionScopedGrants controls whether Grant() is enabled (config: allow_session_scoped_grants).
 	// Set during New() and never written after; no lock needed for reads.
@@ -86,6 +87,22 @@ func New(allowSessionScopedGrants, requireApprovalForPatches, requireApprovalFor
 	for _, e := range extra {
 		allowlist = append(allowlist, allowlistEntry(e))
 	}
+	return newPolicy(allowlist, allowSessionScopedGrants, requireApprovalForPatches, requireApprovalForCommands)
+}
+
+// NewWithoutAllowlist creates a Policy whose allowlist is empty: it holds
+// neither the entries New always adds nor any extra ones. With command approval
+// required, a command is then allowed only by a session grant (when grants are
+// enabled), and every other command asks. It exists for a caller that must
+// withhold the allowlist altogether, which New cannot do. The allowlist is
+// fixed from here on.
+func NewWithoutAllowlist(allowSessionScopedGrants, requireApprovalForPatches, requireApprovalForCommands bool) *Policy {
+	return newPolicy(nil, allowSessionScopedGrants, requireApprovalForPatches, requireApprovalForCommands)
+}
+
+// newPolicy builds a Policy over allowlist and the three settings. New and
+// NewWithoutAllowlist differ only in the allowlist they pass.
+func newPolicy(allowlist []allowlistEntry, allowSessionScopedGrants, requireApprovalForPatches, requireApprovalForCommands bool) *Policy {
 	return &Policy{
 		allowlist:                  allowlist,
 		allowSessionScopedGrants:   allowSessionScopedGrants,

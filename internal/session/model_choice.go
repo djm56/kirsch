@@ -56,13 +56,14 @@ func LoadModelChoice(path string) (choice ModelChoice, ok bool, err error) {
 	return choice, ok, nil
 }
 
-// HoldsOnlyModelChanged reports whether the JSONL session log at path holds no
-// event other than model_changed: true for a file with no lines or with only
-// model_changed lines, false as soon as a line has any other type. A line that
-// is not valid JSON counts as another event, so a torn or damaged file is
-// reported as holding content and is kept by the caller. It reads each line's
-// type the way LoadModelChoice does.
-func HoldsOnlyModelChanged(path string) (bool, error) {
+// HoldsOnlyChoices reports whether the JSONL session log at path holds no
+// event other than model_changed and agent_changed, the two lines a session
+// writes to say which endpoint and which agent profile it opened under: true for
+// a file with no lines or with only those lines, false as soon as a line has any
+// other type. A line that is not valid JSON counts as another event, so a torn or
+// damaged file is reported as holding content and is kept by the caller. It reads
+// each line's type the way LoadModelChoice does.
+func HoldsOnlyChoices(path string) (bool, error) {
 	// #nosec G304 -- path is caller-supplied; containment is the caller's
 	// responsibility, matching LoadModelChoice.
 	f, err := os.Open(path)
@@ -80,7 +81,10 @@ func HoldsOnlyModelChanged(path string) (bool, error) {
 		var base struct {
 			Type string `json:"type"`
 		}
-		if err := json.Unmarshal(line, &base); err != nil || base.Type != eventTypeModelChanged {
+		if err := json.Unmarshal(line, &base); err != nil {
+			return false, nil
+		}
+		if base.Type != eventTypeModelChanged && base.Type != eventTypeAgentChanged {
 			return false, nil
 		}
 	}

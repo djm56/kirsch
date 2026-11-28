@@ -9,6 +9,7 @@ import (
 // Status is the status bar's data. ui-spec §2.3.
 type Status struct {
 	Endpoint        string   // endpoint name, e.g. "anthropic"; the status bar shows "Endpoint/Model" when it is set
+	Agent           string   // active agent profile's name; empty for none, and then the status bar shows no agent
 	Model           string   // e.g. "claude-sonnet-5-5"
 	Family          string   // precomputed for the truncation ladder; derived from Model if empty
 	Tokens          int      // last call's total tokens; shown only while no session totals exist (SessionTokens* all zero)
@@ -44,6 +45,9 @@ const outputReserve = 4096
 //
 // "model" in every rung above is "endpoint/model" when Status.Endpoint is set,
 // and the bare model otherwise; the family-only rung is always the bare family.
+// With Status.Agent set, "model" is that followed by " · agent NAME" on every rung
+// that has a model, and one more rung, the model without the agent, comes before
+// the family-only rung.
 //
 // Narrower than the wide layout no token figure is shown. The per-call figure
 // (Status.Tokens) is never a fallback once session totals exist.
@@ -155,24 +159,34 @@ func (m Model) statusRow(lay Layout) string {
 	if m.status.Endpoint != "" {
 		label = m.status.Endpoint + "/" + m.status.Model
 	}
+	// An active agent profile follows the model as "agent NAME" on every rung that
+	// shows the model; the last rung with the model drops it, then the family-only
+	// rung drops the model too.
+	shown := label
+	if m.status.Agent != "" {
+		shown = label + dot + "agent " + m.status.Agent
+	}
 
 	candidates := []variant{}
 	if lay.ShowTokens {
 		if hasSessionTokens {
 			candidates = append(candidates,
-				build(label, tokensDetailCost, true),
-				build(label, tokensDetail, true),
-				build(label, tokensSessionSum, true),
+				build(shown, tokensDetailCost, true),
+				build(shown, tokensDetail, true),
+				build(shown, tokensSessionSum, true),
 			)
 		} else {
-			candidates = append(candidates, build(label, tokensLastCall, true))
+			candidates = append(candidates, build(shown, tokensLastCall, true))
 		}
 	}
 	candidates = append(candidates,
-		build(label, tokensNone, true),
-		build(label, tokensNone, false),
-		build(m.status.Family, tokensNone, false),
+		build(shown, tokensNone, true),
+		build(shown, tokensNone, false),
 	)
+	if shown != label {
+		candidates = append(candidates, build(label, tokensNone, false))
+	}
+	candidates = append(candidates, build(m.status.Family, tokensNone, false))
 
 	if spinner != "" {
 		// Last resort: the bare spinner, no verb.

@@ -1354,3 +1354,35 @@ func TestRequireApprovalForCommands(t *testing.T) {
 		t.Errorf("false: ForCommand = %v, want DecisionAllow", got)
 	}
 }
+
+// TestNewWithoutAllowlist: entry points New and NewWithoutAllowlist, with command
+// approval required. A command New's allowlist pre-approves is allowed by New (the
+// control, one run apart) and asks under NewWithoutAllowlist; a command that only a
+// session grant covers is still allowed by NewWithoutAllowlist once granted, so
+// the constructor drops the allowlist and nothing else.
+func TestNewWithoutAllowlist(t *testing.T) {
+	builtin := []string{"go", "test"}
+	granted := []string{"make", "build"}
+
+	with := New(true, true, true)
+	if got, _ := with.ForCommand(builtin); got != DecisionAllow {
+		t.Fatalf("control: New decides %v for %v, want DecisionAllow", got, builtin)
+	}
+
+	without := NewWithoutAllowlist(true, true, true)
+	if got, _ := without.ForCommand(builtin); got != DecisionAskUser {
+		t.Errorf("NewWithoutAllowlist decides %v for %v, want DecisionAskUser", got, builtin)
+	}
+	if got, _ := without.ForCommand(granted); got != DecisionAskUser {
+		t.Fatalf("before the grant: %v, want DecisionAskUser", got)
+	}
+	if err := without.Grant(OperationCommand, granted); err != nil {
+		t.Fatalf("Grant: %v", err)
+	}
+	if got, _ := without.ForCommand(granted); got != DecisionAllow {
+		t.Errorf("after the grant: %v, want DecisionAllow", got)
+	}
+	if got, _ := without.ForPatch(nil); got != DecisionAskUser {
+		t.Errorf("ForPatch = %v, want DecisionAskUser (the settings are kept)", got)
+	}
+}

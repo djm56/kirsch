@@ -2677,7 +2677,242 @@ Restore the test config with the block from the start of this section, so later 
 - **Refused allow entries, as the operator sees them.** Not observed in a pty step. The crew saw the refusal line `warning: …: policy.allow entry "sh -c *" refused: a shell or runner cannot be allowlisted` on standard error from `kirsch trust`, in a run outside the pty.
 - **A real Terminal window.** Not observed by the crew. The crew ran Kirsch through a pseudo-terminal with the size set to 100 columns and 30 rows, answered the terminal's cursor and device queries, and read the screen from its output.
 
-*Test steps to be added when m6-d13 lands.*
+### m6-d13 — agent profiles
+
+**Technical checks (crew)**
+
+Run these from the top folder of Kirsch. Each command names its expected result.
+The outputs were captured on 2026-11-28 with Go 1.26.11 (the toolchain in `go.mod`),
+on the working tree that holds the m6-d13 changes, before the m6-d13 commit. The go
+test runs used a scratch `HOME` with the XDG variables unset, so they did not touch
+your real data or config folders. No `GOTOOLCHAIN` override was set.
+
+1. `go test -count=1 -run 'Agent|Profile|Precedence|Overlay|Refus|Builtin|Role|Resume|Reload|Grant|Skipped|Cancel|Loop|Choice|Picker|Status' ./internal/agent/ ./internal/app/ ./internal/session/ ./internal/command/ ./cmd/kirsch/ ./internal/arch/`
+   Expected: a line starting `ok` for each package named, no line starting `FAIL`, no line reading `[no tests to run]`, then the prompt returns.
+
+   ```
+   ok  	github.com/djm56/kirsch/internal/agent	0.915s
+   ok  	github.com/djm56/kirsch/internal/app	10.670s
+   ok  	github.com/djm56/kirsch/internal/session	1.303s
+   ok  	github.com/djm56/kirsch/internal/command	1.576s
+   ok  	github.com/djm56/kirsch/cmd/kirsch	4.480s
+   ok  	github.com/djm56/kirsch/internal/arch	4.044s
+   ```
+
+   The same command with `-v` added printed 424 `--- PASS` lines and no `--- FAIL` line, so the pass is not an empty run.
+
+2. `go test -count=1 -run 'Agent|Profile|Status|Help|Slash|Reload|Picker' ./internal/tui/`
+   Expected: a line starting `ok`, no line starting `FAIL`, then the prompt returns.
+
+   ```
+   ok  	github.com/djm56/kirsch/internal/tui	2.815s
+   ```
+
+   The same command with `-v` added printed 88 `--- PASS` lines and no `--- FAIL` line.
+
+3. `go test -count=1 ./internal/arch/`
+   Expected: a line starting `ok`. This is the import-rule test. It passes with `internal/agent` importing `internal/command`.
+
+   ```
+   ok  	github.com/djm56/kirsch/internal/arch	7.094s
+   ```
+
+4. Build a binary into a scratch folder and run the two start-up checks that stop before the screen opens. Make the scratch folder with `S=$(mktemp -d)`, then build with `go build -o "$S/kirsch" ./cmd/kirsch`. Run the checks with `HOME` and both XDG folders inside `$S`, from a Git repository inside `$S`, so the workspace is found:
+
+   ```bash
+   env -u XDG_DATA_HOME -u XDG_CONFIG_HOME -u XDG_STATE_HOME HOME="$S/home" XDG_CONFIG_HOME="$S/home/cfg" XDG_STATE_HOME="$S/home/state" "$S/kirsch" --agent nosuch; echo "exit $?"
+   env -u XDG_DATA_HOME -u XDG_CONFIG_HOME -u XDG_STATE_HOME HOME="$S/home" XDG_CONFIG_HOME="$S/home/cfg" XDG_STATE_HOME="$S/home/state" "$S/kirsch" --help | grep agent
+   ```
+
+   Expected: the first prints one line and then `exit 1`. The second prints the `--agent` line of the help text. The crew's output:
+
+   ```
+   kirsch: --agent: unknown agent "nosuch"; the agents are: none, review
+   exit 1
+     --agent <name>      use this agent profile for this run; "none" means no profile
+   ```
+
+   The crew also ran `--agent ''`, which gave the same error with an empty name in the quotes and exit 1.
+
+**Fake endpoint**
+
+The fake endpoint can produce plain text replies. It can also produce `read_file`
+calls only: with `--repeat-tool`, every reply is the same `read_file` call; with
+`--tool-cut-off`, the first reply is a cut-off `read_file` call. It cannot request
+`apply_patch` or `run_command`. The steps below say which ones need a `read_file`
+request, and which need a file change or a command. Those last cannot run on the fake,
+and they are marked **fake: no**.
+
+**Your steps (operator)**
+
+**Execution context for this section.** Each start runs in the Kirsch tab, in a Terminal in which you have sourced `scripts/m6-test-env.sh` (without a pipe). The workspace is the practice repository, `~/kirsch-m6-test/repo`. Each step's expected output is taken from the code and is not yet run unless the step says it was observed. A line marked *expected* is a prediction to check, not evidence.
+
+Before the setup block, in the Kirsch tab, run:
+
+```bash
+source scripts/m6-test-env.sh
+unset ANTHROPIC_API_KEY KIRSCH_ANTHROPIC_API_KEY
+export FAKE_ENDPOINT_KEY=key-m6d13-check
+mkdir -p ~/kirsch-m6-test/config/kirsch/agents ~/kirsch-m6-test/repo/.kirsch/agents
+cat > ~/kirsch-m6-test/config/kirsch/config.toml <<'EOF'
+[session]
+storage_dir = "~/kirsch-m6-test/data"
+
+[provider.fake]
+base_url = "http://127.0.0.1:8789/v1"
+auth = "x-api-key"
+api_key_env = "FAKE_ENDPOINT_KEY"
+model = "fake-model"
+
+[models]
+main = "fake"
+EOF
+cd ~/kirsch-m6-test/repo
+```
+
+If `"$KIRSCH_BIN"` is not found, the setup script says to run `npm run build` first.
+
+Then write the test profiles, in the same Kirsch tab:
+
+```bash
+cat > ~/kirsch-m6-test/repo/.kirsch/agents/careful-check.md <<'EOF'
+---
+description: Careful check for m6-d13
+policy: careful
+---
+Answer in one sentence. Do not run commands.
+EOF
+cat > ~/kirsch-m6-test/repo/.kirsch/agents/refuse-read.md <<'EOF'
+---
+description: Offers list_files only
+tools: list_files
+---
+Answer in one sentence.
+EOF
+cat > ~/kirsch-m6-test/repo/.kirsch/agents/accent.md <<'EOF'
+---
+description: café check
+---
+Answer in one sentence.
+EOF
+```
+
+In a second Terminal tab, in the Kirsch folder, start the fake endpoint and leave it running:
+
+```bash
+python3 scripts/m6-fake-endpoint.py --port 8789 --sequence 200 --text "Fake one reply: the main endpoint answered."
+```
+
+Before each launch of Kirsch, run this in the Kirsch tab:
+
+```bash
+echo "$XDG_CONFIG_HOME"
+echo "$XDG_STATE_HOME"
+echo "$(cd ~/kirsch-m6-test/data && pwd -P)"
+```
+
+The first line must end in `kirsch-m6-test/config`, the second in `kirsch-m6-test/state`, and the third in `kirsch-m6-test/data`. If one does not, stop, and do not start Kirsch.
+
+**Step 1 — `--agent review` at start, and the status bar and `/status` show it.** Run `"$KIRSCH_BIN" --agent review`. Wait for the status bar. Then type `/status` and press Enter. Then type `/quit`, and press Enter.
+
+*Expected (from the code, not yet run):* the status bar reads `fake/fake-model · agent review`, followed by the state. The `/status` notice has `agent review` between `endpoint fake` and `base_url`.
+
+- [ ] m6-d13 step 1a: the status bar shows `agent review` after the model. Not observed. Fake: not needed, status only.
+- [ ] m6-d13 step 1b: `/status` shows `agent review` between `endpoint` and `base_url`. Not observed.
+
+**Step 2 — a removed tool is refused, and the model is told why.**
+
+Part A, the file-change refusal, is **fake: no.** Start with `"$KIRSCH_BIN" --agent review`, and ask for a file change. The fake cannot request `apply_patch`, so no refusal can be seen here. *Expected (from the code):* the tool error for `apply_patch` reads `apply_patch is not available in agent review (read-only)`, and no patch is applied. Not observed.
+
+Part B is **fake: yes, with `--repeat-tool`.** In the second tab, stop the fake with Ctrl-C, then run:
+
+```bash
+python3 scripts/m6-fake-endpoint.py --port 8789 --sequence 200 --repeat-tool
+```
+
+In the Kirsch tab, run `"$KIRSCH_BIN" --agent refuse-read`, type `Read the README.`, and press Enter. The fake asks for `read_file`, which `refuse-read` does not offer. *Expected (from the code):* the tool result for `read_file` reads `read_file is not available in agent refuse-read (not in its tools list)`. Each repeat is refused the same way, so press Esc to stop the turn once you have seen the refusal.
+
+- [ ] m6-d13 step 2a: a file change under `review` gets `apply_patch is not available in agent review (read-only)`. Not observed. Fake: no.
+- [ ] m6-d13 step 2b: under `refuse-read`, the `read_file` call gets the refusal text with `(not in its tools list)`. Not observed. Fake: yes, with `--repeat-tool`.
+
+Type `/quit`, then press Enter, and restore the plain fake: in the second tab, stop it with Ctrl-C and start it again with the command from the top of this section.
+
+**Step 3 — the `/agent` picker: switch to a profile, and back to none.** Run `"$KIRSCH_BIN" --new`. Type `/agent` and press Enter.
+
+*Expected (from the code, not yet run):* the first row of the picker is `none`, with `no profile` beside it. The other rows are the profiles you have, each with its source and its description. Among them: `careful-check` with source `project`, and `refuse-read` with source `project`. Use Down to select `careful-check`, and press Enter. The status bar then shows `agent careful-check`. Type `/agent` again, select `none` with Up, and press Enter. The status bar shows no agent.
+
+- [ ] m6-d13 step 3a: the picker's first row is `none`. Not observed. Fake: not needed.
+- [ ] m6-d13 step 3b: after choosing `careful-check`, the status bar shows `agent careful-check`. Not observed.
+- [ ] m6-d13 step 3c: after choosing `none`, the status bar shows no `agent` part. Not observed.
+
+Type `/quit`, then press Enter.
+
+**Step 4 — a `policy: careful` project profile makes every command ask.** Run `"$KIRSCH_BIN" --agent careful-check`. Type `/status` and press Enter.
+
+*Expected (from the code, not yet run):* the status bar shows `agent careful-check`, and `/status` shows `agent careful-check`.
+
+Then ask the model to run `go test ./...`. **Fake: no.** The fake cannot request `run_command`, so no card can be seen here. *Expected (from the code):* a card asks for approval before the command runs, although `go test` normally runs without one, and no session approval is offered. Not observed.
+
+- [ ] m6-d13 step 4a: the status bar and `/status` show `agent careful-check`. Not observed.
+- [ ] m6-d13 step 4b: `go test ./...` asks for a card. Not observed. Fake: no.
+
+Type `/quit`, then press Enter.
+
+**Step 5 — a project profile with `é` is refused, and the same file in the global folder is accepted.** Run `"$KIRSCH_BIN" --new`.
+
+*Expected (from the code, not yet run):* at start, the transcript shows a notice that names the file by its full path, and reads, after the path, `skipped: line 2 (key "description") has a character outside printable ASCII (U+00E9); project agent profiles must be ASCII; put it in your global agents folder to use other characters`.
+
+Type `/quit`, then press Enter. Move the file to the global folder, in the Kirsch tab:
+
+```bash
+mv ~/kirsch-m6-test/repo/.kirsch/agents/accent.md ~/kirsch-m6-test/config/kirsch/agents/accent.md
+```
+
+Run `"$KIRSCH_BIN" --new` again, type `/agent`, and press Enter. *Expected (from the code):* `accent` is listed with source `global`, and the start shows no skip notice for it.
+
+- [ ] m6-d13 step 5a: the start notice names the file, U+00E9, and the advice `project agent profiles must be ASCII; put it in your global agents folder to use other characters`. Not observed.
+- [ ] m6-d13 step 5b: after the move, `/agent` lists `accent` with source `global`. Not observed.
+
+Type `/quit`, then press Enter.
+
+**Step 6 — `--agent nosuch` stops start-up.** In the Kirsch tab, run:
+
+```bash
+"$KIRSCH_BIN" --agent nosuch; echo "exit $?"
+```
+
+*Expected (from the code):* one line that names `--agent` and the unknown name, lists `none` first and then the profiles you have, and then `exit 1`. No screen opens. The crew saw this on a scratch copy (technical check 4), not in this test folder.
+
+- [ ] m6-d13 step 6a: the line starts `kirsch: --agent: unknown agent "nosuch"`, lists `none` first, and is followed by `exit 1`, with no screen. Not observed in this folder. Crew-observed on a scratch copy.
+
+**Step 7 — resume restores the profile.** Run `"$KIRSCH_BIN" --agent review`. Type `Hello`, and press Enter. The fake replies with `Fake one reply: the main endpoint answered.` Type `/quit`, and press Enter. Then run `"$KIRSCH_BIN" resume`. **Fake: not needed**, plain text is enough.
+
+*Expected (from the code, not yet run):* after resume, the status bar shows `agent review`, with no notice about the profile.
+
+- [ ] m6-d13 step 7a: after `kirsch resume`, the status bar shows `agent review`, and no fallback notice appears. Not observed.
+
+Type `/quit`, then press Enter.
+
+**Step 8 — resume falls back to none when the profile's file is gone.** Run `"$KIRSCH_BIN" --agent refuse-read`. Type `Hello`, and press Enter. Type `/quit`, and press Enter. In the Kirsch tab, delete the profile's file, which is inside the test folder only:
+
+```bash
+rm ~/kirsch-m6-test/repo/.kirsch/agents/refuse-read.md
+```
+
+Run `"$KIRSCH_BIN" resume`.
+
+*Expected (from the code, not yet run):* the transcript shows `this session last used agent "refuse-read", which is unavailable (no such agent); using none`, and the status bar shows no agent.
+
+- [ ] m6-d13 step 8a: the notice reads `this session last used agent "refuse-read", which is unavailable (no such agent); using none`, and the status bar shows no agent. Not observed.
+
+Type `/quit`, then press Enter. Stop the fake endpoint with Ctrl-C when the steps are done.
+
+**Not observed by the crew**
+
+- **Every step that starts Kirsch in a terminal (steps 1 to 5, 7 and 8).** Not observed. The crew ran no pseudo-terminal session for m6-d13. Every line marked *expected* in those steps is taken from the code.
+- **Step 2, part A, and step 4, the approval card for `go test`.** Not observed, and they cannot run on the fake endpoint, which cannot request `apply_patch` or `run_command`. The refusal text is checked by the tests `TestRefusalOfWithheldTool` and `TestCallsSkippedAfterARefusalSayWhy` in `internal/app`, which passed in technical check 1.
+- **Step 6.** Crew-observed on a scratch copy only, with the output in technical check 4.
+- **The model's reply to a refusal.** Not observed. The fake answers with fixed text, so no reply to a refused call was seen.
 
 ---
 

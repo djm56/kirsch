@@ -48,6 +48,10 @@ const (
 	// the session is using. The functions in model_choice.go read it; Resume
 	// ignores it.
 	eventTypeModelChanged = "model_changed"
+	// eventTypeAgentChanged is the JSONL type recording the agent profile the
+	// session is using, or "none". LoadAgentChoice in agent_choice.go reads it;
+	// Resume ignores it.
+	eventTypeAgentChanged = "agent_changed"
 )
 
 // baseEvent carries fields present on every JSONL line.
@@ -122,6 +126,15 @@ type modelChangedEvent struct {
 	baseEvent
 	Endpoint string `json:"endpoint"`
 	Model    string `json:"model"`
+}
+
+// agentChangedEvent records the agent profile a session is using: its name, or
+// "none" for no profile, and where the profile came from ("built-in", "global"
+// or "project"; empty for none).
+type agentChangedEvent struct {
+	baseEvent
+	Name   string `json:"name"`
+	Source string `json:"source"`
 }
 
 // toolCompletedEvent records the result of a tool call.
@@ -410,6 +423,15 @@ func marshalModelChanged(endpoint, model string) ([]byte, error) {
 		baseEvent: baseEvent{Version: eventVersion, Type: eventTypeModelChanged},
 		Endpoint:  endpoint,
 		Model:     model,
+	})
+}
+
+// marshalAgentChanged returns a JSONL line for an agent_changed event.
+func marshalAgentChanged(name, source string) ([]byte, error) {
+	return marshalLine(agentChangedEvent{
+		baseEvent: baseEvent{Version: eventVersion, Type: eventTypeAgentChanged},
+		Name:      name,
+		Source:    source,
 	})
 }
 

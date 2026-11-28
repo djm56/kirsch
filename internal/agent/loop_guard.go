@@ -37,9 +37,11 @@ var errLoopApproval = errors.New("agent: loop approval failed")
 // implement. Turn calls ApproveLoop, before invoking the call, when c would be
 // the repeats-th identical call in a row, repeats being at least loopThreshold.
 // A true answer lets the call run; false stops the turn with ErrLoopRejected.
-// An error ends the turn: the held call and each later call of its message get
-// a cancelled result, as on cancellation, and Turn returns the error wrapped
-// around errLoopApproval, so errors.Is still finds the approver's error.
+// An error ends the turn: the held call gets the bare cancelled result, each
+// later call of its message the skipped-call text naming cancelled
+// (shortCircuitResult), or the bare cancelled result when ctx is done by then,
+// and Turn returns the error wrapped around errLoopApproval, so errors.Is still
+// finds the approver's error.
 // ApproveLoop should return when ctx is done; Turn stops waiting for it then
 // in any case.
 type LoopApprover interface {
@@ -62,12 +64,12 @@ type loopGuard struct {
 // note counts c as the next call of the turn and returns the length of the run
 // it is now part of. The turn does not note every call it reaches. admit notes
 // the call it is given before it decides, so that call is noted whether it is
-// then allowed, refused or its approval fails, and it stays noted when ctx
-// finishes while it is in flight. Turn passes some calls to note without
+// then allowed, guard-rejected or its approval fails, and it stays noted when
+// ctx finishes while it is in flight. Turn passes some calls to note without
 // running them: an unknown tool and each call after it in its message, every
 // call of a cut-off message, and each call skipped after a sibling failed. A
-// call that follows a refused call, a call whose approval failed or a call
-// that was in flight when ctx finished is not noted, and neither is a call
+// call that follows a guard-rejected call, a call whose approval failed or a
+// call that was in flight when ctx finished is not noted, and neither is a call
 // reached after ctx is done. A call with a different key starts a new run of 1.
 func (g *loopGuard) note(c ToolCall) int {
 	k := callKey(c)
@@ -89,10 +91,10 @@ func (g *loopGuard) note(c ToolCall) int {
 // respectively.
 //
 // admit is for a known call that Turn is about to run. It notes the call
-// before it decides, so the call is noted whether it is then allowed, refused
-// or its approval fails. An unknown tool and each call after it in its message,
-// a call of a cut-off message and a call skipped after a sibling failed are
-// passed to note instead and are never put to the user.
+// before it decides, so the call is noted whether it is then allowed,
+// guard-rejected or its approval fails. An unknown tool and each call after it
+// in its message, a call of a cut-off message and a call skipped after a sibling
+// failed are passed to note instead and are never put to the user.
 func (g *loopGuard) admit(ctx context.Context, tools Tools, c ToolCall) (bool, error) {
 	repeats := g.note(c)
 	if repeats < loopThreshold {

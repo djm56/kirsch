@@ -208,6 +208,13 @@ type ModelChangedMsg struct {
 	ContextWindow int
 }
 
+// AgentChangedMsg tells the status bar which agent profile is in use. Name is the
+// profile's name, and empty for none. It is a plain string, so internal/tui
+// imports no agent package and is given nothing else of the profile.
+type AgentChangedMsg struct {
+	Name string
+}
+
 // BudgetMsg carries the estimated token count and model context window so the
 // status bar can show the budget indicator. It crosses the TUI-implementation
 // boundary as plain ints, so internal/tui imports no provider package.
@@ -276,6 +283,9 @@ type StatusInfoMsg struct {
 	CompactEndpoint string
 	CompactModel    string
 	CompactUnusable bool
+	// Agent is the active agent profile's name, or empty for none, which omits
+	// the part.
+	Agent string
 }
 
 // DiffResultMsg delivers the outcome of the /diff command's GetDiff call, which

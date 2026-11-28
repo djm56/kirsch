@@ -1178,6 +1178,102 @@ See [Tabs become spaces](usage.md#tabs-become-spaces).
 
 ---
 
+### My agent profile is skipped
+
+**What you see.** You added a file to `.kirsch/agents`, or to your global agents
+folder, but `/agent` does not list it. The transcript shows a notice at start, or
+after `/reload`, that names the file and says why it was skipped. Run `/reload` after
+you fix the file.
+
+Find the notice's words in the table:
+
+| The notice says | Why | What to do |
+|---|---|---|
+| `a character outside printable ASCII (U+00E9); project agent profiles must be ASCII` | A project file holds a character that is not plain ASCII, such as `é`, a curly quote, a dash, or a letter from another script | Take the character out of the project file, or move the file to your global agents folder |
+| `has a carriage return (U+000D), which Windows (CRLF) line endings put at the end of every line` | The file was saved with Windows line endings | Save it with Unix (LF) line endings. Your editor's line-ending setting does this |
+| `frontmatter is not closed with ---` | The block that starts with a first line of `---` has no closing `---` line | Add the `---` line that ends the frontmatter |
+| `line 2 (key "role"): the role must be main or quick` | A key's value is not one of the values the key takes | Correct the value. The keys and their values are in [What a file looks like](usage.md#agent-profiles) |
+| `line 2 (key "tools"): the tools list names "…", which is not a tool` | A name in `tools` is not a tool Kirsch has | Correct the name, or remove the entry. A list with an empty name, or a name written twice, is refused too |
+| `agent review is already taken by built-in agent review` | Another file uses a name an earlier source holds. The built-in `review` cannot be replaced | Rename your file |
+| `the name "none" stands for no profile and is reserved` | The file is called `none.md` | Rename the file |
+| `the name must be ASCII letters, digits and hyphens` | The name, before `.md`, breaks the name rule | Rename the file. A name is letters, digits and hyphens, starting with a letter, at most 32 characters |
+
+A global profile is held to the Unicode rule for global commands instead, and its
+notice names the character it found. See
+[Global files and arguments use the Unicode rule](usage.md#global-files-and-arguments-use-the-unicode-rule).
+
+### `--agent` says unknown agent
+
+**What you see.** `kirsch --agent NAME` stops at once, before the screen opens. It
+prints a line such as `kirsch: --agent: unknown agent "NAME"; the agents are: none, review`,
+with the names Kirsch knows, and exits with status 1.
+
+**Why.** The name is not one of those listed. The usual reasons are these:
+
+- The name is misspelt. Copy a name from the list.
+- The profile's file is in a folder Kirsch does not read. The folders are in
+  [Agent profiles](usage.md#agent-profiles).
+- The file was skipped. Start Kirsch without `--agent`, and read the notice at start
+  that names the skipped file, as in
+  [My agent profile is skipped](#my-agent-profile-is-skipped). A stopped start shows
+  no notices, so this is the place to look.
+
+### My profile fell back to none after resume or reload
+
+**What you see.** A profile was in use. After `kirsch resume`, or after `/reload`, the
+status bar shows no agent. The transcript shows one of these notices:
+
+- `this session last used agent "NAME", which is unavailable (REASON); using none`
+- `agent NAME no longer loads; using none`
+- `agent NAME can no longer be used (REASON); using none`
+
+**Why.** The reason in the notice says what changed:
+
+| The reason says | Why | What to do |
+|---|---|---|
+| `no such agent` | The file was removed, renamed, or is now skipped | Put the file back, or choose another profile with `/agent` |
+| `it now loads from "global", not from "project"` | A file with the same name now comes from a folder that takes precedence | Rename one of the two files, so the one you want is the one that loads |
+| `it uses endpoint "NAME", which has no API key (set … or …)` | The profile's `quick` role puts the main role on an endpoint with no key | Set the key, then resume again, or choose another profile |
+
+Nothing is written when the notice shows, so the recorded choice still stands. Fix
+the cause and resume again, and the profile comes back.
+
+### The model says a tool is not available
+
+**What you see.** The model says a tool is not available, or a tool card shows an error
+such as `apply_patch is not available in agent review (read-only)`. The file change or
+command did not happen.
+
+**Why.** This is by design. The profile in use does not offer that tool:
+
+- `(read-only)` means the profile's policy is `read-only`, which removes the tools that
+  change files or run commands.
+- `(not in its tools list)` means the profile's `tools` list leaves that tool out.
+
+The model is told why, so it may explain that it cannot make the change.
+
+**What to do.** Run `/status` and read the `agent` part, or open `/agent`, to see which
+profile is in use. Choose `none`, or a profile whose policy and tools list allow what
+you need. To change a profile, edit its file and run `/reload`. An edited profile in use
+takes effect from the next turn. See [Agent profiles](usage.md#agent-profiles).
+
+### Every command asks under careful
+
+**What you see.** Under a profile whose policy is `careful`, every command asks for a
+card. That includes commands that normally run without one, such as `go test`.
+
+**Why.** This is what `careful` does. It turns off the built-in list, your
+`[policy] allow` entries, and approvals for the session. Each command needs its own
+yes.
+
+**What to do.** Choose `none` in `/agent`, or a profile whose policy is `default`.
+Switching to `none` restores the rules from your configuration. Commands that your
+configuration asks about still ask. See
+[The approval model](usage.md#the-approval-model) and
+[Policy presets](usage.md#policy-presets).
+
+---
+
 ## If the report does not explain it
 
 Run `kirsch doctor` and read the `fail` lines first. Fix each one, then run

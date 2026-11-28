@@ -208,9 +208,10 @@ func TestExpandProjectRule(t *testing.T) {
 // after a tab and after the letter "a". This is a proof over the rule's rune
 // set: in each place the accepted runes are exactly U+0020 to U+007E, tab and
 // newline. Each refused rune's reason names it as U+XXXX and ends in
-// asciiAdvice, or for a carriage return is crlfAdvice. Each accepted rune is also accepted by FirstUndisplayable in the
-// same place, so the operator-text pass Expand makes over a project body's
-// expansion never refuses an ASCII body on its own. The counts are asserted.
+// asciiAdvice, or for a carriage return is crlfAdvice. Each accepted rune is
+// also accepted by FirstUndisplayable in the same place, so the operator-text
+// pass Expand makes over a project body's expansion never refuses an ASCII body
+// on its own. The counts are asserted.
 func TestEveryCodePointProjectRule(t *testing.T) {
 	want := func(r rune) bool { return r >= 0x20 && r <= 0x7E || r == '\t' || r == '\n' }
 	wantCount := 0x7E - 0x20 + 1 + 2
@@ -245,5 +246,48 @@ func TestEveryCodePointProjectRule(t *testing.T) {
 		if accepted != wantCount || len(wrong) > 0 {
 			t.Errorf("%s: %d accepted, want %d; wrong:\n%s", place.name, accepted, wantCount, strings.Join(wrong, "\n"))
 		}
+	}
+}
+
+// TestFirstNonASCIIAdvisedChangesOnlyTheAdvice: entry points FirstNonASCII and
+// FirstNonASCIIAdvised. For a rune outside printable ASCII, the two give the
+// same line and the same reason up to the closing advice, and each ends with its
+// own: FirstNonASCII with the commands advice, written out here byte for byte,
+// and FirstNonASCIIAdvised with the text it was given. For a carriage return and
+// for a line that is too wide, whose reasons carry no advice, the two return the
+// identical reason. Accepted text (printable ASCII and a tab) passes in both.
+func TestFirstNonASCIIAdvisedChangesOnlyTheAdvice(t *testing.T) {
+	const commandsAdvice = "project commands must be ASCII; put it in your global commands folder to use other characters"
+	const other = "some other advice"
+	t.Run("rune", func(t *testing.T) {
+		l1, r1 := FirstNonASCII("ok\ncaf\u00e9\n")
+		l2, r2 := FirstNonASCIIAdvised("ok\ncaf\u00e9\n", other)
+		if l1 != 2 || l2 != 2 {
+			t.Fatalf("lines = %d, %d; want 2, 2", l1, l2)
+		}
+		if !strings.HasSuffix(r1, commandsAdvice) {
+			t.Errorf("FirstNonASCII reason %q lacks the commands advice", r1)
+		}
+		if !strings.HasSuffix(r2, other) || strings.Contains(r2, "commands") {
+			t.Errorf("FirstNonASCIIAdvised reason %q should end with its own advice and not name commands", r2)
+		}
+		if strings.TrimSuffix(r1, commandsAdvice) != strings.TrimSuffix(r2, other) {
+			t.Errorf("the reasons differ before the advice: %q and %q", r1, r2)
+		}
+	})
+	for _, tc := range []struct{ name, text string }{
+		{"carriage return", "a\r\n"},
+		{"wide line", strings.Repeat("x", MaxLineWidth+1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l1, r1 := FirstNonASCII(tc.text)
+			l2, r2 := FirstNonASCIIAdvised(tc.text, other)
+			if l1 == 0 || l1 != l2 || r1 != r2 {
+				t.Errorf("FirstNonASCII = %d, %q and FirstNonASCIIAdvised = %d, %q; want the same refusal", l1, r1, l2, r2)
+			}
+		})
+	}
+	if l, r := FirstNonASCIIAdvised("plain\ttab\n", other); l != 0 || r != "" {
+		t.Errorf("accepted text refused: %d, %q", l, r)
 	}
 }

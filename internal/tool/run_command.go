@@ -38,13 +38,22 @@ const (
 	writerSafetyCapBytes = maxOutputBytes * 4
 )
 
+// CommandPolicy is what RunCommand asks before it runs a command. *policy.Policy
+// is one; the app passes an adapter that reads its current policy on every call,
+// so a policy that changes during a session (an agent profile's) takes effect
+// without rebuilding the tool.
+type CommandPolicy interface {
+	// ForCommand decides whether argv is allowed, needs approval, or is denied.
+	ForCommand(argv []string) (policy.Decision, string)
+}
+
 // RunCommand runs a shell command with policy approval.
 // Commands must be provided as explicit argv (no shell), environment is filtered
 // to remove secrets, and output is capped at 200KB.
 type RunCommand struct {
 	WS           *workspace.Workspace
 	Config       *config.Config
-	Policy       *policy.Policy
+	Policy       CommandPolicy
 	Approver     Approver
 	ProgressSink func(chunk string) // Optional: receives output chunks as they arrive
 }

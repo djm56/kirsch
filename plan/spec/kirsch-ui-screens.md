@@ -422,7 +422,7 @@ status+composer     unchanged, still live                    muted     248  #a8a
          │ ↑/↓           select card/reply      commands              │
          │ PgUp/PgDn j/k scroll                 /help  /status  /diff │
          │ Enter         toggle preview         /files  /approvals    │
-         │ d             diff / content         /new  /model          │
+         │ d             diff / content         /new  /model  /agent  │
          │ g/G End       top / bottom, re-pin   /compact  /quit       │
          │ c             copy reply             /exit  /copy  /reload │
          ├────────────────────────────────────────────────────────────┤
@@ -1060,6 +1060,21 @@ status+composer     unchanged, still live                    muted       248  #a
   full label no longer fits.
 - The modal is drawn by the same box as `/help`: a picker row is one display row, cut at the
   text width, never wrapped.
+- `/agent` (m6-d13, amendment 112) opens the same picker over the agent profiles, titled
+  `agent`. The first row is `none`, then one row per profile reading `name  source  description`
+  (`none` reads `none  no profile`), with `(current)` after the profile in use
+  (`TestAgentPickerListsNoneAndProfiles`). The UI cannot tell which of these strings came from
+  files, so each is cleaned as a single line with tabs drawn as spaces, and the row is cut at
+  the text width like any picker row (`TestAgentPickerDrawsDescriptionSafely`). Enter applies the selection with
+  the App's switch and closes the picker, Esc closes it with no change, and an error from the
+  switch is shown as a notice. The composer is disabled while a turn or a compaction runs, so
+  `/agent` cannot be typed then.
+- While a profile is in use the status bar reads `endpoint/model · agent NAME · state`, and
+  `/status` carries `agent NAME` after the endpoint; neither names an agent when none is in
+  use, so every screen here, which has none, is unchanged. When the left segment is too narrow
+  for the agent, the bar drops it before it shortens the model to its family
+  (`TestStatusBarLadderKeepsModelWhenAgentDoesNotFit`; the agent's whole place in the
+  truncation order is in ui-spec §2.3).
 
 ---
 

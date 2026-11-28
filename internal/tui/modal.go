@@ -17,8 +17,9 @@ const (
 	ModalContent ModalKind = iota + 1
 	ModalDiff
 	ModalHelp
-	// ModalPicker is the /model list. Its lines are one row each, like help's,
-	// and the key handler is keyPicker rather than the scrolling one.
+	// ModalPicker is the /model list, or the /agent list when ModalState.Agents
+	// is set. Its lines are one row each, like help's, and the key handler is
+	// keyPicker rather than the scrolling one.
 	ModalPicker
 )
 
@@ -32,12 +33,15 @@ type ModalState struct {
 	Removed int
 	Off     int // the modal's own scroll offset in display rows, never the transcript's
 
-	// Picks and Sel belong to ModalPicker: Picks is what Enter can apply, in
-	// the order of Lines, and Sel is the index of the selected pick. Lines
-	// holds each pick's "endpoint/model" label, so the row counts and the
-	// scroll range read it as they read any modal's lines.
-	Picks []ModelChoice
-	Sel   int
+	// Picks, Agents and Sel belong to ModalPicker. Picks is what Enter can apply
+	// in the /model list, in the order of Lines; Agents is what it applies in the
+	// /agent list, which leaves Picks empty. Sel is the index of the selected
+	// pick. Lines holds each pick's label ("endpoint/model", or the agent's name,
+	// source and description), so the row counts and the scroll range read it as
+	// they read any modal's lines.
+	Picks  []ModelChoice
+	Agents []AgentChoice
+	Sel    int
 
 	// Highlighting source. ui-spec §4.1. Path is the target path of the
 	// read_file card the modal was opened from, and ReadFile says it was. WorkTree
@@ -1007,9 +1011,26 @@ func helpColumn(keyW int, groups ...string) []string {
 	return out
 }
 
+// pickCount is how many picks the picker holds: its agents, or its endpoints.
+func (md *ModalState) pickCount() int {
+	if len(md.Agents) > 0 {
+		return len(md.Agents)
+	}
+	return len(md.Picks)
+}
+
+// pickCurrent reports whether pick idx is the one in use: the session's main
+// endpoint, or the active agent profile.
+func (md *ModalState) pickCurrent(idx int) bool {
+	if len(md.Agents) > 0 {
+		return idx < len(md.Agents) && md.Agents[idx].Current
+	}
+	return idx < len(md.Picks) && md.Picks[idx].Current
+}
+
 // pickerRow draws line idx of a picker: a ">" in front of the selected row and
 // blanks of the same width in front of the others, the label, and " (current)"
-// after the pick that is the session's main endpoint. The marker and the word
+// after the pick that is the session's main endpoint, or the active agent. The marker and the word
 // carry both facts without colour. The selected row is drawn whole in the accent
 // colour; any other row, the current one included, in the text colour.
 //
@@ -1022,7 +1043,7 @@ func (m Model) pickerRow(md *ModalState, label string, idx, inner int) string {
 		prefix = "> "
 	}
 	suffix := ""
-	if idx < len(md.Picks) && md.Picks[idx].Current {
+	if md.pickCurrent(idx) {
 		suffix = " (current)"
 	}
 	var text string

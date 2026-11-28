@@ -244,9 +244,10 @@ func rejectScript() [][]Event {
 }
 
 // checkRejected asserts the state after the rejection of c3 in rejectScript:
-// two calls invoked, c3 refused with the fixed text, c4 cancelled, the results
-// appended as one message that answers every id, one model request, and a
-// recorded sequence that rebuilds the conversation.
+// two calls invoked, c3 rejected by the guard with the fixed text, c4 answered
+// as skipped with the text that names loop_rejected (shortCircuitResult), the
+// results appended as one message that answers every id, one model request, and
+// a recorded sequence that rebuilds the conversation.
 func checkRejected(t *testing.T, h *harness, err error) {
 	t.Helper()
 	if !errors.Is(err, ErrLoopRejected) {
@@ -265,15 +266,19 @@ func checkRejected(t *testing.T, h *harness, err error) {
 		{Kind: BlockToolResult, Result: &ResultBlock{CallID: "c1", Content: "file body"}},
 		{Kind: BlockToolResult, Result: &ResultBlock{CallID: "c2", Content: "file body"}},
 		{Kind: BlockToolResult, Result: &ResultBlock{CallID: "c3", Content: loopText, IsError: true, ErrorKind: "loop_rejected"}},
-		{Kind: BlockToolResult, Result: &ResultBlock{CallID: "c4", Content: "cancelled", IsError: true, ErrorKind: "cancelled"}},
+		{Kind: BlockToolResult, Result: &ResultBlock{
+			CallID: "c4", Content: "not run: an earlier call in this message failed (loop_rejected)",
+			IsError: true, ErrorKind: "cancelled",
+		}},
 	}
 	expectEqual(t, "results message", h.message(t, 2).Content, want)
 	expectRebuilds(t, h)
 }
 
 // TestLoopRejectStopsTheTurn rejects the third identical call: it is not run, it
-// gets the loop_rejected result, the call after it is cancelled, the results
-// are appended and recorded, and Turn returns ErrLoopRejected.
+// gets the loop_rejected result, the call after it is answered as skipped after
+// a loop_rejected call, the results are appended and recorded, and Turn returns
+// ErrLoopRejected.
 func TestLoopRejectStopsTheTurn(t *testing.T) {
 	h, ap := loopHarness(func(int) bool { return false }, rejectScript()...)
 	err := h.turn("go")
@@ -297,9 +302,13 @@ func TestLoopWithoutApproverRejects(t *testing.T) {
 	}
 }
 
-// TestLoopApproverErrorIsCancellation makes ApproveLoop return an error: c3 and
-// c4 get cancelled results, the results are appended, and Turn returns the
-// approver's error and not ErrLoopRejected.
+// TestLoopApproverErrorIsCancellation makes ApproveLoop return an error while
+// the context is live: c3 gets the bare cancelled result, c4 the skipped-call
+// text naming cancelled (shortCircuitResult), the results are appended, and Turn
+// returns the approver's error and not ErrLoopRejected.
+//
+// TestLoopContextCancelledWhileAsking is the other side: there the approval
+// fails because the context ended, and c4 keeps the bare cancelled.
 func TestLoopApproverErrorIsCancellation(t *testing.T) {
 	h, ap := loopHarness(always, rejectScript()...)
 	boom := errors.New("boom")
@@ -321,7 +330,10 @@ func TestLoopApproverErrorIsCancellation(t *testing.T) {
 		{Kind: BlockToolResult, Result: &ResultBlock{CallID: "c1", Content: "file body"}},
 		{Kind: BlockToolResult, Result: &ResultBlock{CallID: "c2", Content: "file body"}},
 		{Kind: BlockToolResult, Result: &ResultBlock{CallID: "c3", Content: "cancelled", IsError: true, ErrorKind: "cancelled"}},
-		{Kind: BlockToolResult, Result: &ResultBlock{CallID: "c4", Content: "cancelled", IsError: true, ErrorKind: "cancelled"}},
+		{Kind: BlockToolResult, Result: &ResultBlock{
+			CallID: "c4", Content: "not run: an earlier call in this message failed (cancelled)",
+			IsError: true, ErrorKind: "cancelled",
+		}},
 	}
 	if len(h.conv.Messages) != 3 {
 		t.Fatalf("conversation has %d messages, want 3: %s", len(h.conv.Messages), dump(h.conv.Messages))
@@ -331,8 +343,8 @@ func TestLoopApproverErrorIsCancellation(t *testing.T) {
 }
 
 // TestLoopContextCancelledWhileAsking cancels the context while ApproveLoop
-// waits: Turn returns context.Canceled, c3 and c4 are cancelled, and the
-// results are appended.
+// waits: Turn returns context.Canceled, c3 and c4 both get the bare cancelled
+// result (a context cancel, not a skipped call), and the results are appended.
 func TestLoopContextCancelledWhileAsking(t *testing.T) {
 	h, ap := loopHarness(always, rejectScript()...)
 	ctx, cancel := context.WithCancel(context.Background())

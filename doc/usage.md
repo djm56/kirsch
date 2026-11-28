@@ -29,6 +29,7 @@ kirsch --workspace ~/code/x  # run against a directory you name
 kirsch --debug               # also write a structured debug log
 kirsch --budget-usd 5        # cap this run's session cost at $5; 0 means no cap
 kirsch --model anthropic     # use one endpoint as main, recorded in the session (or anthropic/<its model>)
+kirsch --agent review        # use one agent profile for this run; "none" means no profile
 kirsch trust                 # list this project's policy.allow entries, ask, and record trust
 kirsch trust --yes           # the same, without asking
 ```
@@ -45,6 +46,12 @@ session, so a later `kirsch resume` of that session restores it unless you have
 switched since. When you resume a session with `--model`, the flag wins over the
 model the session last used. [Switching model mid-session](#switching-model-mid-session)
 covers the rest.
+
+`--agent` takes the name of an agent profile, or `none` for no profile. A name
+Kirsch does not know stops the start with an error that names `--agent` and lists
+the names it does know. The profile applies to this run, and the choice is
+recorded in the session. [Agent profiles](#agent-profiles) says what a profile
+does and how it interacts with `--model`.
 
 `kirsch trust` records that you trust the `policy.allow` entries in this
 workspace's `.kirsch/config.toml`. It prints the file's path and each entry,
@@ -106,8 +113,9 @@ The columns:
   the endpoint for a request. `fallback` is used only when a request to `main`
   fails; see [When the main endpoint fails](#when-the-main-endpoint-fails).
   `compact` chooses the endpoint for a compaction's summary request, including
-  `/compact`; see [Compaction](#compaction). `quick` does not yet choose an
-  endpoint: no request is sent to it.
+  `/compact`; see [Compaction](#compaction). `quick` sends no request of its own.
+  A profile whose role is `quick` runs the main role on that endpoint; see
+  [Agent profiles](#agent-profiles).
 
 `--json` prints the same rows as an indented JSON array. Each object has these
 keys:
@@ -172,8 +180,10 @@ space to break at in the row, such as a long word. In ASCII mode the markers are
 `|`, `:` and `+`. A blank line is drawn as the marker alone. Replies, notices and
 error cards have no marker.
 
-**Status bar.** Endpoint and model as `endpoint/model`, current state, session
-token totals and cost, and any active session grants. Persistent warnings, for
+**Status bar.** Endpoint and model as `endpoint/model`, the agent profile in use as
+`agent NAME` when one is in use, current state, session token totals and cost, and
+any active session grants. On a narrow window the agent name is dropped before the
+model name is. Persistent warnings, for
 example a recovered session or another Kirsch running in the same workspace,
 sit at the right. No narrowing step removes them, but on a very narrow terminal
 a long one is cut at the right edge.
@@ -646,8 +656,14 @@ notice shows, so the recorded choice still stands. Set the key and resume again 
 restore it. [Troubleshooting](troubleshooting.md#model-shows-no-endpoints-or-kirsch-resume-uses-a-different-model)
 says what to check.
 
+**A profile and the model.** A `/model` or `--model` choice wins over the endpoint
+an agent profile would pick, and it stays in force when you change the profile with
+`/agent`. A `/model` choice of the endpoint the profile would have picked is still a
+choice, and it wins the same way. The order is set out in
+[Agent profiles](#agent-profiles).
+
 **A session that holds only a switch.** A session this run started, whose file
-holds nothing but `model_changed` lines, counts as empty. Kirsch removes its file
+holds nothing but choice lines, `model_changed` or `agent_changed`, counts as empty. Kirsch removes its file
 when you quit, as it does for any empty session. A resumed session is never
 removed this way.
 
@@ -658,24 +674,26 @@ removed this way.
 Type `/` at the start of a single line. A command must be the whole line:
 multi-line text beginning with `/` is an ordinary message, so a pasted diff or
 stack trace is never mistaken for one. `Tab` completes a unique prefix. `/c` and
-`/co` do not complete, because `/compact` and `/copy` share those prefixes.
+`/co` do not complete, because `/compact` and `/copy` share those prefixes. `/a` does
+not complete either, because `/agent` and `/approvals` share it.
 
 | Command | What it does |
 |---|---|
 | `/help` | The help overlay |
-| `/status` | A notice summarising the session — for example the model, endpoint, branch, dirty count, token totals, the compact endpoint and model, and compaction level. When the project file has `policy.allow` entries, it also shows the [project policy part](#project-policy-in-status) |
+| `/status` | A notice summarising the session — for example the model, endpoint, the agent profile in use when there is one, branch, dirty count, token totals, the compact endpoint and model, and compaction level. When the project file has `policy.allow` entries, it also shows the [project policy part](#project-policy-in-status) |
 | `/diff` | The unstaged working-tree diff, in a modal |
 | `/files` | A notice listing the files changed by approved patches this session. A resumed session starts this list empty and does not rebuild it from the earlier transcript |
 | `/approvals` | Lists active session grants, and offers to clear them |
 | `/new` | Start a new session — confirms first if a turn is running |
 | `/model` | Open the model picker. It lists the endpoints that have an API key set, as `endpoint/model`. Up and Down (or `k` and `j`) choose, Enter switches, Esc or Ctrl+C cancels. While a turn or a compaction is running the composer is disabled, so `/model` cannot be typed. See [Switching model mid-session](#switching-model-mid-session) |
+| `/agent` | Open the agent picker. Its first row is `none`; the others are the agent profiles Kirsch has loaded, each with its source and description. The profile in use is marked `(current)`. Up and Down (or `k` and `j`) choose, Enter switches, Esc or Ctrl+C cancels. While a turn or a compaction is running the composer is disabled, so `/agent` cannot be typed. See [Agent profiles](#agent-profiles) |
 | `/compact` | Compact the conversation history. The summary goes to the `compact` endpoint; see [Compaction](#compaction) |
 | `/quit` | Quit |
 | `/exit` | Quit — the same thing, spelt the other way |
 | `/copy` | Copy the last reply's text to the clipboard. See [Copying](#copying) |
 | `/copy code` | Copy the last code block in the last reply |
 | `/copy code N` | Copy code block N, counted from 1, in the last reply |
-| `/reload` | Read the custom command folders again, and report what it found. See [Custom slash commands](#custom-slash-commands) |
+| `/reload` | Read the custom command folders and the agent profile folders again, and report what it found. See [Custom slash commands](#custom-slash-commands) and [Agent profiles](#agent-profiles) |
 
 An unknown command produces a dim hint under the composer, never an error card,
 and is **never sent to the model**. A name that matches a custom command is run as
@@ -753,6 +771,9 @@ together.
 `/reload` reads both folders again. It replaces the custom commands with what it
 finds, then shows `reloaded <N> custom commands`, and one line for each warning.
 Use it after you add, change or remove a file. Nothing is reloaded on its own.
+The agent profiles are read again too. A profile in use that no longer loads is
+dropped, and the session falls back to none with a notice; see
+[Agent profiles](#agent-profiles).
 
 ### Project files are ASCII
 
@@ -816,6 +837,172 @@ refused with a warning that names the link. The global folder may be a symlink.
 
 The names are the Go constants in `internal/command`. The table gives their values
 at this release.
+
+---
+
+## Agent profiles
+
+An agent profile is a named preset for the agent. It can choose a model role, keep
+only some of the tools, apply a policy preset, and add instructions for the model.
+You choose a profile with `--agent` at start or with `/agent`. Kirsch never applies
+one by itself. A profile can only make the agent more restricted: it never gives a
+tool more permission than your configuration gives it.
+
+### Where the files go
+
+| Folder | Profiles it holds | Source shown in `/agent` |
+|---|---|---|
+| `$XDG_CONFIG_HOME/kirsch/agents`, or `~/.config/kirsch/agents` when `XDG_CONFIG_HOME` is unset or empty | Your own, for every project | `global` |
+| `.kirsch/agents` at the top of the workspace | This repository's | `project` |
+
+Kirsch also has one profile built in, shown with the source `built-in`. A folder
+that does not exist is not an error. The rules for custom commands apply to these
+folders as well: the symlink rule, the file-name rule and the size limits are in
+[Custom slash commands](#custom-slash-commands).
+
+A profile's name is its file name without `.md`, in lower case. The name `none` is
+reserved. Kirsch reads the built-in profile first, then your global folder, then the
+project folder. A later file that takes a name already held is skipped, with a
+warning that names both. So a project file never replaces a global one or the
+built-in profile.
+
+### What a file looks like
+
+```markdown
+---
+description: Careful review of this repository
+role: main
+tools: read_file, list_files, search_code, git_status, git_diff
+policy: careful
+---
+Review the code in front of you. Report each problem with its file and line.
+Do not suggest a change unless it is asked for.
+```
+
+The frontmatter is the block between a first line of `---` and the next `---` line.
+Every key in it is optional:
+
+- `description` is the text shown beside the name in `/agent`.
+- `role` is `main` or `quick`. It chooses the endpoint for the main role; see
+  [Profile and model choice](#profile-and-model-choice). Without it, the profile
+  changes no endpoint.
+- `tools` is a comma-separated list of tool names the profile keeps. Without it, the
+  profile keeps every tool its policy allows. A name that is not a tool, an empty
+  list, or a name written twice skips the file.
+- `policy` is one of the presets below.
+
+A line in the frontmatter that is not `key: value`, a key Kirsch does not read, a key
+written twice, or a frontmatter block that is never closed skips the file, with a
+warning that names the line. The text after the closing `---` line is the profile's
+instructions. Kirsch adds them to the system prompt under the heading
+`## Agent profile: NAME`.
+
+### Policy presets
+
+- `default` changes nothing. Approvals follow your configuration.
+- `careful` makes every command ask for approval. That includes the commands that
+  normally run without asking: the built-in list, and any `[policy] allow` entries
+  from your global config or your trusted project file. It also turns off approvals
+  for the session, so a command approved earlier does not stay approved.
+- `read-only` does what `careful` does, and also removes the tools that change files
+  or run commands. The model cannot ask for a file change or a command at all.
+
+### Choosing a profile
+
+- `--agent NAME` at start uses that profile for the run. `--agent none` means no
+  profile.
+- `/agent` opens a picker. Up and Down move the selection, and so do `k` and `j`.
+  Enter switches, and Esc or Ctrl+C closes the picker with no change. The profile in
+  use is marked `(current)`.
+- A switch applies from the next turn. A switch to `careful` or `read-only` clears
+  the session's approvals first, and the clear is recorded in the session.
+- Switching back to `none` restores the rules from your configuration.
+- While a profile is in use, the status bar shows `agent NAME` after the model, and
+  `/status` has an `agent` part.
+
+### A profile only tightens
+
+A profile's `tools` list can only take tools away. A name that is not a tool is
+refused, and nothing is added. The presets only make the rules stricter. No profile
+loosens your global or project configuration, whichever folder it comes from.
+
+### When the model asks for a removed tool
+
+The tool does not run. The model gets a tool error that says why, for example:
+
+```text
+apply_patch is not available in agent review (read-only)
+```
+
+The reason is `read-only` when the preset removed the tool, and `not in its tools
+list` when the profile's `tools` list left it out. Any later call in the same reply
+that Kirsch does not run is answered with the text
+`not run: an earlier call in this message failed (policy_denied)`. So the model knows
+the call was not run, and why.
+
+### Profile and model choice
+
+The endpoint for the main role is chosen in this order:
+
+1. A `--model` flag, or a choice made with `/model`. This wins over the profile.
+2. The profile's role. `quick` uses `[models].quick`, or the main endpoint when that
+   is not set. `main`, or no role, uses the main endpoint.
+3. `[models].main`.
+
+A `/model` choice stays in force when you switch profiles with `/agent`. The built-in
+`review` profile has the `quick` role, so with no `[models].quick` set it runs on the
+main endpoint.
+
+When the profile's `quick` endpoint has no API key, `--agent` stops the start with
+an error that names the profile, the endpoint and the key variables. `/agent` shows
+the same error as a notice and keeps the profile in use as it was.
+
+### What is recorded, and what resume restores
+
+Each change of profile is written to the session file as an `agent_changed` line,
+with the profile's name and the folder it came from. A session that holds only choice
+lines counts as empty, as for model switches.
+
+On `kirsch resume`, the last recorded profile is restored when it still loads from the
+same folder and, for a `quick` profile, its endpoint has an API key. Otherwise the
+session runs with no profile and shows a notice:
+
+```text
+this session last used agent "NAME", which is unavailable (REASON); using none
+```
+
+Nothing is written when the notice shows, so the recorded choice stands. Restore the
+file or the key and resume again, and the profile comes back. `--agent` on resume
+wins over the recorded profile, and its choice is recorded.
+
+### Project profiles are ASCII
+
+A project profile's frontmatter values and its instructions may hold only printable
+ASCII, tabs and line breaks. This is the same rule as for project commands. A file
+with any other character is skipped, and its notice ends with:
+
+```text
+project agent profiles must be ASCII; put it in your global agents folder to use other characters
+```
+
+To use other characters, move the file to your global folder. Global profiles use the
+Unicode rule for global commands; see
+[Global files and arguments use the Unicode rule](#global-files-and-arguments-use-the-unicode-rule).
+Kirsch does not ask you to trust a project profile before it loads, as it does not
+for project commands.
+
+### Notices
+
+| The notice says | What it means |
+|---|---|
+| `project agent file "PATH" skipped: …` | The file was refused. The text after the colon names the line and the reason |
+| `agent NAME no longer loads; using none` | A reload dropped the profile in use |
+| `agent NAME can no longer be used (REASON); using none` | A reload found the profile now loads from another folder, or its endpoint has no key |
+| `this session last used agent "NAME", which is unavailable (REASON); using none` | A resume could not restore the recorded profile |
+
+[My agent profile is skipped](troubleshooting.md#my-agent-profile-is-skipped) and
+[My profile fell back to none](troubleshooting.md#my-profile-fell-back-to-none-after-resume-or-reload)
+say what to check.
 
 ---
 

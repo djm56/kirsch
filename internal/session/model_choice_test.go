@@ -11,7 +11,7 @@ import (
 )
 
 // TestRecordModelChangedWritesTheEvent: entry point Store.RecordModelChanged.
-// The raw line is compared byte for byte with the §7 example form.
+// The raw line is compared byte for byte with the example form in section 7.
 func TestRecordModelChangedWritesTheEvent(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "session.jsonl")
 	s, err := New(path, WithCadence(time.Hour))
@@ -99,11 +99,13 @@ func TestResumeIgnoresModelChanged(t *testing.T) {
 	}
 }
 
-// TestHoldsOnlyModelChanged: entry point HoldsOnlyModelChanged. A log with only
-// model_changed lines (one or several) and a log with no lines report true; a
-// log with a user.message, in any position, and a damaged line report false.
-// The user.message rows are the controls: the same reader answers false for them.
-func TestHoldsOnlyModelChanged(t *testing.T) {
+// TestHoldsOnlyChoices: entry point HoldsOnlyChoices. A log with only
+// model_changed and agent_changed lines (one or several, in any mix) and a log
+// with no lines report true; a log with a user.message, in any position, and a
+// damaged line report false. The user.message rows are the controls: the same
+// reader answers false for them, so the true rows are not a reader that accepts
+// everything.
+func TestHoldsOnlyChoices(t *testing.T) {
 	dir := t.TempDir()
 	write := func(name, content string) string {
 		p := filepath.Join(dir, name)
@@ -113,6 +115,7 @@ func TestHoldsOnlyModelChanged(t *testing.T) {
 		return p
 	}
 	const mc = `{"v":1,"type":"model_changed","endpoint":"a","model":"m"}` + "\n"
+	const ac = `{"v":1,"type":"agent_changed","name":"review","source":"built-in"}` + "\n"
 	const um = `{"v":1,"type":"user.message","text":"hi"}` + "\n"
 	for _, tc := range []struct {
 		name    string
@@ -122,18 +125,22 @@ func TestHoldsOnlyModelChanged(t *testing.T) {
 		{"no lines", "", true},
 		{"one model_changed", mc, true},
 		{"two model_changed", mc + mc, true},
+		{"one agent_changed", ac, true},
+		{"agent_changed and model_changed", ac + mc + ac, true},
 		{"user.message after (control)", mc + um, false},
 		{"user.message before (control)", um + mc, false},
+		{"user.message after agent_changed (control)", ac + um, false},
 		{"damaged line", mc + "{\"v\":1,\"type\":\"model_ch", false},
+		{"damaged agent line (control)", ac + "{\"v\":1,\"type\":\"agent_ch", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := HoldsOnlyModelChanged(write(tc.name+".jsonl", tc.content))
+			got, err := HoldsOnlyChoices(write(tc.name+".jsonl", tc.content))
 			if err != nil || got != tc.want {
-				t.Errorf("HoldsOnlyModelChanged = %v, %v; want %v, nil", got, err, tc.want)
+				t.Errorf("HoldsOnlyChoices = %v, %v; want %v, nil", got, err, tc.want)
 			}
 		})
 	}
-	if _, err := HoldsOnlyModelChanged(filepath.Join(dir, "missing.jsonl")); err == nil {
+	if _, err := HoldsOnlyChoices(filepath.Join(dir, "missing.jsonl")); err == nil {
 		t.Error("a missing file returned no error")
 	}
 }

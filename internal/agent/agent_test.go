@@ -1355,7 +1355,9 @@ func TestRebuildRejectsBadRecords(t *testing.T) {
 
 // TestSequentialToolCallsShortCircuit checks that when one tool call in a
 // message fails, the remaining calls are not invoked and still receive a result:
-// policy_denied when the failing call was policy-denied, cancelled otherwise.
+// a cancelled error whose content says the call was not run because an earlier
+// call failed and names that call's error kind, for policy_denied and for an
+// ordinary kind alike. A skipped call is not itself marked policy_denied.
 func TestSequentialToolCallsShortCircuit(t *testing.T) {
 	cases := []struct {
 		name        string
@@ -1367,7 +1369,7 @@ func TestSequentialToolCallsShortCircuit(t *testing.T) {
 			name:      "policy_denied",
 			firstKind: toolErrPolicyDenied,
 			wantSkipped: ResultBlock{
-				CallID: "call-2", Content: "policy_denied", IsError: true, ErrorKind: toolErrPolicyDenied,
+				CallID: "call-2", Content: "not run: an earlier call in this message failed (policy_denied)", IsError: true, ErrorKind: toolErrCancelled,
 			},
 			wantInvoked: 1,
 		},
@@ -1375,7 +1377,7 @@ func TestSequentialToolCallsShortCircuit(t *testing.T) {
 			name:      "other_error",
 			firstKind: "file_not_found",
 			wantSkipped: ResultBlock{
-				CallID: "call-2", Content: "cancelled", IsError: true, ErrorKind: toolErrCancelled,
+				CallID: "call-2", Content: "not run: an earlier call in this message failed (file_not_found)", IsError: true, ErrorKind: toolErrCancelled,
 			},
 			wantInvoked: 1,
 		},
@@ -1644,6 +1646,123 @@ func TestCancellationMidTool(t *testing.T) {
 	expectEqual(t, "follow-up results message", req[2].Content[:2], wantResults)
 
 	close(blocker)
+}
+
+// TestCancelAfterASuccessfulCallKeepsBareCancelled: entry point Agent.Turn with
+// two calls in one message. The first succeeds and cancels the turn's context
+// while it runs, without blocking. Whichever of invokeTools' two ctx.Done
+// branches answers it (the in-flight select or the check before the next call),
+// the second call is not invoked and gets the bare cancelled result, never the
+// skipped-call text: a context cancel is not "an earlier call failed". The
+// control is the same message with no cancel, where both calls run.
+func TestCancelAfterASuccessfulCallKeepsBareCancelled(t *testing.T) {
+	for _, cancelIt := range []bool{true, false} {
+		h := newHarness(
+			[]Event{
+				callEnd("call-1", "read_file", `{"path":"a.txt"}`),
+				callEnd("call-2", "read_file", `{"path":"b.txt"}`),
+				msgDone(),
+			},
+			[]Event{textEv("ok"), msgDone()},
+		)
+		h.tools.results = map[string]ToolResult{"read_file": {OK: true, Content: "body"}}
+		ctx, cancel := context.WithCancel(context.Background())
+		if cancelIt {
+			h.tools.onInvoke = func(*ToolCall) { cancel() }
+		}
+		err := h.agent.Turn(ctx, h.conv, "go", func(Event) {})
+		cancel()
+		if !cancelIt {
+			if err != nil || len(h.tools.invoked) != 2 {
+				t.Fatalf("control: err = %v, invoked %d, want nil and 2", err, len(h.tools.invoked))
+			}
+			continue
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Turn error = %v, want context.Canceled", err)
+		}
+		if n := len(h.tools.invoked); n != 1 {
+			t.Fatalf("Invoke ran %d times, want 1", n)
+		}
+		got := blockAt(t, h.message(t, 2).Content, 1).Result
+		want := ResultBlock{CallID: "call-2", Content: "cancelled", IsError: true, ErrorKind: toolErrCancelled}
+		expectEqual(t, "second result", got, &want)
+	}
+}
+
+// cancellingRecorder is a fakeRecorder that calls cancel when it records an
+// assistant message holding a tool call. Turn records that message after the
+// stream ends and before invokeTools starts, on the goroutine that runs Turn,
+// so the context is already done when invokeTools reaches its first call.
+type cancellingRecorder struct {
+	fakeRecorder
+	cancel context.CancelFunc
+}
+
+// Record implements Recorder.Record.
+func (r *cancellingRecorder) Record(kind RecordKind, m Message) {
+	r.fakeRecorder.Record(kind, m)
+	if r.cancel != nil && m.Role == RoleAssistant && len(toolCalls(m)) > 0 {
+		r.cancel()
+	}
+}
+
+// TestCancelBeforeTheFirstCallKeepsBareCancelled: entry point Agent.Turn with
+// two calls in one message, and a Recorder that cancels the turn's context when
+// the assistant message is recorded. No call has started then, so the check
+// invokeTools makes before each call is the one that answers, on every run: no
+// call is invoked, both get the bare cancelled result, never the skipped-call
+// text, and Turn returns context.Canceled. The first call names a known tool in
+// one case and an unknown one in the other; in the second, the bare cancelled
+// result shows the check came before the unknown-tool check, which would have
+// answered tool_input_invalid. The control is each case with no cancel, where
+// the known calls both run and the unknown tool gets tool_input_invalid.
+func TestCancelBeforeTheFirstCallKeepsBareCancelled(t *testing.T) {
+	for _, first := range []string{"read_file", "no_such_tool"} {
+		for _, cancelIt := range []bool{true, false} {
+			h := newHarness(
+				[]Event{
+					callEnd("call-1", first, `{"path":"a.txt"}`),
+					callEnd("call-2", "read_file", `{"path":"b.txt"}`),
+					msgDone(),
+				},
+				[]Event{textEv("ok"), msgDone()},
+			)
+			h.tools.results = map[string]ToolResult{"read_file": {OK: true, Content: "body"}}
+			ctx, cancel := context.WithCancel(context.Background())
+			rec := &cancellingRecorder{}
+			if cancelIt {
+				rec.cancel = cancel
+			}
+			h.agent.Recorder = rec
+			err := h.agent.Turn(ctx, h.conv, "go", func(Event) {})
+			cancel()
+			if !cancelIt {
+				if err != nil {
+					t.Fatalf("control, %s first: err = %v, want nil", first, err)
+				}
+				if first == "read_file" && len(h.tools.invoked) != 2 {
+					t.Fatalf("control: invoked %d, want 2", len(h.tools.invoked))
+				}
+				if got := blockAt(t, h.message(t, 2).Content, 0).Result; first != "read_file" && got.ErrorKind != toolErrInputInvalid {
+					t.Fatalf("control: the unknown tool got %+v, want tool_input_invalid", got)
+				}
+				continue
+			}
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("%s first: Turn error = %v, want context.Canceled", first, err)
+			}
+			if n := len(h.tools.invoked); n != 0 {
+				t.Fatalf("%s first: Invoke ran %d times, want 0", first, n)
+			}
+			results := h.message(t, 2).Content
+			for i, id := range []string{"call-1", "call-2"} {
+				got := blockAt(t, results, i).Result
+				want := ResultBlock{CallID: id, Content: "cancelled", IsError: true, ErrorKind: toolErrCancelled}
+				expectEqual(t, first+" first, "+id+" result", got, &want)
+			}
+		}
+	}
 }
 
 // TestAgentCarriesSystemOnEveryRequest falsifies any model request that lacks

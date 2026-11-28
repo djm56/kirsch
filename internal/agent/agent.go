@@ -336,6 +336,19 @@ type UnrunReporter interface {
 	Unrun(ctx context.Context, c ToolCall, r ResultBlock)
 }
 
+// ToolRefuser is an optional interface a Tools implementation may also
+// implement. Describe lists the tools offered to the model; a tool that is
+// registered but withheld, as an agent profile withholds it, is not in that list.
+// Refuses reports that name is such a tool. Turn still invokes a call to a name
+// that Refuses accepts, so the implementation's Invoke can refuse it with a
+// result that says why; a call to a name that is neither in Describe nor
+// accepted by Refuses is answered as an unknown tool and not invoked.
+type ToolRefuser interface {
+	// Refuses reports that name is a tool the implementation holds and withholds
+	// from Describe.
+	Refuses(name string) bool
+}
+
 // RecordKind says how a recorded message relates to the conversation.
 type RecordKind int
 
@@ -597,27 +610,39 @@ func (a *Agent) streamAssistant(ctx context.Context, req Request, emit func(Even
 }
 
 // invokeTools invokes calls sequentially, in order, and returns one result per
-// call. It short-circuits on the first failing result: remaining calls are
-// reported as cancelled, or as policy_denied when the failing result itself was
-// policy_denied. A call to an unknown tool name is reported as
-// tool_input_invalid and is counted as a hallucination, but it is not invoked.
+// call. It short-circuits on the first failing result: each remaining call is
+// reported as cancelled, with content that says it was not run because an
+// earlier call failed and names that call's error kind (shortCircuitResult). A
+// call to an unknown tool name, one that is neither in Tools.Describe nor
+// accepted by ToolRefuser, is reported as tool_input_invalid and is counted as a
+// hallucination, but it is not invoked.
 // guard sees the calls in the order they are reached; loopGuard.note says
 // which are counted. admit notes the call it is given before it decides, so a
-// known call is noted whether it is allowed, refused or its approval fails, and
-// it stays noted when ctx finishes while it is in flight. An unknown-tool call
-// is noted, and so is each call after it in the message, though those are
-// answered as cancelled. When a call returns a failing result, each call after
-// it is noted and answered as skipped. Not noted: the calls after a refused
+// known call is noted whether it is allowed, guard-rejected or its approval
+// fails, and it stays noted when ctx finishes while it is in flight. An
+// unknown-tool call is noted, and so is each call after it in the message,
+// though those are answered as skipped (shortCircuitResult naming
+// tool_input_invalid). When a call returns a failing result, each call after it
+// is noted and answered as skipped. Not noted: the calls after a guard-rejected
 // call, after a call whose approval failed and after a call that was in flight
 // when ctx finished, and a call reached after ctx is done. A call the guard
-// holds back and does not let through gets a loop_rejected result and the returned
-// error is ErrLoopRejected; if the approval itself fails, the call gets a
-// cancelled result and the error wraps what failed. Either way every later call
-// is reported as cancelled.
+// holds back and does not let through gets a loop_rejected result and the
+// returned error is ErrLoopRejected; if the approval itself fails, the call gets
+// a cancelled result and the error wraps what failed. Either way every later
+// call is answered as skipped (shortCircuitResult naming loop_rejected or
+// cancelled), unless ctx is done by then, when it is reported as cancelled.
 //
-// Cancellation is respected between invocations and while an invocation is in
-// flight: the current call and all remaining calls are reported as cancelled.
-// The returned error is the context error.
+// Cancellation is respected before each invocation, while an invocation is in
+// flight and while a loop approval is asked: the current call and all remaining
+// calls are reported as cancelled, with the bare content "cancelled". The
+// returned error is the context error or, when an approval was being asked,
+// the approval's error wrapped as above. One race is left to the runtime: when
+// ctx finishes as a call's result or the approver's answer arrives, select may
+// take either. A result taken that way is kept: when it failed, the calls after
+// it are answered as skipped and no error is returned, and when it succeeded,
+// the calls after it are reported as cancelled. A false answer taken that way
+// gives the held call its loop_rejected result, and the calls after it are
+// reported as cancelled.
 func (a *Agent) invokeTools(ctx context.Context, guard *loopGuard, calls []ToolCall) ([]ResultBlock, bool, error) {
 	results := make([]ResultBlock, len(calls))
 	hasHallucination := false
@@ -634,7 +659,7 @@ func (a *Agent) invokeTools(ctx context.Context, guard *loopGuard, calls []ToolC
 		default:
 		}
 
-		if !known[tc.Name] {
+		if !known[tc.Name] && !a.refuses(tc.Name) {
 			// Only unknown tool names consume the hallucination retry budget;
 			// a known tool with invalid input does not. The spec addresses only
 			// hallucinated names, so this is a chosen reading.
@@ -643,7 +668,7 @@ func (a *Agent) invokeTools(ctx context.Context, guard *loopGuard, calls []ToolC
 			guard.note(tc)
 			for j := i + 1; j < len(calls); j++ {
 				guard.note(calls[j])
-				results[j] = cancelledResult(calls[j].ID)
+				results[j] = shortCircuitResult(calls[j].ID, toolErrInputInvalid)
 			}
 			return results, hasHallucination, nil
 		}
@@ -658,8 +683,15 @@ func (a *Agent) invokeTools(ctx context.Context, guard *loopGuard, calls []ToolC
 				results[i] = loopRejectedResult(tc.ID)
 				gerr = ErrLoopRejected
 			}
+			// When ctx is done by now, the later calls are answered as the
+			// ctx.Done branches answer them: a cancellation, not a skipped call.
+			cancelled := ctx.Err() != nil
 			for j := i + 1; j < len(calls); j++ {
-				results[j] = cancelledResult(calls[j].ID)
+				if cancelled {
+					results[j] = cancelledResult(calls[j].ID)
+				} else {
+					results[j] = shortCircuitResult(calls[j].ID, results[i].ErrorKind)
+				}
 			}
 			return results, hasHallucination, gerr
 		}
@@ -725,6 +757,12 @@ func (a *Agent) knownToolNames() map[string]bool {
 	return names
 }
 
+// refuses reports whether Tools implements ToolRefuser and accepts name.
+func (a *Agent) refuses(name string) bool {
+	r, ok := a.Tools.(ToolRefuser)
+	return ok && r.Refuses(name)
+}
+
 // toolNamesList returns the sorted list of tool names from Tools.Describe.
 func (a *Agent) toolNamesList() []string {
 	specs := a.Tools.Describe()
@@ -760,21 +798,23 @@ func cutOffResults(calls []ToolCall) []ResultBlock {
 	return results
 }
 
-// shortCircuitResult returns the result block given to calls skipped after a
-// sibling call failed. When the failing call was policy_denied, the remaining
-// calls are also marked policy_denied; otherwise they are cancelled. This is a
-// chosen reading: the spec requires a result for every skipped call, but does
-// not prescribe which kind.
+// shortCircuitResult returns the result block given to a call that was not run
+// because an earlier call in the same message failed with failedKind. It is a
+// cancelled error whose content says so and names that kind, whatever the kind
+// is, so the model is not told that a call it made was itself denied, or
+// failed, when it was only skipped. The spec requires a result for every skipped
+// call (plan §3); the wording is a chosen one. An empty failedKind is named
+// "unspecified".
 func shortCircuitResult(callID string, failedKind string) ResultBlock {
-	if failedKind == toolErrPolicyDenied {
-		return ResultBlock{
-			CallID:    callID,
-			Content:   "policy_denied",
-			IsError:   true,
-			ErrorKind: toolErrPolicyDenied,
-		}
+	if failedKind == "" {
+		failedKind = "unspecified"
 	}
-	return cancelledResult(callID)
+	return ResultBlock{
+		CallID:    callID,
+		Content:   fmt.Sprintf("not run: an earlier call in this message failed (%s)", failedKind),
+		IsError:   true,
+		ErrorKind: toolErrCancelled,
+	}
 }
 
 // unknownToolResult returns the result block for a call to a tool name that is

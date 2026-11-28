@@ -191,9 +191,12 @@ the band relocates it rather than removing it.
 ### 2.3 Status bar
 
 ```
-left   <endpoint>/<model> · <state> · <tokens> [· <n grants>]
+left   <endpoint>/<model> [· agent <name>] · <state> · <tokens> [· <n grants>]
 right  [⚠ warnings]
 ```
+
+- **Agent** is the active agent profile's name (m6-d13, amendment 112), shown as
+  `agent review` straight after the model, and absent while no profile is in use.
 
 - **State** is `idle`, or a spinner plus a verb: `thinking`, `running go test`,
   `applying patch`, `compacting`, `cancelling`.
@@ -203,8 +206,17 @@ right  [⚠ warnings]
   `⚠ no rg — using fallback search`.
 
 **Truncation priority.** When the left segment does not fit, drop in this
-order: token count → grants indicator → model name shortened to its family
-(`sonnet-5`) → state verb reduced to the bare spinner. The token count is only
+order: token count → grants indicator → the agent segment, when one is shown →
+model name shortened to its family (`sonnet-5`) → state verb reduced to the bare
+spinner. With an agent shown, `TestStatusBarLadderPlacesAgentBetweenGrantsAndModel`
+pins each step of this order: idle, down to the family, with the token count as
+the last-call figure and as the session sum (`N tok`); and awaiting an approval,
+down to the bare spinner, with the last-call figure. The last step is checked
+only with `awaiting approval`: with `thinking`, the test's endpoint/model plus
+the bare spinner is wider than its family plus the verb, so a ladder that
+dropped the verb before shortening the model would draw the same rows. The
+wider session-total forms (`in X out Y cache R/W`, with or without the cost)
+come before the session sum and are not checked by it. The token count is only
 present at 80 columns and wider (§2.2), so below 80 the order starts at the
 grants indicator. **Warnings are never
 dropped**; at narrow widths they are the entire reason the bar exists.
@@ -686,7 +698,9 @@ the same as the right, so the overlay keeps this minimum (amendment 100).
 From v0.1.3 (amendment 101) the browsing block's movement row reads
 `select card/reply`, its `?  help` row is replaced by `c  copy reply`, and the
 commands column's last row is `/exit  /copy`; from m6-d12 (amendment 111) it is
-`/exit  /copy  /reload`, and any custom commands follow the two columns under a
+`/exit  /copy  /reload`; from m6-d13 (amendment 112) `/agent` follows `/model`, which
+makes the `/new  /model  /agent` row the one that changed and adds no row, and any
+custom commands follow the two columns under a
 `custom commands` heading, one row each, `/name  description`, with `(project)`
 after a project command; a row is kept within the modal's text width by cutting the description, and the name too if it alone would leave no room for the tag, never the tag. That section makes the overlay taller only when custom
 commands exist, and a taller overlay scrolls like any modal. The left column keeps its height,
@@ -850,19 +864,20 @@ trimmed, unparsed, except for `/copy` (below).
 | Command | Behaviour |
 |---|---|
 | `/help` | Help overlay |
-| `/status` | Notice: model, branch, dirty file count, session id, tokens (in/out/cache), compact endpoint/model or `compact <name> not usable; main used` (m6-d10, amendment 109 (8)), compaction %, project-context file loaded, active grants |
+| `/status` | Notice: model, branch, dirty file count, session id, tokens (in/out/cache), compact endpoint/model or `compact <name> not usable; main used` (m6-d10, amendment 109 (8)), compaction %, project-context file loaded, active grants; with an agent profile in use it also carries `agent <name>`, after the `endpoint <name>` part and before the `base_url <host>` part (m6-d13, amendment 112; `TestAgentChangedMsgShowsInStatusBarAndStatus`) |
 | `/diff` | Diff modal on the working tree (`git diff`) (corrected, amendment 102) |
 | `/files` | Notice listing files touched this session |
 | `/approvals` | Notice listing active session grants; offers to clear (confirm prompt) |
 | `/new` | New session; confirm if a turn is in flight |
 | `/model` | Picker of the endpoints whose key resolves, as `endpoint/model` (m6-d9, amendment 108); notice instead when none has a key; the composer is disabled while a turn or compaction runs, so a switch refused then (the App's busy error) is shown as a notice after Enter in a picker opened earlier |
+| `/agent` | Picker over `none` and the loaded agent profiles, one row `name  source  description`, the profile in use marked `(current)` (m6-d13, amendment 112; `TestAgentPickerListsNoneAndProfiles`); Enter switches from the next turn, Esc cancels; the composer is disabled while a turn or compaction runs, so a switch refused then (the App's busy error) is shown as a notice after Enter in a picker opened earlier |
 | `/compact` | Manual compaction (plan §6.4); notice confirms, status bar shows `compacting` |
 | `/quit` | Quit |
 | `/exit` | Quit — an alias of `/quit`, sharing one arm rather than a second behaviour |
 | `/copy` | Copies the last assistant reply's source text (v0.1.3, amendment 101) |
 | `/copy code` | Copies the last fenced code block in the last assistant reply (v0.1.3, amendment 101) |
 | `/copy code N` | Copies block N, counted from 1, in the last assistant reply (v0.1.3, amendment 101) |
-| `/reload` | Re-reads the custom command directories; notice `reloaded <N> custom commands`, then one notice per warning (m6-d12, amendment 111) |
+| `/reload` | Re-reads the custom command directories, and the agent profiles after them (`TestReloaderRereadsProfilesAfterCommands`); notice `reloaded <N> custom commands`, then one notice per warning, the profiles' after the commands' (m6-d12, amendment 111; profiles m6-d13, amendment 112) |
 | `/name args` | A custom Markdown command (m6-d12, amendment 111), see below. Only a name that is not a built-in reaches it |
 
 **Custom commands (m6-d12, amendment 111).** A `.md` file in `~/.config/kirsch/commands`
@@ -1010,7 +1025,8 @@ command is unknown; a custom command is sent, but as its expansion and never as 
 `/copy` was appended last in the command list, and from amendment 111 `/reload` is
 appended after it, so `/exit  /copy  /reload` is the last row of the help overlay's
 commands column. `/c` and `/co` are ambiguous between `/compact` and `/copy`, and complete
-nothing.
+nothing; from m6-d13 `/a` is ambiguous and completes nothing, while `/ap` and `/ag`
+complete (`TestAgentIsABuiltInCommand`).
 
 ## 7. Edge Cases
 

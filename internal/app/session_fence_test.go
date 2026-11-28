@@ -28,8 +28,8 @@ package app
 //     between creating a message and delivering it from outside, so the
 //     generation is supplied by the test.
 //   - TestTurnPathsUseOnlyFencedSenders parses the non-test files of package
-//     app with go/ast and runs none of them. It is the pin for the fenced call sites no behavioural test
-//     here reaches.
+//     app with go/ast and runs none of them. It is the pin for the fenced call
+//     sites no behavioural test here reaches.
 
 import (
 	"context"
@@ -631,6 +631,7 @@ var fencedCallers = map[string][]string{
 	"App.Submit":                {"gen", "currentGen()"},
 	"App.ClearGrants":           {"currentGen()"},
 	"App.SetMainEndpoint":       {"currentGen()"},
+	"App.sendAgentChange":       {"currentGen()"},
 	"App.RunTurn":               {"gen"},
 	"App.flushStore":            {"gen"},
 	"App.recordCompactionUsage": {"gen"},

@@ -81,7 +81,7 @@ it, and none is skipped.
 
 | # | Rule | Force it serves |
 |---|---|---|
-| 1 | `internal/agent` imports **no implementation package** — not `tui`, `provider`, `tool`, `policy`, or `session`. It declares the interfaces it needs and `app` supplies them. | Testability (§1.1). The agent loop under test is the real one, wired to fakes. |
+| 1 | `internal/agent` imports **no implementation package** — not `tui`, `provider`, `tool`, `policy`, or `session`. It declares the interfaces it needs and `app` supplies them. `internal/agent` imports `internal/command`, which is a leaf that imports no internal package; rule 1 still holds because command is not an implementation package. | Testability (§1.1). The agent loop under test is the real one, wired to fakes. |
 | 2 | `internal/tui` imports **no** `provider`, `tool`, `workspace`, or `agent`. It receives typed messages and emits typed intents. | Testability + cancellation. The TUI is drivable by synthetic `tea.KeyMsg` with zero real infrastructure behind it. |
 | 3 | **One goroutine owns all JSONL writes.** | Durability (§1.4). Concurrent appends produce interleaved partial lines, which is exactly the corruption the format is meant to survive. |
 | 4 | **TUI state is mutated only inside `Update`.** Other goroutines reach it through `program.Send` and nothing else. | Bubble Tea's model is single-threaded by construction; a direct write from a tool goroutine is a data race that manifests as corrupted rendering, not a panic. |

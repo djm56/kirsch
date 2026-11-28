@@ -25,6 +25,8 @@ Each may be missing; a missing file is not an error.
 | Global | `$XDG_CONFIG_HOME/kirsch/models.toml`, else `~/.config/kirsch/models.toml` | Optional. Adds or replaces model rows; see [The model catalog](#the-model-catalog). |
 | Global | `commands` folder beside `config.toml` (`$XDG_CONFIG_HOME/kirsch/commands`, else `~/.config/kirsch/commands`) | Optional. Your own slash commands, one `.md` file each; see [Custom slash commands](usage.md#custom-slash-commands). |
 | Project | `.kirsch/commands` at the workspace root | Optional. This repository's slash commands, one `.md` file each; see [Custom slash commands](usage.md#custom-slash-commands). |
+| Global | `agents` folder beside `config.toml` (`$XDG_CONFIG_HOME/kirsch/agents`, else `~/.config/kirsch/agents`) | Optional. Your own agent profiles, one `.md` file each. A profile applies only when you choose it; see [Agent profiles](usage.md#agent-profiles). |
+| Project | `.kirsch/agents` at the workspace root | Optional. This repository's agent profiles, one `.md` file each, held to the ASCII rule; see [Agent profiles](usage.md#agent-profiles). |
 
 The project file is read from the repository you are working in. Read the
 [project file rules](#what-the-project-file-may-set) before you rely on it.
@@ -157,13 +159,15 @@ with an error that gives the key and the value, for example
 `models.compact = "nope"; endpoint does not exist`. `models.main` sends every model
 request, except a compaction's summary request when `models.compact` is set, and
 `models.fallback` answers a request only when `models.main` fails. The other key in
-this table, `models.quick`, is checked and stored, and no request goes to it yet.
+this table, `models.quick`, sends no request of its own. A profile whose role is
+`quick` runs the main role on this endpoint, unless a `/model` or `--model` choice is
+in force; see [Agent profiles](usage.md#agent-profiles).
 
 | Key | Default | Valid values | Scope | What it does |
 |---|---|---|---|---|
 | `models.main` | empty, which means `provider.default` | The name of an endpoint under `[provider]` | Global | The endpoint Kirsch sends model turns to. When `[provider].default` is also set in the file to a different endpoint, `[models].main` wins, and `kirsch doctor` shows a warning on its `config` line. The warning names both endpoints and reads `[models].main = "anthropic" and [provider].default = "opencode" name different endpoints; [models].main is used`, using the names from your file. `--model` and `/model` override it for the run or session without writing the file. |
 | `models.compact` | empty, which means the main endpoint | The name of an endpoint under `[provider]` | Global | The endpoint the summary request of a compaction goes to, for automatic compaction and `/compact`, with that endpoint's model. When this is empty, the summary goes to the main endpoint in effect, which follows a `/model` or `--model` choice. When the endpoint cannot be used (no API key, or its provider does not build) or the summary does not fit the compact model's context window, the compaction runs on main, and the transcript shows a notice; see [Compaction](usage.md#compaction). A separate compact endpoint has no fallback: if its summary call fails, the compaction fails, and `models.fallback` is not tried. The compaction is priced at the model that answered it. `/status` shows the endpoint and model as `compact <endpoint>/<model>`. |
-| `models.quick` | empty, which means the main endpoint | The name of an endpoint under `[provider]` | Global | Accepted and checked, but **not used yet**. No request is sent to this endpoint. |
+| `models.quick` | empty, which means the main endpoint | The name of an endpoint under `[provider]` | Global | Used only by a profile whose role is `quick`: that profile's main role runs on this endpoint. No request is sent to it as a role of its own. |
 | `models.fallback` | `[]` (no fallback) | A list of endpoint names under `[provider]` | Global | The endpoints that may answer a request when the main endpoint fails. Kirsch goes through the list in order and uses the first entry whose API key is set and whose endpoint builds. An entry with no key, or one that does not build, is skipped. The failed request is re-sent to that endpoint once, after the main endpoint has failed, including any retries it made. It happens only when the main endpoint fails before any reply text or tool call has arrived, and never after you cancel. The re-sent request carries no thinking blocks, and its thinking is off. Its output limit is cut to that model's catalog limit when that is lower. Compaction is covered too when it runs on the main endpoint, which it does when `models.compact` is empty or falls back to main, but not when the summary goes to a separate `models.compact` endpoint, which has no fallback. A notice names the endpoint that answered; see [When the main endpoint fails](usage.md#when-the-main-endpoint-fails). Each entry must exist, must not repeat, and must not be the main endpoint. An entry that breaks one of these stops startup with an error naming the entry, for example `models.fallback entry "anthropic"; is the main endpoint`. |
 
 ### `[policy]`

@@ -123,16 +123,28 @@ const crlfAdvice = "a carriage return (U+000D), which Windows (CRLF) line ending
 //
 // A rune is accepted only when it is U+0020 to U+007E or a tab; a newline
 // separates lines. A carriage return is refused with crlfAdvice, and any other
-// rune with a reason naming it as U+XXXX and ending in asciiAdvice. A line is also refused when it is wider than
-// MaxLineWidth cells with tabs expanded, or when it is the blank line after
-// MaxBlankLines blank lines in a row, as under FirstUndisplayable. This rule
-// replaces FirstUndisplayable for that text; it is not applied on top of it.
+// rune with a reason naming it as U+XXXX and ending in asciiAdvice. A line is
+// also refused when it is wider than MaxLineWidth cells with tabs expanded, or
+// when it is the blank line after MaxBlankLines blank lines in a row, as under
+// FirstUndisplayable. This rule replaces FirstUndisplayable for that text; it
+// is not applied on top of it.
 //
 // TestEveryCodePointProjectRule walks every code point at the start of a line,
 // after a tab and after a letter, and asserts that the accepted set is exactly
 // U+0020 to U+007E, tab and newline in each place.
 func FirstNonASCII(s string) (line int, reason string) {
-	return firstProblem(s, asciiLineProblem)
+	return FirstNonASCIIAdvised(s, asciiAdvice)
+}
+
+// FirstNonASCIIAdvised is FirstNonASCII for a caller whose text is not a
+// command: the reason it gives for a rune outside printable ASCII ends in advice
+// where FirstNonASCII's ends in asciiAdvice. Every other reason, the carriage
+// return, width and blank-line ones included, is the same as FirstNonASCII's, and
+// the accepted set is the same. The agent profile loader passes advice that names
+// the global agents folder, so a refused profile is not told to move to the
+// commands one.
+func FirstNonASCIIAdvised(s, advice string) (line int, reason string) {
+	return firstProblem(s, func(l string) string { return asciiLineProblem(l, advice) })
 }
 
 // firstProblem splits s into lines, counts blank lines in a row against
@@ -162,14 +174,14 @@ func firstProblem(s string, lineCheck func(string) string) (line int, reason str
 }
 
 // asciiLineProblem returns the reason a single line fails FirstNonASCII, or ""
-// when it passes.
-func asciiLineProblem(l string) string {
+// when it passes. A refused rune's reason ends in advice.
+func asciiLineProblem(l, advice string) string {
 	for _, r := range l {
 		if r == '\r' {
 			return crlfAdvice
 		}
 		if r != '\t' && (r < 0x20 || r > 0x7E) {
-			return fmt.Sprintf("a character outside printable ASCII (U+%04X); %s", r, asciiAdvice)
+			return fmt.Sprintf("a character outside printable ASCII (U+%04X); %s", r, advice)
 		}
 	}
 	return widthProblem(l)
