@@ -96,7 +96,7 @@ You should see this line. The other lines depend on your machine.
 ok  model: endpoint opencode, model minimax-m3: context window 128000 tokens
 ```
 
-- [ ] m6-d1 step 1: the `model` line reads exactly as above.
+- [✅] m6-d1 step 1: the `model` line reads exactly as above.
 
 **m6-d1 step 2 — A row that replaces minimax-m3.** Write this file, then run doctor.
 
@@ -123,7 +123,7 @@ You should see this line:
 ok  model: endpoint opencode, model minimax-m3: context window 256000 tokens
 ```
 
-- [ ] m6-d1 step 2: the window reads 256000, not 128000.
+- [✅] m6-d1 step 2: the window reads 256000, not 128000.
 
 **m6-d1 step 3 — A typo key.** Write the same file as step 2, but with
 `context_windw` in place of `context_window`. Then start Kirsch:
@@ -136,7 +136,7 @@ You should see one line that starts `kirsch: `, ends with
 `/kirsch-m6-test/config/kirsch/models.toml: unknown key(s): model.context_windw`,
 and returns you to the shell. The Kirsch screen does not open.
 
-- [ ] m6-d1 step 3a: the start line starts `kirsch: ` and ends with the suffix above.
+- [✅] m6-d1 step 3a: the start line starts `kirsch: ` and ends with the suffix above.
 
 Then run doctor:
 
@@ -147,7 +147,7 @@ cd ~/kirsch-m6-test/repo && "$KIRSCH_BIN" doctor
 You should see the `model` line start with `fail  model: `, followed by the same
 path and the same text, ending `unknown key(s): model.context_windw`.
 
-- [ ] m6-d1 step 3b: the doctor `model` line reads `fail` and ends with the same suffix.
+- [✅] m6-d1 step 3b: the doctor `model` line reads `fail` and ends with the same suffix.
 
 **m6-d1 step 4 — A new model id.** `m6-test-model` is a test id, not a real
 model. Use a test id so no real price or limit is implied.
@@ -173,7 +173,7 @@ You should see:
 warn  model: endpoint opencode, model m6-test-model: not in the table; conservative fallback, context window 128000 tokens
 ```
 
-- [ ] m6-d1 step 4a: the `model` line reads `warn` and says `not in the table`.
+- [✅] m6-d1 step 4a: the `model` line reads `warn` and says `not in the table`.
 
 b. Write this models.toml, then run doctor again.
 
@@ -194,7 +194,7 @@ You should see:
 ok  model: endpoint opencode, model m6-test-model: context window 200000 tokens
 ```
 
-- [ ] m6-d1 step 4b: the `model` line reads `ok` and does not say `not in the table`.
+- [✅] m6-d1 step 4b: the `model` line reads `ok` and does not say `not in the table`.
 
 **m6-d1 step 5 — Minimax cost in the status bar.** *(model — costs tokens)*
 This step needs your OpenCode key. Set it in this Terminal the way you normally
@@ -215,13 +215,34 @@ status bar shows a cost that ends `$0.` followed by four digits, for example
 `$0.0004`. If no `$` cost appears, widen the window and send the prompt again.
 The cost shows only in the widest status-bar layout that fits.
 
-- [ ] m6-d1 step 5: a cost ending `$0.` and four digits appears in the status bar.
+- [✅] m6-d1 step 5: a cost ending `$0.` and four digits appears in the status bar.
 
 **m6-d1 step 6 — Operator decision (answer in writing; not a tick).**
 
 > **Question for the operator.** Confirm or correct the minimax rates (input $0.30, output $1.20, cache read $0.06, cache write: m3 0 / m2.7 $0.38 per million tokens) and whether to use OpenCode's published limits (m3 1M/512K, m2.7 205K/131K) instead of 128000/4096.
 >
 > Answer:
+Rates (USD per million tokens, OpenCode Go)
+
+	Input	Output	Cache read	Cache write
+M3	0.30	1.20	0.06	0
+M2.7	0.30	1.20	0.06	0.375
+M2.7 cache write is $0.375, not $0.38. OpenCode's Go docs list MiniMax M2.7 at $0.30 / $1.20 / $0.06 / $0.375, and MiniMax M3 at $0.30 / $1.20 / $0.06 with no cache-write charge. The $0.38 comes from the rounded number on the OpenCode Data page.
+opencode
+M3 has a second price tier above 512K input. Through the Go endpoint, requests up to 512,000 tokens cost $0.3 / $1.2 / $0.06 / $0, and above 512,000 tokens they cost $0.6 / $2.4 / $0.12 / $0. The tier is picked from the total input tokens in each request and applies to that whole request. If your config only takes flat rates, the base rates are right, but costs will be too low for any request over 512K.
+pi
+pi
+
+Limits: yes, replace 128000/4096, but use 131072 for M3's max output instead of 512K
+
+M2.7: use 204800 / 131072. That's contextWindow 204800 and maxTokens 131072, the exact values behind the rounded "205K/131K".
+pi
+M3 context: 1,000,000 is right.
+M3 max output: sources disagree. OpenCode Data gives a 1M context window and 512K max output, but the Go provider config lists a 1,000,000 context window and 131,072 max tokens. 512K is what the model can do. 131,072 is what the Go endpoint is configured for, so it's the safer setting unless you test a larger value.
+opencode
+pi
+
+Check whether you still need M2.7. M2.7 appears in an older version of the Go model list, but the current Go docs list only MiniMax M3.1 Flash and MiniMax M3 for MiniMax. If you add M3.1 Flash, its rates are $0.15 / $0.6 / $0.015 / $0.
 
 ### m6-d2 — Roles and resolution
 
@@ -303,7 +324,7 @@ You should see no `warn  config:` line that mentions `[models].main`. The `key`
 line may read `warn` with `no key found`. That is expected when no Anthropic key
 is set, and it does not change this step.
 
-- [ ] m6-d2 step 1: the `model` line names endpoint `anthropic`, and no `config` line mentions `[models].main`.
+- [✅] m6-d2 step 1: the `model` line names endpoint `anthropic`, and no `config` line mentions `[models].main`.
 
 **m6-d2 step 2 — `[provider].default` names a different endpoint.** Add a
 `[provider]` table to the same file, then run doctor:
@@ -331,7 +352,7 @@ warn  config: …/kirsch-m6-test/config/kirsch/config.toml: [models].main = "ant
 
 The `model` line still names `anthropic`. `[models].main` wins.
 
-- [ ] m6-d2 step 2: the `config` line reads `warn` with the exact text above, and the `model` line still names `anthropic`.
+- [✅] m6-d2 step 2: the `config` line reads `warn` with the exact text above, and the `model` line still names `anthropic`.
 
 **m6-d2 step 3 — An endpoint name that does not exist.** Write this config,
 then start Kirsch and run doctor:
@@ -362,8 +383,8 @@ files depends on your machine. The line must end with
 `models.compact = "nope"; endpoint does not exist`, and doctor exits with
 `exit 1`.
 
-- [ ] m6-d2 step 3a: start prints exactly the line above and exits 1.
-- [ ] m6-d2 step 3b: the doctor `config` line reads `fail` and ends with `models.compact = "nope"; endpoint does not exist`.
+- [✅] m6-d2 step 3a: start prints exactly the line above and exits 1.
+- [✅] m6-d2 step 3b: the doctor `config` line reads `fail` and ends with `models.compact = "nope"; endpoint does not exist`.
 
 **m6-d2 step 4 — Fallback names the main endpoint.** Write this config, then
 start Kirsch:
@@ -387,7 +408,7 @@ kirsch: models.fallback entry "anthropic"; is the main endpoint
 exit 1
 ```
 
-- [ ] m6-d2 step 4: start prints exactly the line above and exits 1.
+- [✅] m6-d2 step 4: start prints exactly the line above and exits 1.
 
 **m6-d2 step 5 — A project file cannot set `[models]`.** Write this config and
 this project file, then run doctor:
@@ -440,8 +461,8 @@ Finally, remove the project file, so later steps start clean:
 rm -f ~/kirsch-m6-test/repo/.kirsch/config.toml
 ```
 
-- [ ] m6-d2 step 5a: the doctor `config` line reads `warn` with the text above, and the `model` line names `opencode`.
-- [ ] m6-d2 step 5b: the debug log holds the `models.main` warning, on a line with `"msg":"config"`.
+- [✅] m6-d2 step 5a: the doctor `config` line reads `warn` with the text above, and the `model` line names `opencode`.
+- [✅] m6-d2 step 5b: the debug log holds the `models.main` warning, on a line with `"msg":"config"`.
 
 **m6-d2 step 6 — The status bar names the anthropic model.** *(model — costs
 tokens; optional)*
@@ -476,7 +497,7 @@ Type `say hello in one sentence`, press `Enter`, and wait until the composer is 
 You should see the status bar name `claude-sonnet-5-5`, the model of the
 `anthropic` endpoint, and not `minimax-m3`.
 
-- [ ] m6-d2 step 6 (optional, unobserved): the status bar names `claude-sonnet-5-5`.
+- [✅] m6-d2 step 6 (optional, unobserved): the status bar names `claude-sonnet-5-5`.
 
 ### m6-d3 — `kirsch models` and the test setup script
 
@@ -534,7 +555,7 @@ anthropic  claude-sonnet-5-5  1000000  128000      per_token               -
 opencode   minimax-m3         128000   4096        per_token (unverified)  main, compact, quick
 ```
 
-- [ ] m6-d3 step 1: the table matches the block above; `opencode` lists `main, compact, quick` and `anthropic` shows `-`.
+- [✅] m6-d3 step 1: the table matches the block above; `opencode` lists `main, compact, quick` and `anthropic` shows `-`.
 
 **m6-d3 step 2 — The same table outside any repository.** Run:
 
@@ -546,7 +567,7 @@ If `git -C ~ rev-parse --show-toplevel` prints a path, your home folder is insid
 a repository: use a folder for which it prints nothing. You should see the same
 table as step 1, and no line that mentions Git or a workspace.
 
-- [ ] m6-d3 step 2: the table is the same as in step 1, and no line mentions Git or a workspace.
+- [✅] m6-d3 step 2: the table is the same as in step 1, and no line mentions Git or a workspace.
 
 **m6-d3 step 3 — Roles move with the config.** Write this config, then run the
 command:
@@ -572,7 +593,7 @@ anthropic  claude-sonnet-5-5  1000000  128000      per_token               main,
 opencode   minimax-m3         128000   4096        per_token (unverified)  compact
 ```
 
-- [ ] m6-d3 step 3: `main, quick` is on the `anthropic` row and `compact` is on the `opencode` row.
+- [✅] m6-d3 step 3: `main, quick` is on the `anthropic` row and `compact` is on the `opencode` row.
 
 **m6-d3 step 4 — The JSON.** Write the base config, then run the command:
 
@@ -603,7 +624,7 @@ status 0. Each object has exactly these keys, in this order: `endpoint`,
   }
 ```
 
-- [ ] m6-d3 step 4: the output is a JSON array; each object has exactly the keys above, in that order; `pricing` reads `per_token` with no `(unverified)` on it, and `unverified` is `true` for `opencode`.
+- [✅] m6-d3 step 4: the output is a JSON array; each object has exactly the keys above, in that order; `pricing` reads `per_token` with no `(unverified)` on it, and `unverified` is `true` for `opencode`.
 
 **m6-d3 step 5 — `--json` without `models`.** Run:
 
@@ -618,7 +639,7 @@ kirsch: --json is only valid with `kirsch models`
 exit 1
 ```
 
-- [ ] m6-d3 step 5: the output is the lines above, and the Kirsch screen does not open.
+- [✅] m6-d3 step 5: the output is the lines above, and the Kirsch screen does not open.
 
 **m6-d3 step 6 — Undo the setup (run this last).** Run:
 
@@ -641,7 +662,7 @@ rm -rf -- <scratch-home>/kirsch-m6-test
 `m6_done` removes the setup from this Terminal, so source the script again before
 any further step. Running the `rm -rf` line is your call; the crew does not run it.
 
-- [ ] m6-d3 step 6: `m6_done` prints the lines above, and the last `echo` shows the value from before sourcing (or an empty line when it was unset).
+- [✅] m6-d3 step 6: `m6_done` prints the lines above, and the last `echo` shows the value from before sourcing (or an empty line when it was unset).
 
 ---
 

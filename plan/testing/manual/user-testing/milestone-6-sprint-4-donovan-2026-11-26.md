@@ -158,7 +158,7 @@ not point into `~/kirsch-m6-test`, stop, and do not start Kirsch.
  fake/fake-model · idle · 0 tok
 ```
 
-- [ ] m6-d9 step 1: the status bar reads `fake/fake-model · idle`.
+- [✅] m6-d9 step 1: the status bar reads `fake/fake-model · idle`.
 
 **Step 2 — switch with the picker, then send.** Type `/model` and press Enter. The
 screen read (blank rows left out):
@@ -185,13 +185,13 @@ rows left out):
 
 The status bar then reads `fake2/fake2-model · idle · in 5 out 9 cache 0/0 · $?`.
 
-- [ ] m6-d9 step 2: the picker lists `fake/fake-model (current)` above `fake2/fake2-model`, Down and Enter move the status bar to `fake2/fake2-model`, the reply reads `Fake two reply: the switched endpoint answered.`, the fake2 tab prints `request 1: status 200, Retry-After not sent`, and the fake tab prints no new line.
+- [✅] m6-d9 step 2: the picker lists `fake/fake-model (current)` above `fake2/fake2-model`, Down and Enter move the status bar to `fake2/fake2-model`, the reply reads `Fake two reply: the switched endpoint answered.`, the fake2 tab prints `request 1: status 200, Retry-After not sent`, and the fake tab prints no new line.
 
 **Step 3 — open the picker and cancel.** Type `/model` and press Enter. The picker
 reads `> fake2/fake2-model (current)`, with `fake/fake-model` above it. Press Esc. The
 status bar still reads `fake2/fake2-model · idle`.
 
-- [ ] m6-d9 step 3: the picker marks `fake2/fake2-model` as current, Esc closes it, and the status bar is unchanged. Neither fake tab prints a new line.
+- [✅] m6-d9 step 3: the picker marks `fake2/fake2-model` as current, Esc closes it, and the status bar is unchanged. Neither fake tab prints a new line.
 
 **Step 4 — quit, then resume.** Type `/quit`, then Enter. In the Kirsch tab run
 `"$KIRSCH_BIN" resume`. The screen read ends:
@@ -202,7 +202,7 @@ status bar still reads `fake2/fake2-model · idle`.
  fake2/fake2-model · idle · in 5 out 9 cache 0/0 · $?
 ```
 
-- [ ] m6-d9 step 4: the status bar reads `fake2/fake2-model`, and the transcript shows the reply from step 2.
+- [✅] m6-d9 step 4: the status bar reads `fake2/fake2-model`, and the transcript shows the reply from step 2.
 
 Type `/quit`, then Enter.
 
@@ -210,12 +210,12 @@ Type `/quit`, then Enter.
 The status bar reads `fake/fake-model · idle · in 5 out 9 cache 0/0 · $?`, and no notice
 appears.
 
-- [ ] m6-d9 step 5: the status bar reads `fake/fake-model`, not `fake2/fake2-model`, and no notice appears.
+- [✅] m6-d9 step 5: the status bar reads `fake/fake-model`, not `fake2/fake2-model`, and no notice appears.
 
 Type `/quit`, then Enter. Then run `"$KIRSCH_BIN" resume` once more. The status bar
 reads `fake/fake-model · idle`, because the flag's choice was recorded in the session.
 
-- [ ] m6-d9 step 5b: the plain resume reads `fake/fake-model` and does not restore `fake2`.
+- [✅] m6-d9 step 5b: the plain resume reads `fake/fake-model` and does not restore `fake2`.
 
 Type `/quit`, then Enter.
 
@@ -228,7 +228,7 @@ kirsch: --model: unknown endpoint "nosuch"
 
 Then run `echo $?`. It prints `1`.
 
-- [ ] m6-d9 step 6: the line above appears, and `echo $?` prints `1`.
+- [✅] m6-d9 step 6: the line above appears, and `echo $?` prints `1`.
 
 **Step 7 — an unavailable endpoint on resume.** First, make the session's last choice
 `fake2`. Run `"$KIRSCH_BIN" resume`, type `/model`, press Down, then Enter. The status
@@ -244,7 +244,7 @@ Then, in the Kirsch tab, run `unset FAKE2_ENDPOINT_KEY`, and run
  fake/fake-model · idle · in 5 out 9 cache 0/0 · $?
 ```
 
-- [ ] m6-d9 step 7: the notice reads `this session last used fake2, which is unavailable (no API key); using fake`, and the status bar reads `fake/fake-model`.
+- [✅] m6-d9 step 7: the notice reads `this session last used fake2, which is unavailable (no API key); using fake`, and the status bar reads `fake/fake-model`.
 
 Type `/quit`, then Enter. Then run `export FAKE2_ENDPOINT_KEY=key-m6d9-check-2` if you
 want to use `fake2` again.
@@ -269,7 +269,7 @@ Line 1 is the switch in step 2, line 7 is the flag in step 5, and line 8 is the 
 in step 7. Your lines are the same in kind; the line numbers depend on the messages you
 sent.
 
-- [ ] m6-d9 step 8: the lines read `model_changed` for `fake2`, then `fake`, then `fake2`, in the order the steps made them.
+- [✅] m6-d9 step 8: the lines read `model_changed` for `fake2`, then `fake`, then `fake2`, in the order the steps made them.
 
 When you finish, stop the fake copies with Ctrl-C, and type `/quit` if Kirsch is still open.
 
@@ -388,7 +388,7 @@ The first line must end in `kirsch-m6-test/config`, the second in `kirsch-m6-tes
  out 0 cache 0 · budget none · compact fake2/fake2-model · compaction — · grants none
 ```
 
-- [ ] m6-d10 step 1: the notice contains `compact fake2/fake2-model`, between `budget none` and `compaction —`. Crew-observed.
+- [✅] m6-d10 step 1: the notice contains `compact fake2/fake2-model`, between `budget none` and `compaction —`. Crew-observed.
 
 **Step 2 — compaction sends the summary to the compact endpoint.** Type six messages, one at a time, each followed by Enter. Wait for each reply and for the status bar to read `fake/fake-model · idle` before you type the next. Each reply reads `Fake one reply: the main endpoint answered.`
 
@@ -400,8 +400,8 @@ Compaction needs at least six turns. Five turns are not enough: with five messag
  fake/fake-model · idle · in 35 out 63 cache 0/0 · $?
 ```
 
-- [ ] m6-d10 step 2a: the notice reads `compaction complete`. Crew-observed.
-- [ ] m6-d10 step 2b: the fake2 tab (port 8790) prints `request 1: status 200, Retry-After not sent`, and the fake tab (port 8789) prints no new line when you press `/compact`. Its six lines came from the six messages, one for each reply. Crew-observed.
+- [✅] m6-d10 step 2a: the notice reads `compaction complete`. Crew-observed.
+- [✅] m6-d10 step 2b: the fake2 tab (port 8790) prints `request 1: status 200, Retry-After not sent`, and the fake tab (port 8789) prints no new line when you press `/compact`. Its six lines came from the six messages, one for each reply. Crew-observed.
 
 Type `/quit`, then Enter. In the Kirsch tab, run this to count the summary label in the session the steps used:
 
@@ -411,7 +411,7 @@ grep -c 'Original task (verbatim):' "$(ls -t ~/kirsch-m6-test/data/sessions/*/*.
 
 The crew's run printed `1`.
 
-- [ ] m6-d10 step 2c: the count is `1`. Crew-observed. Your count is the same in kind; the session file name is yours.
+- [✅] m6-d10 step 2c: the count is `1`. Crew-observed. Your count is the same in kind; the session file name is yours.
 
 **Step 3 — the compact endpoint's key is not set.** Type `/quit`, then Enter if Kirsch is still open. In the Kirsch tab, run `unset FAKE2_ENDPOINT_KEY`. Then run the "Before each launch" checks above. Run `"$KIRSCH_BIN" --new` and wait for `fake/fake-model · idle`. Type `/status` and press Enter. The crew's screen read contains:
 
@@ -419,7 +419,7 @@ The crew's run printed `1`.
  budget none · compact fake2 not usable; main used · compaction — · grants none
 ```
 
-- [ ] m6-d10 step 3a: the notice reads `compact fake2 not usable; main used`. Crew-observed.
+- [✅] m6-d10 step 3a: the notice reads `compact fake2 not usable; main used`. Crew-observed.
 
 Type six messages, as in step 2, and wait for the reply and `idle` each time. Then type `/compact` and press Enter. The crew's screen read contains, in this order:
 
@@ -428,8 +428,8 @@ Type six messages, as in step 2, and wait for the reply and `idle` each time. Th
  · compaction complete
 ```
 
-- [ ] m6-d10 step 3b: the notice reads `compact endpoint fake2 is not usable (no API key); compacting on fake`, and `compaction complete` follows it. Crew-observed.
-- [ ] m6-d10 step 3c: the fake tab (port 8789) prints one new line for the summary, numbered after the six replies. The fake2 tab (port 8790) prints no new line. Crew-observed.
+- [✅] m6-d10 step 3b: the notice reads `compact endpoint fake2 is not usable (no API key); compacting on fake`, and `compaction complete` follows it. Crew-observed.
+- [✅] m6-d10 step 3c: the fake tab (port 8789) prints one new line for the summary, numbered after the six replies. The fake2 tab (port 8790) prints no new line. Crew-observed.
 
 When you finish, stop the two fake copies with Ctrl-C, and type `/quit` if Kirsch is still open.
 

@@ -165,7 +165,7 @@ the head row stop at `before th`. The crew did not test other widths. The screen
  Reply after the cut-off, m6-d6 check.
 ```
 
-- [ ] m6-d6 step 1: the notice, the failed `read_file` card and the reply text appear as above, and `/quit` ends Kirsch.
+- [✅] m6-d6 step 1: the notice, the failed `read_file` card and the reply text appear as above, and `/quit` ends Kirsch.
 
 **Step 2 — resume.** In the Kirsch tab, run `"$KIRSCH_BIN" resume`. Do not send a new
 message. Read what the screen shows, then type `/quit` and press Enter.
@@ -189,7 +189,7 @@ at 80 columns. The screen read:
 
 Whether the card opens to show the full text was not observed by the crew.
 
-- [ ] m6-d6 step 2: the resume screen shows the failed card with the same text, and `/quit` ends Kirsch.
+- [✅] m6-d6 step 2: the resume screen shows the failed card with the same text, and `/quit` ends Kirsch.
 
 **Step 3 — the session file.** In the Kirsch tab, run:
 
@@ -203,7 +203,7 @@ You should see one line, which carries `"ok":false` and the fixed text. The crew
 {"v":1,"type":"tool.completed","id":"toolu_cutoff_1","ok":false,"content":"not run: the reply was cut off at the output limit before this call was complete; send it again with smaller input, or split the work into smaller steps","truncated":false}
 ```
 
-- [ ] m6-d6 step 3: the line has `"ok":false` and the content `not run: the reply was cut off at the output limit before this call was complete; send it again with smaller input, or split the work into smaller steps`.
+- [✅] m6-d6 step 3: the line has `"ok":false` and the content `not run: the reply was cut off at the output limit before this call was complete; send it again with smaller input, or split the work into smaller steps`.
 
 ---
 
@@ -360,7 +360,7 @@ Press `y`. The held call runs, and its card changes to a line that reads
 card appear at call 6. The screen read the same as above, with the card's head line and
 elapsed time changed. Do not press a key on this second card yet.
 
-- [ ] m6-d7 step 1: the first card names `read_file`, the `y` makes the call run, and the second card appears later, with the same action keys.
+- [✅] m6-d7 step 1: the first card names `read_file`, the `y` makes the call run, and the second card appears later, with the same action keys.
 
 **Step 2 — n.** On the second card, press `n`. You should see the held call's card
 change to `▾ read_file README.md · ⊘`, a line `▸ repeated tool call read_file · 12.2s · ✗ rejected`
@@ -377,14 +377,14 @@ fake-model · idle · in 30 out 54 cache 0/0 · $?
 
 No error card appears. The prompt is back.
 
-- [ ] m6-d7 step 2: the notice `turn stopped — a repeated tool call was not run` appears, the prompt returns, and there is no error card.
+- [✅] m6-d7 step 2: the notice `turn stopped — a repeated tool call was not run` appears, the prompt returns, and there is no error card.
 
 **Step 3 — a new message starts the count again.** Type `read the README again`, press
 Enter, and wait. Calls 1 and 2 of this message run with `✓ ok` cards and no approval card. The card
 appears at call 3 of this message. The crew saw the card read the same as
 in step 1. Do not press a key yet.
 
-- [ ] m6-d7 step 3: no approval card appears at the first call of the new message, and the card appears at its third call.
+- [✅] m6-d7 step 3: no approval card appears at the first call of the new message, and the card appears at its third call.
 
 **Step 4 — a and d do nothing.** On the card from step 3, press `a`, wait two seconds,
 then press `d`, and wait two seconds. The card stays on the screen with its action
@@ -395,7 +395,7 @@ The footer line names `y approve` and `n reject`, while the card names `run it a
 `stop the turn`. The crew saw this on each card. It is recorded as found and is carried
 under *Open from m6-d7* in `plan/PROGRESS.md`.
 
-- [ ] m6-d7 step 4: `a` and `d` leave the card as it is, and `n` then gives the notice.
+- [✅] m6-d7 step 4: `a` and `d` leave the card as it is, and `n` then gives the notice.
 
 **Step 5 — the session file.** Type `/quit` and press Enter in the Kirsch tab. Then run:
 
@@ -419,7 +419,7 @@ The file does not contain the word `loop_rejected`. The kind of the rejected res
 written to the session file, and the notice text is not written there either. The
 rejected call is recorded by its `"ok":false` and its fixed content.
 
-- [ ] m6-d7 step 5: each turn that ended with `n` has a `turn.completed` line with `"status":"cancelled"`, and each rejected call has a `tool.completed` line with `"ok":false` and the fixed content above.
+- [✅] m6-d7 step 5: each turn that ended with `n` has a `turn.completed` line with `"status":"cancelled"`, and each rejected call has a `tool.completed` line with `"ok":false` and the fixed content above.
 
 **Not observed by the crew**
 
@@ -544,7 +544,7 @@ screen left out):
 
 The composer is empty again, and the copy's tab prints no new line.
 
-- [ ] m6-d8 step 1: the notice reads `budget cap reached — $0.00 spent of $0.10; this turn could cost up to` followed by an amount, the copy's tab prints no new line, and the composer is empty. Type `/quit`, then Enter.
+- [✅] m6-d8 step 1: the notice reads `budget cap reached — $0.00 spent of $0.10; this turn could cost up to` followed by an amount, the copy's tab prints no new line, and the composer is empty. Type `/quit`, then Enter.
 
 **Step 2 — a cap above the estimate.** Run `"$KIRSCH_BIN" --new --budget-usd 50`.
 Type `budget step two message`, press Enter, and wait for the reply. Then type
@@ -559,7 +559,7 @@ Type `budget step two message`, press Enter, and wait for the reply. Then type
  out 9 cache 0 · budget $0.00 of $50.00 · compaction 0% · grants none
 ```
 
-- [ ] m6-d8 step 2: the reply arrives, the copy's tab prints a new line for the request, and the `/status` line reads `budget $0.00 of $50.00`. The spent figure is the cost of this turn at the rates above, rounded to cents, so yours may differ in the cents. Type `/quit`, then Enter.
+- [✅] m6-d8 step 2: the reply arrives, the copy's tab prints a new line for the request, and the `/status` line reads `budget $0.00 of $50.00`. The spent figure is the cost of this turn at the rates above, rounded to cents, so yours may differ in the cents. Type `/quit`, then Enter.
 
 **Step 3 — no cap.** Run `"$KIRSCH_BIN" --new`, with no `--budget-usd`. Type `/status`
 and press Enter. The screen read ends:
@@ -568,7 +568,7 @@ and press Enter. The screen read ends:
  out 0 cache 0 · budget none · compaction — · grants none
 ```
 
-- [ ] m6-d8 step 3: the `/status` line reads `budget none`, and the copy's tab prints no new line. Type `/quit`, then Enter.
+- [✅] m6-d8 step 3: the `/status` line reads `budget none`, and the copy's tab prints no new line. Type `/quit`, then Enter.
 
 **Step 4 — a flat-rate model.** In the Kirsch tab, run this, which rewrites the
 `fake-model` row to flat pricing and starts Kirsch with a small cap:
@@ -596,7 +596,7 @@ Type `budget step four message`, press Enter, and wait for the reply. Then type
  out 9 cache 0 · budget $0.10 cap not applied — flat-rate endpoint · compaction 0% · grants none
 ```
 
-- [ ] m6-d8 step 4: the reply arrives, the copy's tab prints a new line for the request, and the `/status` line reads `budget $0.10 cap not applied — flat-rate endpoint`. Type `/quit`, then Enter.
+- [✅] m6-d8 step 4: the reply arrives, the copy's tab prints a new line for the request, and the `/status` line reads `budget $0.10 cap not applied — flat-rate endpoint`. Type `/quit`, then Enter.
 
 **Step 5 — a negative value at startup.** In the Kirsch tab, run
 `"$KIRSCH_BIN" --new --budget-usd -1`. Kirsch stops at once and returns to the prompt,
@@ -608,7 +608,7 @@ kirsch: --budget-usd: must not be negative, got -1
 
 Then run `echo $?`. It prints `1`.
 
-- [ ] m6-d8 step 5: the line above appears, and `echo $?` prints `1`.
+- [✅] m6-d8 step 5: the line above appears, and `echo $?` prints `1`.
 
 When you finish, stop the copy with Ctrl-C.
 

@@ -153,7 +153,7 @@ exactly these two lines:
 
 Your timestamps differ; the `attempt`, `status` and `wait` fields must match.
 
-- [ ] m6-d4 step 1: the reply appears; the fake shows request 1 at 529, request 2 at 529 and request 3 at 200; the debug log has exactly two `provider retry` lines, with waits `1s` and `4s`.
+- [✅] m6-d4 step 1: the reply appears; the fake shows request 1 at 529, request 2 at 529 and request 3 at 200; the debug log has exactly two `provider retry` lines, with waits `1s` and `4s`.
 
 **m6-d4 step 2 — Three busy replies, then an error card.** Start the fake with
 `--sequence 529`. The last entry repeats, so every request is a 529. Run the three things above.
@@ -181,7 +181,7 @@ The debug log has exactly two `provider retry` lines, and the third failure give
 {"time":"2026-11-25T23:03:20.885767+02:00","level":"DEBUG","msg":"provider retry","attempt":2,"status":529,"wait":"4s"}
 ```
 
-- [ ] m6-d4 step 2: the card's text matches the line above; the fake shows exactly three requests, all 529; the debug log has exactly two `provider retry` lines.
+- [✅] m6-d4 step 2: the card's text matches the line above; the fake shows exactly three requests, all 529; the debug log has exactly two `provider retry` lines.
 
 **m6-d4 step 3 — A refused key, no retry.** Start the fake with `--sequence 401`. Run the three things above.
 
@@ -201,7 +201,7 @@ request 1: status 401, Retry-After not sent
 
 `grep 'provider retry' ~/kirsch-m6-test/state/kirsch/debug.log` prints nothing.
 
-- [ ] m6-d4 step 3: the card appears at once with the text above; the fake shows exactly one request; the grep prints nothing.
+- [✅] m6-d4 step 3: the card appears at once with the text above; the fake shows exactly one request; the grep prints nothing.
 
 **m6-d4 step 4 — One retry, with the provider's wait.** Start the fake with
 `--sequence 429,200 --retry-after 2`. Run the three things above.
@@ -220,7 +220,7 @@ The debug log has one `provider retry` line, and its wait is `2s`:
 {"time":"2026-11-25T23:03:48.420799+02:00","level":"DEBUG","msg":"provider retry","attempt":1,"status":429,"wait":"2s"}
 ```
 
-- [ ] m6-d4 step 4: the reply appears; the fake shows `Retry-After sent` on request 1 and 200 on request 2; the debug log's one `provider retry` line has `"wait":"2s"`.
+- [✅] m6-d4 step 4: the reply appears; the fake shows `Retry-After sent` on request 1 and 200 on request 2; the debug log's one `provider retry` line has `"wait":"2s"`.
 
 **m6-d4 step 5 — Cancel during a wait (not observed by the crew).** The intended
 check is: start the fake with `--sequence 529,529,200`, send the prompt, and press Esc
@@ -254,7 +254,7 @@ request with a bare `context.Canceled`, after the requests already sent and with
 further request. The test that asserts this cancels during the first 1-second wait and
 checks for one request and a bare cancel error (`internal/provider/anthropic/retry_test.go:236-265`).
 
-- [ ] m6-d4 step 5: the turn stops with no error card. Write down the number of request lines the fake printed (one, or two) and whether Esc was sent during a wait. This is not a pass until you have seen it.
+- [✅] m6-d4 step 5: the turn stops with no error card. Write down the number of request lines the fake printed (one, or two) and whether Esc was sent during a wait. This is not a pass until you have seen it.
 
 ---
 
@@ -425,7 +425,7 @@ Hello from the fallback endpoint.
 The main copy's tab shows `request 1: status 401, Retry-After not sent`. The fallback
 copy's tab shows `request 1: status 200, Retry-After not sent`.
 
-- [ ] m6-d5 step 1: the notice line and the reply appear as above; the main copy shows 401 for request 1, and the fallback copy shows 200 for request 1.
+- [✅] m6-d5 step 1: the notice line and the reply appear as above; the main copy shows 401 for request 1, and the fallback copy shows 200 for request 1.
 
 **m6-d5 step 2 — Both refuse the key.** Restart the main copy with `--sequence 401`,
 and the fallback copy with `--sequence 401`. Run the commands above.
@@ -445,7 +445,7 @@ agent: model stream: provider_error: auth: provider "fake2" rejected the API key
 
 Each copy's tab shows `request 1: status 401, Retry-After not sent`.
 
-- [ ] m6-d5 step 2: the notice reads `fake failed (auth); fake2 failed too`; the card's text names `fake2`; each copy shows one request, at 401.
+- [✅] m6-d5 step 2: the notice reads `fake failed (auth); fake2 failed too`; the card's text names `fake2`; each copy shows one request, at 401.
 
 **m6-d5 step 3 — No fallback in the config.** Stop the fallback copy with Ctrl-C.
 Restart the main copy with `--sequence 401`. In the Kirsch tab, write this config,
@@ -483,7 +483,7 @@ agent: model stream: provider_error: auth: provider "fake" rejected the API key 
 The main copy's tab shows `request 1: status 401, Retry-After not sent`.
 `grep 'provider fallback' ~/kirsch-m6-test/state/kirsch/debug.log` prints nothing.
 
-- [ ] m6-d5 step 3: no notice; the card's text names `fake` and not `fake2`; the main copy shows one request, at 401; the grep prints nothing.
+- [✅] m6-d5 step 3: no notice; the card's text names `fake` and not `fake2`; the main copy shows one request, at 401; the grep prints nothing.
 
 **m6-d5 step 4 — The session file records each attempt.** Run this after step 1, and
 again after step 2 if you like. Sessions are kept, so one command shows both:
@@ -501,7 +501,7 @@ The step 1 line the crew saw:
 .../data/sessions/<workspace-hash>/<session-file>.jsonl:3:{"v":1,"type":"fallback_used","from":"fake","to":"fake2","model":"fake2-model","reason":"auth","ok":true}
 ```
 
-- [ ] m6-d5 step 4: the step 1 attempt shows `"ok":true`; the step 2 attempt shows `"ok":false`; each attempt is one line.
+- [✅] m6-d5 step 4: the step 1 attempt shows `"ok":true`; the step 2 attempt shows `"ok":false`; each attempt is one line.
 
 **m6-d5 step 5 — The debug log holds no key.** Run these straight after step 1, before
 step 2 deletes the debug log. The debug log is on because the run used `KIRSCH_DEBUG=1`
@@ -519,7 +519,7 @@ at the front, and these fields:
 "msg":"provider fallback","from":"fake","to":"fake2","model":"fake2-model","reason":"auth","ok":true
 ```
 
-- [ ] m6-d5 step 5: the first command prints `0`; the `provider fallback` line has the fields above and no key.
+- [✅] m6-d5 step 5: the first command prints `0`; the `provider fallback` line has the fields above and no key.
 
 When you finish, stop the copies with Ctrl-C.
 

@@ -153,8 +153,8 @@ The notice says `1 allow entries` for one entry. The code does not change the wo
  out 0 cache 0 · budget none · project policy not trusted · compact fake/fake-model · compaction —
 ```
 
-- [ ] m6-d11 step 1a: the start notice reads `project policy not trusted: run kirsch trust to use 1 allow entries from .kirsch/config.toml`. Crew-observed.
-- [ ] m6-d11 step 1b: `/status` shows `project policy not trusted` between `budget none` and `compact`. Crew-observed.
+- [✅] m6-d11 step 1a: the start notice reads `project policy not trusted: run kirsch trust to use 1 allow entries from .kirsch/config.toml`. Crew-observed.
+- [✅] m6-d11 step 1b: `/status` shows `project policy not trusted` between `budget none` and `compact`. Crew-observed.
 
 Type `/quit`, then Enter.
 
@@ -169,9 +169,9 @@ trusted 1 allow entries from …/kirsch-m6-test/repo/.kirsch/config.toml
 
 Type `y` and press Enter where the prompt waits. Then run `ls -l ~/kirsch-m6-test/data/trust.json`. The crew's listing begins `-rw-------`, so only your account can read the file.
 
-- [ ] m6-d11 step 2a: the prompt lists `echo *` and reads `trust these entries? [y/N]`. Crew-observed.
-- [ ] m6-d11 step 2b: after `y`, the line reads `trusted 1 allow entries from …`. Crew-observed.
-- [ ] m6-d11 step 2c: `trust.json` sits in `~/kirsch-m6-test/data`, and its mode is `-rw-------`. Crew-observed.
+- [✅] m6-d11 step 2a: the prompt lists `echo *` and reads `trust these entries? [y/N]`. Crew-observed.
+- [✅] m6-d11 step 2b: after `y`, the line reads `trusted 1 allow entries from …`. Crew-observed.
+- [✅] m6-d11 step 2c: `trust.json` sits in `~/kirsch-m6-test/data`, and its mode is `-rw-------`. Crew-observed.
 
 Run `"$KIRSCH_BIN" --new` again, after the checks above. Wait for `fake/fake-model · idle`. The crew's screen read showed no `project policy` line at start, and this status card line:
 
@@ -179,8 +179,8 @@ Run `"$KIRSCH_BIN" --new` again, after the checks above. Wait for `fake/fake-mod
  out 0 cache 0 · budget none · project policy trusted (1 entry) · compact fake/fake-model ·
 ```
 
-- [ ] m6-d11 step 2d: the start shows no `project policy` notice. Crew-observed.
-- [ ] m6-d11 step 2e: `/status` shows `project policy trusted (1 entry)` between `budget none` and `compact`. Crew-observed.
+- [✅] m6-d11 step 2d: the start shows no `project policy` notice. Crew-observed.
+- [✅] m6-d11 step 2e: `/status` shows `project policy trusted (1 entry)` between `budget none` and `compact`. Crew-observed.
 
 Type `/quit`, then Enter.
 
@@ -198,8 +198,8 @@ The crew's counts were 28, then 29. Run `"$KIRSCH_BIN" --new` and wait for `fake
  · project policy not trusted: run kirsch trust to use 1 allow entries from .kirsch/config.toml
 ```
 
-- [ ] m6-d11 step 3a: the byte count goes from `28` to `29`. Crew-observed.
-- [ ] m6-d11 step 3b: the start notice is back, and reads `project policy not trusted`. Crew-observed.
+- [✅] m6-d11 step 3a: the byte count goes from `28` to `29`. Crew-observed.
+- [✅] m6-d11 step 3b: the start notice is back, and reads `project policy not trusted`. Crew-observed.
 
 Type `/quit`, then Enter.
 
@@ -220,8 +220,8 @@ kirsch: the trust record would be inside the workspace (…/kirsch-m6-test/repo/
 exit 1
 ```
 
-- [ ] m6-d11 step 4a: the line starts `kirsch: the trust record would be inside the workspace` and the exit code is `1`. Crew-observed.
-- [ ] m6-d11 step 4b: `trust` asks no question, and `~/kirsch-m6-test/repo/state-inside` is not created. Crew-observed.
+- [✅] m6-d11 step 4a: the line starts `kirsch: the trust record would be inside the workspace` and the exit code is `1`. Crew-observed.
+- [✅] m6-d11 step 4b: `trust` asks no question, and `~/kirsch-m6-test/repo/state-inside` is not created. Crew-observed.
 
 Restore the test config with the block from the start of this section, so later steps start clean.
 
@@ -406,8 +406,8 @@ Launch, type `/greet Ada`, and press Enter. The transcript shows a user block wh
 row reads `│ Say hello to Ada in one sentence.` The command name is not sent as a
 message. The reply `Fake one reply: the main endpoint answered.` follows.
 
-- [ ] m6-d12 step 1a: the user block reads `Say hello to Ada in one sentence.` after the `│` marker. Not observed on screen. Automated cover: `TestCustomCommandSubmitsExpansion`.
-- [ ] m6-d12 step 1b: no message reads `/greet Ada`. Not observed on screen. Automated cover: `TestCustomCommandSubmitsExpansion`.
+- [✅] m6-d12 step 1a: the user block reads `Say hello to Ada in one sentence.` after the `│` marker. Not observed on screen. Automated cover: `TestCustomCommandSubmitsExpansion`.
+- [✅] m6-d12 step 1b: no message reads `/greet Ada`. Not observed on screen. Automated cover: `TestCustomCommandSubmitsExpansion`.
 
 Type `/quit`, then Enter.
 
@@ -432,9 +432,9 @@ custom commands
 /review  Review the staged change (project)
 ```
 
-- [ ] m6-d12 step 2a: a `custom commands` heading sits below the two columns. Not observed on screen. Automated cover: `TestHelpListsCustomCommands`.
-- [ ] m6-d12 step 2b: the `/review` row ends `(project)`. Not observed on screen. Automated cover: `TestHelpCustomRowKeepsSourceTag`.
-- [ ] m6-d12 step 2c: the `/greet` row has no `(project)`. Not observed on screen. Automated cover: `TestHelpListsCustomCommands`.
+- [✅] m6-d12 step 2a: a `custom commands` heading sits below the two columns. Not observed on screen. Automated cover: `TestHelpListsCustomCommands`.
+- [✅] m6-d12 step 2b: the `/review` row ends `(project)`. Not observed on screen. Automated cover: `TestHelpCustomRowKeepsSourceTag`.
+- [✅] m6-d12 step 2c: the `/greet` row has no `(project)`. Not observed on screen. Automated cover: `TestHelpListsCustomCommands`.
 
 Press Esc to close the overlay, type `/quit`, then Enter.
 
@@ -464,10 +464,10 @@ Launch. The transcript shows two notices at start, with the paths in full:
 Type `/review Ada` and press Enter. The user block reads `│ Global review of: Ada`. Then type
 `/help` and press Enter. The help overlay opens, and the text of `help.md` is not shown.
 
-- [ ] m6-d12 step 3a: the project notice reads `/review is already taken by global command file`. Not observed on screen. Automated cover: `TestPrecedence`.
-- [ ] m6-d12 step 3b: the built-in notice reads `/help is already taken by built-in /help`. Not observed on screen. Automated cover: `TestBuiltinWinsOverCustomCommand`.
-- [ ] m6-d12 step 3c: `/review Ada` shows `│ Global review of: Ada`, not the project body. Not observed on screen. Automated cover: `TestPrecedence`.
-- [ ] m6-d12 step 3d: `/help` opens the help overlay, and no message is sent. Not observed on screen. Automated cover: `TestBuiltinWinsOverCustomCommand`.
+- [✅] m6-d12 step 3a: the project notice reads `/review is already taken by global command file`. Not observed on screen. Automated cover: `TestPrecedence`.
+- [✅] m6-d12 step 3b: the built-in notice reads `/help is already taken by built-in /help`. Not observed on screen. Automated cover: `TestBuiltinWinsOverCustomCommand`.
+- [✅] m6-d12 step 3c: `/review Ada` shows `│ Global review of: Ada`, not the project body. Not observed on screen. Automated cover: `TestPrecedence`.
+- [✅] m6-d12 step 3d: `/help` opens the help overlay, and no message is sent. Not observed on screen. Automated cover: `TestBuiltinWinsOverCustomCommand`.
 
 Press Esc, type `/quit`, then Enter.
 
@@ -489,9 +489,9 @@ EOF
 Back in Kirsch, type `/reload` and press Enter. The notice reads `reloaded` followed by a
 count one higher than before the file was added. Then type `/later` and press Enter.
 
-- [ ] m6-d12 step 4a: before `/reload`, `/later` gives `unknown command /later`. Not observed on screen. Automated cover: `TestReloadCommand`.
-- [ ] m6-d12 step 4b: after `/reload`, the notice reads `reloaded` with a count one higher. Not observed on screen. Automated cover: `TestReloadCommand`.
-- [ ] m6-d12 step 4c: `/later` shows `│ Say one short sentence about the weather.`. Not observed on screen. Automated cover: `TestCustomCommandSubmitsExpansion`.
+- [✅] m6-d12 step 4a: before `/reload`, `/later` gives `unknown command /later`. Not observed on screen. Automated cover: `TestReloadCommand`.
+- [✅] m6-d12 step 4b: after `/reload`, the notice reads `reloaded` with a count one higher. Not observed on screen. Automated cover: `TestReloadCommand`.
+- [✅] m6-d12 step 4c: `/later` shows `│ Say one short sentence about the weather.`. Not observed on screen. Automated cover: `TestCustomCommandSubmitsExpansion`.
 
 Type `/quit`, then Enter.
 
@@ -511,8 +511,8 @@ Back in Kirsch, type `/reload` and press Enter. A notice reads
 `project command file "…/cafe.md" skipped: line N has a character outside printable ASCII (U+00E9); project commands must be ASCII; put it in your global commands folder to use other characters`,
 where N is the line that holds the `é` in the description. Type `/cafe` and press Enter.
 
-- [ ] m6-d12 step 5a: the notice names `cafe.md`, reads `has a character outside printable ASCII (U+00E9)`, and ends `put it in your global commands folder to use other characters`. Not observed on screen. Automated cover: `TestProjectDescriptionMustBeASCII`.
-- [ ] m6-d12 step 5b: `/cafe` gives `unknown command /cafe`, and no message is sent. Not observed on screen. Automated cover: `TestUnknownCommandHintUnchangedWithCustoms`.
+- [✅] m6-d12 step 5a: the notice names `cafe.md`, reads `has a character outside printable ASCII (U+00E9)`, and ends `put it in your global commands folder to use other characters`. Not observed on screen. Automated cover: `TestProjectDescriptionMustBeASCII`.
+- [✅] m6-d12 step 5b: `/cafe` gives `unknown command /cafe`, and no message is sent. Not observed on screen. Automated cover: `TestUnknownCommandHintUnchangedWithCustoms`.
 
 **Step 6 — a CRLF project file.** In the second tab, run:
 
@@ -523,8 +523,8 @@ printf '%s\r\n' '---' 'description: Say hi to the team' '---' 'Say hi to the tea
 In Kirsch, type `/reload` and press Enter. A notice reads
 `project command file "…/hi.md" skipped: line N has a carriage return (U+000D), which Windows (CRLF) line endings put at the end of every line; save the file with Unix (LF) line endings`.
 
-- [ ] m6-d12 step 6a: the notice names `hi.md` and reads `has a carriage return (U+000D)`. Not observed on screen. Automated cover: `TestProjectCarriageReturnAdvice`.
-- [ ] m6-d12 step 6b: the notice ends with `save the file with Unix (LF) line endings`, and does not tell you to move the file. Not observed on screen. Automated cover: `TestProjectCarriageReturnAdvice`.
+- [✅] m6-d12 step 6a: the notice names `hi.md` and reads `has a carriage return (U+000D)`. Not observed on screen. Automated cover: `TestProjectCarriageReturnAdvice`.
+- [✅] m6-d12 step 6b: the notice ends with `save the file with Unix (LF) line endings`, and does not tell you to move the file. Not observed on screen. Automated cover: `TestProjectCarriageReturnAdvice`.
 
 **Step 7 — a tab-indented body arrives as spaces.** In the second tab, run:
 
@@ -545,8 +545,8 @@ block reads:
 The `go build` row has five spaces between the marker and `go`: the one space after the
 marker, then four. The `go test` row has nine. The tabs were sent as spaces.
 
-- [ ] m6-d12 step 7a: the `go build` row has five spaces between the marker and `go`. Not observed on screen. Automated cover: `TestExpand`, `TestExpandTabsMatchTranscript`.
-- [ ] m6-d12 step 7b: the `go test` row has nine spaces between the marker and `go`. Not observed on screen. Automated cover: `TestExpandTabsMatchTranscript`.
+- [✅] m6-d12 step 7a: the `go build` row has five spaces between the marker and `go`. Not observed on screen. Automated cover: `TestExpand`, `TestExpandTabsMatchTranscript`.
+- [✅] m6-d12 step 7b: the `go test` row has nine spaces between the marker and `go`. Not observed on screen. Automated cover: `TestExpandTabsMatchTranscript`.
 
 **Step 8 — gutter markers on a long wrapped message.** In the composer, type the line below
 and press Enter. It has a run of 120 `x` characters with no space, so the wrap has to cut
@@ -559,9 +559,9 @@ Summarise this in one sentence for a reviewer who has not read the code: the gut
 The user block starts with `│ Summarise`. The row after the soft wrap starts with `┆ `.
 The run of `x` characters is cut at the right edge, and its next row starts with `┼ x`.
 
-- [ ] m6-d12 step 8a: the first row reads `│ Summarise`. Not observed on screen. Automated cover: `TestUserBlockRowKinds`.
-- [ ] m6-d12 step 8b: a row after a soft wrap starts with `┆ `. Not observed on screen. Automated cover: `TestUserBlockDrawingIsInjective`.
-- [ ] m6-d12 step 8c: the `x` run continues on a row that starts with `┼ x`. Not observed on screen. Automated cover: `TestUserBlockDrawingIsInjective`.
+- [✅] m6-d12 step 8a: the first row reads `│ Summarise`. Not observed on screen. Automated cover: `TestUserBlockRowKinds`.
+- [✅] m6-d12 step 8b: a row after a soft wrap starts with `┆ `. Not observed on screen. Automated cover: `TestUserBlockDrawingIsInjective`.
+- [✅] m6-d12 step 8c: the `x` run continues on a row that starts with `┼ x`. Not observed on screen. Automated cover: `TestUserBlockDrawingIsInjective`.
 
 Type `/quit`, then Enter. The `/help` listing is covered by steps 2 and 3.
 
@@ -730,8 +730,8 @@ The first line must end in `kirsch-m6-test/config`, the second in `kirsch-m6-tes
 
 *Expected (from the code, not yet run):* the status bar reads `fake/fake-model · agent review`, followed by the state. The `/status` notice has `agent review` between `endpoint fake` and `base_url`.
 
-- [ ] m6-d13 step 1a: the status bar shows `agent review` after the model. Not observed. Fake: not needed, status only.
-- [ ] m6-d13 step 1b: `/status` shows `agent review` between `endpoint` and `base_url`. Not observed.
+- [✅] m6-d13 step 1a: the status bar shows `agent review` after the model. Not observed. Fake: not needed, status only.
+- [✅] m6-d13 step 1b: `/status` shows `agent review` between `endpoint` and `base_url`. Not observed.
 
 **Step 2 — a removed tool is refused, and the model is told why.**
 
@@ -745,8 +745,8 @@ python3 scripts/m6-fake-endpoint.py --port 8789 --sequence 200 --repeat-tool
 
 In the Kirsch tab, run `"$KIRSCH_BIN" --agent refuse-read`, type `Read the README.`, and press Enter. The fake asks for `read_file`, which `refuse-read` does not offer. *Expected (from the code):* the tool result for `read_file` reads `read_file is not available in agent refuse-read (not in its tools list)`. Each repeat is refused the same way, so press Esc to stop the turn once you have seen the refusal.
 
-- [ ] m6-d13 step 2a: a file change under `review` gets `apply_patch is not available in agent review (read-only)`. Not observed. Fake: no.
-- [ ] m6-d13 step 2b: under `refuse-read`, the `read_file` call gets the refusal text with `(not in its tools list)`. Not observed. Fake: yes, with `--repeat-tool`.
+- [✅] m6-d13 step 2a: a file change under `review` gets `apply_patch is not available in agent review (read-only)`. Not observed. Fake: no.
+- [✅] m6-d13 step 2b: under `refuse-read`, the `read_file` call gets the refusal text with `(not in its tools list)`. Not observed. Fake: yes, with `--repeat-tool`.
 
 Type `/quit`, then press Enter, and restore the plain fake: in the second tab, stop it with Ctrl-C and start it again with the command from the top of this section.
 
@@ -754,9 +754,9 @@ Type `/quit`, then press Enter, and restore the plain fake: in the second tab, s
 
 *Expected (from the code, not yet run):* the first row of the picker is `none`, with `no profile` beside it. The other rows are the profiles you have, each with its source and its description. Among them: `careful-check` with source `project`, and `refuse-read` with source `project`. Use Down to select `careful-check`, and press Enter. The status bar then shows `agent careful-check`. Type `/agent` again, select `none` with Up, and press Enter. The status bar shows no agent.
 
-- [ ] m6-d13 step 3a: the picker's first row is `none`. Not observed. Fake: not needed.
-- [ ] m6-d13 step 3b: after choosing `careful-check`, the status bar shows `agent careful-check`. Not observed.
-- [ ] m6-d13 step 3c: after choosing `none`, the status bar shows no `agent` part. Not observed.
+- [✅] m6-d13 step 3a: the picker's first row is `none`. Not observed. Fake: not needed.
+- [✅] m6-d13 step 3b: after choosing `careful-check`, the status bar shows `agent careful-check`. Not observed.
+- [✅] m6-d13 step 3c: after choosing `none`, the status bar shows no `agent` part. Not observed.
 
 Type `/quit`, then press Enter.
 
@@ -766,8 +766,8 @@ Type `/quit`, then press Enter.
 
 Then ask the model to run `go test ./...`. **Fake: no.** The fake cannot request `run_command`, so no card can be seen here. *Expected (from the code):* a card asks for approval before the command runs, although `go test` normally runs without one, and no session approval is offered. Not observed.
 
-- [ ] m6-d13 step 4a: the status bar and `/status` show `agent careful-check`. Not observed.
-- [ ] m6-d13 step 4b: `go test ./...` asks for a card. Not observed. Fake: no.
+- [✅] m6-d13 step 4a: the status bar and `/status` show `agent careful-check`. Not observed.
+- [✅] m6-d13 step 4b: `go test ./...` asks for a card. Not observed. Fake: no.
 
 Type `/quit`, then press Enter.
 
@@ -783,8 +783,8 @@ mv ~/kirsch-m6-test/repo/.kirsch/agents/accent.md ~/kirsch-m6-test/config/kirsch
 
 Run `"$KIRSCH_BIN" --new` again, type `/agent`, and press Enter. *Expected (from the code):* `accent` is listed with source `global`, and the start shows no skip notice for it.
 
-- [ ] m6-d13 step 5a: the start notice names the file, U+00E9, and the advice `project agent profiles must be ASCII; put it in your global agents folder to use other characters`. Not observed.
-- [ ] m6-d13 step 5b: after the move, `/agent` lists `accent` with source `global`. Not observed.
+- [✅] m6-d13 step 5a: the start notice names the file, U+00E9, and the advice `project agent profiles must be ASCII; put it in your global agents folder to use other characters`. Not observed.
+- [✅] m6-d13 step 5b: after the move, `/agent` lists `accent` with source `global`. Not observed.
 
 Type `/quit`, then press Enter.
 
@@ -796,13 +796,13 @@ Type `/quit`, then press Enter.
 
 *Expected (from the code):* one line that names `--agent` and the unknown name, lists `none` first and then the profiles you have, and then `exit 1`. No screen opens. The crew saw this on a scratch copy (technical check 4), not in this test folder.
 
-- [ ] m6-d13 step 6a: the line starts `kirsch: --agent: unknown agent "nosuch"`, lists `none` first, and is followed by `exit 1`, with no screen. Not observed in this folder. Crew-observed on a scratch copy.
+- [✅] m6-d13 step 6a: the line starts `kirsch: --agent: unknown agent "nosuch"`, lists `none` first, and is followed by `exit 1`, with no screen. Not observed in this folder. Crew-observed on a scratch copy.
 
 **Step 7 — resume restores the profile.** Run `"$KIRSCH_BIN" --agent review`. Type `Hello`, and press Enter. The fake replies with `Fake one reply: the main endpoint answered.` Type `/quit`, and press Enter. Then run `"$KIRSCH_BIN" resume`. **Fake: not needed**, plain text is enough.
 
 *Expected (from the code, not yet run):* after resume, the status bar shows `agent review`, with no notice about the profile.
 
-- [ ] m6-d13 step 7a: after `kirsch resume`, the status bar shows `agent review`, and no fallback notice appears. Not observed.
+- [✅] m6-d13 step 7a: after `kirsch resume`, the status bar shows `agent review`, and no fallback notice appears. Not observed.
 
 Type `/quit`, then press Enter.
 
@@ -816,7 +816,7 @@ Run `"$KIRSCH_BIN" resume`.
 
 *Expected (from the code, not yet run):* the transcript shows `this session last used agent "refuse-read", which is unavailable (no such agent); using none`, and the status bar shows no agent.
 
-- [ ] m6-d13 step 8a: the notice reads `this session last used agent "refuse-read", which is unavailable (no such agent); using none`, and the status bar shows no agent. Not observed.
+- [✅] m6-d13 step 8a: the notice reads `this session last used agent "refuse-read", which is unavailable (no such agent); using none`, and the status bar shows no agent. Not observed.
 
 Type `/quit`, then press Enter. Stop the fake endpoint with Ctrl-C when the steps are done.
 
