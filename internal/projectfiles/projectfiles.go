@@ -19,6 +19,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -134,6 +135,19 @@ func (s Set) ByKind(k Kind) []File {
 		if f.Kind == k {
 			out = append(out, f)
 		}
+	}
+	return out
+}
+
+// PreRead returns the files of kind k (KindCommand or KindProfile) as the
+// pre-read input of command.ReadFiles, command.LoadFiles and
+// agent.LoadProfilesFiles: each file's name and its exact bytes, the same bytes
+// Manifest hashed. The slice holds file names only, so it is meant for the one
+// directory a kind comes from.
+func (s Set) PreRead(k Kind) []command.PreRead {
+	var out []command.PreRead
+	for _, f := range s.ByKind(k) {
+		out = append(out, command.PreRead{Name: path.Base(f.Path), Data: f.Data})
 	}
 	return out
 }

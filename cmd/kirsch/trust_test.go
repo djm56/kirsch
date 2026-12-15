@@ -114,11 +114,19 @@ func (r failingReader) Read([]byte) (int, error) {
 
 // startup runs the two functions run() calls between workspace detection and
 // starting the TUI, for e's workspace: loadStartConfig, then buildApp (which does
-// resolveProjectPolicy and app.New). run() itself cannot be called here because
+// resolveProject and app.New). run() itself cannot be called here because
 // it goes on to start the TUI; what it does besides these two calls is not
 // covered by a test that uses startup. It returns the App, the notices buildApp
 // produced, and the config as buildApp left it.
 func startup(t *testing.T, e trustEnv) (*app.App, []string, config.Config) {
+	t.Helper()
+	a, _, notices, cfg := startupState(t, e)
+	return a, notices, cfg
+}
+
+// startupState is startup that also returns the projectState buildApp made, which
+// the project commands and profiles are loaded from.
+func startupState(t *testing.T, e trustEnv) (*app.App, projectState, []string, config.Config) {
 	t.Helper()
 	ws, err := workspace.Detect(e.dir)
 	if err != nil {
@@ -133,9 +141,9 @@ func startup(t *testing.T, e trustEnv) (*app.App, []string, config.Config) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, notices := buildApp(ws, &cfg, warnings, log)
+	a, st, notices := buildApp(ws, &cfg, warnings, log)
 	t.Cleanup(a.Close)
-	return a, notices, cfg
+	return a, st, notices, cfg
 }
 
 // recordingApprover answers every approval request with Deny and counts them.
@@ -406,7 +414,7 @@ func TestUsageNamesTrust(t *testing.T) {
 // is no notice; after the file's content changes, it asks again and the notice
 // returns. The command is `true`, which the project file allows.
 func TestStartupProjectAllowGatedByTrust(t *testing.T) {
-	const notice = "project policy not trusted: run kirsch trust to use 1 allow entries from .kirsch/config.toml"
+	const notice = "project files not trusted: run kirsch trust to use 1 allow entry from .kirsch"
 	e := newTrustEnv(t, projectAllowTrue)
 
 	// Untrusted.
@@ -422,7 +430,7 @@ func TestStartupProjectAllowGatedByTrust(t *testing.T) {
 	if asked, res := runCommandAsks(t, a, "ls"); asked || !res.OK {
 		t.Errorf("control: ls asked=%v ok=%v, want allowed", asked, res.OK)
 	}
-	if got := a.StatusInfo(os.Getenv).ProjectPolicy; got != "project policy not trusted" {
+	if got := a.StatusInfo(os.Getenv).ProjectTrust; got != "project files not trusted" {
 		t.Errorf("untrusted /status part = %q", got)
 	}
 
@@ -440,7 +448,7 @@ func TestStartupProjectAllowGatedByTrust(t *testing.T) {
 	if asked, _ := runCommandAsks(t, a, "false"); !asked {
 		t.Error("control: a command the file does not name did not ask after trust")
 	}
-	if got := a.StatusInfo(os.Getenv).ProjectPolicy; got != "project policy trusted (1 entry)" {
+	if got := a.StatusInfo(os.Getenv).ProjectTrust; got != "project files trusted (1 file)" {
 		t.Errorf("trusted /status part = %q", got)
 	}
 
@@ -460,28 +468,36 @@ func TestStartupProjectAllowGatedByTrust(t *testing.T) {
 func TestStartupNoticeCountsEntries(t *testing.T) {
 	e := newTrustEnv(t, "[policy]\nallow = [\"true\", \"make *\", \"cargo test *\", \"sh\"]\n")
 	_, notices, _ := startup(t, e)
-	want := "project policy not trusted: run kirsch trust to use 3 allow entries from .kirsch/config.toml"
+	want := "project files not trusted: run kirsch trust to use 3 allow entries from .kirsch"
 	if len(notices) != 1 || notices[0] != want {
 		t.Errorf("notices = %q, want [%q]", notices, want)
 	}
 }
 
-// TestStartupNoProjectPolicy: a project file with no allow entries gives no
-// notice and no /status part; a file with an entry is the control.
-func TestStartupNoProjectPolicy(t *testing.T) {
+// TestStartupNoAllowEntriesNoNotice: a project config with no allow entries and
+// nothing else covered leaves nothing out, so it gives no notice, though /status
+// still reports the covered file as not trusted; a file with an entry is the
+// control. A project with no covered file at all has no /status part.
+func TestStartupNoAllowEntriesNoNotice(t *testing.T) {
 	e := newTrustEnv(t, "[context]\nproject_files = [\"A.md\"]\n")
 	a, notices, _ := startup(t, e)
 	if len(notices) != 0 {
 		t.Errorf("notices = %q, want none", notices)
 	}
-	if got := a.StatusInfo(os.Getenv).ProjectPolicy; got != "" {
-		t.Errorf("/status part = %q, want none", got)
+	if got := a.StatusInfo(os.Getenv).ProjectTrust; got != "project files not trusted" {
+		t.Errorf("/status part = %q, want not trusted", got)
 	}
 
 	ctl := newTrustEnv(t, projectAllowTrue)
 	a, notices, _ = startup(t, ctl)
-	if len(notices) == 0 || a.StatusInfo(os.Getenv).ProjectPolicy == "" {
+	if len(notices) == 0 || a.StatusInfo(os.Getenv).ProjectTrust == "" {
 		t.Error("control: a file with an entry gave no notice or no /status part")
+	}
+
+	none := newTrustEnv(t, "")
+	a, notices, _ = startup(t, none)
+	if len(notices) != 0 || a.StatusInfo(os.Getenv).ProjectTrust != "" {
+		t.Errorf("no project files: notices %q, /status part %q, want neither", notices, a.StatusInfo(os.Getenv).ProjectTrust)
 	}
 }
 
@@ -520,7 +536,7 @@ func TestStartupCorruptTrustRecord(t *testing.T) {
 		t.Error("a corrupt trust record trusted the project file")
 	}
 	if len(notices) != 2 || !strings.HasPrefix(notices[0], "project policy trust record unreadable, nothing is trusted: ") ||
-		!strings.HasPrefix(notices[1], "project policy not trusted: run kirsch trust") {
+		!strings.HasPrefix(notices[1], "project files not trusted: run kirsch trust") {
 		t.Errorf("notices = %q, want the unreadable notice then the not-trusted notice", notices)
 	}
 	if asked, _ := runCommandAsks(t, a, "true"); !asked {
@@ -581,7 +597,7 @@ func TestAnnouncePolicyNotices(t *testing.T) {
 	}
 
 	announcePolicyNotices(a, log, notices)
-	want := "project policy not trusted: run kirsch trust to use 1 allow entries from .kirsch/config.toml"
+	want := "project files not trusted: run kirsch trust to use 1 allow entry from .kirsch"
 	select {
 	case n := <-got:
 		if n != want {
@@ -818,7 +834,7 @@ func TestExistingAncestorErrorNamesThePathOnce(t *testing.T) {
 // the not-trusted notice, and a run_command for the project's entry asks.
 func TestStartupRefusesTrustRecordInsideWorkspace(t *testing.T) {
 	const inside = "project policy trust record is inside the workspace, nothing is trusted"
-	const notTrusted = "project policy not trusted: run kirsch trust to use 1 allow entries from .kirsch/config.toml"
+	const notTrusted = "project files not trusted: run kirsch trust to use 1 allow entry from .kirsch"
 
 	seed := func(t *testing.T, e trustEnv, root string) {
 		t.Helper()
@@ -1149,7 +1165,7 @@ func storageUnderFile(t *testing.T) string {
 // the project's entry asks. The control is the same project with a valid storage
 // dir and a record for its hash, which is trusted and runs the entry unasked.
 func TestStartupTrustRecordUnavailableTrustsNothing(t *testing.T) {
-	const notTrusted = "project policy not trusted: run kirsch trust to use 1 allow entries from .kirsch/config.toml"
+	const notTrusted = "project files not trusted: run kirsch trust to use 1 allow entry from .kirsch"
 	e := newTrustEnv(t, projectAllowTrue)
 	setStorageDir(t, e, storageUnderFile(t))
 	a, notices, cfg := startup(t, e)
@@ -1179,7 +1195,7 @@ func TestStartupTrustRecordUnavailableTrustsNothing(t *testing.T) {
 	}
 }
 
-// TestResolveProjectPolicyStateRootError calls resolveProjectPolicy directly
+// TestResolveProjectPolicyStateRootError calls resolveProject directly
 // (not through startup, because loadStartConfig needs HOME) with HOME empty and
 // a storage_dir set, so session.StateRoot fails. ProjectAllowTrusted, set true
 // beforehand, comes back false, and the notices are the unavailable notice with
@@ -1187,7 +1203,7 @@ func TestStartupTrustRecordUnavailableTrustsNothing(t *testing.T) {
 // with HOME set, which reaches the trust record and gives only the not-trusted
 // notice.
 func TestResolveProjectPolicyStateRootError(t *testing.T) {
-	const notTrusted = "project policy not trusted: run kirsch trust to use 1 allow entries from .kirsch/config.toml"
+	const notTrusted = "project files not trusted: run kirsch trust to use 1 allow entry from .kirsch"
 	ws := t.TempDir()
 	cfg := config.Config{}
 	cfg.Policy.ProjectAllow = []string{"true"}
@@ -1196,7 +1212,7 @@ func TestResolveProjectPolicyStateRootError(t *testing.T) {
 	cfg.Session.StorageDir = filepath.Join(t.TempDir(), "data", "sessions")
 
 	t.Setenv("HOME", "")
-	notices := resolveProjectPolicy(&cfg, ws, ws)
+	notices := resolveProject(&cfg, ws, ws).Notices
 	if cfg.Policy.ProjectAllowTrusted {
 		t.Error("ProjectAllowTrusted is still true after StateRoot failed")
 	}
@@ -1208,7 +1224,7 @@ func TestResolveProjectPolicyStateRootError(t *testing.T) {
 
 	t.Setenv("HOME", t.TempDir())
 	cfg.Policy.ProjectAllowTrusted = true
-	if notices := resolveProjectPolicy(&cfg, ws, ws); cfg.Policy.ProjectAllowTrusted || len(notices) != 1 || notices[0] != notTrusted {
+	if notices := resolveProject(&cfg, ws, ws).Notices; cfg.Policy.ProjectAllowTrusted || len(notices) != 1 || notices[0] != notTrusted {
 		t.Errorf("control: trusted=%v notices=%q, want untrusted with only %q", cfg.Policy.ProjectAllowTrusted, notices, notTrusted)
 	}
 }

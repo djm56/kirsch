@@ -163,7 +163,7 @@ func TestProjectAllowNeedsTheWholeSetTrusted(t *testing.T) {
 
 			tc.change(t, e)
 			a, notices, cfg = startup(t, e)
-			if cfg.Policy.ProjectAllowTrusted || len(notices) != 1 || !strings.HasPrefix(notices[0], "project policy not trusted: run kirsch trust") {
+			if cfg.Policy.ProjectAllowTrusted || len(notices) != 1 || !strings.HasPrefix(notices[0], "project files not trusted: run kirsch trust") {
 				t.Errorf("after the change: trusted=%v notices=%q", cfg.Policy.ProjectAllowTrusted, notices)
 			}
 			if asked, _ := runCommandAsks(t, a, "true"); !asked {
@@ -237,7 +237,7 @@ func TestLegacyTrustRecordTrustsNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, notices, cfg := startup(t, e)
-	if cfg.Policy.ProjectAllowTrusted || len(notices) != 1 || !strings.HasPrefix(notices[0], "project policy not trusted: run kirsch trust") {
+	if cfg.Policy.ProjectAllowTrusted || len(notices) != 1 || !strings.HasPrefix(notices[0], "project files not trusted: run kirsch trust") {
 		t.Errorf("trusted=%v notices=%q, want untrusted with only the not-trusted notice", cfg.Policy.ProjectAllowTrusted, notices)
 	}
 	stdout, stderr, err := runTrustCmd(t, e, "y\n")

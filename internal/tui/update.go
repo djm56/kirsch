@@ -1803,9 +1803,9 @@ func (m Model) runSlash(cmd, args string, lay Layout) (tea.Model, tea.Cmd) {
 			parts = append(parts, "budget "+info.Budget)
 		}
 
-		// Project policy: worded by the app, shown as given when it is not empty
-		if info.ProjectPolicy != "" {
-			parts = append(parts, info.ProjectPolicy)
+		// Project files trust: worded by the app, shown as given when it is not empty
+		if info.ProjectTrust != "" {
+			parts = append(parts, info.ProjectTrust)
 		}
 
 		// Compact role: where the summary request goes, worded here from the

@@ -214,6 +214,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 			HomeDir:          home,
 			LookPath:         exec.LookPath,
 			Getenv:           os.Getenv,
+
+			DataRootInsideWorkspace: dataRootInsideWorkspace,
 		})
 		if err := doctor.Report(stdout, ver, outcome.Results); err != nil {
 			return err
@@ -312,10 +314,12 @@ func run(args []string, stdout, stderr io.Writer) error {
 		log = telemetry.Disabled()
 	}
 
-	// The project file's policy.allow entries apply only when its content is
-	// trusted; buildApp decides that before it builds the policy. The notices
-	// are shown once the program is attached, below.
-	a, policyNotices := buildApp(ws, &cfg, warnings, log)
+	// The project's covered files (config, commands, agent profiles) are read once
+	// and apply only when that exact content is trusted; buildApp decides that
+	// before it builds the policy, and the project commands and profiles below are
+	// loaded from the same read. The notices are shown once the program is
+	// attached, below.
+	a, project, policyNotices := buildApp(ws, &cfg, warnings, log)
 	a.SetCatalog(catalog)
 	a.SetGetenv(os.Getenv)
 	defer a.Close()
@@ -334,11 +338,18 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 
-	// Custom Markdown commands load from both directories at start; the same
-	// loader is /reload's route, so a reload reads exactly what start did.
+	// Custom Markdown commands: the global ones load from the global directory at
+	// start and again on /reload; the project ones come from the bytes read for the
+	// trust check, and only when they are trusted. The same loader is /reload's
+	// route, so a reload loads the same project bytes start did and picks up only
+	// what changed in the global directory. The enumeration's warnings about
+	// skipped project files are shown with the commands' when the set is trusted.
 	globalCmds, projectCmds := commandDirs(ws.Root, os.Getenv("XDG_CONFIG_HOME"), home)
-	loadCommands := commandLoader(globalCmds, projectCmds, ws.Root)
+	loadCommands := commandLoader(globalCmds, project.commandFiles(projectCmds))
 	customCommands, commandWarnings := loadCommands()
+	if project.Trusted {
+		commandWarnings = append(append([]string(nil), project.EnumWarnings...), commandWarnings...)
+	}
 
 	info := a.WorkspaceInfo()
 	m := tui.New(tui.Options{
@@ -447,13 +458,15 @@ func reloader(commands func() ([]command.Command, []string), a *app.App) func() 
 	}
 }
 
-// commandLoader returns a function that runs command.Load on the two
-// directories with the workspace root, which the loader checks the project
-// directory against, and the TUI's built-in names. run calls it once at start
-// and gives the same function to the TUI as its Reload route.
-func commandLoader(globalDir, projectDir, wsRoot string) func() ([]command.Command, []string) {
+// commandLoader returns a function that runs command.LoadFiles on the global
+// directory and the project command files read at start (nil when they are not
+// trusted, which loads no project command), with the TUI's built-in names. run
+// calls it once at start and gives the same function to the TUI as its Reload
+// route. The global directory is read from disk on every call; the project files
+// are not: they are the bytes that were trusted.
+func commandLoader(globalDir string, project *command.DirFiles) func() ([]command.Command, []string) {
 	return func() ([]command.Command, []string) {
-		return command.Load(globalDir, projectDir, wsRoot, tui.SlashCommands)
+		return command.LoadFiles(globalDir, project, tui.SlashCommands)
 	}
 }
 
@@ -496,16 +509,26 @@ func loadStartConfig(ws *workspace.Workspace, home string) (config.Config, []con
 	return cfg, warnings, nil
 }
 
-// buildApp decides whether the project file's policy.allow entries are trusted
-// (resolveProjectPolicy sets cfg.Policy.ProjectAllowTrusted) and only then
-// builds the App from cfg, so the policy is made with the trust state already
-// in place. It returns the App and the notices for announcePolicyNotices: first
-// one for each project config that Load ignored whole (warnings, see
-// projectIgnoredNotices), then the trust notices. run and the start-up tests
-// share it: the order here is the order of a real start.
-func buildApp(ws *workspace.Workspace, cfg *config.Config, warnings []config.Warning, log *telemetry.Logger) (*app.App, []string) {
-	notices := append(projectIgnoredNotices(warnings), resolveProjectPolicy(cfg, ws.Root, ws.CanonicalRoot)...)
-	return app.New(ws, *cfg, log), notices
+// buildApp decides whether the project's covered files are trusted
+// (resolveProject sets cfg.Policy.ProjectAllowTrusted) and only then builds the
+// App from cfg, so the policy is made with the trust state already in place. It
+// gives the App the trust state for /status and the project agent profiles the
+// loader may use. It returns the App, the projectState the commands are loaded
+// from, and the notices for announcePolicyNotices: first one for each project
+// config that Load ignored whole (warnings, see projectIgnoredNotices), then the
+// trust notices. run and the start-up tests share it: the order here is the order
+// of a real start.
+func buildApp(ws *workspace.Workspace, cfg *config.Config, warnings []config.Warning, log *telemetry.Logger) (*app.App, projectState, []string) {
+	st := resolveProject(cfg, ws.Root, ws.CanonicalRoot)
+	notices := append(projectIgnoredNotices(warnings), st.Notices...)
+	a := app.New(ws, *cfg, log)
+	// What /status reports, and where the profile loader gets the project
+	// profiles: both from the one Set the trust decision was made on. The commands
+	// are loaded from it by run (st.commandFiles).
+	a.SetProjectTrust(len(st.Set), st.Trusted)
+	_, agentsDir := agentDirs(ws.Root, "", "")
+	a.SetProjectAgents(func() app.ProjectAgents { return st.agents(agentsDir) })
+	return a, st, notices
 }
 
 // chooseSessionInit returns the startup callback that creates or resumes the

@@ -81,6 +81,12 @@ type Options struct {
 	// PATH itself, and the default LookPath (exec.LookPath) and
 	// workspace.Detect read the process environment too.
 	Getenv func(key string) string
+	// DataRootInsideWorkspace reports whether the trust record's folder is the
+	// workspace or inside it, the check kirsch makes at start before it honours a
+	// record (main passes dataRootInsideWorkspace). The trust line needs it and
+	// cannot make it itself: it compares file identity, and lives in main. Nil
+	// makes the trust line warn that it did not check.
+	DataRootInsideWorkspace func(dataRoot, canonicalRoot string) (bool, error)
 }
 
 // Outcome is what Run returns: the results to report, plus the facts that the
@@ -105,7 +111,7 @@ type Outcome struct {
 // Run performs the environment, repository and config probes: git, rg, the
 // repository and the config file, then the key, search_code backend, model and
 // project-context lines (resolvedResults), then the state-folder and lock lines
-// (stateResults). It never stops at the first failure; every check that can run
+// (stateResults), then the project trust line (trustResult). It never stops at the first failure; every check that can run
 // does run. It only reads: it creates no file or folder and uses no network. Its
 // lock activity is a momentary, non-blocking shared lock attempt on an
 // existing .lock file (session.ProbeLock), which it drops at once. It never
@@ -174,6 +180,7 @@ func Run(o Options) Outcome {
 	out.Results = append(out.Results, loadConfig(&out, o, projectPath)...)
 	out.Results = append(out.Results, resolvedResults(out, o)...)
 	out.Results = append(out.Results, stateResults(out, o.HomeDir)...)
+	out.Results = append(out.Results, trustResult(out, o))
 	return out
 }
 

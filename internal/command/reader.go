@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"unicode/utf8"
 )
@@ -158,41 +159,131 @@ func ReadDir(s DirSpec) ([]File, []string) {
 			break
 		}
 		path := filepath.Join(dir, file)
-		// The name is checked as it is on disk, before lower-casing: a letter
-		// such as the Kelvin sign lower-cases to ASCII "k" and would otherwise
-		// pass as a name it does not spell.
-		raw := strings.TrimSuffix(file, ".md")
-		if !validName(raw) {
-			warns = append(warns, fmt.Sprintf("%s %s %q skipped: the name must be ASCII letters, digits and hyphens, starting with a letter, at most %d characters", s.Label, fileWord, path, MaxNameLen))
+		name, why := claimName(s, file, path)
+		if why != "" {
+			warns = append(warns, why)
 			continue
-		}
-		name := strings.ToLower(raw)
-		if s.Claim != nil {
-			if why := s.Claim(name); why != "" {
-				warns = append(warns, fmt.Sprintf("%s %s %q skipped: %s", s.Label, fileWord, path, why))
-				continue
-			}
 		}
 		data, why := readMarkdownFile(path)
 		if why != "" {
 			warns = append(warns, fmt.Sprintf("%s %s %q skipped: %s", s.Label, fileWord, path, why))
 			continue
 		}
-		f := parseFile(string(data))
-		f.Name, f.Path = name, path
-		if s.Accept != nil {
-			refuse, notes := s.Accept(f)
-			if refuse != "" {
-				warns = append(warns, fmt.Sprintf("%s %s %q skipped: %s", s.Label, fileWord, path, refuse))
-				continue
-			}
-			for _, n := range notes {
-				warns = append(warns, fmt.Sprintf("%s %s %q: %s", s.Label, fileWord, path, n))
-			}
+		f, ws, ok := acceptFile(s, name, path, data)
+		warns = append(warns, ws...)
+		if ok {
+			out = append(out, f)
 		}
-		out = append(out, f)
 	}
 	return out, warns
+}
+
+// PreRead is one ".md" file whose bytes the caller already holds, as ReadFiles
+// takes it.
+type PreRead struct {
+	// Name is the file name with its ".md", with no directory part. It is checked
+	// as ReadDir checks a name on disk.
+	Name string
+	// Data is the file's exact bytes.
+	Data []byte
+}
+
+// ReadFiles does what ReadDir does for files the caller has already read, so that
+// a caller which trusted a set of files by their bytes can load those same bytes
+// and not read the disk again. It reads nothing from the filesystem.
+//
+// files are taken in file-name order, at most MaxCommandFiles of them, with the
+// same warning for the rest. For each file the name rule, then s.Claim, then the
+// size and UTF-8 rules, then the parse and s.Accept apply exactly as in ReadDir,
+// with the same warning texts; a file path in a warning is s.Dir joined to the
+// file's Name. s.Root and s.Project are not used: the directory checks belong to
+// whoever read the files. An empty s.Dir means none and returns nothing, as in
+// ReadDir.
+func ReadFiles(s DirSpec, files []PreRead) ([]File, []string) {
+	if s.Dir == "" {
+		return nil, nil
+	}
+	dir := s.Dir
+	if s.Project {
+		dir = filepath.Clean(dir)
+	}
+	dirWord := s.Noun + "s directory"
+	fileWord := s.Noun + " file"
+	sorted := make([]PreRead, 0, len(files))
+	for _, f := range files {
+		if strings.HasSuffix(f.Name, ".md") {
+			sorted = append(sorted, f)
+		}
+	}
+	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].Name < sorted[j].Name })
+	var out []File
+	var warns []string
+	for i, pf := range sorted {
+		if i >= MaxCommandFiles {
+			warns = append(warns, fmt.Sprintf("%s %s %q has more than %d .md files; the rest were not read", s.Label, dirWord, dir, MaxCommandFiles))
+			break
+		}
+		path := filepath.Join(dir, pf.Name)
+		name, why := claimName(s, pf.Name, path)
+		if why != "" {
+			warns = append(warns, why)
+			continue
+		}
+		if len(pf.Data) > MaxFileBytes {
+			warns = append(warns, fmt.Sprintf("%s %s %q skipped: larger than %d bytes", s.Label, fileWord, path, MaxFileBytes))
+			continue
+		}
+		if !utf8.Valid(pf.Data) {
+			warns = append(warns, fmt.Sprintf("%s %s %q skipped: not valid UTF-8", s.Label, fileWord, path))
+			continue
+		}
+		f, ws, ok := acceptFile(s, name, path, pf.Data)
+		warns = append(warns, ws...)
+		if ok {
+			out = append(out, f)
+		}
+	}
+	return out, warns
+}
+
+// claimName applies the name rule and s.Claim to the file called file (with its
+// ".md") at path. It returns the lower-cased name, or why non-empty with the whole
+// warning when the file is skipped.
+func claimName(s DirSpec, file, path string) (name, why string) {
+	fileWord := s.Noun + " file"
+	// The name is checked as it is on disk, before lower-casing: a letter such as
+	// the Kelvin sign lower-cases to ASCII "k" and would otherwise pass as a name
+	// it does not spell.
+	raw := strings.TrimSuffix(file, ".md")
+	if !validName(raw) {
+		return "", fmt.Sprintf("%s %s %q skipped: the name must be ASCII letters, digits and hyphens, starting with a letter, at most %d characters", s.Label, fileWord, path, MaxNameLen)
+	}
+	name = strings.ToLower(raw)
+	if s.Claim != nil {
+		if reason := s.Claim(name); reason != "" {
+			return "", fmt.Sprintf("%s %s %q skipped: %s", s.Label, fileWord, path, reason)
+		}
+	}
+	return name, ""
+}
+
+// acceptFile parses data as the file called name at path and applies s.Accept. It
+// returns the file and the warnings for its notes, or ok false with the one
+// warning for a file Accept refused.
+func acceptFile(s DirSpec, name, path string, data []byte) (f File, warns []string, ok bool) {
+	fileWord := s.Noun + " file"
+	f = parseFile(string(data))
+	f.Name, f.Path = name, path
+	if s.Accept != nil {
+		refuse, notes := s.Accept(f)
+		if refuse != "" {
+			return File{}, []string{fmt.Sprintf("%s %s %q skipped: %s", s.Label, fileWord, path, refuse)}, false
+		}
+		for _, n := range notes {
+			warns = append(warns, fmt.Sprintf("%s %s %q: %s", s.Label, fileWord, path, n))
+		}
+	}
+	return f, warns, true
 }
 
 // checkProjectPath walks dir from root downward, one component at a time, with

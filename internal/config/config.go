@@ -483,6 +483,16 @@ func mergeFile(cfg *Config, path string) ([]Warning, error) {
 	return warns, nil
 }
 
+// ProjectIgnoredFolderLink is the Msg of a WarnProjectFileIgnored warning whose
+// reason is that the folder holding the project config (.kirsch) is a symlink.
+// Callers compare Msg with it to give the remedy for that reason, which differs
+// from the other one: the folder link has to be replaced by a real folder.
+const ProjectIgnoredFolderLink = "project config ignored: its folder is a symlink"
+
+// ProjectIgnoredFileLink is the Msg of a WarnProjectFileIgnored warning whose
+// reason is that the config file itself is a symlink or not a regular file.
+const ProjectIgnoredFileLink = "project config ignored: it is a symlink or not a regular file"
+
 // readProjectConfig reads the project config file at path. A project file is
 // repository content, so a symlink must not carry it out of the workspace.
 //
@@ -501,7 +511,7 @@ func readProjectConfig(path string) (data []byte, refused string, err error) {
 		return nil, "", fmt.Errorf("read %s: %w", path, derr)
 	}
 	if derr == nil && dir.Mode()&os.ModeSymlink != 0 {
-		return nil, "project config ignored: its folder is a symlink", nil
+		return nil, ProjectIgnoredFolderLink, nil
 	}
 	lst, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -511,7 +521,7 @@ func readProjectConfig(path string) (data []byte, refused string, err error) {
 		return nil, "", fmt.Errorf("read %s: %w", path, err)
 	}
 	if !lst.Mode().IsRegular() {
-		return nil, "project config ignored: it is a symlink or not a regular file", nil
+		return nil, ProjectIgnoredFileLink, nil
 	}
 	// The path is supplied by the caller, which is the only component allowed
 	// to read the environment (see Options). Nothing model- or
@@ -526,7 +536,7 @@ func readProjectConfig(path string) (data []byte, refused string, err error) {
 		return nil, "", fmt.Errorf("read %s: %w", path, err)
 	}
 	if !st.Mode().IsRegular() || !os.SameFile(lst, st) {
-		return nil, "project config ignored: it is a symlink or not a regular file", nil
+		return nil, ProjectIgnoredFileLink, nil
 	}
 	data, err = io.ReadAll(f)
 	if err != nil {
