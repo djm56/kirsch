@@ -40,8 +40,9 @@ before it.
 1. **Built-in defaults.** The values in the key reference below.
 2. **Global file.** Your personal settings.
 3. **Project file.** Accepts `context.project_files`, the tightening values in
-   `[policy]`, and `policy.allow`, which applies only once you trust that exact
-   file. Every other key in it is ignored, with a warning that names the key.
+   `[policy]`, and `policy.allow`, which applies only once you trust the
+   project's files (the config, the commands and the agent profiles) exactly as
+   they are. Every other key in it is ignored, with a warning that names the key.
    The warning goes to the [debug log](#debug-log). The rules are in
    [What the project file may set](#what-the-project-file-may-set).
 4. **Command-line flag.** Only `--budget-usd`, and only for
@@ -62,7 +63,8 @@ page can be set from a flag.
 A project file may set these keys and no others:
 
 - `context.project_files`, with the rules in the [context table](#context).
-- `policy.allow`. Its entries apply only after you trust that exact file. See
+- `policy.allow`. Its entries apply only after you trust the project's files
+  exactly as they are. See
   [Allow entries and project trust](#allow-entries-and-project-trust).
 - `policy.require_approval_for_patches` and `policy.require_approval_for_commands`,
   taken only when they are `true`.
@@ -221,8 +223,9 @@ does not turn that prompt off.
 ### Allow entries and project trust
 
 Allow entries add commands to the built-in allowlist. Global entries apply as
-soon as Kirsch starts. A project file's entries apply only after you trust
-that exact file.
+soon as Kirsch starts. A project file's entries apply only after you trust the
+project's files, the whole set, exactly as they are. The same trust decides
+whether the project's slash commands and agent profiles load.
 
 **Entry form.** An entry is words separated by spaces, with no quoting. The
 words are matched against the start of the command's argument list. So
@@ -283,18 +286,56 @@ when you answer `y`.
 **Change means trust again.** Trust holds only while the files are exactly as
 you trusted them: the same paths and the same bytes, with no file added and none
 removed. Changing any file by one byte, including whitespace, adding a command
-or an agent profile, or deleting one, stops the allow entries from applying. The
-next start shows the not-trusted notice, until you run `kirsch trust` again.
+or an agent profile, or deleting one, stops the allow entries from applying and
+stops the project's commands and agent profiles from loading. The next start
+shows the not-trusted notice, until you run `kirsch trust` again.
 When you do, it also prints a line that says what changed since you trusted it:
 `changed since it was trusted: added <paths>; removed <paths>; changed <paths>`,
 with only the parts that apply. Trust for one workspace does not carry to
 another.
 
-**What trust gates today.** At present the trust decides whether the project's
-`policy.allow` entries apply. Project commands and agent profiles are in the
-trusted set, but they still load without trust; gating them on trust comes with
-the rest of this feature. Until then, treat a repository's `.kirsch` folder as
-code you are choosing to run.
+**What trust gates.** The trust decision covers three things together. The
+project's `policy.allow` entries apply only when the set is trusted. The
+project's slash commands (`.kirsch/commands`) and agent profiles
+(`.kirsch/agents`) load only when the set is trusted. Until then none of them
+loads, and the global commands, the global profiles and the built-in `review`
+profile still do. A project file named like a global command or a built-in
+keeps the global or built-in meaning, because the project file is not read at
+all. Tightening values in the project config need no trust.
+
+**Read once.** Kirsch reads the project's files once at start, checks that
+exact content against the record, and loads the commands and profiles from the
+same bytes. A file you edit after Kirsch started is not loaded with its new
+content, and a file you add is not loaded. Because of this, `/reload` re-reads
+the global commands and profiles, but not the project's: restart Kirsch to pick
+up an edit, after running `kirsch trust` again.
+
+**The not-trusted notice.** When the project has files that are not trusted and
+something was left out, the start shows one transcript notice (and writes it to
+the debug log) that names the counts, leaving out any that are zero:
+
+```text
+project files not trusted: run kirsch trust to use 2 allow entries, 3 commands and 1 agent profile from .kirsch
+```
+
+A project whose only file is a config with no allow entries leaves nothing out,
+so it gets no notice. If the folder of the trust record cannot be worked out,
+the record cannot be read, or the folder lies inside the workspace, a notice
+about the record comes first. Naming a
+project-only profile with `--agent` while it is not trusted stops the start with
+`--agent: "<name>" is a project profile that is not trusted; run kirsch trust to
+use it`.
+
+**Where the state shows.** `/status` has a part for the project's files, after
+`budget`: `project files trusted (3 files)` or `project files not trusted`. It is
+left out when the project has no such files. `kirsch doctor` has a `trust` line,
+last in its report. It says `nothing to trust`, `trusted` with the counts, or a
+warning for each way the project is not trusted: no record, files changed since
+you trusted them (with their paths), a record in an old format, a record that
+cannot be read, a record folder that cannot be worked out, or a record folder
+inside the workspace. It never prints file
+contents, and it is a warning, not a failure, because an untrusted project does
+not stop Kirsch starting.
 
 **What trust covers.** Trust covers the bytes of those files and nothing else.
 It does not cover what a trusted entry runs. A trusted `make *`, for
@@ -317,10 +358,17 @@ the debug log:
 <path>/.kirsch/config.toml: project config ignored: it is a symlink or not a regular file; none of its settings apply, tightening keys included. Make it a regular file, not a link, to use it
 ```
 
-`kirsch trust` prints the same text on standard error as a warning. To fix it,
-replace the link with a regular file that holds the settings, or replace a
-symlinked `.kirsch` with a real folder. The folder the workspace itself sits in
-is not checked.
+When the `.kirsch` folder is the link, the reason and the remedy differ:
+
+```text
+<path>/.kirsch/config.toml: project config ignored: its folder is a symlink; none of its settings apply, tightening keys included. Replace the .kirsch folder link with a real folder to use it
+```
+
+`kirsch trust` prints the same text on standard error as a warning. The fix
+depends on the reason. If the config file is the link, replace it with a regular
+file that holds the settings. If the `.kirsch` folder is the link, replace that
+folder link with a real folder; making the file regular inside a linked folder
+changes nothing. The folder the workspace itself sits in is not checked.
 
 **The record must lie outside the workspace.** If the data root is the
 workspace, or lies inside it, a patch could rewrite the record. So Kirsch reads
@@ -337,7 +385,8 @@ workspace. Kirsch decides whether a folder is inside by its file identity, not
 by comparing path text, so another spelling of the same folder, or a symlink
 to it, counts as inside.
 
-Tightening values in a project file need no trust. Only `policy.allow` does.
+Tightening values in a project file need no trust. `policy.allow`, the project's
+slash commands and its agent profiles do.
 
 ### `[context]`
 

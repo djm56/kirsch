@@ -67,7 +67,8 @@ ok  model: endpoint opencode, model minimax-m3: context window 512000 tokens
 ok  context: AGENTS.md, 6854 bytes
 ok  state: /home/you/.local/share/kirsch/sessions/3f9a1c07b2d4 exists and is writable
 ok  lock: free
-doctor: 9 ok, 1 warn, 0 fail
+ok  trust: nothing to trust: no project config, commands or agent profiles
+doctor: 10 ok, 1 warn, 0 fail
 ```
 
 ---
@@ -580,6 +581,51 @@ same meaning as on the other checks above.
 
 ---
 
+## trust
+
+The trust check asks whether the project's files are trusted: its
+`.kirsch/config.toml`, its commands in `.kirsch/commands` and its agent profiles
+in `.kirsch/agents`. One `kirsch trust` records all of them together. Until the
+set is trusted, the project's allow entries do not apply and its commands and
+profiles do not load. The check reads what Kirsch reads at start. It prints
+counts and paths, never the content of a file. Every state is `ok` or `warn`,
+because an untrusted project never stops Kirsch starting.
+
+```text
+ok  trust: nothing to trust: no project config, commands or agent profiles
+ok  trust: trusted: 1 config, 2 commands, 1 agent profile
+```
+
+There is nothing to trust, or the files are trusted exactly as they are. Each is
+normal.
+
+```text
+warn  trust: not trusted: run kirsch trust; 1 config, 2 commands
+warn  trust: not trusted: changed since it was trusted: added <path>; removed <path>; changed <path>; run kirsch trust
+warn  trust: not trusted: the earlier trust record is in an old format and trusts nothing; run kirsch trust
+```
+
+The project has files and they are not trusted. The second form names what
+differs from what you trusted, with only the parts that apply. Run
+`kirsch trust` in the workspace, read what it lists, and answer `y`. See
+[My project allow entries are ignored](#my-project-allow-entries-are-ignored).
+
+```text
+warn  trust: trust record unreadable, nothing is trusted: <reason>; run kirsch trust to replace it; <counts>
+warn  trust: trust record unavailable, nothing is trusted: <reason>; <counts>
+warn  trust: trust record would be inside the workspace, nothing is trusted; set [session] storage_dir in the global config to a folder outside the workspace; <counts>
+warn  trust: not checked: the trust record's location was not checked against the workspace; <counts>
+warn  trust: skipped: config did not load
+warn  trust: skipped: no workspace
+```
+
+Nothing is trusted, for the reason given: the record cannot be read, its folder
+cannot be worked out, or the folder lies inside the workspace, where a patch
+could rewrite it. The `skipped` forms have the same meaning as on the other
+checks above.
+
+---
+
 ## Common failures
 
 ### No API key
@@ -1048,28 +1094,46 @@ when its key variable is not set in the shell you started Kirsch from.
 
 ### My project allow entries are ignored
 
-A project file's `[policy] allow` entries apply only after you trust that exact
-file. `/status` shows the state. When the project file has allow entries, it
-shows one of these parts, after the budget part:
+A project's `[policy] allow` entries apply, and its slash commands and agent
+profiles load, only after you trust the project's files exactly as they are.
+`/status` shows the state. When the project has such files, it shows one of these
+parts, after the budget part:
 
-- `project policy trusted (1 entry)`, or `project policy trusted (<N> entries)`:
-  the entries apply.
-- `project policy not trusted`: the entries do not apply.
+- `project files trusted (1 file)`, or `project files trusted (<N> files)`: the
+  entries apply and the commands and profiles load.
+- `project files not trusted`: the entries do not apply and no project command or
+  profile loads. The global commands and profiles, and the built-in `review`
+  profile, still do.
 
-When the project file has no allow entries, `/status` shows no project policy
-part. The start-up notices below are shown in the transcript, and each one is
-also written to the debug log.
+When the project has no such files, `/status` shows no project files part.
+`kirsch doctor` has a `trust` line that says the same, and for a changed set it
+names the files that changed. The start-up notices below are shown in the
+transcript, and each one is also written to the debug log.
 
 ```text
-project policy not trusted: run kirsch trust to use <N> allow entries from .kirsch/config.toml
+project files not trusted: run kirsch trust to use <list> from .kirsch
 ```
 
-Run `kirsch trust` in the workspace, read the files and entries it lists, and
-answer `y`. The notice comes back after any change to the project's config,
-commands or agent profiles, and after one is added or removed, because trust
-covers the exact bytes of all of them. `kirsch trust` says what changed. A trust
-record from an earlier version of Kirsch trusts nothing, so the notice also
-appears once after an upgrade, until you run `kirsch trust` again. See [Allow entries and project trust](configuration.md#allow-entries-and-project-trust).
+The list names what was left out, with the counts that are not zero, for example
+`2 allow entries, 3 commands and 1 agent profile`. Run `kirsch trust` in the
+workspace, read the files and entries it lists, and answer `y`. The notice comes
+back after any change to the project's config, commands or agent profiles, and
+after one is added or removed, because trust covers the exact bytes of all of
+them. `kirsch trust` says what changed. A trust record from an earlier version of
+Kirsch trusts nothing, so the notice also appears once after an upgrade, until you
+run `kirsch trust` again. See [Allow entries and project trust](configuration.md#allow-entries-and-project-trust).
+
+Kirsch reads the project's files once, at start, so a project command or profile
+you edit while it runs is not loaded with the new content, and `/reload` does not
+read it again. Run `kirsch trust` again and restart.
+
+If `--agent NAME` stops the start with the text below, the profile is a project
+profile and the project's files are not trusted yet. Run `kirsch trust`, then
+start again:
+
+```text
+--agent: "NAME" is a project profile that is not trusted; run kirsch trust to use it
+```
 
 ```text
 project policy trust record unreadable, nothing is trusted: <reason>
@@ -1099,9 +1163,11 @@ storage_dir` in your global config to a folder outside the workspace. The
 global file is the only place this can be set, because `[session]` is global
 only. Then run `kirsch trust` again.
 
-`kirsch trust` refuses in the same case. It prints nothing and records nothing,
-and its error says the trust record would be inside the workspace, with the same
-remedy:
+`kirsch trust` refuses in the same case. It lists nothing, asks nothing and
+records nothing, though any warning on standard error (a refused entry, an
+ignored config, a skipped file) has already been printed, because those come
+first. Its error says the trust record would be inside the workspace, with the
+same remedy:
 
 ```text
 kirsch: the trust record would be inside the workspace (<path>), nothing was recorded: set [session] storage_dir in the global config to a folder outside the workspace
@@ -1131,9 +1197,17 @@ only tighten policy, such as `allow_session_scoped_grants = false`. If you had
 used a symlinked config to tighten policy, your policy is looser than the file
 says until you fix this. The notice is shown at start in the transcript and in
 the debug log, and `kirsch trust` prints it on standard error with
-`nothing to trust` worded as above when nothing else is covered. Replace the
-link with a regular file holding the settings, or replace a symlinked `.kirsch`
-with a real folder.
+`nothing to trust` worded as above when nothing else is covered. The fix depends
+on the reason. When the config file is the link, replace it with a regular file
+holding the settings. When the `.kirsch` folder is the link, the notice ends
+differently:
+
+```text
+<path>/.kirsch/config.toml: project config ignored: its folder is a symlink; none of its settings apply, tightening keys included. Replace the .kirsch folder link with a real folder to use it
+```
+
+Replace the `.kirsch` folder link with a real folder. Making the file a regular
+file inside the linked folder changes nothing.
 
 Kirsch refuses an allow entry, and does not use it, when the entry is empty, a
 bare `*`, led by a shell or runner, or could never match. The warning reads, for
