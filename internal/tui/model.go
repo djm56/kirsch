@@ -352,7 +352,7 @@ func NewWithFixture(o Options) Model {
 
 // deriveFamily returns the short family name used by the status-bar truncation
 // ladder. It drops the leading vendor token ("claude-" or "minimax-") so that
-// "claude-sonnet-5-5" becomes "sonnet-5-5" and "minimax-m2.7" becomes "m2.7".
+// "claude-sonnet-5-5" becomes "sonnet-5-5" and "minimax-m3" becomes "m3".
 // A model with no hyphen is returned unchanged.
 func deriveFamily(model string) string {
 	i := strings.Index(model, "-")

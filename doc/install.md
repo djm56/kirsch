@@ -129,7 +129,7 @@ kirsch 0.1.1
 ## Install with `go install`
 
 `go install` builds Kirsch from its source on the module proxy. You need Go
-1.26.11 or later, the version named in the module's `go` line. Run `go version`
+1.26.12 or later, the version named in the module's `go` line. Run `go version`
 to see what you have. If your Go is older, recent Go releases fetch the
 required toolchain automatically. They do this unless `GOTOOLCHAIN` is set to
 `local`.
@@ -233,7 +233,7 @@ ok  repository: /home/you/project
 ok  config: settings valid
 warn  key: endpoint opencode: no key found (set KIRSCH_OPENCODE_API_KEY or OPENCODE_API_KEY); kirsch starts but cannot send a prompt
 ok  backend: search_code uses ripgrep
-ok  model: endpoint opencode, model minimax-m3: context window 128000 tokens
+ok  model: endpoint opencode, model minimax-m3: context window 512000 tokens
 ok  context: AGENTS.md, 6854 bytes
 ok  state: /home/you/.local/share/kirsch/sessions/3f9a1c07b2d4 exists and is writable
 ok  lock: free

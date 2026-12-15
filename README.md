@@ -137,8 +137,8 @@ diff), proposes small unified-diff patches — every patch waits for your approv
 — and runs verification commands under the policy (a built-in allowlist and your
 `[policy] allow` entries, session grant, or explicit approval; shells and runners
 always ask). Every path crosses a
-containment check, and the path denylist (`.env`, `*.pem`, `*.key`, `.git/**`,
-`.kirsch/**`) is enforced in one place. Every turn is recorded to the local JSONL
+containment check, and the path denylist (`.env`, `*.pem`, `*.key`, SSH private
+keys, `.git/**`, `.kirsch/**`, `.ssh/**`) is enforced in one place. Every turn is recorded to the local JSONL
 session log; quit mid-task and `kirsch resume` (or auto-resume) restores the
 transcript and grants. Apart from approved commands, the only subprocesses are
 read-only `git` and `rg`.
@@ -149,7 +149,7 @@ between them are replaced by a structured summary. `/compact` runs the same
 step on demand. The status bar shows the session's token counts and cost. A
 model Kirsch has no pricing or context-window data for shows a notice once per
 session (a fresh session after `/new` shows it again), and Kirsch falls back to
-the smallest known context window. The system prompt asks the agent to end each
+the smallest known context window, at most 128,000 tokens. The system prompt asks the agent to end each
 task that took actions with a final-task report.
 
 The slash commands work on your real session. For example, `/status`

@@ -42,6 +42,14 @@ const (
 // UnknownModelMaxOutput is the output limit for a model not in the catalog (plan amendment 100).
 const UnknownModelMaxOutput = 16384
 
+// UnknownModelMaxContextWindow is the most context window a model not in the
+// catalog is given: 128,000 tokens. The fallback is the smallest window in the
+// table, but never above this figure, so adding or removing a row (the smallest
+// row was 128,000 until the table was updated on 2026-12-15, then 200,000)
+// cannot raise the window assumed for a model Kirsch knows nothing about. A row
+// with a smaller window still lowers it.
+const UnknownModelMaxContextWindow = 128000
+
 // ModelInfo holds information about one model.
 type ModelInfo struct {
 	// ID is the model identifier.
@@ -337,7 +345,8 @@ func (r rawRow) validate() (ModelInfo, error) {
 }
 
 // Lookup returns the row for id. For an id the catalog does not hold it returns
-// the fallback: Known false, the conservative budget as the window,
+// the fallback: Known false, the conservative budget (at most
+// UnknownModelMaxContextWindow) as the window,
 // UnknownModelMaxOutput as the output limit, and PricingUnknown.
 func (c *Catalog) Lookup(id string) ModelInfo {
 	if m, ok := c.rows[id]; ok {
@@ -371,11 +380,12 @@ func (c *Catalog) conservativeLimits() (window, maxOut int) {
 	return window, maxOut
 }
 
-// ConservativeBudget returns the smallest context window among all rows. Lookup
-// uses it for a model the catalog does not know.
+// ConservativeBudget returns the context window Lookup gives a model the catalog
+// does not know: the smallest window among all rows, held to at most
+// UnknownModelMaxContextWindow. An empty catalog returns 0.
 func (c *Catalog) ConservativeBudget() int {
 	w, _ := c.conservativeLimits()
-	return w
+	return min(w, UnknownModelMaxContextWindow)
 }
 
 // ConservativeMaxOutput returns the smallest MaxOutput among the rows that share

@@ -1,5 +1,13 @@
 # Milestone 6 — start here
 
+## Where Milestone 6 is (2026-12-02)
+
+- Sprints 1–5 are done. You tested them on 2026-12-02: 106 of 106 steps passed.
+- Next, in order: the operator merges the catalog-and-secrets branch; then the project-trust mission; then m6-d14 (docs and ADR); then m6-d15 (acceptance and tag), which is Sprint 6. For live status, see `plan/PROGRESS.md`.
+- Answered 2026-12-15 (see *Milestone 6 — decisions recorded* in `plan/PROGRESS.md`): the Sprint 5 open questions and the minimax keep/add question. The catalog-and-secrets mission is done on its branch and awaits the operator's merge. Next is the project-trust mission, then m6-d14.
+
+## Original Sprint 1 brief (m6-d1 — done)
+
 You are Bishop working on Kirsch. Read, in order: plan/README.md, plan/PROGRESS.md,
 plan/build-plan-v0.2-v0.6.md (amendments and the Milestone 6 section),
 plan/adr/0010-model-catalog-and-roles.md, then the code under internal/provider,

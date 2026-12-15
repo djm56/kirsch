@@ -139,12 +139,12 @@ func TestUsageMsgRendersTokensInStatusBar(t *testing.T) {
 // check is paired with a grep that the literal no longer appears in this
 // package (DIR-026 positive control).
 func TestModelNameFromWiredValue(t *testing.T) {
-	m := New(Options{Version: fixtureVersion, Caps: Caps{Colour: false, Unicode: true}, Status: Status{Model: "minimax-m2.7"}})
+	m := New(Options{Version: fixtureVersion, Caps: Caps{Colour: false, Unicode: true}, Status: Status{Model: "minimax-m3"}})
 	next, _ := m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
 	m = next.(Model)
 
 	row := stripEscapes(m.statusRow(m.layout()))
-	if !strings.Contains(row, "minimax-m2.7") {
+	if !strings.Contains(row, "minimax-m3") {
 		t.Errorf("status row does not render wired model name:\n%s", row)
 	}
 }
@@ -421,7 +421,7 @@ func TestSessionUsageWideRender(t *testing.T) {
 // TestSessionUsageFlatNoCost checks that a Flat pricing model shows no cost.
 func TestSessionUsageFlatNoCost(t *testing.T) {
 	m := sizedModel(t, 80, 24, false)
-	m.status.Model = "minimax-m2.7"
+	m.status.Model = "minimax-m3"
 	m = drive(m, SessionUsageMsg{
 		TokensIn:   1000,
 		TokensOut:  300,

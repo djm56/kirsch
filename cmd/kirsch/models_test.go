@@ -58,8 +58,8 @@ func tableCells(out string) [][]string {
 // header and the exact cells of the rows, in endpoint-name order. The opencode
 // row, which is the default main endpoint, carries main, compact and quick
 // because compact and quick are unset; the anthropic row has no role and shows
-// "-". The opencode model's catalog row is marked unverified; the anthropic
-// model's row is not, which is the control for the suffix.
+// "-". Neither default model's catalog row is marked unverified, so no PRICING
+// cell carries the suffix; TestPricingTextMarksUnverifiedRows covers the suffix.
 func TestModelsDefaultConfigText(t *testing.T) {
 	isolatedEnv(t)
 	stdout, stderr, err := modelsRun(t)
@@ -72,10 +72,34 @@ func TestModelsDefaultConfigText(t *testing.T) {
 	want := [][]string{
 		{"ENDPOINT", "MODEL", "WINDOW", "MAX OUTPUT", "PRICING", "ROLES"},
 		{"anthropic", "claude-sonnet-5-5", "1000000", "128000", "per_token", "-"},
-		{"opencode", "minimax-m3", "128000", "4096", "per_token (unverified)", "main, compact, quick"},
+		{"opencode", "minimax-m3", "512000", "131072", "per_token", "main, compact, quick"},
 	}
 	if got := tableCells(stdout); !reflect.DeepEqual(got, want) {
 		t.Errorf("table cells = %q, want %q", got, want)
+	}
+}
+
+// TestPricingTextMarksUnverifiedRows: a known row marked unverified gets the
+// "(unverified)" suffix, a verified one does not, and an unknown model says it
+// is not in the catalog. The embedded minimax-m3.1-flash row is the unverified
+// case, so the test also fails if that row loses its mark.
+func TestPricingTextMarksUnverifiedRows(t *testing.T) {
+	flash := model.Embedded().Lookup("minimax-m3.1-flash")
+	cases := []struct {
+		name string
+		row  modelRow
+		want string
+	}{
+		{"unverified", modelRow{Known: true, Pricing: "per_token", Unverified: flash.Unverified}, "per_token (unverified)"},
+		{"verified", modelRow{Known: true, Pricing: "per_token"}, "per_token"},
+		{"unknown", modelRow{Pricing: "unknown"}, "unknown (not in catalog)"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := pricingText(tc.row); got != tc.want {
+				t.Errorf("pricingText = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -96,7 +120,7 @@ func TestModelsRolesFollowConfig(t *testing.T) {
 	if want := []string{"anthropic", "claude-sonnet-5-5", "1000000", "128000", "per_token", "main, quick"}; !reflect.DeepEqual(got[1], want) {
 		t.Errorf("anthropic row = %q, want %q", got[1], want)
 	}
-	if want := []string{"opencode", "minimax-m3", "128000", "4096", "per_token (unverified)", "compact, fallback 1"}; !reflect.DeepEqual(got[2], want) {
+	if want := []string{"opencode", "minimax-m3", "512000", "131072", "per_token", "compact, fallback 1"}; !reflect.DeepEqual(got[2], want) {
 		t.Errorf("opencode row = %q, want %q", got[2], want)
 	}
 }
@@ -187,8 +211,8 @@ func TestModelsJSON(t *testing.T) {
 			Pricing: "unknown", Roles: []string{},
 		},
 		{
-			Endpoint: "opencode", Model: "minimax-m3", Known: true, ContextWindow: 128000, MaxOutput: 4096,
-			Pricing: "per_token", Unverified: true, Roles: []string{"fallback 1"},
+			Endpoint: "opencode", Model: "minimax-m3", Known: true, ContextWindow: 512000, MaxOutput: 131072,
+			Pricing: "per_token", Roles: []string{"fallback 1"},
 		},
 	}
 	if !reflect.DeepEqual(got, want) {

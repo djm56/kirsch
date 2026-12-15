@@ -121,18 +121,28 @@ func isGitRepo(dir string) bool {
 // denyPatterns are paths no tool may touch, whatever it is asked.
 //
 // Matched against the cleaned workspace-relative path, so ./foo/../.env is
-// caught. A denylist checked before normalisation is not a denylist.
+// caught. A denylist checked before normalisation is not a denylist. Each
+// pattern is matched against the base name at any depth, so sub/.env is caught
+// like .env. The id_ names are the default private-key file names of ssh-keygen;
+// their .pub files are public and are not denied.
 var denyPatterns = []string{
 	".env",
 	".env.*",
 	"*.pem",
 	"*.key",
+	"id_rsa",
+	"id_dsa",
+	"id_ecdsa",
+	"id_ed25519",
 }
 
-// denyPrefixes are directory subtrees excluded entirely.
+// denyPrefixes are directory subtrees excluded entirely. Each is matched
+// against every segment of the path, so sub/.ssh/config is caught like
+// .ssh/config.
 var denyPrefixes = []string{
 	".git",
 	".kirsch",
+	".ssh",
 }
 
 // Resolve turns a workspace-relative path into an absolute one, or refuses.

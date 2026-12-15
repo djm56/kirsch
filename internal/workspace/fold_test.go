@@ -132,7 +132,13 @@ func TestCheckDenylistRefusesEveryFoldedSpelling(t *testing.T) {
 		{"key", func(s string) string { return "server." + s }, true},
 		{"pem", func(s string) string { return "certs/server." + s }, true},
 		{"id_rsa.key", func(s string) string { return s }, true},
+		{".ssh", func(s string) string { return s + "/config" }, true},
+		{".ssh", func(s string) string { return "sub/" + s + "/known_hosts" }, true},
+		{"id_rsa", func(s string) string { return s }, true},
+		{"id_ed25519", func(s string) string { return "sub/" + s }, true},
 		// Controls: one letter more, so no spelling folds to a denied name.
+		{".sshx", func(s string) string { return s + "/config" }, false},
+		{"id_rsax", func(s string) string { return s }, false},
 		{".kirschx", func(s string) string { return s + "/config.toml" }, false},
 		{".gitx", func(s string) string { return s + "/config" }, false},
 		{".envx", func(s string) string { return s }, false},

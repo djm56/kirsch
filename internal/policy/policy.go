@@ -80,7 +80,6 @@ func New(allowSessionScopedGrants, requireApprovalForPatches, requireApprovalFor
 	allowlist := []allowlistEntry{
 		{prefix: []string{"go", "build"}, extendable: false},
 		{prefix: []string{"go", "test"}, extendable: false},
-		{prefix: []string{"git", "diff"}, extendable: false},
 		{prefix: []string{"git", "log"}, extendable: false},
 		{prefix: []string{"ls"}, extendable: false},
 	}

@@ -63,7 +63,7 @@ ok  repository: /home/you/project
 ok  config: settings valid
 warn  key: endpoint opencode: no key found (set KIRSCH_OPENCODE_API_KEY or OPENCODE_API_KEY); kirsch starts but cannot send a prompt
 ok  backend: search_code uses ripgrep
-ok  model: endpoint opencode, model minimax-m3: context window 128000 tokens
+ok  model: endpoint opencode, model minimax-m3: context window 512000 tokens
 ok  context: AGENTS.md, 6854 bytes
 ok  state: /home/you/.local/share/kirsch/sessions/3f9a1c07b2d4 exists and is writable
 ok  lock: free
@@ -406,7 +406,7 @@ chosen file.
 
 - `project context candidate "<name>" refused: <reason>`. Kirsch refuses a
   name that matches a secrets pattern such as `.env`, `*.pem` or `*.key`, a
-  path inside `.git` or `.kirsch`, a path that leads outside the workspace, an
+  path inside `.git`, `.kirsch` or `.ssh`, a path that leads outside the workspace, an
   absolute path, and an empty path. `<reason>` says which.
 - `project context candidate "<name>" is not a regular file`. The candidate
   is a folder or another special item.

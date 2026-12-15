@@ -18,7 +18,7 @@ func TestRecordModelChangedWritesTheEvent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	s.RecordModelChanged("backup", "minimax-m2.7")
+	s.RecordModelChanged("backup", "minimax-m3")
 	if err := s.Flush(); err != nil {
 		t.Fatalf("Flush: %v", err)
 	}
@@ -29,7 +29,7 @@ func TestRecordModelChangedWritesTheEvent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const want = `{"v":1,"type":"model_changed","endpoint":"backup","model":"minimax-m2.7"}` + "\n"
+	const want = `{"v":1,"type":"model_changed","endpoint":"backup","model":"minimax-m3"}` + "\n"
 	if string(raw) != want {
 		t.Errorf("log = %q, want %q", raw, want)
 	}

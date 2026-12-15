@@ -73,7 +73,7 @@ func TestEmbeddedParsesAndPinsIDs(t *testing.T) {
 	}
 	want := []string{
 		"claude-fable-5-1", "claude-haiku-4-5-20251001", "claude-opus-5-5",
-		"claude-sonnet-5-5", "minimax-m2.7", "minimax-m3",
+		"claude-sonnet-5-5", "minimax-m3", "minimax-m3.1-flash",
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("Rows() ids = %v, want %v (sorted)", got, want)
@@ -92,8 +92,9 @@ func TestEmbeddedRowFigures(t *testing.T) {
 		{ID: "claude-opus-5-5", ContextWindow: 1000000, MaxOutput: 128000, InputPerMTok: 4.0, OutputPerMTok: 20.0, CacheReadPerMTok: 0.2, CacheWritePerMTok: 5.0},
 		{ID: "claude-fable-5-1", ContextWindow: 1000000, MaxOutput: 128000, InputPerMTok: 10.0, OutputPerMTok: 50.0, CacheReadPerMTok: 0.25, CacheWritePerMTok: 12.5},
 		{ID: "claude-haiku-4-5-20251001", ContextWindow: 200000, MaxOutput: 64000, InputPerMTok: 1.0, OutputPerMTok: 5.0, CacheReadPerMTok: 0.1, CacheWritePerMTok: 1.25},
-		{ID: "minimax-m3", ContextWindow: 128000, MaxOutput: 4096, InputPerMTok: 0.30, OutputPerMTok: 1.20, CacheReadPerMTok: 0.06, CacheWritePerMTok: 0, Unverified: true},
-		{ID: "minimax-m2.7", ContextWindow: 128000, MaxOutput: 4096, InputPerMTok: 0.30, OutputPerMTok: 1.20, CacheReadPerMTok: 0.06, CacheWritePerMTok: 0.38, Unverified: true},
+		// minimax-m3's window is the 512000 cap (D-m3-context-cap), not the published 1000000.
+		{ID: "minimax-m3", ContextWindow: 512000, MaxOutput: 131072, InputPerMTok: 0.30, OutputPerMTok: 1.20, CacheReadPerMTok: 0.06, CacheWritePerMTok: 0},
+		{ID: "minimax-m3.1-flash", ContextWindow: 1000000, MaxOutput: 131072, InputPerMTok: 0.15, OutputPerMTok: 0.60, CacheReadPerMTok: 0.015, CacheWritePerMTok: 0, Unverified: true},
 	}
 	for _, want := range tests {
 		t.Run(want.ID, func(t *testing.T) {
@@ -134,9 +135,15 @@ func TestUnknownModelFallback(t *testing.T) {
 	if m.Known {
 		t.Error("Unknown model should have Known = false")
 	}
-	wantWindow, _ := tableMinimum(c)
-	if m.ContextWindow != wantWindow {
-		t.Errorf("Unknown model ContextWindow = %d, want catalog minimum %d", m.ContextWindow, wantWindow)
+	// The literal is deliberate: the fallback window is 128000 whichever rows the
+	// table holds, so a change to the table cannot move it by accident. The
+	// control checks that the table's own minimum is above it, so the test
+	// would fail if the cap were removed.
+	if m.ContextWindow != 128000 {
+		t.Errorf("Unknown model ContextWindow = %d, want 128000", m.ContextWindow)
+	}
+	if tableWindow, _ := tableMinimum(c); tableWindow <= 128000 {
+		t.Errorf("control: the table minimum is %d, so this test cannot tell the cap from the table", tableWindow)
 	}
 	// The literal is deliberate: it pins the figure amendment 100 names.
 	if m.MaxOutput != 16384 {
@@ -229,11 +236,12 @@ func TestCostZeroTokens(t *testing.T) {
 }
 
 // TestConservativeBudgetEqualsTableMinimum checks the unknown-model budget
-// against a minimum computed inside the test, and that a known model keeps its
-// own window.
+// against a minimum computed inside the test (held to the cap), and that a known
+// model keeps its own window.
 func TestConservativeBudgetEqualsTableMinimum(t *testing.T) {
 	c := Embedded()
 	wantWindow, wantOut := tableMinimum(c)
+	wantWindow = min(wantWindow, UnknownModelMaxContextWindow)
 
 	t.Run("unknown model gets the catalog minimum window and the fixed output limit", func(t *testing.T) {
 		got := c.Lookup("an-id-that-is-not-in-the-table")
@@ -281,25 +289,32 @@ func TestConservativeBudgetFollowsTheTable(t *testing.T) {
 		}
 	})
 
-	t.Run("the minimum window is returned as-is whatever its size", func(t *testing.T) {
+	t.Run("a minimum above the cap is held to 128000 whatever its size", func(t *testing.T) {
 		c := catalogOf(
 			ModelInfo{ID: "a", Known: true, ContextWindow: 2000000, MaxOutput: 70000},
 			ModelInfo{ID: "b", Known: true, ContextWindow: 3000000, MaxOutput: 80000},
 		)
 		got := c.Lookup("neither")
-		if got.ContextWindow != 2000000 || got.MaxOutput != UnknownModelMaxOutput {
-			t.Errorf("window/maxOutput = %d/%d, want 2000000/%d", got.ContextWindow, got.MaxOutput, UnknownModelMaxOutput)
+		if got.ContextWindow != 128000 || got.MaxOutput != UnknownModelMaxOutput {
+			t.Errorf("window/maxOutput = %d/%d, want 128000/%d", got.ContextWindow, got.MaxOutput, UnknownModelMaxOutput)
 		}
 		if c.ConservativeMaxOutput() != 70000 {
 			t.Errorf("ConservativeMaxOutput() = %d, want 70000", c.ConservativeMaxOutput())
 		}
 	})
 
+	t.Run("a minimum row of exactly 128000 is the cap itself", func(t *testing.T) {
+		c := catalogOf(ModelInfo{ID: "only", Known: true, ContextWindow: 128000, MaxOutput: 4096})
+		if got := c.Lookup("neither"); got.ContextWindow != 128000 {
+			t.Errorf("window = %d, want 128000", got.ContextWindow)
+		}
+	})
+
 	t.Run("a minimum row of exactly one million keeps its MaxOutput", func(t *testing.T) {
 		c := catalogOf(ModelInfo{ID: "only", Known: true, ContextWindow: 1000000, MaxOutput: 128000})
 		got := c.Lookup("neither")
-		if got.ContextWindow != 1000000 || got.MaxOutput != UnknownModelMaxOutput {
-			t.Errorf("window/maxOutput = %d/%d, want 1000000/%d", got.ContextWindow, got.MaxOutput, UnknownModelMaxOutput)
+		if got.ContextWindow != 128000 || got.MaxOutput != UnknownModelMaxOutput {
+			t.Errorf("window/maxOutput = %d/%d, want 128000/%d", got.ContextWindow, got.MaxOutput, UnknownModelMaxOutput)
 		}
 		if c.ConservativeMaxOutput() != 128000 {
 			t.Errorf("ConservativeMaxOutput() = %d, want 128000", c.ConservativeMaxOutput())

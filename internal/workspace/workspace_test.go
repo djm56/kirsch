@@ -135,6 +135,21 @@ func TestDenylist(t *testing.T) {
 		"sub/.git/config",
 		".kirsch/config.toml",
 		".kirsch/sessions/abc.jsonl",
+		// SSH material: the .ssh subtree at any depth, and the private-key
+		// names at any depth, in a folded spelling too.
+		".ssh/config",
+		".ssh/known_hosts",
+		"sub/.ssh/config",
+		".SSH/config",
+		".ſsh/config", // long s folds to s
+		"id_rsa",
+		"id_dsa",
+		"id_ecdsa",
+		"id_ed25519",
+		"sub/id_rsa",
+		"keys/id_ed25519",
+		"ID_RSA",
+		"id_rſa", // long s folds to s
 	}
 	for _, p := range denied {
 		t.Run("denied/"+p, func(t *testing.T) {
@@ -152,6 +167,14 @@ func TestDenylist(t *testing.T) {
 		"keyboard.go",     // ends in neither .key nor .pem
 		"docs/.gitignore", // a dotfile that is not .git/
 		"unicode.md",
+		// Controls for the SSH entries: public keys, and names that only
+		// resemble the denied ones.
+		"id_rsa.pub",
+		"sub/id_ed25519.pub",
+		"id_ed25519.pub",
+		"ssh.md",
+		"docs/.sshd_config", // a dotfile that is not .ssh/
+		"id_rsa_notes.md",
 	}
 	for _, p := range allowed {
 		t.Run("allowed/"+p, func(t *testing.T) {
