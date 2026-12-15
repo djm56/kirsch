@@ -698,7 +698,7 @@ not complete either, because `/agent` and `/approvals` share it.
 | `/copy` | Copy the last reply's text to the clipboard. See [Copying](#copying) |
 | `/copy code` | Copy the last code block in the last reply |
 | `/copy code N` | Copy code block N, counted from 1, in the last reply |
-| `/reload` | Read the custom command folders and the agent profile folders again, and report what it found. See [Custom slash commands](#custom-slash-commands) and [Agent profiles](#agent-profiles) |
+| `/reload` | Read the global custom command folder and the global agent profile folder again, and report what it found. The project's folders are not read again; a project edit needs `kirsch trust` and a restart. See [Custom slash commands](#custom-slash-commands) and [Agent profiles](#agent-profiles) |
 
 An unknown command produces a dim hint under the composer, never an error card,
 and is **never sent to the model**. A name that matches a custom command is run as
@@ -779,8 +779,10 @@ Use it after you add, change or remove a global file. Nothing is reloaded on its
 The project's commands are not read again: Kirsch reads them once, at start, with
 the trust check, and keeps those bytes. To pick up a changed project command, run
 `kirsch trust` again and restart Kirsch.
-The agent profiles are read again too. A profile in use that no longer loads is
-dropped, and the session falls back to none with a notice; see
+The global agent profiles are read again too, and the project profiles are not, for
+the same reason: they are the bytes read at start, and a changed project profile needs
+`kirsch trust` and a restart. A profile in use that no longer loads is dropped, and
+the session falls back to none with a notice; see
 [Agent profiles](#agent-profiles).
 
 ### Project files are ASCII

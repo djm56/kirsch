@@ -85,12 +85,19 @@ type Set []File
 // skipped, in the loaders' wording. root is used as given (the loaders are given
 // the workspace root, not its canonical form).
 func Enumerate(root string, configData []byte) (Set, []string) {
-	var set Set
+	set, commandWarns, agentWarns := EnumerateSplit(root, configData)
+	return set, append(commandWarns, agentWarns...)
+}
+
+// EnumerateSplit is Enumerate with the warnings kept apart by directory: those
+// for .kirsch/commands, then those for .kirsch/agents. Enumerate returns them
+// joined in that order. A caller that logs or caps the two folders separately,
+// as the start does, uses this.
+func EnumerateSplit(root string, configData []byte) (set Set, commandWarns, agentWarns []string) {
 	if configData != nil {
 		set = append(set, newFile(ConfigPath, KindConfig, configData))
 	}
 	root = filepath.Clean(root)
-	var warns []string
 	for _, d := range []struct {
 		sub  string
 		noun string
@@ -106,7 +113,11 @@ func Enumerate(root string, configData []byte) (Set, []string) {
 			Label:   "project",
 			Project: true,
 		})
-		warns = append(warns, w...)
+		if d.kind == KindCommand {
+			commandWarns = append(commandWarns, w...)
+		} else {
+			agentWarns = append(agentWarns, w...)
+		}
 		for _, f := range files {
 			rel, err := filepath.Rel(root, f.Path)
 			if err != nil {
@@ -119,7 +130,7 @@ func Enumerate(root string, configData []byte) (Set, []string) {
 		}
 	}
 	sort.Slice(set, func(i, j int) bool { return set[i].Path < set[j].Path })
-	return set, warns
+	return set, commandWarns, agentWarns
 }
 
 // newFile builds a File and hashes its bytes.

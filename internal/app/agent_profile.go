@@ -188,9 +188,11 @@ func (a *App) profileChoosesMain() bool {
 	return a.mainOverride == "" && a.profile != nil && a.profile.Role == agent.RoleQuick
 }
 
-// SetAgentDirs sets the global and project agents directories LoadProfiles
-// reads. main calls it once, before LoadProfiles; an empty global directory is
-// skipped by the loader.
+// SetAgentDirs sets the global agents directory LoadProfiles reads and the
+// project agents directory it only names in warnings: the project profiles
+// themselves come from the trusted bytes in ProjectAgents (SetProjectAgents), not
+// from this directory. main calls it once, before LoadProfiles; an empty global
+// directory is skipped by the loader.
 func (a *App) SetAgentDirs(global, project string) {
 	a.mu.Lock()
 	a.agentGlobalDir, a.agentProjectDir = global, project

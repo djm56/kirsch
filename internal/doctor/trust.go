@@ -34,6 +34,13 @@ const checkTrust = "trust"
 //
 // o.DataRootInsideWorkspace is the same check kirsch makes at start. Without it
 // the line cannot say a record is safe, so it warns.
+//
+// The enumeration also reports the files and folders it skipped (a linked
+// folder, a bad name, a file over the cap). Those are never covered and never
+// loaded, so they do not change the trust answer, but the line says so: it adds
+// "skipped: ..." to whatever it would have said, and an ok becomes a warn, so it
+// never reads "nothing to trust" or "trusted" while a file was passed over. The
+// skip text names paths only, never file content.
 func trustResult(out Outcome, o Options) Result {
 	switch {
 	case !out.ConfigLoaded:
@@ -41,7 +48,46 @@ func trustResult(out Outcome, o Options) Result {
 	case out.Workspace == nil:
 		return Result{StatusWarn, checkTrust, skippedNoWorkspace}
 	}
-	set, _ := projectfiles.Enumerate(out.Workspace.Root, out.Config.ProjectConfigData)
+	set, warns := projectfiles.Enumerate(out.Workspace.Root, out.Config.ProjectConfigData)
+	if len(warns) == 0 {
+		return trustForSet(out, o, set)
+	}
+	if len(set) == 0 {
+		return Result{StatusWarn, checkTrust, "nothing to trust, but project files were skipped: " + skippedText(warns)}
+	}
+	res := trustForSet(out, o, set)
+	res.Detail += "; project files were skipped: " + skippedText(warns)
+	if res.Status == StatusOK {
+		res.Status = StatusWarn
+	}
+	return res
+}
+
+// maxSkippedShown is how many skip warnings the trust line spells out; the rest
+// are counted, so one line stays one line.
+const maxSkippedShown = 3
+
+// skippedText renders the enumeration's skip warnings for the one-line report:
+// the first maxSkippedShown, each with control characters quoted, then a count of
+// the others.
+func skippedText(warns []string) string {
+	shown := warns
+	if len(shown) > maxSkippedShown {
+		shown = shown[:maxSkippedShown]
+	}
+	parts := make([]string, 0, len(shown)+1)
+	for _, w := range shown {
+		parts = append(parts, oneLine(quotePath(w)))
+	}
+	if extra := len(warns) - len(shown); extra > 0 {
+		parts = append(parts, fmt.Sprintf("and %d more", extra))
+	}
+	return strings.Join(parts, "; ")
+}
+
+// trustForSet is the trust line for a workspace whose enumeration found set; see
+// trustResult for the states. An empty set needs no trust.
+func trustForSet(out Outcome, o Options, set projectfiles.Set) Result {
 	if len(set) == 0 {
 		return Result{StatusOK, checkTrust, "nothing to trust: no project config, commands or agent profiles"}
 	}

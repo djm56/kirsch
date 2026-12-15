@@ -159,10 +159,14 @@ type projectState struct {
 	// The project command and profile loaders load from it and never read the
 	// project directories again.
 	Set projectfiles.Set
-	// EnumWarnings are the warnings for the files and directories the enumeration
-	// skipped. They are shown only when the set is trusted, the loaders' own
-	// warnings being what they stand for.
-	EnumWarnings []string
+	// EnumCommandWarnings and EnumAgentWarnings are the warnings for the files and
+	// directories the enumeration skipped under .kirsch/commands and .kirsch/agents.
+	// A skipped file is neither covered nor loaded, so these describe files only by
+	// path and reason and have no bearing on the trust decision. They are shown at
+	// every start, trusted or not and whether or not the set is empty
+	// (startupWarnings).
+	EnumCommandWarnings []string
+	EnumAgentWarnings   []string
 	// Trusted is true when the trust record holds exactly Set's manifest and the
 	// data root is outside the workspace.
 	Trusted bool
@@ -194,8 +198,8 @@ type projectState struct {
 // the trust record uses.
 func resolveProject(cfg *config.Config, wsRoot, canonicalRoot string) projectState {
 	cfg.Policy.ProjectAllowTrusted = false
-	set, enumWarns := projectfiles.Enumerate(wsRoot, cfg.ProjectConfigData)
-	st := projectState{Set: set, EnumWarnings: enumWarns}
+	set, commandWarns, agentWarns := projectfiles.EnumerateSplit(wsRoot, cfg.ProjectConfigData)
+	st := projectState{Set: set, EnumCommandWarnings: commandWarns, EnumAgentWarnings: agentWarns}
 	if len(set) == 0 {
 		return st
 	}
@@ -258,6 +262,44 @@ func (st projectState) agents(dir string) app.ProjectAgents {
 		pa.Withheld = append(pa.Withheld, strings.ToLower(strings.TrimSuffix(f.Name, ".md")))
 	}
 	return pa
+}
+
+// capWarnings returns warnings unchanged when there are at most
+// command.MaxWarnings of them, and otherwise the first command.MaxWarnings and one
+// line, "<n> more <noun> warnings not shown". It never returns more than
+// command.MaxWarnings plus that line (amendment 111 (7)). A loader's own summary
+// line in warnings counts as one entry here; the cap is on what the user sees.
+func capWarnings(warnings []string, noun string) []string {
+	extra := len(warnings) - command.MaxWarnings
+	if extra <= 0 {
+		return warnings
+	}
+	capped := append([]string(nil), warnings[:command.MaxWarnings]...)
+	return append(capped, fmt.Sprintf("%d more %s warnings not shown", extra, noun))
+}
+
+// startupWarnings joins, for each of the two folders, the enumeration's skip
+// warnings (project state) with the loader's own warnings, and puts the pair under
+// one cap: at most command.MaxWarnings in all plus one summary line. The skip
+// warnings come first. They are included whatever the trust state, because a file
+// that was skipped for a reason trust cannot fix (a linked folder, a bad name, a
+// file over the cap) is something the user needs told, and they hold only paths
+// and reasons, never file content. It returns the command warnings and the agent
+// profile warnings, each in the order they are shown.
+func startupWarnings(st projectState, commandWarnings, agentWarnings []string) (commands, agents []string) {
+	commands = capWarnings(append(visibleAll(st.EnumCommandWarnings), commandWarnings...), "command")
+	agents = capWarnings(append(visibleAll(st.EnumAgentWarnings), agentWarnings...), "agent")
+	return commands, agents
+}
+
+// visibleAll returns a new slice with each of ws passed through visible, so a
+// control character in a path read from a repository cannot reach the terminal.
+func visibleAll(ws []string) []string {
+	out := make([]string, 0, len(ws))
+	for _, w := range ws {
+		out = append(out, visible(w))
+	}
+	return out
 }
 
 // projectIgnoredText is the loud warning for a project config that was ignored

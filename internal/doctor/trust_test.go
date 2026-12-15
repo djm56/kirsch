@@ -2,6 +2,7 @@ package doctor
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -138,6 +139,70 @@ func TestTrustLine(t *testing.T) {
 				t.Errorf("an untrusted project failed the run: %+v", out.Results)
 			}
 		})
+	}
+}
+
+// TestTrustLineReportsSkippedFiles: entry point Run. A symlinked .kirsch/commands
+// is skipped with a warning; the trust line says so, as a warn, when it is the only
+// thing in the project (an empty covered set), when other files are untrusted and
+// when they are trusted. It never reads ok "nothing to trust" or "trusted" while a
+// folder was skipped.
+func TestTrustLineReportsSkippedFiles(t *testing.T) {
+	link := func(t *testing.T, f trustFix) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Join(f.ws, ".kirsch"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(t.TempDir(), filepath.Join(f.ws, ".kirsch", "commands")); err != nil {
+			t.Skipf("cannot make a symlink here: %v", err)
+		}
+	}
+	agent := map[string]string{".kirsch/agents/helper.md": "SECRET-BODY\n"}
+	cases := []struct {
+		name  string
+		files map[string]string
+		prep  func(t *testing.T, f trustFix)
+		want  []string
+	}{
+		{"empty set", nil, nil, []string{"nothing to trust, but project files were skipped", "symlink"}},
+		{"untrusted", agent, nil, []string{"not trusted: run kirsch trust", "project files were skipped", "symlink"}},
+		{"trusted", agent, func(t *testing.T, f trustFix) { f.trust(t) }, []string{"trusted: 1 agent profile", "project files were skipped", "symlink"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newTrustFix(t, tc.files)
+			link(t, f)
+			if tc.prep != nil {
+				tc.prep(t, f)
+			}
+			out, res := f.run(t, outside)
+			if res.Status != StatusWarn {
+				t.Errorf("status = %v, want warn (%q)", res.Status, res.Detail)
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(res.Detail, w) {
+					t.Errorf("detail %q lacks %q", res.Detail, w)
+				}
+			}
+			if strings.Contains(res.Detail, "SECRET-BODY") {
+				t.Errorf("detail %q holds file content", res.Detail)
+			}
+			if Failed(out.Results) {
+				t.Errorf("skipped files failed the run: %+v", out.Results)
+			}
+		})
+	}
+}
+
+// TestSkippedTextCountsTheRest: only the first maxSkippedShown skip warnings are
+// spelled out, the others counted, and a control character is quoted.
+func TestSkippedTextCountsTheRest(t *testing.T) {
+	got := skippedText([]string{"a", "b", "c", "d", "e"})
+	if got != "a; b; c; and 2 more" {
+		t.Errorf("skippedText = %q", got)
+	}
+	if got := skippedText([]string{"x\x1b[2Jy"}); strings.ContainsRune(got, 0x1b) {
+		t.Errorf("skippedText = %q, want the escape quoted", got)
 	}
 }
 

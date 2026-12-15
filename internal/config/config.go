@@ -136,7 +136,7 @@ type PolicyConfig struct {
 	// ProjectAllowTrusted is set by the caller, never by this package or a
 	// file: true means the caller found the manifest of the project's covered
 	// files (the config, commands and agent profiles) equal to the one recorded
-	// as trusted for this workspace (see resolveProjectPolicy in cmd/kirsch), so
+	// as trusted for this workspace (see resolveProject in cmd/kirsch), so
 	// ProjectAllow applies.
 	ProjectAllowTrusted bool `toml:"-"`
 }

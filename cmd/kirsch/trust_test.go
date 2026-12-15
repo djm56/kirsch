@@ -984,7 +984,7 @@ func TestRunWiresStartThroughSharedFunctions(t *testing.T) {
 			return true
 		})
 	}
-	for _, want := range []string{"loadStartConfig", "buildApp", "announcePolicyNotices", "commandDirs", "commandLoader", "announceCommandWarnings"} {
+	for _, want := range []string{"loadStartConfig", "buildApp", "announcePolicyNotices", "commandDirs", "commandLoader", "startupWarnings", "announceCommandWarnings"} {
 		if !calls["run"][want] {
 			t.Errorf("run() does not call %s", want)
 		}

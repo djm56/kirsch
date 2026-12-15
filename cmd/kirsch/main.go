@@ -330,9 +330,11 @@ func run(args []string, stdout, stderr io.Writer) error {
 		}
 	}
 
-	// Agent profiles load from the built-ins and both directories; --agent, when
-	// given, picks one, and an unknown name stops the start here, before the TUI
-	// is built. The warnings are shown as notices once the program is attached.
+	// Agent profiles load from the built-ins and the global directory, and, when
+	// the project set is trusted, from the project profile bytes read for the trust
+	// check; --agent, when given, picks one, and an unknown name stops the start
+	// here, before the TUI is built. The warnings are shown as notices once the
+	// program is attached.
 	agentWarnings, err := startAgents(a, ws.Root, os.Getenv("XDG_CONFIG_HOME"), home, agentSet, *flagAgent)
 	if err != nil {
 		return err
@@ -343,13 +345,12 @@ func run(args []string, stdout, stderr io.Writer) error {
 	// trust check, and only when they are trusted. The same loader is /reload's
 	// route, so a reload loads the same project bytes start did and picks up only
 	// what changed in the global directory. The enumeration's warnings about
-	// skipped project files are shown with the commands' when the set is trusted.
+	// skipped project files are shown whatever the trust state, joined with the
+	// loaders' under one cap (startupWarnings).
 	globalCmds, projectCmds := commandDirs(ws.Root, os.Getenv("XDG_CONFIG_HOME"), home)
 	loadCommands := commandLoader(globalCmds, project.commandFiles(projectCmds))
 	customCommands, commandWarnings := loadCommands()
-	if project.Trusted {
-		commandWarnings = append(append([]string(nil), project.EnumWarnings...), commandWarnings...)
-	}
+	commandWarnings, agentWarnings = startupWarnings(project, commandWarnings, agentWarnings)
 
 	info := a.WorkspaceInfo()
 	m := tui.New(tui.Options{

@@ -1239,8 +1239,18 @@ always asks. [Command splitting](usage.md#command-splitting) has the rules.
 
 **What you see.** You added a file to `.kirsch/commands` in the project, but
 `/name` says `unknown command`, or `/help` does not list it. The transcript shows
-a notice that names the file and says why it was skipped. Run `/reload` after you
-fix the file.
+a notice that names the file and says why it was skipped.
+
+Project files are read once, at start, and a project command loads only when the
+project's files are trusted. If the transcript instead says `project files not
+trusted: run kirsch trust to use ...`, run `kirsch trust`, then restart Kirsch.
+After you fix a project file, run `kirsch trust` again and restart: `/reload`
+re-reads only your global folders, not the project's.
+
+The notices for a linked folder, a bad file name or too many files show at every
+start, whether or not the project is trusted, and even when it holds no other
+covered file. `kirsch doctor` reports them on its `trust` line as a warning. Trust
+does not fix these; the table says what does.
 
 Find the notice's words in the table:
 
@@ -1275,8 +1285,12 @@ See [Tabs become spaces](usage.md#tabs-become-spaces).
 
 **What you see.** You added a file to `.kirsch/agents`, or to your global agents
 folder, but `/agent` does not list it. The transcript shows a notice at start, or
-after `/reload`, that names the file and says why it was skipped. Run `/reload` after
-you fix the file.
+after `/reload` for a global file, that names the file and says why it was skipped.
+After you fix a global file, run `/reload`. A project profile is read once, at start,
+and loads only when the project's files are trusted: after you fix one, run `kirsch
+trust` and restart, because `/reload` does not re-read the project folder. A project
+profile that is not trusted shows the notice `project files not trusted: run kirsch
+trust ...` instead, and `kirsch doctor` warns on its `trust` line.
 
 Find the notice's words in the table:
 
@@ -1324,7 +1338,7 @@ status bar shows no agent. The transcript shows one of these notices:
 
 | The reason says | Why | What to do |
 |---|---|---|
-| `no such agent` | The file was removed, renamed, or is now skipped | Put the file back, or choose another profile with `/agent` |
+| `no such agent` | The file was removed, renamed, or is now skipped. For a project profile, the project's files may also be no longer trusted, because a covered file changed, so the profile does not load | Put the file back, or run `kirsch trust` and restart if it is a project profile, or choose another profile with `/agent` |
 | `it now loads from "global", not from "project"` | A file with the same name now comes from a folder that takes precedence | Rename one of the two files, so the one you want is the one that loads |
 | `it uses endpoint "NAME", which has no API key (set … or …)` | The profile's `quick` role puts the main role on an endpoint with no key | Set the key, then resume again, or choose another profile |
 
@@ -1347,8 +1361,9 @@ The model is told why, so it may explain that it cannot make the change.
 
 **What to do.** Run `/status` and read the `agent` part, or open `/agent`, to see which
 profile is in use. Choose `none`, or a profile whose policy and tools list allow what
-you need. To change a profile, edit its file and run `/reload`. An edited profile in use
-takes effect from the next turn. See [Agent profiles](usage.md#agent-profiles).
+you need. To change a global profile, edit its file and run `/reload`; an edited profile
+in use takes effect from the next turn. A project profile is read once, at start: edit
+it, run `kirsch trust`, and restart. See [Agent profiles](usage.md#agent-profiles).
 
 ### Every command asks under careful
 
