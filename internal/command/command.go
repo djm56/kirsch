@@ -135,23 +135,50 @@ const placeholder = "$ARGUMENTS"
 // line may carry "description: text". Any other line in it is ignored with a
 // warning, at most MaxFileWarnings per file.
 func Load(globalDir, projectDir, workspaceRoot string, builtins []string) (cmds []Command, warnings []string) {
+	return load(globalDir, builtins, func(taken map[string]string) ([]Command, []string) {
+		return loadDir(projectDir, SourceProject, workspaceRoot, "project", taken, ReadDir)
+	})
+}
+
+// DirFiles is a project directory whose files the caller has already read.
+type DirFiles struct {
+	// Dir is the directory the files came from. It only names them in warnings.
+	Dir string
+	// Files are the directory's ".md" files with their bytes.
+	Files []PreRead
+}
+
+// LoadFiles is Load for a project whose files were read, and trusted, by the
+// caller: the global directory is read from disk as Load reads it, and the project
+// commands come from project's bytes, which LoadFiles never re-reads (see
+// ReadFiles). A nil project means no project commands are loaded at all, and a
+// built-in or global name keeps its meaning. The rules, precedence and warnings
+// are Load's.
+func LoadFiles(globalDir string, project *DirFiles, builtins []string) (cmds []Command, warnings []string) {
+	return load(globalDir, builtins, func(taken map[string]string) ([]Command, []string) {
+		if project == nil {
+			return nil, nil
+		}
+		return loadDir(project.Dir, SourceProject, "", "project", taken, func(s DirSpec) ([]File, []string) {
+			return ReadFiles(s, project.Files)
+		})
+	})
+}
+
+// load runs the global directory and then project (which loads the project
+// commands against the names taken so far), sorts the commands and caps the
+// warnings.
+func load(globalDir string, builtins []string, project func(taken map[string]string) ([]Command, []string)) (cmds []Command, warnings []string) {
 	taken := map[string]string{} // name -> what holds it, for the shadow warning
 	for _, b := range builtins {
 		taken[b] = "built-in /" + b
 	}
-	for _, d := range []struct {
-		dir   string
-		src   Source
-		root  string // "" for the global directory, which may be a symlink
-		label string
-	}{
-		{globalDir, SourceGlobal, "", "global"},
-		{projectDir, SourceProject, workspaceRoot, "project"},
-	} {
-		got, warns := loadDir(d.dir, d.src, d.root, d.label, taken)
-		cmds = append(cmds, got...)
-		warnings = append(warnings, warns...)
-	}
+	got, warns := loadDir(globalDir, SourceGlobal, "", "global", taken, ReadDir)
+	cmds = append(cmds, got...)
+	warnings = append(warnings, warns...)
+	got, warns = project(taken)
+	cmds = append(cmds, got...)
+	warnings = append(warnings, warns...)
 	sort.Slice(cmds, func(i, j int) bool { return cmds[i].Name < cmds[j].Name })
 	if extra := len(warnings) - MaxWarnings; extra > 0 {
 		warnings = append(warnings[:MaxWarnings], fmt.Sprintf("%d more command warnings not shown", extra))
@@ -159,13 +186,14 @@ func Load(globalDir, projectDir, workspaceRoot string, builtins []string) (cmds 
 	return cmds, warnings
 }
 
-// loadDir reads one commands directory through ReadDir. taken maps each name
-// already claimed to a description of its holder; loadDir adds the names it
-// accepts. A global directory (src SourceGlobal) may be a symlink; a project
-// directory is checked against root by ReadDir, which also cleans both paths.
-func loadDir(dir string, src Source, root, label string, taken map[string]string) ([]Command, []string) {
+// loadDir reads one commands directory through read, which is ReadDir or a
+// ReadFiles over bytes already read. taken maps each name already claimed to a
+// description of its holder; loadDir adds the names it accepts. A global
+// directory (src SourceGlobal) may be a symlink; a project directory is checked
+// against root by ReadDir, which also cleans both paths.
+func loadDir(dir string, src Source, root, label string, taken map[string]string, read func(DirSpec) ([]File, []string)) ([]Command, []string) {
 	var out []Command
-	_, warns := ReadDir(DirSpec{
+	_, warns := read(DirSpec{
 		Dir:     dir,
 		Root:    root,
 		Noun:    "command",

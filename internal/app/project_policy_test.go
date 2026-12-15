@@ -7,36 +7,38 @@ import (
 	"github.com/djm56/kirsch/internal/policy"
 )
 
-// TestStatusInfoProjectPolicy: entry point App.StatusInfo. The ProjectPolicy
-// field in each of its forms: trusted with the entry count (singular for one
-// entry, plural otherwise), not trusted, and empty when the project file has no
-// accepted allow entries. A trusted
-// config whose ProjectAllow is empty is the control that the trust flag alone
-// shows nothing.
-func TestStatusInfoProjectPolicy(t *testing.T) {
+// TestStatusInfoProjectTrust: entry point App.SetProjectTrust then
+// App.StatusInfo. The ProjectTrust field in each of its forms: trusted with the
+// file count (singular for one file, plural otherwise), not trusted, and empty
+// when the project has no covered files. A trusted flag with no files is the
+// control that the flag alone shows nothing; a never-set App shows nothing.
+func TestStatusInfoProjectTrust(t *testing.T) {
 	cases := []struct {
-		name         string
-		projectAllow []string
-		trusted      bool
-		want         string
+		name    string
+		files   int
+		trusted bool
+		want    string
 	}{
-		{"trusted", []string{"make *", "ls -a"}, true, "project policy trusted (2 entries)"},
-		{"trusted one entry", []string{"make *"}, true, "project policy trusted (1 entry)"},
-		{"not trusted", []string{"make *"}, false, "project policy not trusted"},
-		{"no entries", nil, false, ""},
-		{"no entries but flag set", nil, true, ""},
+		{"trusted", 3, true, "project files trusted (3 files)"},
+		{"trusted one file", 1, true, "project files trusted (1 file)"},
+		{"not trusted", 2, false, "project files not trusted"},
+		{"no files", 0, false, ""},
+		{"no files but flag set", 0, true, ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := config.Defaults()
-			cfg.Policy.ProjectAllow = tc.projectAllow
-			cfg.Policy.ProjectAllowTrusted = tc.trusted
-			a := testAppWithConfig(t, cfg, newCollector(0))
+			a := testAppWithConfig(t, config.Defaults(), newCollector(0))
 			defer a.Close()
-			if got := a.StatusInfo(getenvKey).ProjectPolicy; got != tc.want {
-				t.Errorf("StatusInfo().ProjectPolicy = %q, want %q", got, tc.want)
+			a.SetProjectTrust(tc.files, tc.trusted)
+			if got := a.StatusInfo(getenvKey).ProjectTrust; got != tc.want {
+				t.Errorf("StatusInfo().ProjectTrust = %q, want %q", got, tc.want)
 			}
 		})
+	}
+	a := testAppWithConfig(t, config.Defaults(), newCollector(0))
+	defer a.Close()
+	if got := a.StatusInfo(getenvKey).ProjectTrust; got != "" {
+		t.Errorf("an App that was never told the project files has ProjectTrust = %q, want empty", got)
 	}
 }
 

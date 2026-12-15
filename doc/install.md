@@ -237,7 +237,8 @@ ok  model: endpoint opencode, model minimax-m3: context window 512000 tokens
 ok  context: AGENTS.md, 6854 bytes
 ok  state: /home/you/.local/share/kirsch/sessions/3f9a1c07b2d4 exists and is writable
 ok  lock: free
-doctor: 9 ok, 1 warn, 0 fail
+ok  trust: nothing to trust: no project config, commands or agent profiles
+doctor: 10 ok, 1 warn, 0 fail
 ```
 
 The first time you run doctor, before Kirsch has run in that project, the

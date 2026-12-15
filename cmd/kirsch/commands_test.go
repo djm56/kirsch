@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/djm56/kirsch/internal/command"
+	"github.com/djm56/kirsch/internal/projectfiles"
 	"github.com/djm56/kirsch/internal/telemetry"
 	"github.com/djm56/kirsch/internal/tui"
 )
@@ -35,8 +37,10 @@ func TestCommandDirs(t *testing.T) {
 
 // TestCommandLoaderUsesBuiltinsAndRereads: entry point commandLoader, the
 // function run gives the TUI as Reload. A file named like a built-in, including
-// reload, is shadowed with a warning; a file with another name loads; a file
-// added afterwards appears on the next call.
+// reload, is shadowed with a warning; a file with another name loads. A global
+// file added afterwards appears on the next call (the global directory is read
+// from disk each time); a project file added afterwards does not, because the
+// project commands are the bytes read for the trust check (amendment 116).
 func TestCommandLoaderUsesBuiltinsAndRereads(t *testing.T) {
 	root := t.TempDir()
 	g, p := filepath.Join(t.TempDir(), "g"), filepath.Join(root, ".kirsch", "commands")
@@ -55,7 +59,8 @@ func TestCommandLoaderUsesBuiltinsAndRereads(t *testing.T) {
 	put(g, "help.md")
 	put(p, "ship.md")
 
-	load := commandLoader(g, p, root)
+	set, _ := projectfiles.Enumerate(root, nil)
+	load := commandLoader(g, &command.DirFiles{Dir: p, Files: set.PreRead(projectfiles.KindCommand)})
 	cmds, warns := load()
 	if len(cmds) != 1 || cmds[0].Name != "ship" {
 		t.Errorf("commands = %+v, want only ship", cmds)
@@ -70,10 +75,11 @@ func TestCommandLoaderUsesBuiltinsAndRereads(t *testing.T) {
 		}
 	}
 
+	put(g, "later-global.md")
 	put(p, "later.md")
 	cmds, _ = load()
-	if len(cmds) != 2 {
-		t.Errorf("after adding later.md the loader returned %d commands, want 2", len(cmds))
+	if len(cmds) != 2 || cmds[0].Name != "later-global" || cmds[1].Name != "ship" {
+		t.Errorf("after adding a global and a project file the loader returned %+v, want later-global and ship", cmds)
 	}
 }
 

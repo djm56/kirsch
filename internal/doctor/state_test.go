@@ -48,12 +48,12 @@ func stateRunRaw(t *testing.T, storageDir, home string) (Outcome, string) {
 }
 
 // TestStateAndLockLinesFollowContext: the state and lock lines come straight
-// after the context line, in that order, and are the last two lines.
+// after the context line, in that order, and the trust line is last.
 func TestStateAndLockLinesFollowContext(t *testing.T) {
 	out, _ := stateRun(t, filepath.Join(t.TempDir(), "kr"), "")
 	n := len(out.Results)
-	if n < 3 || out.Results[n-3].Name != "context" || out.Results[n-2].Name != "state" || out.Results[n-1].Name != "lock" {
-		t.Fatalf("last three lines = %+v, want context, state, lock", out.Results[max(0, n-3):])
+	if n < 4 || out.Results[n-4].Name != "context" || out.Results[n-3].Name != "state" || out.Results[n-2].Name != "lock" || out.Results[n-1].Name != "trust" {
+		t.Fatalf("last four lines = %+v, want context, state, lock, trust", out.Results[max(0, n-4):])
 	}
 }
 

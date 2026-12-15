@@ -240,6 +240,30 @@ func Builtin() []Profile {
 // at the end of each line removed and the newlines at both ends trimmed, and it
 // may not be longer than command.MaxFileBytes once drawn.
 func LoadProfiles(globalDir, projectDir, workspaceRoot string, toolNames []string) ([]Profile, []string) {
+	return loadProfiles(globalDir, toolNames, func(s command.DirSpec) ([]command.File, []string) {
+		s.Root = workspaceRoot
+		return command.ReadDir(s)
+	}, projectDir)
+}
+
+// LoadProfilesFiles is LoadProfiles for a project whose files were read, and
+// trusted, by the caller: the built-ins and the global directory are loaded as
+// LoadProfiles loads them, and the project profiles come from project's bytes,
+// which are never read again (command.ReadFiles). A nil project means no project
+// profile is loaded, and a built-in or global name keeps its meaning. The rules,
+// precedence and warnings are LoadProfiles'.
+func LoadProfilesFiles(globalDir string, project *command.DirFiles, toolNames []string) ([]Profile, []string) {
+	if project == nil {
+		return loadProfiles(globalDir, toolNames, nil, "")
+	}
+	return loadProfiles(globalDir, toolNames, func(s command.DirSpec) ([]command.File, []string) {
+		return command.ReadFiles(s, project.Files)
+	}, project.Dir)
+}
+
+// loadProfiles is the body of LoadProfiles and LoadProfilesFiles. readProject
+// reads the project directory projectDir; nil means there is no project source.
+func loadProfiles(globalDir string, toolNames []string, readProject func(command.DirSpec) ([]command.File, []string), projectDir string) ([]Profile, []string) {
 	known := map[string]bool{}
 	for _, n := range toolNames {
 		known[n] = true
@@ -252,16 +276,19 @@ func LoadProfiles(globalDir, projectDir, workspaceRoot string, toolNames []strin
 	}
 	var warnings []string
 	for _, d := range []struct {
-		dir, root string
-		src       ProfileSource
+		dir  string
+		src  ProfileSource
+		read func(command.DirSpec) ([]command.File, []string)
 	}{
-		{globalDir, "", SourceGlobal},
-		{projectDir, workspaceRoot, SourceProject},
+		{globalDir, SourceGlobal, command.ReadDir},
+		{projectDir, SourceProject, readProject},
 	} {
+		if d.read == nil {
+			continue
+		}
 		label := string(d.src)
-		_, warns := command.ReadDir(command.DirSpec{
+		_, warns := d.read(command.DirSpec{
 			Dir:     d.dir,
-			Root:    d.root,
 			Noun:    "agent",
 			Label:   label,
 			Project: d.src == SourceProject,

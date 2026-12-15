@@ -66,7 +66,7 @@ Definitions are in [`milestones/milestone-6.md`](milestones/milestone-6.md). Und
 | m6-d11 | Per-project policy, command splitting | done (code, docs; mission-20261126-10; in the m6-d11 commit) — operator-tested 2026-12-02 (Sprint 5, passed) | @hicks (+ @vasquez by escalation) | O32 |
 | m6-d12 | Markdown slash commands | done (code, docs; mission-20261127-01; in the m6-d12 commit) — operator-tested 2026-12-02 (Sprint 5, passed) | — | — |
 | m6-d13 | Agent profiles | done (code, docs; mission-20261127-05; in the m6-d13 commit) — operator-tested 2026-12-02 (Sprint 5, passed) | — | m6-d2, m6-d11 |
-| m6-d16 | Project trust over the whole project config | not started (runs after the merge of PR #1; first of m6-d16 to m6-d20) | — | m6-d11, m6-d12, m6-d13 |
+| m6-d16 | Project trust over the whole project config | done on branch task/2026-12-15-kirsch-m6-d16-project-trust/main, awaits the operator's merge (mission 2026-12-15-kirsch-m6-d16-project-trust) | — | m6-d11, m6-d12, m6-d13 |
 | m6-d17 | Layered config loader and the tunable limits | not started | — | m6-d16 |
 | m6-d18 | Command deny rules, wildcards and the path check | not started | — | m6-d17 |
 | m6-d19 | Patch approval levels and `/patches` | not started | — | m6-d17, m6-d18 |

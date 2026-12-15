@@ -601,13 +601,24 @@ type App struct {
 	// model_changed. All three are protected by mu, and profile is a copy, so a
 	// reload that replaces profiles does not change the one in use until
 	// LoadProfiles says so. agentGlobalDir and agentProjectDir are the
-	// directories LoadProfiles reads; SetAgentDirs sets them before the App is
-	// used.
+	// directories LoadProfiles reads (the project one only names files in
+	// warnings); SetAgentDirs sets them before the App is used. projectAgents
+	// is where LoadProfiles gets the project profiles, from SetProjectAgents; nil
+	// means none are trusted and none load. withheldAgents are the names of the
+	// project profile files the last LoadProfiles did not load because they are
+	// not trusted. All of these are under mu.
 	profiles        []agent.Profile
 	profile         *agent.Profile
 	profileFromFlag bool
 	agentGlobalDir  string
 	agentProjectDir string
+	projectAgents   func() ProjectAgents
+	withheldAgents  map[string]bool
+	// projectFiles is what SetProjectTrust set: how many project files one
+	// `kirsch trust` covers and whether they are trusted. It feeds /status. Under
+	// mu.
+	projectFiles   int
+	projectTrusted bool
 	// getenv is the environment lookup SetGetenv sets. Key checks that take no
 	// getenv argument read it through envLookup. Nil means no key resolves.
 	getenv func(string) string
@@ -2170,26 +2181,42 @@ func (a *App) StatusInfo(getenv func(string) string) tui.StatusInfoMsg {
 		CompactionPercent:  compactionPct,
 		ActiveGrants:       grantsCount,
 		Budget:             budget,
-		ProjectPolicy:      projectPolicyStatus(a.cfg.Policy),
+		ProjectTrust:       a.projectTrustPart(),
 		Agent:              a.agentName(),
 	}
 }
 
-// projectPolicyStatus words the /status part for the project file's policy.allow
-// entries: "project policy trusted (1 entry)" or "project policy trusted (<N>
-// entries)" when they apply, "project policy not trusted" when the project file
-// has some and they do not, and "" when it has none.
-func projectPolicyStatus(p config.PolicyConfig) string {
-	n := len(p.ProjectAllow)
+// projectTrustPart returns the /status part for the project files, read under mu.
+func (a *App) projectTrustPart() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return projectTrustStatus(a.projectFiles, a.projectTrusted)
+}
+
+// SetProjectTrust records how many project files one `kirsch trust` covers (the
+// project config, commands and agent profiles) and whether they are trusted, for
+// /status. main calls it once at start, from the same check that gates the
+// loaders. Zero files means there is nothing to report.
+func (a *App) SetProjectTrust(files int, trusted bool) {
+	a.mu.Lock()
+	a.projectFiles, a.projectTrusted = files, trusted
+	a.mu.Unlock()
+}
+
+// projectTrustStatus words the /status part for the project's covered files:
+// "project files trusted (1 file)" or "project files trusted (<N> files)" when
+// they are trusted, "project files not trusted" when there are some and they are
+// not, and "" when there are none.
+func projectTrustStatus(files int, trusted bool) string {
 	switch {
-	case n == 0:
+	case files == 0:
 		return ""
-	case p.ProjectAllowTrusted && n == 1:
-		return "project policy trusted (1 entry)"
-	case p.ProjectAllowTrusted:
-		return fmt.Sprintf("project policy trusted (%d entries)", n)
+	case trusted && files == 1:
+		return "project files trusted (1 file)"
+	case trusted:
+		return fmt.Sprintf("project files trusted (%d files)", files)
 	default:
-		return "project policy not trusted"
+		return "project files not trusted"
 	}
 }
 

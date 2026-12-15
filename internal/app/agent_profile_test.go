@@ -16,6 +16,7 @@ import (
 	"github.com/djm56/kirsch/internal/agent"
 	"github.com/djm56/kirsch/internal/config"
 	"github.com/djm56/kirsch/internal/policy"
+	"github.com/djm56/kirsch/internal/projectfiles"
 	"github.com/djm56/kirsch/internal/provider"
 	"github.com/djm56/kirsch/internal/session"
 	"github.com/djm56/kirsch/internal/telemetry"
@@ -1314,6 +1315,12 @@ func reloadEnv(t *testing.T, cfg config.Config, files map[string]string) (*agent
 		t.Fatal(err)
 	}
 	e.SetAgentDirs(e.global, project)
+	// The project profiles are trusted and read from the folder each time, which
+	// is what a trusted start with a changed folder looks like to the loader.
+	e.SetProjectAgents(func() ProjectAgents {
+		set, _ := projectfiles.Enumerate(ws.Root, nil)
+		return ProjectAgents{Dir: project, Trusted: true, Files: set.PreRead(projectfiles.KindProfile)}
+	})
 	e.LoadProfiles()
 	return e, project
 }

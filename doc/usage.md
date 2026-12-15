@@ -30,7 +30,7 @@ kirsch --debug               # also write a structured debug log
 kirsch --budget-usd 5        # cap this run's session cost at $5; 0 means no cap
 kirsch --model anthropic     # use one endpoint as main, recorded in the session (or anthropic/<its model>)
 kirsch --agent review        # use one agent profile for this run; "none" means no profile
-kirsch trust                 # list this project's policy.allow entries, ask, and record trust
+kirsch trust                 # list this project's config, commands and agent profiles, ask, and record trust
 kirsch trust --yes           # the same, without asking
 ```
 
@@ -53,11 +53,16 @@ the names it does know. The profile applies to this run, and the choice is
 recorded in the session. [Agent profiles](#agent-profiles) says what a profile
 does and how it interacts with `--model`.
 
-`kirsch trust` records that you trust the `policy.allow` entries in this
-workspace's `.kirsch/config.toml`. It prints the file's path and each entry,
-then asks. `--yes` skips the question. Trust covers the exact bytes of that
-file, so any change needs trust again. `--yes` can be run by any process of your
-account, so it does not stop a program you run. The rules are in
+`kirsch trust` records that you trust this workspace's project files: its
+`.kirsch/config.toml`, its `.kirsch/commands` and its `.kirsch/agents`. It lists
+each file and each `policy.allow` entry, then asks. `--yes` skips the question.
+Trust covers the exact bytes of every file in the set, so any change, addition
+or removal needs trust again, and `kirsch trust` then says what changed. Trust
+decides whether the project's `policy.allow` entries apply and whether its
+commands and agent profiles load; until it is given, none of them does, and a
+notice at start says how many were left out. A project
+config that is a symlink is ignored whole, with a warning. `--yes` can be run by
+any process of your account, so it does not stop a program you run. The rules are in
 [Allow entries and project trust](configuration.md#allow-entries-and-project-trust).
 
 Kirsch works inside one directory and never outside it — the **workspace**. With
@@ -680,7 +685,7 @@ not complete either, because `/agent` and `/approvals` share it.
 | Command | What it does |
 |---|---|
 | `/help` | The help overlay |
-| `/status` | A notice summarising the session — for example the model, endpoint, the agent profile in use when there is one, branch, dirty count, token totals, the compact endpoint and model, and compaction level. When the project file has `policy.allow` entries, it also shows the [project policy part](#project-policy-in-status) |
+| `/status` | A notice summarising the session — for example the model, endpoint, the agent profile in use when there is one, branch, dirty count, token totals, the compact endpoint and model, and compaction level. When the project has files covered by `kirsch trust`, it also shows the [project files part](#project-trust-in-status) |
 | `/diff` | The unstaged working-tree diff, in a modal |
 | `/files` | A notice listing the files changed by approved patches this session. A resumed session starts this list empty and does not rebuild it from the earlier transcript |
 | `/approvals` | Lists active session grants, and offers to clear them |
@@ -693,7 +698,7 @@ not complete either, because `/agent` and `/approvals` share it.
 | `/copy` | Copy the last reply's text to the clipboard. See [Copying](#copying) |
 | `/copy code` | Copy the last code block in the last reply |
 | `/copy code N` | Copy code block N, counted from 1, in the last reply |
-| `/reload` | Read the custom command folders and the agent profile folders again, and report what it found. See [Custom slash commands](#custom-slash-commands) and [Agent profiles](#agent-profiles) |
+| `/reload` | Read the global custom command folder and the global agent profile folder again, and report what it found. The project's folders are not read again; a project edit needs `kirsch trust` and a restart. See [Custom slash commands](#custom-slash-commands) and [Agent profiles](#agent-profiles) |
 
 An unknown command produces a dim hint under the composer, never an error card,
 and is **never sent to the model**. A name that matches a custom command is run as
@@ -768,11 +773,16 @@ together.
 
 ### `/reload`
 
-`/reload` reads both folders again. It replaces the custom commands with what it
+`/reload` reads the global folder again. It replaces the custom commands with what it
 finds, then shows `reloaded <N> custom commands`, and one line for each warning.
-Use it after you add, change or remove a file. Nothing is reloaded on its own.
-The agent profiles are read again too. A profile in use that no longer loads is
-dropped, and the session falls back to none with a notice; see
+Use it after you add, change or remove a global file. Nothing is reloaded on its own.
+The project's commands are not read again: Kirsch reads them once, at start, with
+the trust check, and keeps those bytes. To pick up a changed project command, run
+`kirsch trust` again and restart Kirsch.
+The global agent profiles are read again too, and the project profiles are not, for
+the same reason: they are the bytes read at start, and a changed project profile needs
+`kirsch trust` and a restart. A profile in use that no longer loads is dropped, and
+the session falls back to none with a notice; see
 [Agent profiles](#agent-profiles).
 
 ### Project files are ASCII
@@ -789,9 +799,11 @@ every line, so it is skipped with advice to save it with Unix (LF) line endings.
 Global files are refused for a carriage return too, by the rule in the next
 section.
 
-Kirsch does not ask you to trust project command files before they load. A command
-runs only when you type its name, and it then sends its expansion as a message, as
-described above.
+Project command files load only after you trust the project's files with
+`kirsch trust` (see [Project trust](configuration.md#allow-entries-and-project-trust)).
+Until then none of them loads, and a notice at start says how many were left out.
+A command runs only when you type its name, and it then sends its expansion as a
+message, as described above.
 
 ### Global files and arguments use the Unicode rule
 
@@ -988,8 +1000,12 @@ project agent profiles must be ASCII; put it in your global agents folder to use
 To use other characters, move the file to your global folder. Global profiles use the
 Unicode rule for global commands; see
 [Global files and arguments use the Unicode rule](#global-files-and-arguments-use-the-unicode-rule).
-Kirsch does not ask you to trust a project profile before it loads, as it does not
-for project commands.
+A project profile loads only after you trust the project's files with
+`kirsch trust`, as project commands do. Until then no project profile loads. Naming
+one with `--agent` while it is not trusted stops the start with
+`--agent: "NAME" is a project profile that is not trusted; run kirsch trust to use it`,
+and not with the unknown-agent error. A project file named like a built-in or
+global profile is not read, so the built-in or global one is used.
 
 ### Notices
 
@@ -1203,18 +1219,21 @@ always asks, so an allow entry never allows one. The rules are in
 command with more than one part, or with an element Kirsch cannot split. A grant
 is one command prefix, so such a command can be approved only once, with `y`.
 
-### Project policy in `/status`
+### Project trust in `/status`
 
-When the project file has `policy.allow` entries, `/status` shows one part of
-the notice, placed after the budget part and before the compact part. It has
-three forms:
+When the project has files that one `kirsch trust` covers (its config, commands
+or agent profiles), `/status` shows one part, placed after the budget part and
+before the compact part. It has three forms:
 
-- `project policy trusted (1 entry)` when one entry applies.
-- `project policy trusted (<N> entries)` when more than one applies. The form
-  reads `(<N> entries)` for every count other than one.
-- `project policy not trusted` when the file has entries and they do not apply.
+- `project files trusted (1 file)` when one file is covered and trusted.
+- `project files trusted (<N> files)` when more are. The form reads `(<N> files)`
+  for every count other than one, and counts every covered file, the config
+  included.
+- `project files not trusted` when the project has files and they are not
+  trusted, so its allow entries, commands and profiles are not applied.
 
-When the project file has no allow entries, the part is not shown. See
+When the project has no such files, the part is not shown. `kirsch doctor` has a
+matching `trust` line. See
 [My project allow entries are ignored](troubleshooting.md#my-project-allow-entries-are-ignored)
 for what to do.
 

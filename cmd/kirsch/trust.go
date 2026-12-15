@@ -13,7 +13,9 @@ import (
 	"unicode"
 
 	"github.com/djm56/kirsch/internal/app"
+	"github.com/djm56/kirsch/internal/command"
 	"github.com/djm56/kirsch/internal/config"
+	"github.com/djm56/kirsch/internal/projectfiles"
 	"github.com/djm56/kirsch/internal/session"
 	"github.com/djm56/kirsch/internal/telemetry"
 )
@@ -22,11 +24,41 @@ import (
 // test can feed it; production leaves it as the terminal's stdin.
 var trustInput io.Reader = os.Stdin
 
-// notTrustedNotice is the start-up notice for a project file whose allow
-// entries are not applied because its content is not trusted. n is the number
-// of entries.
-func notTrustedNotice(n int) string {
-	return fmt.Sprintf("project policy not trusted: run kirsch trust to use %d allow entries from .kirsch/config.toml", n)
+// countNoun words n of something: "1 command", "3 commands".
+func countNoun(n int, one, many string) string {
+	if n == 1 {
+		return "1 " + one
+	}
+	return fmt.Sprintf("%d %s", n, many)
+}
+
+// notTrustedNotice is the start-up notice for project files that are not applied
+// because they are not trusted (amendment 116): it names how many allow entries,
+// project commands and project agent profiles were left out, for example
+//
+//	project files not trusted: run kirsch trust to use 2 allow entries, 3 commands and 1 agent profile from .kirsch
+//
+// A count of zero is left out and the rest are joined with commas and "and". It
+// returns "" when all three are zero, because nothing was left out to name.
+func notTrustedNotice(allow, commands, profiles int) string {
+	var parts []string
+	if allow > 0 {
+		parts = append(parts, countNoun(allow, "allow entry", "allow entries"))
+	}
+	if commands > 0 {
+		parts = append(parts, countNoun(commands, "command", "commands"))
+	}
+	if profiles > 0 {
+		parts = append(parts, countNoun(profiles, "agent profile", "agent profiles"))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	list := parts[0]
+	if n := len(parts); n > 1 {
+		list = strings.Join(parts[:n-1], ", ") + " and " + parts[n-1]
+	}
+	return "project files not trusted: run kirsch trust to use " + list + " from .kirsch"
 }
 
 // insideWorkspaceNotice is the start-up notice for a trust record that lies in
@@ -119,59 +151,193 @@ func dataRootInsideWorkspace(dataRoot, canonicalRoot string) (bool, error) {
 	}
 }
 
-// resolveProjectPolicy decides, for a normal start, whether the project file's
-// policy.allow entries apply. It sets cfg.Policy.ProjectAllowTrusted to true
-// only when the trust record in the data root holds the project file's hash for
-// this workspace and the data root is not inside the workspace; the policy is
-// built from cfg afterwards, so entries that are not trusted never reach it.
+// projectState is what the start-up trust check found. Everything that is gated
+// on trust reads this one value, so what was checked and what is loaded are the
+// same bytes (amendment 116, single read).
+type projectState struct {
+	// Set is the project's covered files with the exact bytes that were hashed.
+	// The project command and profile loaders load from it and never read the
+	// project directories again.
+	Set projectfiles.Set
+	// EnumCommandWarnings and EnumAgentWarnings are the warnings for the files and
+	// directories the enumeration skipped under .kirsch/commands and .kirsch/agents.
+	// A skipped file is neither covered nor loaded, so these describe files only by
+	// path and reason and have no bearing on the trust decision. They are shown at
+	// every start, trusted or not and whether or not the set is empty
+	// (startupWarnings).
+	EnumCommandWarnings []string
+	EnumAgentWarnings   []string
+	// Trusted is true when the trust record holds exactly Set's manifest and the
+	// data root is outside the workspace.
+	Trusted bool
+	// Notices are the trust notices to show, in order: a notice about the record
+	// when it was unavailable, unreadable or inside the workspace, then the
+	// not-trusted notice. Empty when trusted or when nothing was left out.
+	Notices []string
+}
+
+// resolveProject decides, for a normal start, whether the project's covered files
+// (the config, the project commands and the project agent profiles) are trusted.
+// It enumerates them once into the returned Set and compares the Set's manifest
+// with the trust record in the data root: trusted only when it holds, for this
+// workspace, a manifest with the same paths and hashes, none added or removed,
+// and the data root is not inside the workspace. It sets
+// cfg.Policy.ProjectAllowTrusted from that answer; the policy is built from cfg
+// afterwards, so entries that are not trusted never reach it. The caller loads the
+// project commands and profiles from the returned Set only when Trusted.
 //
-// It returns the notices to show the user, in order. A project file with no
-// accepted allow entries gives none. A data root that cannot be resolved or
-// checked, or a trust record that cannot be read, gives a notice saying nothing
-// is trusted, then the not-trusted notice; a data root inside the workspace
-// gives insideWorkspaceNotice in the same place, and no record is read.
-// canonicalRoot is the workspace's canonical root, the key the trust record uses.
-func resolveProjectPolicy(cfg *config.Config, canonicalRoot string) []string {
+// A project with no covered files gives an empty state. Otherwise the notices
+// (see projectState.Notices) are given only when something was left out: a project
+// whose only covered file is a config with no allow entries leaves nothing out and
+// gives none, though it is still not trusted. A data root that cannot be resolved
+// or checked, or a trust record that cannot be read, gives a notice saying nothing
+// is trusted, then the not-trusted notice; a data root inside the workspace gives
+// insideWorkspaceNotice in the same place, and no record is read. A record in the
+// old format trusts nothing and gives only the not-trusted notice. wsRoot is the
+// workspace root the loaders read, and canonicalRoot its canonical form, the key
+// the trust record uses.
+func resolveProject(cfg *config.Config, wsRoot, canonicalRoot string) projectState {
 	cfg.Policy.ProjectAllowTrusted = false
-	n := len(cfg.Policy.ProjectAllow)
-	if n == 0 {
-		return nil
+	set, commandWarns, agentWarns := projectfiles.EnumerateSplit(wsRoot, cfg.ProjectConfigData)
+	st := projectState{Set: set, EnumCommandWarnings: commandWarns, EnumAgentWarnings: agentWarns}
+	if len(set) == 0 {
+		return st
+	}
+	notTrusted := notTrustedNotice(len(cfg.Policy.ProjectAllow), len(set.ByKind(projectfiles.KindCommand)), len(set.ByKind(projectfiles.KindProfile)))
+	// deny finishes an untrusted state: the notice about the record, if any, then
+	// the not-trusted notice, when there is something to name in it.
+	deny := func(record string) projectState {
+		if notTrusted != "" {
+			if record != "" {
+				st.Notices = append(st.Notices, record)
+			}
+			st.Notices = append(st.Notices, notTrusted)
+		}
+		return st
 	}
 
 	root, err := session.StateRoot(cfg.Session.StorageDir)
 	if err != nil {
-		return []string{
-			fmt.Sprintf("project policy trust record unavailable, nothing is trusted: %v", err),
-			notTrustedNotice(n),
-		}
+		return deny(fmt.Sprintf("project policy trust record unavailable, nothing is trusted: %v", err))
 	}
 	inside, err := dataRootInsideWorkspace(root, canonicalRoot)
 	if err != nil {
-		return []string{
-			fmt.Sprintf("project policy trust record unavailable, nothing is trusted: %v", err),
-			notTrustedNotice(n),
-		}
+		return deny(fmt.Sprintf("project policy trust record unavailable, nothing is trusted: %v", err))
 	}
 	if inside {
-		return []string{insideWorkspaceNotice, notTrustedNotice(n)}
+		return deny(insideWorkspaceNotice)
 	}
-	trusted, err := session.IsTrusted(root, canonicalRoot, cfg.ProjectConfigSHA256)
+	trusted, err := session.IsTrusted(root, canonicalRoot, set.Manifest())
 	if err != nil {
-		return []string{
-			fmt.Sprintf("project policy trust record unreadable, nothing is trusted: %v", err),
-			notTrustedNotice(n),
-		}
+		return deny(fmt.Sprintf("project policy trust record unreadable, nothing is trusted: %v", err))
 	}
 	if !trusted {
-		return []string{notTrustedNotice(n)}
+		return deny("")
 	}
 	cfg.Policy.ProjectAllowTrusted = true
-	return nil
+	st.Trusted = true
+	return st
 }
 
-// announcePolicyNotices writes each notice from resolveProjectPolicy to the debug
-// log and queues it to the TUI as a transcript notice, in order. The program must
-// be attached first, which is why run calls it after startupPostAttach.
+// commandFiles returns the project command files to load: the Set's commands
+// with their trusted bytes, under dir, or nil when the set is not trusted, so
+// that no project command loads.
+func (st projectState) commandFiles(dir string) *command.DirFiles {
+	if !st.Trusted {
+		return nil
+	}
+	return &command.DirFiles{Dir: dir, Files: st.Set.PreRead(projectfiles.KindCommand)}
+}
+
+// agents returns what the App's profile loader is given: the Set's profiles with
+// their trusted bytes when the set is trusted, and otherwise only the names of the
+// profile files that were left out, so that --agent can say so.
+func (st projectState) agents(dir string) app.ProjectAgents {
+	pa := app.ProjectAgents{Dir: dir, Trusted: st.Trusted}
+	if st.Trusted {
+		pa.Files = st.Set.PreRead(projectfiles.KindProfile)
+		return pa
+	}
+	for _, f := range st.Set.PreRead(projectfiles.KindProfile) {
+		pa.Withheld = append(pa.Withheld, strings.ToLower(strings.TrimSuffix(f.Name, ".md")))
+	}
+	return pa
+}
+
+// capWarnings returns warnings unchanged when there are at most
+// command.MaxWarnings of them, and otherwise the first command.MaxWarnings and one
+// line, "<n> more <noun> warnings not shown". It never returns more than
+// command.MaxWarnings plus that line (amendment 111 (7)). A loader's own summary
+// line in warnings counts as one entry here; the cap is on what the user sees.
+func capWarnings(warnings []string, noun string) []string {
+	extra := len(warnings) - command.MaxWarnings
+	if extra <= 0 {
+		return warnings
+	}
+	capped := append([]string(nil), warnings[:command.MaxWarnings]...)
+	return append(capped, fmt.Sprintf("%d more %s warnings not shown", extra, noun))
+}
+
+// startupWarnings joins, for each of the two folders, the enumeration's skip
+// warnings (project state) with the loader's own warnings, and puts the pair under
+// one cap: at most command.MaxWarnings in all plus one summary line. The skip
+// warnings come first. They are included whatever the trust state, because a file
+// that was skipped for a reason trust cannot fix (a linked folder, a bad name, a
+// file over the cap) is something the user needs told, and they hold only paths
+// and reasons, never file content. It returns the command warnings and the agent
+// profile warnings, each in the order they are shown.
+func startupWarnings(st projectState, commandWarnings, agentWarnings []string) (commands, agents []string) {
+	commands = capWarnings(append(visibleAll(st.EnumCommandWarnings), commandWarnings...), "command")
+	agents = capWarnings(append(visibleAll(st.EnumAgentWarnings), agentWarnings...), "agent")
+	return commands, agents
+}
+
+// visibleAll returns a new slice with each of ws passed through visible, so a
+// control character in a path read from a repository cannot reach the terminal.
+func visibleAll(ws []string) []string {
+	out := make([]string, 0, len(ws))
+	for _, w := range ws {
+		out = append(out, visible(w))
+	}
+	return out
+}
+
+// projectIgnoredText is the loud warning for a project config that was ignored
+// whole (config.WarnProjectFileIgnored): its path and reason, and the two
+// things the user needs to know. Every setting in it is lost, tightening keys
+// included, so a policy it tightened is looser than before; and there is a fix,
+// which depends on the reason. When the .kirsch folder is the link, the folder
+// has to be replaced by a real one; making the file regular inside a linked
+// folder changes nothing. For the file itself, it has to be a regular file. Both
+// the start-up notice and `kirsch trust` use it.
+func projectIgnoredText(w config.Warning) string {
+	remedy := "Make it a regular file, not a link, to use it"
+	if w.Msg == config.ProjectIgnoredFolderLink {
+		remedy = "Replace the .kirsch folder link with a real folder to use it"
+	}
+	return fmt.Sprintf("%s; none of its settings apply, tightening keys included. %s", visible(w.String()), remedy)
+}
+
+// projectIgnoredNotices returns the start-up notice for each warning in
+// warnings of kind config.WarnProjectFileIgnored, in order: the project config
+// was ignored whole, so the policy is looser than the file said. Other warnings
+// give none; they are shown on their own route. A start with a usable or
+// missing project config gives none.
+func projectIgnoredNotices(warnings []config.Warning) []string {
+	var notices []string
+	for _, w := range warnings {
+		if w.Kind == config.WarnProjectFileIgnored {
+			notices = append(notices, projectIgnoredText(w))
+		}
+	}
+	return notices
+}
+
+// announcePolicyNotices writes each start-up policy notice to the debug log and
+// queues it to the TUI as a transcript notice, in order. The notices are the ones
+// buildApp returns: first one for each project config that was ignored whole
+// (projectIgnoredNotices), then the trust notices from resolveProject. The program
+// must be attached first, which is why run calls it after startupPostAttach.
 func announcePolicyNotices(a *app.App, log *telemetry.Logger, notices []string) {
 	for _, n := range notices {
 		log.Warn("policy", "detail", n)
@@ -179,35 +345,69 @@ func announcePolicyNotices(a *app.App, log *telemetry.Logger, notices []string) 
 	}
 }
 
-// runTrust implements `kirsch trust`. cfg is the loaded config, projectPath the
-// project file's path and canonicalRoot the workspace's canonical root.
+// trustPrompt is the question `kirsch trust` asks.
+const trustPrompt = "trust these files? [y/N] "
+
+// kindHeadings are the headings `kirsch trust` prints over each kind of covered
+// file, in the order the kinds are listed.
+var kindHeadings = map[projectfiles.Kind]string{
+	projectfiles.KindConfig:  "config:",
+	projectfiles.KindCommand: "commands:",
+	projectfiles.KindProfile: "profiles:",
+}
+
+// runTrust implements `kirsch trust`. cfg is the loaded config, wsRoot the
+// workspace root the loaders read and canonicalRoot its canonical form, the key
+// of the trust record.
 //
-// It prints the project file's path and each accepted allow entry, one per
-// line, then asks "trust these entries? [y/N] " and reads one line from stdin.
-// "y" or "Y" records the file's hash in the trust record; anything else, and
-// end of input, records nothing. yes skips the question. A project file that is
-// missing or has no accepted allow entries prints a line saying there is
-// nothing to trust. Each of these ends with a nil error. Refused entries are
-// reported on stderr. An error is returned when the data root cannot be
-// resolved or checked (the error says the trust record is unavailable), when it
-// is the workspace or inside it (the error names insideWorkspaceRemedy) -- in
-// both cases nothing is printed, asked or recorded -- when stdin cannot be read,
-// or when the record cannot be written.
-func runTrust(stdin io.Reader, stdout, stderr io.Writer, cfg config.Config, warnings []config.Warning, projectPath, canonicalRoot string, yes bool) error {
+// It lists the covered files (see projectfiles.Enumerate): the workspace, then
+// each file grouped under "config:", "commands:" and "profiles:" with its
+// workspace-relative path, and under the config each accepted allow entry. When
+// the workspace already has a manifest in the record that differs from the
+// current set, it says which files were added, removed or changed; a record in
+// the old format is named as trusting nothing. Then it asks "trust these files?
+// [y/N] " and reads one line from stdin. "y" or "Y" records the manifest of the
+// current set; anything else, and end of input, records nothing and prints
+// "nothing trusted". yes skips the question. An empty covered set prints a line
+// saying there is nothing to trust; when the project config was ignored whole
+// (a symlink or not a regular file) that line names its path and says it was
+// ignored, rather than that there is no project config. Each of these ends with
+// a nil error. Refused entries, an ignored project config (projectIgnoredText)
+// and the loaders' skip warnings are reported on stderr. An error is
+// returned when the data root cannot be resolved or checked (the error says the
+// trust record is unavailable), when it is the workspace or inside it (the error
+// names insideWorkspaceRemedy) -- in both cases nothing is listed on stdout,
+// asked or recorded, but the stderr warnings above have already been printed,
+// because they come first -- when stdin cannot be read, or when the record cannot
+// be written. A trust record that cannot be read is reported on stderr and
+// replaced.
+func runTrust(stdin io.Reader, stdout, stderr io.Writer, cfg config.Config, warnings []config.Warning, wsRoot, canonicalRoot string, yes bool) error {
+	ignoredConfig := "" // path of a project config ignored whole, if any
 	for _, w := range warnings {
 		if w.Kind == config.WarnAllowRefused {
 			if err := say(stderr, "warning: %s\n", visible(w.String())); err != nil {
 				return err
 			}
 		}
+		if w.Kind == config.WarnProjectFileIgnored {
+			ignoredConfig = w.File
+			if err := say(stderr, "warning: %s\n", projectIgnoredText(w)); err != nil {
+				return err
+			}
+		}
 	}
 
-	if _, err := os.Stat(projectPath); errors.Is(err, os.ErrNotExist) {
-		return say(stdout, "nothing to trust: no project config at %s\n", visible(projectPath))
+	set, enumWarnings := projectfiles.Enumerate(wsRoot, cfg.ProjectConfigData)
+	for _, w := range enumWarnings {
+		if err := say(stderr, "warning: %s\n", visible(w)); err != nil {
+			return err
+		}
 	}
-	entries := cfg.Policy.ProjectAllow
-	if len(entries) == 0 {
-		return say(stdout, "nothing to trust: %s has no policy.allow entries\n", visible(projectPath))
+	if len(set) == 0 {
+		if ignoredConfig != "" {
+			return say(stdout, "nothing to trust: the project config at %s was ignored (see the warning), and %s has no commands or agent profiles\n", visible(ignoredConfig), visible(wsRoot))
+		}
+		return say(stdout, "nothing to trust: %s has no project config, commands or agent profiles\n", visible(wsRoot))
 	}
 
 	// A record in the workspace could be rewritten by a patch, so none is made
@@ -224,17 +424,52 @@ func runTrust(stdin io.Reader, stdout, stderr io.Writer, cfg config.Config, warn
 		return fmt.Errorf("the trust record would be inside the workspace (%s), nothing was recorded: %s", visible(root), insideWorkspaceRemedy)
 	}
 
-	if err := say(stdout, "project config: %s\n", visible(projectPath)); err != nil {
+	if err := say(stdout, "workspace: %s\n", visible(canonicalRoot)); err != nil {
 		return err
 	}
-	for _, e := range entries {
-		if err := say(stdout, "  %s\n", visible(e)); err != nil {
+	for _, k := range projectfiles.Kinds {
+		files := set.ByKind(k)
+		if len(files) == 0 {
+			continue
+		}
+		if err := say(stdout, "%s\n", kindHeadings[k]); err != nil {
+			return err
+		}
+		for _, f := range files {
+			if err := say(stdout, "  %s\n", visible(f.Path)); err != nil {
+				return err
+			}
+			if k != projectfiles.KindConfig {
+				continue
+			}
+			for _, e := range cfg.Policy.ProjectAllow {
+				if err := say(stdout, "    allow: %s\n", visible(e)); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
+	manifest := set.Manifest()
+	rec, err := session.LookupTrust(root, canonicalRoot)
+	switch {
+	case err != nil:
+		if err := say(stderr, "warning: %s; it will be replaced\n", visible(err.Error())); err != nil {
+			return err
+		}
+	case rec.Present && !rec.Manifest.Equal(manifest):
+		diff := projectfiles.Compare(rec.Manifest, manifest)
+		if err := say(stdout, "changed since it was trusted: %s\n", diff.Render(visible)); err != nil {
+			return err
+		}
+	case rec.Legacy:
+		if err := say(stdout, "the earlier trust record for this workspace is in an old format and trusts nothing\n"); err != nil {
 			return err
 		}
 	}
 
 	if !yes {
-		if err := say(stdout, "trust these entries? [y/N] "); err != nil {
+		if err := say(stdout, trustPrompt); err != nil {
 			return err
 		}
 		line, err := bufio.NewReader(stdin).ReadString('\n')
@@ -246,10 +481,10 @@ func runTrust(stdin io.Reader, stdout, stderr io.Writer, cfg config.Config, warn
 		}
 	}
 
-	if err := session.RecordTrust(root, canonicalRoot, cfg.ProjectConfigSHA256); err != nil {
+	if err := session.RecordTrust(root, canonicalRoot, manifest); err != nil {
 		return err
 	}
-	return say(stdout, "trusted %d allow entries from %s\n", len(entries), visible(projectPath))
+	return say(stdout, "trusted %d files in %s\n", len(manifest), visible(canonicalRoot))
 }
 
 // say writes one formatted piece of output and returns the write's error.

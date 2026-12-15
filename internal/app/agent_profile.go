@@ -8,6 +8,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/djm56/kirsch/internal/agent"
+	"github.com/djm56/kirsch/internal/command"
 	"github.com/djm56/kirsch/internal/model"
 	"github.com/djm56/kirsch/internal/policy"
 	"github.com/djm56/kirsch/internal/session"
@@ -187,18 +188,48 @@ func (a *App) profileChoosesMain() bool {
 	return a.mainOverride == "" && a.profile != nil && a.profile.Role == agent.RoleQuick
 }
 
-// SetAgentDirs sets the global and project agents directories LoadProfiles
-// reads. main calls it once, before LoadProfiles; an empty global directory is
-// skipped by the loader.
+// SetAgentDirs sets the global agents directory LoadProfiles reads and the
+// project agents directory it only names in warnings: the project profiles
+// themselves come from the trusted bytes in ProjectAgents (SetProjectAgents), not
+// from this directory. main calls it once, before LoadProfiles; an empty global
+// directory is skipped by the loader.
 func (a *App) SetAgentDirs(global, project string) {
 	a.mu.Lock()
 	a.agentGlobalDir, a.agentProjectDir = global, project
 	a.mu.Unlock()
 }
 
+// ProjectAgents is what LoadProfiles is given for the project's agent profiles.
+type ProjectAgents struct {
+	// Dir is the project agents directory. It only names files in warnings.
+	Dir string
+	// Trusted is true when the project's files are trusted, so Files load. When it
+	// is false no project profile loads, whatever Files holds.
+	Trusted bool
+	// Files are the project profile files with the bytes that were trusted. They
+	// are loaded as they are and never read from the disk again.
+	Files []command.PreRead
+	// Withheld are the lower-case names of the project profile files that are not
+	// loaded because they are not trusted. A --agent that names one gets the
+	// "project profile that is not trusted" error and not "unknown agent".
+	Withheld []string
+}
+
+// SetProjectAgents sets where LoadProfiles gets the project agent profiles. src is
+// called on each LoadProfiles. Without it, or with a nil src, no project profile
+// is trusted and none loads, which is the safe default. main sets it once, before
+// LoadProfiles, from the check that also gates the project commands.
+func (a *App) SetProjectAgents(src func() ProjectAgents) {
+	a.mu.Lock()
+	a.projectAgents = src
+	a.mu.Unlock()
+}
+
 // LoadProfiles reads the built-in, global and project agent profiles with the
-// registry's real tool names (agent.LoadProfiles), replaces the App's list and
-// returns the loader's warnings, each worded to be shown as a transcript notice.
+// registry's real tool names (agent.LoadProfilesFiles), replaces the App's list
+// and returns the loader's warnings, each worded to be shown as a transcript
+// notice. The project profiles come from SetProjectAgents' bytes when they are
+// trusted and not at all otherwise; the global ones are read from disk.
 //
 // It takes the lock session operations hold, as SetAgent does, and does nothing
 // but return reloadBusyNotice while another operation holds it or a turn or
@@ -226,11 +257,27 @@ func (a *App) LoadProfiles() []string {
 
 	before := a.mainEndpoint()
 	a.mu.Lock()
-	global, project := a.agentGlobalDir, a.agentProjectDir
+	global, projectDir, src := a.agentGlobalDir, a.agentProjectDir, a.projectAgents
 	a.mu.Unlock()
-	loaded, warnings := agent.LoadProfiles(global, project, a.ws.Root, a.reg.Names())
+	var project *command.DirFiles
+	withheld := map[string]bool{}
+	if src != nil {
+		pa := src()
+		if pa.Trusted {
+			dir := pa.Dir
+			if dir == "" {
+				dir = projectDir
+			}
+			project = &command.DirFiles{Dir: dir, Files: pa.Files}
+		}
+		for _, n := range pa.Withheld {
+			withheld[n] = true
+		}
+	}
+	loaded, warnings := agent.LoadProfilesFiles(global, project, a.reg.Names())
 
 	a.mu.Lock()
+	a.withheldAgents = withheld
 	a.profiles = loaded
 	current := a.profile
 	a.mu.Unlock()
@@ -344,7 +391,13 @@ func (a *App) SetStartupAgent(name string) error {
 		p, ok := findProfile(a.profiles, name)
 		if !ok {
 			names := a.agentNamesLocked()
+			withheld := a.withheldAgents[name]
 			a.mu.Unlock()
+			if withheld {
+				// The file exists but is not trusted; "unknown agent" would send the
+				// operator looking for a typo.
+				return fmt.Errorf("--agent: %q is a project profile that is not trusted; run kirsch trust to use it", name)
+			}
 			return fmt.Errorf("--agent: unknown agent %q; the agents are: %s", name, strings.Join(names, ", "))
 		}
 		chosen = &p
