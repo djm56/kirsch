@@ -129,7 +129,7 @@ kirsch 0.1.1
 ## Install with `go install`
 
 `go install` builds Kirsch from its source on the module proxy. You need Go
-1.26.11 or later, the version named in the module's `go` line. Run `go version`
+1.26.12 or later, the version named in the module's `go` line. Run `go version`
 to see what you have. If your Go is older, recent Go releases fetch the
 required toolchain automatically. They do this unless `GOTOOLCHAIN` is set to
 `local`.
