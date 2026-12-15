@@ -254,7 +254,9 @@ func TestProjectFileIsAnAllowlist(t *testing.T) {
 			name:     "unknown table is ignored",
 			body:     "[unknown_table]\nx = 1\n",
 			wantKeys: []string{"unknown_table", "unknown_table.x"},
-			check:    func(c Config) bool { return reflect.DeepEqual(c, base) },
+			// ProjectConfigData is the runtime-only copy of the file's bytes
+			// (amendment 116); every file key is compared against the defaults.
+			check: func(c Config) bool { c.ProjectConfigData = nil; return reflect.DeepEqual(c, base) },
 		},
 		{
 			name: "project_files is allowed",

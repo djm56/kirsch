@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"math"
 	"net/netip"
@@ -47,6 +48,15 @@ type Config struct {
 	// to be trusted (see PolicyConfig.ProjectAllow); it is empty otherwise.
 	// No file sets it.
 	ProjectConfigSHA256 string `toml:"-"`
+
+	// ProjectConfigData is the exact bytes of the project config file that
+	// mergeProjectFile read and parsed, or nil when there is no such file or it
+	// was refused (a symlink or a file that is not regular). Unlike
+	// ProjectConfigSHA256 it is set whenever the file was accepted, whether or not
+	// it holds allow entries, because trust covers the whole file (amendment 116).
+	// The trust code hashes these bytes, so what is trusted is what was parsed. No
+	// file sets it.
+	ProjectConfigData []byte `toml:"-"`
 }
 
 // ProviderConfig selects the active endpoint and configures every endpoint.
@@ -464,6 +474,61 @@ func mergeFile(cfg *Config, path string) ([]Warning, error) {
 	return warns, nil
 }
 
+// readProjectConfig reads the project config file at path. A project file is
+// repository content, so a symlink must not carry it out of the workspace.
+//
+// data is nil with refused "" and a nil error when the file, or the folder that
+// holds it, does not exist. refused is non-empty, and nothing is read, when the
+// folder holding the file or the file itself is a symlink, or the file is not a
+// regular file; refused is the reason, for a warning. Otherwise data holds the
+// file's bytes, never nil (an empty file gives an empty non-nil slice), read
+// from the file the check saw: it is opened and compared with os.SameFile, so a
+// link swapped in between is refused rather than followed. A failure to read is
+// an error naming the path. Only the folder and the file are checked, as the
+// workspace root itself is the operator's choice.
+func readProjectConfig(path string) (data []byte, refused string, err error) {
+	dir, derr := os.Lstat(filepath.Dir(path))
+	if derr != nil && !errors.Is(derr, os.ErrNotExist) {
+		return nil, "", fmt.Errorf("read %s: %w", path, derr)
+	}
+	if derr == nil && dir.Mode()&os.ModeSymlink != 0 {
+		return nil, "project config ignored: its folder is a symlink", nil
+	}
+	lst, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, "", nil
+	}
+	if err != nil {
+		return nil, "", fmt.Errorf("read %s: %w", path, err)
+	}
+	if !lst.Mode().IsRegular() {
+		return nil, "project config ignored: it is a symlink or not a regular file", nil
+	}
+	// The path is supplied by the caller, which is the only component allowed
+	// to read the environment (see Options). Nothing model- or
+	// repository-controlled reaches here. gosec G304.
+	f, err := os.Open(path) // #nosec G304 -- caller-supplied config path, checked regular above
+	if err != nil {
+		return nil, "", fmt.Errorf("read %s: %w", path, err)
+	}
+	defer func() { _ = f.Close() }()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, "", fmt.Errorf("read %s: %w", path, err)
+	}
+	if !st.Mode().IsRegular() || !os.SameFile(lst, st) {
+		return nil, "project config ignored: it is a symlink or not a regular file", nil
+	}
+	data, err = io.ReadAll(f)
+	if err != nil {
+		return nil, "", fmt.Errorf("read %s: %w", path, err)
+	}
+	if data == nil {
+		data = []byte{}
+	}
+	return data, "", nil
+}
+
 // mergeProjectFile decodes a project config file over cfg. It enforces an
 // allowlist of keys; every other key is ignored with a warning.
 //
@@ -477,16 +542,23 @@ func mergeFile(cfg *Config, path string) ([]Warning, error) {
 //
 // A value of those three that would loosen the global policy gets a warning, as
 // do the other [policy] keys (env_passthrough, default_command_timeout_seconds).
+//
+// The file is read by readProjectConfig: a file that is a symlink or not
+// regular, or that sits in a symlinked folder, is ignored whole with one
+// warning. An accepted file's bytes are kept in cfg.ProjectConfigData.
 func mergeProjectFile(cfg *Config, path string) ([]Warning, error) {
 	// The path is supplied by the caller, which is the only component allowed
 	// to read the environment (see Options). Nothing model- or
 	// repository-controlled reaches here. gosec G304.
-	data, err := os.ReadFile(path) // #nosec G304 -- caller-supplied config path
-	if os.IsNotExist(err) {
-		return nil, nil // a missing config file is not an error
-	}
+	data, refused, err := readProjectConfig(path)
 	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", path, err)
+		return nil, err
+	}
+	if refused != "" {
+		return []Warning{{File: path, Kind: WarnProjectIgnored, Msg: refused}}, nil
+	}
+	if data == nil {
+		return nil, nil // a missing config file is not an error
 	}
 
 	// Decode to throwaway map first
@@ -501,6 +573,8 @@ func mergeProjectFile(cfg *Config, path string) ([]Warning, error) {
 	if err := checkSecrets(md, path); err != nil {
 		return nil, err
 	}
+	// The file is accepted: these are the bytes trust will cover.
+	cfg.ProjectConfigData = data
 
 	var warns []Warning
 	// Refusal warnings for policy.allow entries. They are appended after the

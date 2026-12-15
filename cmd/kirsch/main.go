@@ -113,7 +113,7 @@ Commands:
   resume    resume the most recent session for this workspace
   doctor    check the installation and report problems
   models    list the global config's endpoints, their models and roles
-  trust     trust the policy.allow entries in this project's .kirsch/config.toml
+  trust     trust this project's config, commands and agent profiles (.kirsch)
 
 Flags:
   --workspace <path>  workspace root (defaults to the enclosing Git repository)
@@ -249,7 +249,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 	// else: it never starts a session.
 	if subcommand == "trust" {
 		return runTrust(trustInput, stdout, stderr, cfg, warnings,
-			config.ProjectPath(ws.Root), ws.CanonicalRoot, *flagYes)
+			ws.Root, ws.CanonicalRoot, *flagYes)
 	}
 	// --budget-usd overrides [session] max_cost_usd. It comes after Validate so
 	// that an invalid config value is reported, not silently replaced. A flag
@@ -502,7 +502,7 @@ func loadStartConfig(ws *workspace.Workspace, home string) (config.Config, []con
 // in place. It returns the App and the notices for announcePolicyNotices. run
 // and the start-up tests share it: the order here is the order of a real start.
 func buildApp(ws *workspace.Workspace, cfg *config.Config, log *telemetry.Logger) (*app.App, []string) {
-	notices := resolveProjectPolicy(cfg, ws.CanonicalRoot)
+	notices := resolveProjectPolicy(cfg, ws.Root, ws.CanonicalRoot)
 	return app.New(ws, *cfg, log), notices
 }
 
