@@ -16,6 +16,8 @@ import (
 // MaxDiffBytes caps git_diff output. plan §3.
 const MaxDiffBytes = 200 << 10
 
+// ── git_status ──────────────────────────────────────────────────────────────
+
 // GitStatus reports the working tree state.
 type GitStatus struct{ WS *workspace.Workspace }
 
@@ -62,6 +64,8 @@ func (t *GitStatus) Invoke(ctx context.Context, raw json.RawMessage) Result {
 	content, truncated := Truncate(out, MaxDiffBytes)
 	return OKResult(content, summary, truncated)
 }
+
+// ── git_diff ────────────────────────────────────────────────────────────────
 
 // GitDiff shows changes in the working tree or the index.
 type GitDiff struct{ WS *workspace.Workspace }
@@ -170,13 +174,16 @@ func (t *GitDiff) Invoke(ctx context.Context, raw json.RawMessage) Result {
 	return OKResult(content, summary, truncated)
 }
 
+// ── Pathspec batching ───────────────────────────────────────────────────────
+
 // diffArgBudget bounds the pathspec bytes handed to one second-pass git call as
 // arguments, well under the operating system's argument limit. A variable so a
 // test can force several batches with a handful of files.
 var diffArgBudget = 64 << 10
 
 // errDeniedSelected is returned when the check run on a batch's exact pathspecs
-// lists a file the denylist refuses. Nothing from that batch is shown.
+// lists a file the denylist refuses. The whole call is refused: Invoke returns a
+// failure, and the output of earlier batches is dropped with it.
 var errDeniedSelected = errors.New("git selected a file the denylist refuses")
 
 // diffGroup is one pathspec root and the withheld files below it.
@@ -291,6 +298,14 @@ func pathspecs(batch []diffGroup) []string {
 // layer: the excludes in groupDiffNames should already keep denied files out, but
 // the property that matters is that the diff never runs on a selection holding a
 // denied file, so it does not rest on the excludes alone.
+//
+// Known limit: the listing and the diff are two git processes, and each reads the
+// index (and, unstaged, the working tree) when it runs. The check therefore
+// holds for a repository that does not change during the call. If another
+// process (an editor, an operator's git command) stages a denied file under a
+// kept root between the two runs, the diff can select and print it. The model
+// cannot cause this itself: tool calls run in order, and a git command through
+// run_command asks for approval.
 func diffInBatches(ctx context.Context, ws *workspace.Workspace, staged bool, groups []diffGroup, budget int) (string, error) {
 	var out strings.Builder
 	for _, batch := range batchGroups(groups, budget) {
@@ -315,6 +330,8 @@ func diffInBatches(ctx context.Context, ws *workspace.Workspace, staged bool, gr
 	}
 	return out.String(), nil
 }
+
+// ── Diff arguments ──────────────────────────────────────────────────────────
 
 // diffBaseArgs are the arguments every git diff here starts with, shared by
 // DiffArgs (the TUI's /diff) and the git_diff tool so the two cannot drift.
@@ -385,6 +402,8 @@ func diffFileArgs(staged bool, specs []string, extra ...string) []string {
 	return append(args, specs...)
 }
 
+// ── Running git ─────────────────────────────────────────────────────────────
+
 // pathspecEnv are the environment variables that change how git reads a
 // pathspec: as a literal, as a glob, without globbing, or case-insensitively.
 // A caller who can set them could make a literal name match other files, so
@@ -396,13 +415,35 @@ var pathspecEnv = map[string]bool{
 	"GIT_ICASE_PATHSPECS":   true,
 }
 
-// gitEnv returns the process environment without the pathspec variables, so a
-// git call here means the same whatever the caller's environment holds.
+// repoEnv are the environment variables that change which repository, work
+// tree, index or object store git reads. Every caller runs git with its
+// directory set to the workspace, so the workspace defines the repository, and
+// RunGit removes these so an inherited value cannot point git elsewhere (for
+// example GIT_WORK_TREE would make git_diff print files from outside the
+// workspace). GIT_COMMON_DIR moves the shared refs and config, and
+// GIT_NAMESPACE changes which refs HEAD and the branches resolve to, so both
+// can change what a diff compares. GIT_ALTERNATE_OBJECT_DIRECTORIES only adds
+// object stores, which cannot change what a hash means; it is removed so the
+// object source is the repository's own, nothing more.
+var repoEnv = map[string]bool{
+	"GIT_DIR":                          true,
+	"GIT_WORK_TREE":                    true,
+	"GIT_INDEX_FILE":                   true,
+	"GIT_OBJECT_DIRECTORY":             true,
+	"GIT_ALTERNATE_OBJECT_DIRECTORIES": true,
+	"GIT_COMMON_DIR":                   true,
+	"GIT_NAMESPACE":                    true,
+}
+
+// gitEnv returns the process environment without the pathspec and repository
+// variables, so a git call here means the same whatever the caller's
+// environment holds. GIT_CONFIG_* is left alone: git settings are the
+// repository owner's, and the diff flags above hold against them.
 func gitEnv() []string {
 	env := os.Environ()
 	kept := make([]string, 0, len(env))
 	for _, kv := range env {
-		if name, _, _ := strings.Cut(kv, "="); pathspecEnv[name] {
+		if name, _, _ := strings.Cut(kv, "="); pathspecEnv[name] || repoEnv[name] {
 			continue
 		}
 		kept = append(kept, kv)
@@ -414,8 +455,9 @@ func gitEnv() []string {
 // The executable is a literal, never a variable, so there is no command
 // injection surface. Arguments must be pre-validated; git_diff's path argument
 // is passed after a `--` terminator so it cannot be read as an option, and as a
-// literal pathspec (the caller passes --literal-pathspecs or :(literal)). The pathspec
-// environment variables are removed from the child's environment (gitEnv).
+// literal pathspec (the caller passes --literal-pathspecs or :(literal)). The
+// pathspec and repository environment variables are removed from the child's
+// environment (gitEnv), so dir alone decides which repository is read.
 // gosec G204.
 func RunGit(ctx context.Context, dir string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...) // #nosec G204 -- literal binary, resolved args

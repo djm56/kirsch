@@ -81,9 +81,20 @@ limits, which the next section lists.
   batches. It excludes any denied file under a kept name (a folder and a file
   that swapped places), checks each batch's selection again before it prints,
   and prints a submodule as its pointer change only, so no git setting can show
-  a file inside it. It says how many files it withheld. It does not cover a
-  repository whose own config makes git run a program on every call, such as
-  `core.fsmonitor`. A command you approve is not filtered. A
+  a file inside it. It says how many files it withheld. Git runs with the
+  workspace as its repository: inherited `GIT_DIR`, `GIT_WORK_TREE`,
+  `GIT_INDEX_FILE` and the other variables that point git elsewhere are removed.
+  Two limits remain. The guarantee holds for a repository that does not change
+  during the call: the check and the diff are two git runs, so a denied file that
+  another process (an editor, your own git command) stages between them can be
+  printed. It also does not cover git configuration or attributes that make git
+  run a program, such as `core.fsmonitor`, or a clean filter
+  (`filter.<driver>.clean` or `.process`, which is run for a file named in a
+  `.gitattributes` rule and whose output git shows as the file's content).
+  Those drivers are the repository owner's git configuration, which the model
+  cannot set without approval; a `.gitattributes` file is a tracked file the model
+  could change through `apply_patch`, with patch approval as configured, but it
+  needs a driver defined in git config to do harm. A command you approve is not filtered. A
   `git diff`, `git show` or `git log -p` that you approve can print a tracked
   `.env`, `*.key` or `.kirsch/` file, and the output goes to the model. `git diff`
   is not on the built-in allowlist, so it asks.
