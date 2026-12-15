@@ -77,8 +77,13 @@ limits, which the next section lists.
   allowlist and the approval prompt are the controls.
 - **The path denylist does not cover command output.** The file tools refuse
   the denied paths, and so does `git_diff`: it lists the changed files, drops
-  every one the denylist refuses and diffs the rest, with or without a path. It
-  says how many files it withheld. A command you approve is not filtered. A
+  every one the denylist refuses and diffs the rest, with or without a path, in
+  batches. It excludes any denied file under a kept name (a folder and a file
+  that swapped places), checks each batch's selection again before it prints,
+  and prints a submodule as its pointer change only, so no git setting can show
+  a file inside it. It says how many files it withheld. It does not cover a
+  repository whose own config makes git run a program on every call, such as
+  `core.fsmonitor`. A command you approve is not filtered. A
   `git diff`, `git show` or `git log -p` that you approve can print a tracked
   `.env`, `*.key` or `.kirsch/` file, and the output goes to the model. `git diff`
   is not on the built-in allowlist, so it asks.

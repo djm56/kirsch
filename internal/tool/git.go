@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -119,25 +120,23 @@ func (t *GitDiff) Invoke(ctx context.Context, raw json.RawMessage) Result {
 	if err != nil {
 		return gitFailure(ctx, "git diff", err, "")
 	}
-	var kept []string
+	var kept, denied []string
 	for _, name := range names {
 		if _, err := t.WS.Resolve(name); err == nil {
 			kept = append(kept, name)
+		} else {
+			denied = append(denied, name)
 		}
 	}
-	withheld := len(names) - len(kept)
+	withheld := len(denied)
 
 	out := ""
 	if len(kept) > 0 {
-		pathBytes := 0
-		for _, name := range kept {
-			pathBytes += len(name) + 1
+		out, err = diffInBatches(ctx, t.WS, in.Staged, groupDiffNames(kept, denied), diffArgBudget)
+		if errors.Is(err, errDeniedSelected) {
+			return Fail(KindInternal,
+				"git_diff withheld its output: git selected a file the denylist refuses")
 		}
-		if pathBytes > maxDiffPathBytes {
-			return Fail(KindToolInputInvalid,
-				"too many changed files for one git_diff; pass a path to narrow it")
-		}
-		out, err = RunGit(ctx, t.WS.Root, diffFileArgs(in.Staged, kept)...)
 		if err != nil {
 			return gitFailure(ctx, "git diff", err, out)
 		}
@@ -171,9 +170,151 @@ func (t *GitDiff) Invoke(ctx context.Context, raw json.RawMessage) Result {
 	return OKResult(content, summary, truncated)
 }
 
-// maxDiffPathBytes bounds the file names handed to the second git call as
-// arguments, well under the operating system's argument limit.
-const maxDiffPathBytes = 64 << 10
+// diffArgBudget bounds the pathspec bytes handed to one second-pass git call as
+// arguments, well under the operating system's argument limit. A variable so a
+// test can force several batches with a handful of files.
+var diffArgBudget = 64 << 10
+
+// errDeniedSelected is returned when the check run on a batch's exact pathspecs
+// lists a file the denylist refuses. Nothing from that batch is shown.
+var errDeniedSelected = errors.New("git selected a file the denylist refuses")
+
+// diffGroup is one pathspec root and the withheld files below it.
+type diffGroup struct {
+	// root is a kept name. As a literal pathspec it also matches every path
+	// below it, which is why excludes exist.
+	root string
+	// excludes are withheld names that sit below root. Each is excluded, as a
+	// literal, from the diff of root.
+	excludes []string
+}
+
+// size is the argument bytes the group's pathspecs take, with separators.
+func (g diffGroup) size() int {
+	n := len(literalSpec) + len(g.root) + 1
+	for _, e := range g.excludes {
+		n += len(excludeSpec) + len(e) + 1
+	}
+	return n
+}
+
+const (
+	// literalSpec makes the name that follows a literal path, per pathspec, so
+	// one spec needs no global --literal-pathspecs (which would turn off the
+	// :(exclude) magic below).
+	literalSpec = ":(literal)"
+	// excludeSpec removes the literal name that follows, and everything below it.
+	excludeSpec = ":(exclude,literal)"
+)
+
+// groupDiffNames turns the kept and withheld file names into pathspec groups.
+// A literal pathspec matches the folder below a name as well as the name, and
+// one diff can hold both a name and paths below it (a folder replaced by a file
+// or the reverse), so a kept name can match a withheld file under it. Each
+// withheld name below a kept root is attached to that root as an exclude. A kept
+// name that has a kept ancestor is dropped as a root: the ancestor's pathspec
+// already covers it, and a second pathspec would print its diff twice.
+func groupDiffNames(kept, withheld []string) []diffGroup {
+	keptSet := make(map[string]bool, len(kept))
+	for _, k := range kept {
+		keptSet[k] = true
+	}
+	var groups []diffGroup
+	index := make(map[string]int)
+	for _, k := range kept {
+		if hasAncestorIn(k, keptSet) {
+			continue
+		}
+		index[k] = len(groups)
+		groups = append(groups, diffGroup{root: k})
+	}
+	for _, w := range withheld {
+		for i := 0; i < len(w); i++ {
+			if w[i] != '/' {
+				continue
+			}
+			if g, ok := index[w[:i]]; ok {
+				groups[g].excludes = append(groups[g].excludes, w)
+			}
+		}
+	}
+	return groups
+}
+
+// hasAncestorIn reports whether a folder prefix of name is in set.
+func hasAncestorIn(name string, set map[string]bool) bool {
+	for i := 0; i < len(name); i++ {
+		if name[i] == '/' && set[name[:i]] {
+			return true
+		}
+	}
+	return false
+}
+
+// batchGroups splits groups into runs whose pathspec bytes each stay within
+// budget. A group is never split, so a single group over the budget is a batch
+// of its own.
+func batchGroups(groups []diffGroup, budget int) [][]diffGroup {
+	var batches [][]diffGroup
+	var cur []diffGroup
+	size := 0
+	for _, g := range groups {
+		if len(cur) > 0 && size+g.size() > budget {
+			batches = append(batches, cur)
+			cur, size = nil, 0
+		}
+		cur = append(cur, g)
+		size += g.size()
+	}
+	if len(cur) > 0 {
+		batches = append(batches, cur)
+	}
+	return batches
+}
+
+// pathspecs builds the pathspec arguments for a batch.
+func pathspecs(batch []diffGroup) []string {
+	var specs []string
+	for _, g := range batch {
+		specs = append(specs, literalSpec+g.root)
+		for _, e := range g.excludes {
+			specs = append(specs, excludeSpec+e)
+		}
+	}
+	return specs
+}
+
+// diffInBatches diffs the groups in batches whose pathspecs each stay within
+// budget bytes, and joins the output in order. For each batch it first lists, by
+// name, what the exact same arguments select, and refuses the whole call with
+// errDeniedSelected if any listed name fails Resolve. That check is a second
+// layer: the excludes in groupDiffNames should already keep denied files out, but
+// the property that matters is that the diff never runs on a selection holding a
+// denied file, so it does not rest on the excludes alone.
+func diffInBatches(ctx context.Context, ws *workspace.Workspace, staged bool, groups []diffGroup, budget int) (string, error) {
+	var out strings.Builder
+	for _, batch := range batchGroups(groups, budget) {
+		specs := pathspecs(batch)
+		listed, err := RunGit(ctx, ws.Root, diffFileArgs(staged, specs, "--name-only", "-z")...)
+		if err != nil {
+			return "", err
+		}
+		for _, name := range strings.Split(listed, "\x00") {
+			if name == "" {
+				continue
+			}
+			if _, err := ws.Resolve(name); err != nil {
+				return "", errDeniedSelected
+			}
+		}
+		part, err := RunGit(ctx, ws.Root, diffFileArgs(staged, specs)...)
+		if err != nil {
+			return part, err
+		}
+		out.WriteString(part)
+	}
+	return out.String(), nil
+}
 
 // diffBaseArgs are the arguments every git diff here starts with, shared by
 // DiffArgs (the TUI's /diff) and the git_diff tool so the two cannot drift.
@@ -190,7 +331,7 @@ func diffBaseArgs(staged bool) []string {
 // DiffArgs builds the argument list for the operator's /diff, which shows the
 // whole working tree to the operator and not to the model. A non-empty path is
 // appended after a `--` terminator. The git_diff tool does not use it: that
-// path goes through changedFiles and diffFileArgs, which keep denied files out.
+// path goes through changedFiles and diffInBatches, which keep denied files out.
 func DiffArgs(staged bool, path string) []string {
 	args := diffBaseArgs(staged)
 	if path != "" {
@@ -204,9 +345,11 @@ func DiffArgs(staged bool, path string) []string {
 // can check. A non-empty path limits the list; it is read as a literal path,
 // never as a glob or as pathspec magic such as :(top). --relative keeps the
 // names relative to dir and drops files outside it, so they mean the same to
-// Workspace.Resolve and to the pathspecs diffFileArgs builds.
+// Workspace.Resolve and to the pathspecs diffFileArgs builds. This pass prints
+// names only, never content; it still passes --submodule=short, so no setting
+// can make it list files inside a submodule.
 func changedFiles(ctx context.Context, dir string, staged bool, path string) ([]string, error) {
-	args := []string{"--literal-pathspecs", "diff", "--name-only", "-z", "--no-renames", "--relative"}
+	args := []string{"--literal-pathspecs", "diff", "--name-only", "-z", "--no-renames", "--relative", "--submodule=short"}
 	if staged {
 		args = append(args, "--staged")
 	}
@@ -226,13 +369,20 @@ func changedFiles(ctx context.Context, dir string, staged bool, path string) ([]
 	return names, nil
 }
 
-// diffFileArgs builds the argument list for the diff of exactly the named
-// files, each a literal pathspec after the `--` terminator. --relative matches
-// changedFiles, which produced the names.
-func diffFileArgs(staged bool, names []string) []string {
-	args := append([]string{"--literal-pathspecs"}, diffBaseArgs(staged)...)
-	args = append(args, "--relative", "--")
-	return append(args, names...)
+// diffFileArgs builds the argument list for the second pass: the diff of the
+// given pathspecs (from pathspecs), after the `--` terminator, with extra flags
+// such as --name-only added before it. --relative matches changedFiles, which
+// produced the names. --submodule=short makes a submodule print as one
+// "Subproject commit" line whatever diff.submodule or GIT_CONFIG_* say, so the
+// diff of a kept submodule path never prints files inside it, which the
+// denylist was never asked about. --no-renames matches changedFiles, so no
+// header pairs a kept file with a withheld one. The pathspec magic in specs
+// needs --literal-pathspecs off; the environment variable is removed by gitEnv.
+func diffFileArgs(staged bool, specs []string, extra ...string) []string {
+	args := append(diffBaseArgs(staged), "--relative", "--submodule=short", "--no-renames")
+	args = append(args, extra...)
+	args = append(args, "--")
+	return append(args, specs...)
 }
 
 // pathspecEnv are the environment variables that change how git reads a
@@ -264,7 +414,7 @@ func gitEnv() []string {
 // The executable is a literal, never a variable, so there is no command
 // injection surface. Arguments must be pre-validated; git_diff's path argument
 // is passed after a `--` terminator so it cannot be read as an option, and as a
-// literal pathspec (the caller passes --literal-pathspecs). The pathspec
+// literal pathspec (the caller passes --literal-pathspecs or :(literal)). The pathspec
 // environment variables are removed from the child's environment (gitEnv).
 // gosec G204.
 func RunGit(ctx context.Context, dir string, args ...string) (string, error) {

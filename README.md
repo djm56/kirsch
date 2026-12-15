@@ -149,7 +149,7 @@ between them are replaced by a structured summary. `/compact` runs the same
 step on demand. The status bar shows the session's token counts and cost. A
 model Kirsch has no pricing or context-window data for shows a notice once per
 session (a fresh session after `/new` shows it again), and Kirsch falls back to
-the smallest known context window. The system prompt asks the agent to end each
+the smallest known context window, at most 128,000 tokens. The system prompt asks the agent to end each
 task that took actions with a final-task report.
 
 The slash commands work on your real session. For example, `/status`

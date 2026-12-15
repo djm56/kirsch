@@ -361,7 +361,8 @@ An unknown key is an error, not a warning
 as in `config.toml`: a misspelt key stops startup and names the key.
 
 - **A model not in the table.** Kirsch uses the smallest context window of any
-  row in the table, your rows included, and a 16384-token output limit. It
+  row in the table, your rows included, but never more than 128,000 tokens, and
+  a 16384-token output limit. It
   shows the cost as unknown (`$?`).
 - **A file that cannot be read, or has an error.** Kirsch does not start. It
   prints the error with the file path. `kirsch doctor` shows the `model` line
@@ -372,9 +373,12 @@ as in `config.toml`: a misspelt key stops startup and names the key.
   A request of more than 512,000 input tokens is billed at a second tier
   (input $0.60, output $2.40, cache read $0.12) for the whole request. A row
   holds one set of rates and cannot express that, so Kirsch caps the window at
-  the point where the second tier starts, and the budget cap cannot under-count
-  a request. To use the full window, replace the row in your `models.toml`; the
-  cost shown for a request over 512,000 tokens is then too low.
+  the point where the second tier starts. The cap is applied when you submit a
+  prompt, from an estimate of its size. Later rounds of a running turn are not
+  checked, so a turn can still pass 512,000 input tokens, and such a request is
+  under-counted: it is billed at the second tier and costed at the first. To
+  use the full window, replace the row in your `models.toml`; the cost shown
+  for a request over 512,000 tokens is then too low.
 - **The built-in `minimax-m3.1-flash` row.** MiniMax M3.1 Flash, per token:
   input $0.15, output $0.60 and cache read $0.015 per million tokens, cache
   write $0. Its context window is 1000000 and its output limit 131072 (the

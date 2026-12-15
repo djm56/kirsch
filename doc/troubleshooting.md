@@ -406,7 +406,7 @@ chosen file.
 
 - `project context candidate "<name>" refused: <reason>`. Kirsch refuses a
   name that matches a secrets pattern such as `.env`, `*.pem` or `*.key`, a
-  path inside `.git` or `.kirsch`, a path that leads outside the workspace, an
+  path inside `.git`, `.kirsch` or `.ssh`, a path that leads outside the workspace, an
   absolute path, and an empty path. `<reason>` says which.
 - `project context candidate "<name>" is not a regular file`. The candidate
   is a folder or another special item.

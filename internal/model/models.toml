@@ -67,8 +67,11 @@ cache_write_per_mtok = 1.25
 # request over 512,000 input tokens is billed at a second tier (input 0.60,
 # output 2.40, cache read 0.12, cache write 0) for the whole request. Flat
 # rates cannot express that, so the budget cap would under-count such a
-# request. Capping the window keeps every request in the first tier. Modelling
-# the second tier is deferred.
+# request. The cap is applied when a prompt is submitted, from an estimate of
+# the prompt size; later rounds of a running turn are not checked, so a turn
+# can still pass 512,000 input tokens, and such a request is billed at the
+# second tier but costed here at the first. Modelling the second tier is
+# deferred.
 #
 # unverified is false: the rates were confirmed by the operator's own test, and
 # the limits are the published max output and a deliberate cap on the context.
