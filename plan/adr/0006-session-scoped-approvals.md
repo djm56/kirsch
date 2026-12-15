@@ -1,6 +1,6 @@
 # ADR 0006 — Session-scoped approval grants
 
-- **Status:** Accepted (planning phase; no code yet); patch clause amended in part by amendment 115 (2026-12-15; D-patch-levels, D-patch-command, D-principle1-reading): the clause "Every patch is approved individually, always" now holds at the default patch level `ask`, and a patch auto-approved by a level the operator configured or set with `/patches` is approved by the operator's own policy decision. Only that clause is amended. Session grants, the `a` key for `run_command`, the sentence "`apply_patch` never offers `a`" (line 36) and the absence of an "always" key stand, unchanged.
+- **Status:** Accepted (planning phase; no code yet); patch clause amended in part by amendment 115 (2026-12-15; D-patch-levels, D-patch-command, D-principle1-reading): the clause "Every patch is approved individually, always" now holds at the default patch level `ask`, and a patch auto-approved by a level the operator configured or set with `/patches` is approved by the operator's own policy decision; this reading is the recorder's, pending operator confirmation (amendment 115 (11), open question 13). Only that clause is amended. Session grants, the `a` key for `run_command`, the sentence "`apply_patch` never offers `a`" (line 36) and the absence of an "always" key stand, unchanged.
 - **Date:** 2026-09-11
 - **Deciders:** Project owner
 
