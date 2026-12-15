@@ -2,7 +2,9 @@ package tui
 
 import (
 	"fmt"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -28,24 +30,25 @@ import (
 // ErrorMsg, or from a golden that builds its own. The fixture moved behind
 // NewWithFixture and shrank when it did — plan amendment 33.
 func (m *Model) loadFixture() {
+	fx := sanitisedFixture()
 	m.appendBlock(Item{Kind: KindUser, Text: &TextBlock{
 		Lines: []string{"Fix the Divide validation"},
 	}})
 	m.appendBlock(Item{Kind: KindTool, Tool: &ToolCard{
 		Name: "read_file", Target: "calc/divide.go",
 		State: StateOK, Elapsed: 4 * time.Millisecond,
-		Out: SanitizeLines(fakeDivideSource),
+		Out: slices.Clone(fx.divideSource),
 	}})
 	m.appendBlock(Item{Kind: KindTool, Tool: &ToolCard{
 		Name: "search_code", Target: `"Divide("`, Summary: "3 matches",
 		State: StateOK, // no duration: screen 03 shows the summary in that slot
-		Out:   SanitizeLines("calc/divide.go:12\ncalc/divide_test.go:8\ncalc/divide_test.go:31"),
+		Out:   slices.Clone(fx.searchHits),
 	}})
 	m.appendBlock(Item{Kind: KindTool, Tool: &ToolCard{
 		Name: "run_command", Target: "go test ./...", Summary: "exit 1",
 		State: StateError, Elapsed: 2400 * time.Millisecond,
 		Trunc: "truncated — 200KB cap",
-		Out:   SanitizeLines(fakeDirtyOutput + "\n" + fakeTestOutput),
+		Out:   slices.Clone(fx.commandOutput),
 	}})
 	m.appendBlock(Item{Kind: KindAssistant, Text: &TextBlock{
 		Lines: []string{
@@ -59,6 +62,30 @@ func (m *Model) loadFixture() {
 	}})
 	m.status.Tokens = 14100
 }
+
+// fixtureLines holds the sanitised output of the three fixture tool cards.
+type fixtureLines struct {
+	divideSource  []string // read_file's output
+	searchHits    []string // search_code's output
+	commandOutput []string // run_command's output, about 4,200 lines
+}
+
+// sanitisedFixture returns the fixture's sanitised tool output, computed on the
+// first call and shared after that. The inputs are constants, so the result
+// never changes, and every test model builds the same fixture; sanitising about
+// 79 KB each time made internal/tui nearly time out under -race.
+//
+// The returned slices are shared and must not be modified: loadFixture hands each
+// model its own copy of them, because a running card's Out is appended to
+// (Transcript.AppendCommandOutput) and an append into shared spare capacity would be a data
+// race between models.
+var sanitisedFixture = sync.OnceValue(func() fixtureLines {
+	return fixtureLines{
+		divideSource:  SanitizeLines(fakeDivideSource),
+		searchHits:    SanitizeLines("calc/divide.go:12\ncalc/divide_test.go:8\ncalc/divide_test.go:31"),
+		commandOutput: SanitizeLines(fakeDirtyOutput + "\n" + fakeTestOutput),
+	}
+})
 
 // queuePatchApproval appends the apply_patch variant, which never offers [a].
 // ADR 0006.
