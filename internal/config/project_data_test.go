@@ -64,6 +64,9 @@ func TestProjectConfigRefusesSymlinks(t *testing.T) {
 		if len(texts) != 1 || !strings.Contains(texts[0], "project config ignored") {
 			t.Errorf("%s: warnings = %q, want one saying the project config is ignored", name, texts)
 		}
+		if len(warns) == 1 && warns[0].Kind != WarnProjectFileIgnored {
+			t.Errorf("%s: warning kind = %v, want WarnProjectFileIgnored", name, warns[0].Kind)
+		}
 	}
 	check("symlinked file", link)
 

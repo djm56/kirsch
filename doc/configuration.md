@@ -252,31 +252,75 @@ The warning goes to the [debug log](#debug-log) and to `kirsch doctor`.
 **Trusting a project's entries.** Run `kirsch trust` in the workspace:
 
 ```bash
-kirsch trust            # lists the entries and asks
+kirsch trust            # lists the project's files and asks
 kirsch trust --yes      # records trust without asking
 ```
 
-`kirsch trust` prints the project file's path and each accepted entry, one per
-line, then asks `trust these entries? [y/N]`. Only `y` or `Y` records trust.
-Any other answer, and the end of input, records nothing and prints
-`nothing trusted`. When the project file is missing, or has no accepted
-entries, `kirsch trust` says there is nothing to trust and asks nothing.
+Trust covers the project's whole set of files, not only the entries. The set is
+`.kirsch/config.toml`, the `.md` files in `.kirsch/commands`, and the `.md` files
+in `.kirsch/agents`. `kirsch trust` prints the workspace, then each file under
+`config:`, `commands:` and `profiles:` with its path relative to the workspace,
+and each accepted `policy.allow` entry under the config. Then it asks
+`trust these files? [y/N]`. Only `y` or `Y` records trust. Any other answer, and
+the end of input, records nothing and prints `nothing trusted`. When the
+workspace has no project config, commands or agent profiles, `kirsch trust` says
+there is nothing to trust and asks nothing.
+
+A project config that Kirsch ignored whole (see *A symlinked project config is
+ignored*, below) is not "no project config". The line then names the config and says it was
+ignored, and a warning on standard error says why.
 
 Trust is kept in `trust.json` in the data root. The data root is the folder
-above `sessions`, which is `~/.local/share/kirsch` by default. The record maps
-the workspace's resolved path to the SHA-256 of the project file's exact bytes.
-Kirsch writes it through a temporary file and a rename, with mode `0600`.
+above `sessions`, which is `~/.local/share/kirsch` by default. For each
+workspace, the record holds the path and SHA-256 of every file in the set, as
+it was when you trusted it. Kirsch writes it through a temporary file and a
+rename, with mode `0600`. A record from an earlier version holds one hash for
+the workspace. It trusts nothing: after an upgrade, the allow entries of a
+project you had trusted stop applying until you run `kirsch trust` again.
+`kirsch trust` says that the earlier record is in an old format and replaces it
+when you answer `y`.
 
-**Change means trust again.** Trust covers one set of bytes. Changing the
-project file by any byte, including whitespace, stops its entries from
-applying. The next start shows the not-trusted notice, until you run
-`kirsch trust` again. Trust for one workspace does not carry to another.
+**Change means trust again.** Trust holds only while the files are exactly as
+you trusted them: the same paths and the same bytes, with no file added and none
+removed. Changing any file by one byte, including whitespace, adding a command
+or an agent profile, or deleting one, stops the allow entries from applying. The
+next start shows the not-trusted notice, until you run `kirsch trust` again.
+When you do, it also prints a line that says what changed since you trusted it:
+`changed since it was trusted: added <paths>; removed <paths>; changed <paths>`,
+with only the parts that apply. Trust for one workspace does not carry to
+another.
 
-**What trust covers.** Trust covers the bytes of the project file and nothing
-else. It does not cover what a trusted entry runs. A trusted `make *`, for
+**What trust gates today.** At present the trust decides whether the project's
+`policy.allow` entries apply. Project commands and agent profiles are in the
+trusted set, but they still load without trust; gating them on trust comes with
+the rest of this feature. Until then, treat a repository's `.kirsch` folder as
+code you are choosing to run.
+
+**What trust covers.** Trust covers the bytes of those files and nothing else.
+It does not cover what a trusted entry runs. A trusted `make *`, for
 example, runs the repository's Makefile. Also, `kirsch trust --yes` can be
 run by any process running as your account, so the record does not guard
 against such a process.
+
+**A symlinked project config is ignored.** Kirsch does not follow a link to the project config. When `.kirsch/config.toml`
+is a symlink, or is not a regular file, or the `.kirsch` folder holding it is a
+symlink, Kirsch ignores the whole file, and a link swapped in later cannot change
+what you trusted. Every setting in it is lost. That includes the keys that only
+tighten policy, such as `allow_session_scoped_grants = false`, so the effective
+policy is looser than the file says. If you used a symlinked config to tighten
+policy, this is a change when you upgrade.
+
+Kirsch says so loudly. At start the transcript shows a notice, which is also in
+the debug log:
+
+```text
+<path>/.kirsch/config.toml: project config ignored: it is a symlink or not a regular file; none of its settings apply, tightening keys included. Make it a regular file, not a link, to use it
+```
+
+`kirsch trust` prints the same text on standard error as a warning. To fix it,
+replace the link with a regular file that holds the settings, or replace a
+symlinked `.kirsch` with a real folder. The folder the workspace itself sits in
+is not checked.
 
 **The record must lie outside the workspace.** If the data root is the
 workspace, or lies inside it, a patch could rewrite the record. So Kirsch reads

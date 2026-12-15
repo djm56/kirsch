@@ -1064,9 +1064,12 @@ also written to the debug log.
 project policy not trusted: run kirsch trust to use <N> allow entries from .kirsch/config.toml
 ```
 
-Run `kirsch trust` in the workspace, read the entries it lists, and answer `y`.
-The notice comes back after any change to the project file, because trust covers
-its exact bytes. See [Allow entries and project trust](configuration.md#allow-entries-and-project-trust).
+Run `kirsch trust` in the workspace, read the files and entries it lists, and
+answer `y`. The notice comes back after any change to the project's config,
+commands or agent profiles, and after one is added or removed, because trust
+covers the exact bytes of all of them. `kirsch trust` says what changed. A trust
+record from an earlier version of Kirsch trusts nothing, so the notice also
+appears once after an upgrade, until you run `kirsch trust` again. See [Allow entries and project trust](configuration.md#allow-entries-and-project-trust).
 
 ```text
 project policy trust record unreadable, nothing is trusted: <reason>
@@ -1074,7 +1077,8 @@ project policy trust record unreadable, nothing is trusted: <reason>
 
 The trust record, `trust.json` in the data root, exists but cannot be read or
 parsed, so nothing is trusted. Look at the file. If it is damaged, move it aside
-and run `kirsch trust` again. The record holds one hash for each workspace.
+and run `kirsch trust` again. For each workspace, the record holds the path and
+hash of every trusted project file.
 
 ```text
 project policy trust record unavailable, nothing is trusted: <reason>
@@ -1107,14 +1111,29 @@ Other `kirsch trust` lines:
 
 ```text
 kirsch: trust record unavailable, nothing was recorded: <reason>
-nothing to trust: no project config at <path>
-nothing to trust: <path> has no policy.allow entries
+nothing to trust: <path> has no project config, commands or agent profiles
+nothing to trust: the project config at <path> was ignored (see the warning), and <path> has no commands or agent profiles
 nothing trusted
 ```
 
 `nothing trusted` follows any answer other than `y` or `Y`, and end of input.
 `trust record unavailable` means the data root could not be resolved or
 checked. Fix the part of the path the reason names.
+
+```text
+<path>/.kirsch/config.toml: project config ignored: it is a symlink or not a regular file; none of its settings apply, tightening keys included. Make it a regular file, not a link, to use it
+```
+
+The project config is a symlink, or is not a regular file, or its `.kirsch`
+folder is a symlink (the text says "its folder is a symlink" then). Kirsch
+ignores the whole file, so none of its settings apply. That includes keys that
+only tighten policy, such as `allow_session_scoped_grants = false`. If you had
+used a symlinked config to tighten policy, your policy is looser than the file
+says until you fix this. The notice is shown at start in the transcript and in
+the debug log, and `kirsch trust` prints it on standard error with
+`nothing to trust` worded as above when nothing else is covered. Replace the
+link with a regular file holding the settings, or replace a symlinked `.kirsch`
+with a real folder.
 
 Kirsch refuses an allow entry, and does not use it, when the entry is empty, a
 bare `*`, led by a shell or runner, or could never match. The warning reads, for

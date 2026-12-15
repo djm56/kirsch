@@ -8,7 +8,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/djm56/kirsch/internal/agent"
 	"github.com/djm56/kirsch/internal/command"
 )
 
@@ -162,64 +161,10 @@ func TestEnumerateRefusesSymlinksAndNonRegular(t *testing.T) {
 	}
 }
 
-// TestEnumerateMatchesLoaders: the files command.Load and agent.LoadProfiles load
-// from a project are all in the covered set, and a loader-refused file is covered
-// too (the set is a superset). The loaded names are read back through the
-// loaders, so a change to ReadDir's rules moves both together.
-func TestEnumerateMatchesLoaders(t *testing.T) {
-	root := t.TempDir()
-	write(t, root, ".kirsch/commands/alpha.md", "---\ndescription: a\n---\nAlpha\n")
-	write(t, root, ".kirsch/commands/Beta.md", "Beta\n")
-	write(t, root, ".kirsch/commands/help.md", "shadows a built-in\n")
-	write(t, root, ".kirsch/commands/non-ascii.md", "café\n")
-	write(t, root, ".kirsch/agents/scout.md", "---\ntools: read_file\n---\nScout.\n")
-	write(t, root, ".kirsch/agents/review.md", "shadows the built-in profile\n")
-
-	set, _ := Enumerate(root, nil)
-	covered := map[string]bool{}
-	for _, f := range set {
-		covered[f.Path] = true
-	}
-
-	cmds, _ := command.Load("", filepath.Join(root, ".kirsch", "commands"), root, []string{"help"})
-	if len(cmds) == 0 {
-		t.Fatal("setup: no commands loaded")
-	}
-	for _, c := range cmds {
-		found := false
-		for p := range covered {
-			if strings.EqualFold(p, ".kirsch/commands/"+c.Name+".md") {
-				found = true
-			}
-		}
-		if !found {
-			t.Errorf("loaded command %q is not covered: %v", c.Name, covered)
-		}
-	}
-	profiles, _ := agent.LoadProfiles("", filepath.Join(root, ".kirsch", "agents"), root, []string{"read_file"})
-	loadedProject := 0
-	for _, p := range profiles {
-		if p.Source != agent.SourceProject {
-			continue
-		}
-		loadedProject++
-		if !covered[".kirsch/agents/"+p.Name+".md"] {
-			t.Errorf("loaded profile %q is not covered: %v", p.Name, covered)
-		}
-	}
-	if loadedProject == 0 {
-		t.Fatal("setup: no project profile loaded")
-	}
-	// Superset: refused by a loader, covered here.
-	for _, p := range []string{".kirsch/commands/help.md", ".kirsch/commands/non-ascii.md", ".kirsch/agents/review.md"} {
-		if !covered[p] {
-			t.Errorf("%s (refused by a loader) is not covered", p)
-		}
-	}
-	if len(covered) != 6 {
-		t.Errorf("covered %d files, want all 6 .md files: %v", len(covered), covered)
-	}
-}
+// TestEnumerateMatchesLoaders, which checks the covered set against
+// command.Load and agent.LoadProfiles, lives in cmd/kirsch
+// (projectfiles_loaders_test.go): internal/projectfiles may import only
+// internal/command (internal/arch), and agent is not one of them.
 
 // TestEnumerateFileCap: only the first command.MaxCommandFiles .md files of a
 // directory are covered, as only they are read by the loaders.

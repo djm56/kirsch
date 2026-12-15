@@ -74,6 +74,14 @@ var forbidden = map[string][]string{
 	"internal/command": {
 		"internal",
 	},
+	// The project file enumerator is a leaf apart from internal/command, whose
+	// directory rules it shares (amendment 116): the one prefix "internal" bans
+	// every package of ours and allowed below lets internal/command back in. Its
+	// test that compares it with the agent loader lives in cmd/kirsch, so that
+	// no exception for internal/agent is needed.
+	"internal/projectfiles": {
+		"internal",
+	},
 	"internal/session": {
 		"internal/tui",
 		"internal/provider",
@@ -87,7 +95,8 @@ var forbidden = map[string][]string{
 // otherwise ban. Each entry is matched exactly: allowing internal/agent/prompt
 // does not allow internal/agent or any other package under it.
 var allowed = map[string][]string{
-	"internal/doctor": {"internal/agent/prompt"},
+	"internal/doctor":       {"internal/agent/prompt"},
+	"internal/projectfiles": {"internal/command"},
 }
 
 // isAllowed reports whether pkg may import dep despite a forbidden prefix.
@@ -179,9 +188,10 @@ func TestImportRules(t *testing.T) {
 	t.Logf("checked %d guarded package(s) of %d rules", checked, len(forbidden))
 }
 
-// TestAllowedIsExact pins the one exception to the doctor rule: doctor may
-// import internal/agent/prompt and nothing else under internal/agent, and no
-// other guarded package gains the exception. Called directly, because the
+// TestAllowedIsExact pins the exceptions: doctor may import
+// internal/agent/prompt and nothing else under internal/agent, projectfiles may
+// import internal/command and nothing else, and no other guarded package gains
+// either exception. Called directly, because the
 // subpackages that must stay forbidden do not exist to import.
 func TestAllowedIsExact(t *testing.T) {
 	for _, tc := range []struct {
@@ -195,6 +205,10 @@ func TestAllowedIsExact(t *testing.T) {
 		{"internal/doctor", "internal/agent/promptx", false},
 		{"internal/tui", "internal/agent/prompt", false},
 		{"internal/session", "internal/agent/prompt", false},
+		{"internal/projectfiles", "internal/command", true},
+		{"internal/projectfiles", "internal/agent", false},
+		{"internal/projectfiles", "internal/command/sub", false},
+		{"internal/doctor", "internal/command", false},
 	} {
 		if got := isAllowed(tc.pkg, tc.dep); got != tc.want {
 			t.Errorf("isAllowed(%q, %q) = %v, want %v", tc.pkg, tc.dep, got, tc.want)
@@ -228,6 +242,9 @@ func TestGuardedPackagesAreReal(t *testing.T) {
 	}
 	if !exists["internal/command"] {
 		t.Error("internal/command not found; the rule table or the module path is wrong")
+	}
+	if !exists["internal/projectfiles"] {
+		t.Error("internal/projectfiles not found; the rule table or the module path is wrong")
 	}
 	if !exists["internal/doctor"] {
 		t.Error("internal/doctor not found; the rule table or the module path is wrong")

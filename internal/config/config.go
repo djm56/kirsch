@@ -44,9 +44,11 @@ type Config struct {
 
 	// ProjectConfigSHA256 is the SHA-256, in lower-case hex, of the exact bytes
 	// of the project config file. mergeProjectFile sets it only when that file
-	// holds at least one accepted policy.allow entry, because the hash exists
-	// to be trusted (see PolicyConfig.ProjectAllow); it is empty otherwise.
-	// No file sets it.
+	// holds at least one accepted policy.allow entry; it is empty otherwise.
+	// Nothing in the trust check reads it: trust is decided from the manifest of
+	// every covered file, built from ProjectConfigData (amendment 116 and
+	// cmd/kirsch/trust.go). It is kept for tests and is not a trust input; do not
+	// wire trust to it. No file sets it.
 	ProjectConfigSHA256 string `toml:"-"`
 
 	// ProjectConfigData is the exact bytes of the project config file that
@@ -132,9 +134,10 @@ type PolicyConfig struct {
 	ProjectAllow []string `toml:"-"`
 
 	// ProjectAllowTrusted is set by the caller, never by this package or a
-	// file: true means the caller found the project file's hash (see
-	// Config.ProjectConfigSHA256) trusted for this workspace, so ProjectAllow
-	// applies.
+	// file: true means the caller found the manifest of the project's covered
+	// files (the config, commands and agent profiles) equal to the one recorded
+	// as trusted for this workspace (see resolveProjectPolicy in cmd/kirsch), so
+	// ProjectAllow applies.
 	ProjectAllowTrusted bool `toml:"-"`
 }
 
@@ -242,6 +245,12 @@ const (
 	// WarnAllowRefused: a policy.allow entry was refused (see policy.ParseAllow)
 	// and dropped. Msg names the entry and the reason.
 	WarnAllowRefused
+	// WarnProjectFileIgnored: the whole project config file was ignored because
+	// it, or the folder holding it, is a symlink, or it is not a regular file.
+	// Msg gives the reason. Every key in it is lost, tightening keys included, so
+	// the caller shows this one loudly (amendment 116, operator decision of
+	// 2026-12-15).
+	WarnProjectFileIgnored
 )
 
 // Warning is a non-fatal configuration problem. Unknown keys produce these;
@@ -261,7 +270,7 @@ func (w Warning) String() string {
 			return fmt.Sprintf("%s: %s", w.File, w.Msg)
 		}
 		return fmt.Sprintf("%s: key %q ignored (a project config may set only [context].project_files, policy.allow and tightening [policy] values)", w.File, w.Key)
-	case WarnModelsMainOverridesDefault, WarnAllowRefused:
+	case WarnModelsMainOverridesDefault, WarnAllowRefused, WarnProjectFileIgnored:
 		return fmt.Sprintf("%s: %s", w.File, w.Msg)
 	case WarnUnknownKey:
 		if w.Key != "" {
@@ -535,7 +544,9 @@ func readProjectConfig(path string) (data []byte, refused string, err error) {
 // The keys it takes are [context].project_files and these [policy] keys:
 //   - allow: parsed with policy.ParseAllow into cfg.Policy.ProjectAllow, never
 //     into cfg.Policy.Allow, and cfg.ProjectConfigSHA256 is set from the file's
-//     exact bytes. Whether the entries apply is the caller's trust decision.
+//     exact bytes (a value only tests read). Whether the entries apply is the
+//     caller's trust decision, made from the manifest of every covered file,
+//     whose config part is cfg.ProjectConfigData.
 //   - require_approval_for_patches and require_approval_for_commands, only when
 //     true.
 //   - allow_session_scoped_grants, only when false.
@@ -555,7 +566,7 @@ func mergeProjectFile(cfg *Config, path string) ([]Warning, error) {
 		return nil, err
 	}
 	if refused != "" {
-		return []Warning{{File: path, Kind: WarnProjectIgnored, Msg: refused}}, nil
+		return []Warning{{File: path, Kind: WarnProjectFileIgnored, Msg: refused}}, nil
 	}
 	if data == nil {
 		return nil, nil // a missing config file is not an error

@@ -125,7 +125,7 @@ func startup(t *testing.T, e trustEnv) (*app.App, []string, config.Config) {
 		t.Fatal(err)
 	}
 	home, _ := os.UserHomeDir()
-	cfg, _, err := loadStartConfig(ws, home)
+	cfg, warnings, err := loadStartConfig(ws, home)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,7 +133,7 @@ func startup(t *testing.T, e trustEnv) (*app.App, []string, config.Config) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, notices := buildApp(ws, &cfg, log)
+	a, notices := buildApp(ws, &cfg, warnings, log)
 	t.Cleanup(a.Close)
 	return a, notices, cfg
 }
@@ -271,37 +271,57 @@ func TestTrustCommandYesFlag(t *testing.T) {
 // amendment 116: a config with no allow entries is now covered, so the three
 // "no allow entries" rows moved to TestTrustCoversConfigWithoutAllowEntries.)
 func TestTrustCommandNothingToTrust(t *testing.T) {
-	want := func(e trustEnv) string {
-		return "nothing to trust: " + e.dir + " has no project config, commands or agent profiles\n"
-	}
 	cases := []struct {
-		name  string
-		setup func(t *testing.T, e trustEnv)
+		name       string
+		setup      func(t *testing.T, e trustEnv)
+		wantStdout func(e trustEnv) string
+		wantStderr func(e trustEnv) string
 	}{
-		{"no file", func(*testing.T, trustEnv) {}},
-		{"symlinked config", func(t *testing.T, e trustEnv) {
-			real := filepath.Join(t.TempDir(), "real.toml")
-			if err := os.WriteFile(real, []byte(projectAllowTrue), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.MkdirAll(filepath.Dir(e.projectPath), 0o755); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Symlink(real, e.projectPath); err != nil {
-				t.Fatal(err)
-			}
-		}},
+		{
+			name:  "no file",
+			setup: func(*testing.T, trustEnv) {},
+			wantStdout: func(e trustEnv) string {
+				return "nothing to trust: " + e.dir + " has no project config, commands or agent profiles\n"
+			},
+			wantStderr: func(trustEnv) string { return "" },
+		},
+		{
+			name: "symlinked config",
+			setup: func(t *testing.T, e trustEnv) {
+				real := filepath.Join(t.TempDir(), "real.toml")
+				if err := os.WriteFile(real, []byte(projectAllowTrue), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.MkdirAll(filepath.Dir(e.projectPath), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(real, e.projectPath); err != nil {
+					t.Fatal(err)
+				}
+			},
+			// An ignored config is not "no project config": stdout names it and
+			// stderr carries the loud warning (amendment 116, option A).
+			wantStdout: func(e trustEnv) string {
+				return "nothing to trust: the project config at " + e.projectPath + " was ignored (see the warning), and " + e.dir + " has no commands or agent profiles\n"
+			},
+			wantStderr: func(e trustEnv) string {
+				return "warning: " + e.projectPath + ": project config ignored: it is a symlink or not a regular file; none of its settings apply, tightening keys included. Make it a regular file, not a link, to use it\n"
+			},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newTrustEnv(t, "")
 			tc.setup(t, e)
-			stdout, _, err := runTrustWith(t, e, failingReader{t})
+			stdout, stderr, err := runTrustWith(t, e, failingReader{t})
 			if err != nil {
 				t.Fatal(err)
 			}
-			if stdout != want(e) {
-				t.Errorf("stdout = %q, want %q", stdout, want(e))
+			if want := tc.wantStdout(e); stdout != want {
+				t.Errorf("stdout = %q, want %q", stdout, want)
+			}
+			if want := tc.wantStderr(e); stderr != want {
+				t.Errorf("stderr = %q, want %q", stderr, want)
 			}
 			if _, statErr := os.Stat(e.trustFile()); statErr == nil {
 				t.Error("trust.json was written with nothing to trust")
@@ -569,6 +589,60 @@ func TestAnnouncePolicyNotices(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("no notice reached the TUI")
+	}
+}
+
+// TestStartupNoticeForIgnoredProjectConfig: a project config that is a symlink is
+// ignored whole, and the start queues a transcript notice naming the path, the
+// reason and that tightening keys are lost too, through announcePolicyNotices,
+// ahead of any trust notice. The controls, a plain file and no file, give none.
+func TestStartupNoticeForIgnoredProjectConfig(t *testing.T) {
+	e := newTrustEnv(t, "")
+	real := filepath.Join(t.TempDir(), "real.toml")
+	if err := os.WriteFile(real, []byte("[policy]\nallow_session_scoped_grants = false\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(e.projectPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(real, e.projectPath); err != nil {
+		t.Fatal(err)
+	}
+
+	a, notices, cfg := startup(t, e)
+	if !cfg.Policy.AllowSessionScopedGrants {
+		t.Error("the symlinked config's tightening key applied")
+	}
+	want := e.projectPath + ": project config ignored: it is a symlink or not a regular file; none of its settings apply, tightening keys included. Make it a regular file, not a link, to use it"
+	if len(notices) != 1 || notices[0] != want {
+		t.Fatalf("notices = %q, want [%q]", notices, want)
+	}
+
+	got := make(chan string, 4)
+	a.SetSendFn(func(m any) {
+		if n, ok := m.(tui.NoticeMsg); ok {
+			got <- n.Text
+		}
+	})
+	log, err := telemetry.New(telemetry.Options{Enabled: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	announcePolicyNotices(a, log, notices)
+	select {
+	case n := <-got:
+		if n != want {
+			t.Errorf("notice = %q, want %q", n, want)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("no notice reached the TUI")
+	}
+
+	for name, body := range map[string]string{"plain file": "[policy]\nallow_session_scoped_grants = false\n", "no file": ""} {
+		_, notices, _ := startup(t, newTrustEnv(t, body))
+		if len(notices) != 0 {
+			t.Errorf("control %s: notices = %q, want none", name, notices)
+		}
 	}
 }
 

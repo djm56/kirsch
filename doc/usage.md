@@ -30,7 +30,7 @@ kirsch --debug               # also write a structured debug log
 kirsch --budget-usd 5        # cap this run's session cost at $5; 0 means no cap
 kirsch --model anthropic     # use one endpoint as main, recorded in the session (or anthropic/<its model>)
 kirsch --agent review        # use one agent profile for this run; "none" means no profile
-kirsch trust                 # list this project's policy.allow entries, ask, and record trust
+kirsch trust                 # list this project's config, commands and agent profiles, ask, and record trust
 kirsch trust --yes           # the same, without asking
 ```
 
@@ -53,11 +53,15 @@ the names it does know. The profile applies to this run, and the choice is
 recorded in the session. [Agent profiles](#agent-profiles) says what a profile
 does and how it interacts with `--model`.
 
-`kirsch trust` records that you trust the `policy.allow` entries in this
-workspace's `.kirsch/config.toml`. It prints the file's path and each entry,
-then asks. `--yes` skips the question. Trust covers the exact bytes of that
-file, so any change needs trust again. `--yes` can be run by any process of your
-account, so it does not stop a program you run. The rules are in
+`kirsch trust` records that you trust this workspace's project files: its
+`.kirsch/config.toml`, its `.kirsch/commands` and its `.kirsch/agents`. It lists
+each file and each `policy.allow` entry, then asks. `--yes` skips the question.
+Trust covers the exact bytes of every file in the set, so any change, addition
+or removal needs trust again, and `kirsch trust` then says what changed. At
+present trust decides whether the project's `policy.allow` entries apply; project
+commands and profiles are covered by it but still load without it. A project
+config that is a symlink is ignored whole, with a warning. `--yes` can be run by
+any process of your account, so it does not stop a program you run. The rules are in
 [Allow entries and project trust](configuration.md#allow-entries-and-project-trust).
 
 Kirsch works inside one directory and never outside it — the **workspace**. With

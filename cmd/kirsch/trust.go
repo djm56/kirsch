@@ -177,6 +177,30 @@ func resolveProjectPolicy(cfg *config.Config, wsRoot, canonicalRoot string) []st
 	return nil
 }
 
+// projectIgnoredText is the loud warning for a project config that was ignored
+// whole (config.WarnProjectFileIgnored): its path and reason, and the two
+// things the user needs to know. Every setting in it is lost, tightening keys
+// included, so a policy it tightened is looser than before; and the fix is to
+// make it a regular file. Both the start-up notice and `kirsch trust` use it.
+func projectIgnoredText(w config.Warning) string {
+	return fmt.Sprintf("%s; none of its settings apply, tightening keys included. Make it a regular file, not a link, to use it", visible(w.String()))
+}
+
+// projectIgnoredNotices returns the start-up notice for each warning in
+// warnings of kind config.WarnProjectFileIgnored, in order: the project config
+// was ignored whole, so the policy is looser than the file said. Other warnings
+// give none; they are shown on their own route. A start with a usable or
+// missing project config gives none.
+func projectIgnoredNotices(warnings []config.Warning) []string {
+	var notices []string
+	for _, w := range warnings {
+		if w.Kind == config.WarnProjectFileIgnored {
+			notices = append(notices, projectIgnoredText(w))
+		}
+	}
+	return notices
+}
+
 // announcePolicyNotices writes each notice from resolveProjectPolicy to the debug
 // log and queues it to the TUI as a transcript notice, in order. The program must
 // be attached first, which is why run calls it after startupPostAttach.
@@ -211,17 +235,27 @@ var kindHeadings = map[projectfiles.Kind]string{
 // [y/N] " and reads one line from stdin. "y" or "Y" records the manifest of the
 // current set; anything else, and end of input, records nothing and prints
 // "nothing trusted". yes skips the question. An empty covered set prints a line
-// saying there is nothing to trust. Each of these ends with a nil error. Refused
-// entries and the loaders' skip warnings are reported on stderr. An error is
+// saying there is nothing to trust; when the project config was ignored whole
+// (a symlink or not a regular file) that line names its path and says it was
+// ignored, rather than that there is no project config. Each of these ends with
+// a nil error. Refused entries, an ignored project config (projectIgnoredText)
+// and the loaders' skip warnings are reported on stderr. An error is
 // returned when the data root cannot be resolved or checked (the error says the
 // trust record is unavailable), when it is the workspace or inside it (the error
 // names insideWorkspaceRemedy) -- in both cases nothing is printed, asked or
 // recorded -- when stdin cannot be read, or when the record cannot be written. A
 // trust record that cannot be read is reported on stderr and replaced.
 func runTrust(stdin io.Reader, stdout, stderr io.Writer, cfg config.Config, warnings []config.Warning, wsRoot, canonicalRoot string, yes bool) error {
+	ignoredConfig := "" // path of a project config ignored whole, if any
 	for _, w := range warnings {
 		if w.Kind == config.WarnAllowRefused {
 			if err := say(stderr, "warning: %s\n", visible(w.String())); err != nil {
+				return err
+			}
+		}
+		if w.Kind == config.WarnProjectFileIgnored {
+			ignoredConfig = w.File
+			if err := say(stderr, "warning: %s\n", projectIgnoredText(w)); err != nil {
 				return err
 			}
 		}
@@ -234,6 +268,9 @@ func runTrust(stdin io.Reader, stdout, stderr io.Writer, cfg config.Config, warn
 		}
 	}
 	if len(set) == 0 {
+		if ignoredConfig != "" {
+			return say(stdout, "nothing to trust: the project config at %s was ignored (see the warning), and %s has no commands or agent profiles\n", visible(ignoredConfig), visible(wsRoot))
+		}
 		return say(stdout, "nothing to trust: %s has no project config, commands or agent profiles\n", visible(wsRoot))
 	}
 

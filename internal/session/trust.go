@@ -19,8 +19,9 @@ func TrustPath(root string) string {
 
 // readTrust loads the trust record: a JSON object mapping a canonical
 // workspace path to that workspace's value. A value is left undecoded, so that
-// rewriting the record keeps the values of other workspaces exactly as they are,
-// including a value in the old format (see TrustRecord). A missing file is an
+// rewriting the record keeps the values of other workspaces with the same
+// meaning, including a value in the old format (see TrustRecord). The bytes are
+// not kept: writeJSONFile re-indents each value and escapes <, > and &. A missing file is an
 // empty record. A file that is unreadable or is not a JSON object returns an
 // error and an empty record.
 func readTrust(root string) (map[string]json.RawMessage, error) {
@@ -98,7 +99,8 @@ func IsTrusted(root, workspace string, current projectfiles.Manifest) (trusted b
 // record atomically: a temporary file is written beside it with mode 0600 and
 // renamed into place, so a reader sees the old record or the new one. The data
 // root is created with mode 0700 when it does not exist; an existing one keeps
-// its mode. Other workspaces' values are written back as they were.
+// its mode. Other workspaces' values are written back with the same meaning but
+// re-encoded (re-indented, with <, > and & escaped), not byte for byte.
 //
 // A record that cannot be read is replaced by one holding only this entry, which
 // loses whatever the unreadable file held, and no entry from it was trusted

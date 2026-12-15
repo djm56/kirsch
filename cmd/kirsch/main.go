@@ -315,7 +315,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 	// The project file's policy.allow entries apply only when its content is
 	// trusted; buildApp decides that before it builds the policy. The notices
 	// are shown once the program is attached, below.
-	a, policyNotices := buildApp(ws, &cfg, log)
+	a, policyNotices := buildApp(ws, &cfg, warnings, log)
 	a.SetCatalog(catalog)
 	a.SetGetenv(os.Getenv)
 	defer a.Close()
@@ -499,10 +499,12 @@ func loadStartConfig(ws *workspace.Workspace, home string) (config.Config, []con
 // buildApp decides whether the project file's policy.allow entries are trusted
 // (resolveProjectPolicy sets cfg.Policy.ProjectAllowTrusted) and only then
 // builds the App from cfg, so the policy is made with the trust state already
-// in place. It returns the App and the notices for announcePolicyNotices. run
-// and the start-up tests share it: the order here is the order of a real start.
-func buildApp(ws *workspace.Workspace, cfg *config.Config, log *telemetry.Logger) (*app.App, []string) {
-	notices := resolveProjectPolicy(cfg, ws.Root, ws.CanonicalRoot)
+// in place. It returns the App and the notices for announcePolicyNotices: first
+// one for each project config that Load ignored whole (warnings, see
+// projectIgnoredNotices), then the trust notices. run and the start-up tests
+// share it: the order here is the order of a real start.
+func buildApp(ws *workspace.Workspace, cfg *config.Config, warnings []config.Warning, log *telemetry.Logger) (*app.App, []string) {
+	notices := append(projectIgnoredNotices(warnings), resolveProjectPolicy(cfg, ws.Root, ws.CanonicalRoot)...)
 	return app.New(ws, *cfg, log), notices
 }
 
