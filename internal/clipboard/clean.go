@@ -31,7 +31,17 @@ var ansiRe = regexp.MustCompile(
 
 // StripANSI returns s with every escape sequence ansiRe matches removed, and
 // nothing else changed.
+//
+// Every pattern in ansiRe starts with ESC (0x1b) or the code point U+009B, so a
+// string holding neither has nothing to remove and is returned as it came,
+// without running the regexp. That is the common case, and the regexp is slow
+// under -race. U+009B is searched for as the two bytes of its UTF-8 form
+// ("\u009b" below is C2 9B); a bare 0x9B byte is not that code point, the
+// pattern does not match it either, and it is left in place by both paths.
 func StripANSI(s string) string {
+	if strings.IndexByte(s, 0x1b) < 0 && !strings.Contains(s, "\u009b") {
+		return s
+	}
 	return ansiRe.ReplaceAllString(s, "")
 }
 
