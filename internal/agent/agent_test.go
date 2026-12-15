@@ -123,6 +123,10 @@ type fakeTools struct {
 	invoked    []ToolCall      // a copy of each call as Invoke received it
 	onInvoke   func(*ToolCall) // optional hook run on the call after it is recorded
 	blockUntil <-chan struct{} // if set, Invoke waits on this before looking up results
+	// holdThroughCancel makes the blockUntil wait ignore ctx, so a cancelled
+	// context does not make Invoke return. A test that cancels from onInvoke then
+	// reaches only the agent's ctx.Done branch, not the race with a returned result.
+	holdThroughCancel bool
 }
 
 // Describe implements Tools.Describe.
@@ -136,7 +140,9 @@ func (f *fakeTools) Invoke(ctx context.Context, c ToolCall) ToolResult {
 	if f.onInvoke != nil {
 		f.onInvoke(&c)
 	}
-	if f.blockUntil != nil {
+	if f.blockUntil != nil && f.holdThroughCancel {
+		<-f.blockUntil
+	} else if f.blockUntil != nil {
 		select {
 		case <-ctx.Done():
 			return ToolResult{OK: false, Content: "cancelled", ErrorKind: "cancelled"}
@@ -1607,8 +1613,15 @@ func TestCancellationMidTool(t *testing.T) {
 		[]Event{textEv("ok"), msgDone()},
 	)
 
+	// The tool cancels the turn and then stays in flight until the test ends,
+	// ignoring ctx. If it returned on ctx.Done, its failed result would race the
+	// agent's own ctx.Done case (invokeTools' documented runtime race, amendment
+	// 112 (13)) and the later call could get the skipped text instead of the bare
+	// "cancelled" this test pins. Held in flight, only the ctx.Done case can answer.
 	blocker := make(chan struct{})
+	defer close(blocker)
 	h.tools.blockUntil = blocker
+	h.tools.holdThroughCancel = true
 
 	ctx, cancel := context.WithCancel(context.Background())
 	h.tools.onInvoke = func(*ToolCall) { cancel() }
@@ -1644,8 +1657,6 @@ func TestCancellationMidTool(t *testing.T) {
 		t.Fatalf("follow-up request should have 3 messages, got %d: %s", len(req), dump(req))
 	}
 	expectEqual(t, "follow-up results message", req[2].Content[:2], wantResults)
-
-	close(blocker)
 }
 
 // TestCancelAfterASuccessfulCallKeepsBareCancelled: entry point Agent.Turn with
