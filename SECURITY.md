@@ -45,8 +45,9 @@ limits, which the next section lists.
   directly, without a shell.
 - **Paths stay inside the workspace.** Kirsch refuses paths outside the
   workspace root, including paths that reach outside through a symlink. It also
-  refuses `.env` files, key files such as `*.pem`, and the `.git/` and `.kirsch/`
-  directories. The match uses full Unicode case folding, which is how APFS, the
+  refuses `.env` files, key files such as `*.pem`, SSH private keys (`id_rsa`,
+  `id_dsa`, `id_ecdsa` and `id_ed25519`, but not their `.pub` files), and the
+  `.git/`, `.kirsch/` and `.ssh/` directories, at any depth. The match uses full Unicode case folding, which is how APFS, the
   macOS filesystem, resolves names. That was probed on APFS on 2026-11-27. Other
   filesystems were not probed.
 - **Commands do not receive secret-named variables.** Before a command runs,
@@ -67,7 +68,7 @@ limits, which the next section lists.
 - **A command that runs can write files.** Your approval, or the allowlist, is
   the only check on what a command does. The allowlist is the built-in entries
   plus any allow entries in your configuration. The built-in entries run
-  `go build`, `go test`, `git diff`, `git log` and `ls` without asking, each
+  `go build`, `go test`, `git log` and `ls` without asking, each
   exactly as written with nothing after it, and `go test` runs the workspace's
   own test code. A command that runs can write anywhere your account can,
   including the `.kirsch/` directory and the global configuration directory. The
@@ -75,11 +76,12 @@ limits, which the next section lists.
 - **Commands run with your privileges.** Kirsch does not sandbox them. The
   allowlist and the approval prompt are the controls.
 - **The path denylist does not cover command output.** The file tools refuse
-  the denied paths. `git_diff` gives its path to git as a pathspec, so a
-  pathspec such as `:(top).env` can name a file the denylist would refuse. With
-  no path, or through the allowlisted `git diff`, git can print tracked `.env`,
-  `*.key` and `.kirsch/` content. This is a known gap, and the decision on it is
-  open.
+  the denied paths, and so does `git_diff`: it lists the changed files, drops
+  every one the denylist refuses and diffs the rest, with or without a path. It
+  says how many files it withheld. A command you approve is not filtered. A
+  `git diff`, `git show` or `git log -p` that you approve can print a tracked
+  `.env`, `*.key` or `.kirsch/` file, and the output goes to the model. `git diff`
+  is not on the built-in allowlist, so it asks.
 - **Command approval can be turned off.** Setting
   `policy.require_approval_for_commands` to `false` in your global configuration
   lets every command run without asking, except shells and runners, which always

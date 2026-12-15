@@ -68,13 +68,16 @@ func TestListFilesHidesFoldedSpellings(t *testing.T) {
 }
 
 // TestSearchCodeHidesFoldedSpellings drives search_code's Invoke on each
-// backend over a tree from foldedTree. Neither backend searches hidden entries,
-// so .kirſch and .ENV are not reached; server.Key is, and its name matches no
-// ripgrep glob searchRipgrep passes, so on the ripgrep backend it is
-// SearchCode.excluded (workspace.Resolve) that drops the hit, and on the
-// pure-Go backend the workspace walker. Neither may return the secret. The
-// control is the same query shape for the public string in server.txt, which
-// both return. The ripgrep row skips when rg is not on PATH.
+// backend over a tree from foldedTree, with no glob. With no glob, ripgrep
+// skips hidden entries by default (it is only an explicit glob such as `*` that
+// makes it search them; TestSearchCodeHidesHiddenFoldedSpellingOnRipgrep covers
+// that), and the pure-Go backend does not walk them, so .kirſch and .ENV are
+// not reached; server.Key is, and its name matches no ripgrep glob
+// searchRipgrep passes, so on the ripgrep backend it is SearchCode.excluded
+// (workspace.Resolve) that drops the hit, and on the pure-Go backend the
+// workspace walker. Neither may return the secret. The control is the same
+// query shape for the public string in server.txt, which both return. The
+// ripgrep row skips when rg is not on PATH.
 func TestSearchCodeHidesFoldedSpellings(t *testing.T) {
 	ws := foldedTree(t)
 	backends := map[string]*SearchCode{
@@ -128,4 +131,64 @@ func TestRipgrepListsFoldedSpellingWithoutTheFilter(t *testing.T) {
 	if !strings.Contains(string(out), "server.\u212aey") {
 		t.Errorf("rg did not return server.\u212aey, so the filter test proves less than it says:\n%s", out)
 	}
+}
+
+// TestSearchCodeHidesHiddenFoldedSpellingOnRipgrep covers the hidden entry the
+// no-glob search above never reaches. An explicit glob of `*` makes ripgrep
+// search hidden entries, and the built-in `!.kirsch/**` exclusion compares
+// bytes, so the long-s folder .kir\u017fch is not excluded by ripgrep: the hit is
+// dropped only by SearchCode.excluded, through workspace.Resolve's folding.
+// The test has three parts. A raw ripgrep run with the same glob returns the
+// secret from .kir\u017fch/config.toml, so the folder is reached. The search_code
+// call with that glob does not return it. A public string in the hidden,
+// allowed file .notes.txt is returned by the same call, which shows the glob
+// really does reach hidden entries on this backend. Skips when rg is not on
+// PATH; run with -v to see that the subtests ran.
+func TestSearchCodeHidesHiddenFoldedSpellingOnRipgrep(t *testing.T) {
+	if _, err := exec.LookPath("rg"); err != nil {
+		t.Skip("rg not on PATH")
+	}
+	ws := foldedTree(t)
+	hidden := filepath.Join(ws.Root, ".notes.txt")
+	if err := os.WriteFile(hidden, []byte(foldedTreePublic+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("rg alone reaches the folder", func(t *testing.T) {
+		args := []string{"--json", "--no-config", "--fixed-strings", "--glob", "*"}
+		for _, ig := range []string{".git", ".kirsch", "node_modules", "vendor"} {
+			args = append(args, "--glob", "!"+ig+"/**")
+		}
+		args = append(args, "--", foldedTreeSecret, ".")
+		cmd := exec.Command("rg", args...) // #nosec G204 -- literal binary, test arguments
+		cmd.Dir = ws.CanonicalRoot
+		out, _ := cmd.Output()
+		if !strings.Contains(string(out), ".kir\u017fch/config.toml") {
+			t.Errorf("rg did not return .kir\u017fch/config.toml, so the filter test proves less than it says:\n%s", out)
+		}
+	})
+
+	tool := &SearchCode{WS: ws}
+	if got := tool.Backend(); got != "ripgrep" {
+		t.Fatalf("backend = %s, want ripgrep", got)
+	}
+
+	t.Run("search_code drops the secret", func(t *testing.T) {
+		res := tool.Invoke(context.Background(), mustJSON(t, map[string]any{"query": foldedTreeSecret, "glob": "*"}))
+		if !res.OK {
+			t.Fatalf("search: %v", res.Error)
+		}
+		for _, bad := range []string{foldedTreeSecret, "\u017f", "config.toml"} {
+			if strings.Contains(res.Content, bad) {
+				t.Errorf("search surfaced a denied hidden entry (%q):\n%s", bad, res.Content)
+			}
+		}
+	})
+
+	t.Run("control: an allowed hidden file is found", func(t *testing.T) {
+		res := tool.Invoke(context.Background(), mustJSON(t, map[string]any{"query": foldedTreePublic, "glob": "*"}))
+		if !res.OK || !strings.Contains(res.Content, ".notes.txt:1: "+foldedTreePublic) {
+			t.Errorf("the public string in a hidden file was not found:\n%s", res.Content)
+		}
+	})
 }

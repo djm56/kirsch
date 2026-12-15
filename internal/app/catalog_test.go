@@ -147,9 +147,9 @@ func TestSetCatalogReachesSessionUsageMsg(t *testing.T) {
 	}
 }
 
-// TestAppUsageEventMinimaxIsPerToken: minimax-m2.7 is a per-token row (operator
+// TestAppUsageEventMinimaxIsPerToken: minimax-m3 is a per-token row (operator
 // decision 2026-11-25). A usage event through adaptTurnEvent prices at 0.30 in,
-// 1.20 out, 0.06 cache read, 0.38 cache write per MTok, and nothing is left in
+// 1.20 out, 0.06 cache read, 0 cache write per MTok, and nothing is left in
 // CostUnknownTokens.
 func TestAppUsageEventMinimaxIsPerToken(t *testing.T) {
 	root := t.TempDir()
@@ -163,13 +163,13 @@ func TestAppUsageEventMinimaxIsPerToken(t *testing.T) {
 		InputTokens: 100, OutputTokens: 50, CacheReadTokens: 20, CacheWriteTokens: 10,
 	}}
 	var tb, th int64
-	a.adaptTurnEvent(ev, &tb, &th, map[string]int64{}, "minimax-m2.7")
+	a.adaptTurnEvent(ev, &tb, &th, map[string]int64{}, "minimax-m3")
 
 	u, err := session.ReadUsage(root)
 	if err != nil {
 		t.Fatalf("ReadUsage: %v", err)
 	}
-	want := (100*0.30 + 50*1.20 + 20*0.06 + 10*0.38) / 1e6
+	want := (100*0.30 + 50*1.20 + 20*0.06 + 10*0) / 1e6
 	if math.Abs(u.CostUSD-want) > 1e-12 {
 		t.Errorf("CostUSD = %v, want %v", u.CostUSD, want)
 	}

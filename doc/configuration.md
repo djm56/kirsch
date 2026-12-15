@@ -202,9 +202,10 @@ each command in this order:
    like any other command, and with the setting `false` it runs without asking.
 2. The built-in allowlist runs without asking, and so does any entry in
    `[policy] allow`. The built-in entries match exact commands only, with
-   nothing after them. The built-in list is `go build`, `go test`, `git diff`,
-   `git log`, and `ls`. So `go test ./...` and `ls -la` still ask, unless an
-   allow entry covers them.
+   nothing after them. The built-in list is `go build`, `go test`, `git log`,
+   and `ls`. So `go test ./...` and `ls -la` still ask, unless an allow entry
+   covers them. `git diff` is not on the list: its output can show a tracked
+   `.env` or key file, so it asks.
 3. A command joined to another with `&&`, `||`, `;`, `|` or a newline runs
    without asking only when each part matches on its own. See
    [Command splitting](usage.md#command-splitting).
@@ -365,33 +366,46 @@ as in `config.toml`: a misspelt key stops startup and names the key.
 - **A file that cannot be read, or has an error.** Kirsch does not start. It
   prints the error with the file path. `kirsch doctor` shows the `model` line
   as failed. A missing file is fine.
-- **The built-in `minimax-m3` and `minimax-m2.7` rows.** Both are per token at
-  the OpenCode list prices read 2026-11-25: input $0.30, output $1.20 and cache
-  read $0.06 per million tokens. Cache write is $0 for `minimax-m3`, which the
-  OpenCode page does not price, and $0.38 for `minimax-m2.7`. Both rows are
-  marked `unverified`. Their context window (128000) and output limit (4096)
-  are conservative figures, not published limits. The built-in rows are in
-  `internal/model/models.toml`.
+- **The built-in `minimax-m3` row.** Per token: input $0.30, output $1.20 and
+  cache read $0.06 per million tokens, and no cache-write price ($0). Its output
+  limit is 131072. Its context window is 512000, not the published 1,000,000.
+  A request of more than 512,000 input tokens is billed at a second tier
+  (input $0.60, output $2.40, cache read $0.12) for the whole request. A row
+  holds one set of rates and cannot express that, so Kirsch caps the window at
+  the point where the second tier starts, and the budget cap cannot under-count
+  a request. To use the full window, replace the row in your `models.toml`; the
+  cost shown for a request over 512,000 tokens is then too low.
+- **The built-in `minimax-m3.1-flash` row.** MiniMax M3.1 Flash, per token:
+  input $0.15, output $0.60 and cache read $0.015 per million tokens, cache
+  write $0. Its context window is 1000000 and its output limit 131072 (the
+  OpenCode list publishes 524288; Kirsch asks for less). The row is marked
+  `unverified`. OpenCode serves this model on its chat-completions API, and
+  Kirsch speaks only the Messages format, so the row is a catalog entry for an
+  endpoint that serves it that way.
+- **`minimax-m2.7`.** It is no longer built in. To use it, add a row to your
+  `models.toml`.
+
+The built-in rows are in `internal/model/models.toml`.
 
 A complete row. This one replaces the built-in `minimax-m3` row and changes
-only its context window, from 128000 to 256000:
+only its context window, from 512000 to 256000:
 
 ```toml
 [[model]]
 id = "minimax-m3"
 context_window = 256000
-max_output = 4096
+max_output = 131072
 pricing = "per_token"
 input_per_mtok = 0.30
 output_per_mtok = 1.20
 cache_read_per_mtok = 0.06
 cache_write_per_mtok = 0
 unverified = true
-source = "https://opencode.ai/data/minimax/minimax-m3.md (read 2026-11-25)"
+source = "https://opencode.ai/data/minimax/minimax-m3.md (read 2026-12-15)"
 ```
 
-The `unverified` line is kept, because the window is still a figure you have
-not checked. Leaving it out marks the row as verified.
+The `unverified` line is added, because the window is a figure you have not
+checked. Leaving it out marks the row as verified.
 
 ## Environment variables
 

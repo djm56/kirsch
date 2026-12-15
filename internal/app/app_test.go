@@ -209,9 +209,9 @@ func TestSubmitSurfacesContextOverflowWhenEstimateExceedsBudget(t *testing.T) {
 		return &fakeProvider{}, nil
 	}
 
-	// 600k characters / 4 = 150k estimated tokens, well above a 128k model's
-	// budget after the 4096-token output reserve.
-	a.Submit(strings.Repeat("x", 600_000), func(string) string { return "fake-key" })
+	// 2.4M characters / 4 = 600k estimated tokens, above the 512k model's
+	// budget after the 4096-token output reserve (507904).
+	a.Submit(strings.Repeat("x", 2_400_000), func(string) string { return "fake-key" })
 
 	msgs := c.wait(t, 5*time.Second)
 	errMsg := findMsg[tui.TurnErrorMsg](msgs)
@@ -224,7 +224,7 @@ func TestSubmitSurfacesContextOverflowWhenEstimateExceedsBudget(t *testing.T) {
 }
 
 // TestSubmitSendsBudgetMsgForSmallRequest checks that Submit sends a BudgetMsg
-// for a small request, carrying the model's 128000-token context window and a
+// for a small request, carrying the model's 512000-token context window and a
 // positive estimate. Submit has no budget gate (see the comment in Submit), so
 // the request then goes on to RunTurn; the fake provider returns without
 // emitting any stream events.
@@ -274,8 +274,8 @@ func TestSubmitSendsBudgetMsgForSmallRequest(t *testing.T) {
 	if bi > ci {
 		t.Errorf("BudgetMsg (index %d) delivered after the turn's final message (index %d): %#v", bi, ci, msgs)
 	}
-	if budget.ContextWindow != 128000 {
-		t.Errorf("ContextWindow = %d, want 128000", budget.ContextWindow)
+	if budget.ContextWindow != 512000 {
+		t.Errorf("ContextWindow = %d, want 512000", budget.ContextWindow)
 	}
 	if budget.EstimatedTokens <= 0 {
 		t.Errorf("EstimatedTokens = %d, want > 0", budget.EstimatedTokens)
@@ -2560,7 +2560,7 @@ func TestStatusInfoKeySourcePrefersPrefixedVariable(t *testing.T) {
 				"opencode": {
 					BaseURL:   "https://opencode.ai/zen/go/v1",
 					APIKeyEnv: "OPENCODE_API_KEY",
-					Model:     "minimax-m2.7",
+					Model:     "minimax-m3",
 				},
 			},
 		},
@@ -2596,7 +2596,7 @@ func TestStatusInfoKeySourceFallsBackToBare(t *testing.T) {
 				"opencode": {
 					BaseURL:   "https://opencode.ai/zen/go/v1",
 					APIKeyEnv: "OPENCODE_API_KEY",
-					Model:     "minimax-m2.7",
+					Model:     "minimax-m3",
 				},
 			},
 		},
@@ -3520,8 +3520,8 @@ func TestAppUsageEventWritesUsageJSON(t *testing.T) {
 // TestAppUsageEventNonPerTokenModels verifies adaptTurnEvent correctly handles
 // usage events for non-per-token models (a flat row from a user catalog, unknown
 // ID, empty string). For these models, Cost returns ok=false and CostUSD=0, so
-// all token counts accumulate in CostUnknownTokens instead. minimax-m2.7 is no
-// longer one of them: it is per token (operator decision 2026-11-25), and
+// all token counts accumulate in CostUnknownTokens instead. minimax-m3 is not
+// one of them: it is per token (operator decision 2026-11-25), and
 // TestAppUsageEventMinimaxIsPerToken covers it.
 func TestAppUsageEventNonPerTokenModels(t *testing.T) {
 	tests := []struct {

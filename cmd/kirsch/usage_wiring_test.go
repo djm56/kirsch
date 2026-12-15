@@ -141,13 +141,13 @@ func TestUsageEventThroughRealWiringReachesTheStatusBar(t *testing.T) {
 		}
 	})
 
-	// minimax-m2.7 was a flat row before the catalog moved into data; it is now
-	// per token (operator decision 2026-11-25), so its frame carries a cost:
-	// 1000 in, 300 out, 8000 read, 2000 write at 0.30, 1.20, 0.06, 0.38 per MTok.
-	t.Run("minimax-m2.7 is per token and shows its cost", func(t *testing.T) {
-		view := wiredUsageFrame(t, "minimax-m2.7", nil)
-		if !strings.Contains(view, totals+" · $0.0019") {
-			t.Errorf("status bar lacks %q:\n%s", totals+" · $0.0019", view)
+	// minimax-m3 is a per-token row (operator decision 2026-11-25), so its frame
+	// carries a cost: 1000 in, 300 out, 8000 read, 2000 write at 0.30, 1.20,
+	// 0.06, 0 per MTok is $0.00114.
+	t.Run("minimax-m3 is per token and shows its cost", func(t *testing.T) {
+		view := wiredUsageFrame(t, "minimax-m3", nil)
+		if !strings.Contains(view, totals+" · $0.0011") {
+			t.Errorf("status bar lacks %q:\n%s", totals+" · $0.0011", view)
 		}
 		if strings.Contains(view, notice) {
 			t.Errorf("notice shown for a known model:\n%s", view)

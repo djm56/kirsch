@@ -828,11 +828,12 @@ func TestExactMatchAllowlist(t *testing.T) {
 			argv:     []string{"go", "test", "-exec=/tmp/payload"},
 			expected: DecisionAskUser,
 		},
-		// git diff exact and extended
+		// git diff is not on the default allowlist (D-git-diff-secrets): its
+		// output can show a tracked .env, so it asks even when exact.
 		{
-			name:     "git diff exact",
+			name:     "git diff exact asks",
 			argv:     []string{"git", "diff"},
-			expected: DecisionAllow,
+			expected: DecisionAskUser,
 		},
 		{
 			name:     "git diff with args",

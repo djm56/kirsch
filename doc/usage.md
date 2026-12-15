@@ -87,13 +87,13 @@ limit, its pricing, and the roles that send requests to it. It reads
 file, and it does not look for a workspace, so it works outside a Git
 repository. `--workspace` has no effect on it.
 
-This example was captured on 2026-11-25 from a folder outside any repository,
+This example was captured on 2026-12-15 from a folder outside any repository,
 with no `config.toml` and no `models.toml`, so the built-in table is used:
 
 ```
-ENDPOINT   MODEL              WINDOW   MAX OUTPUT  PRICING                 ROLES
-anthropic  claude-sonnet-5-5  1000000  128000      per_token               -
-opencode   minimax-m3         128000   4096        per_token (unverified)  main, compact, quick
+ENDPOINT   MODEL              WINDOW   MAX OUTPUT  PRICING    ROLES
+anthropic  claude-sonnet-5-5  1000000  128000      per_token  -
+opencode   minimax-m3         512000   131072      per_token  main, compact, quick
 ```
 
 The columns:

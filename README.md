@@ -137,8 +137,8 @@ diff), proposes small unified-diff patches — every patch waits for your approv
 — and runs verification commands under the policy (a built-in allowlist and your
 `[policy] allow` entries, session grant, or explicit approval; shells and runners
 always ask). Every path crosses a
-containment check, and the path denylist (`.env`, `*.pem`, `*.key`, `.git/**`,
-`.kirsch/**`) is enforced in one place. Every turn is recorded to the local JSONL
+containment check, and the path denylist (`.env`, `*.pem`, `*.key`, SSH private
+keys, `.git/**`, `.kirsch/**`, `.ssh/**`) is enforced in one place. Every turn is recorded to the local JSONL
 session log; quit mid-task and `kirsch resume` (or auto-resume) restores the
 transcript and grants. Apart from approved commands, the only subprocesses are
 read-only `git` and `rg`.

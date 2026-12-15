@@ -55,37 +55,53 @@ output_per_mtok = 5.0
 cache_read_per_mtok = 0.1
 cache_write_per_mtok = 1.25
 
-# minimax-m3 and minimax-m2.7: billed per token (operator decision 2026-11-25).
-# Context window and max output are the former fallback figures, not published
-# limits; the whole row is unverified.
-
-# Rates read 2026-11-25 from https://opencode.ai/data/minimax/minimax-m3.md
-# (OpenCode data page: input $0.30, output $1.20, cached input $0.06, cache
-# write "-", "list prices from the OpenCode model catalog"). The page gives no
-# cache-write price, so cache_write_per_mtok is 0.
+# minimax-m3: billed per token (operator decision 2026-11-25). Rates are the
+# operator's Sprint 1 results of 2026-12-02 (decision D-minimax-rates), which
+# match https://opencode.ai/data/minimax/minimax-m3.md: input $0.30, output
+# $1.20, cached input $0.06. The page prices no cache write, so
+# cache_write_per_mtok is 0. Max output 131072 is the value the OpenCode Go
+# endpoint is configured for.
+#
+# The published context window is 1,000,000 tokens, but the usable context here
+# is capped at 512,000 (operator decision D-m3-context-cap, 2026-12-15). A
+# request over 512,000 input tokens is billed at a second tier (input 0.60,
+# output 2.40, cache read 0.12, cache write 0) for the whole request. Flat
+# rates cannot express that, so the budget cap would under-count such a
+# request. Capping the window keeps every request in the first tier. Modelling
+# the second tier is deferred.
+#
+# unverified is false: the rates were confirmed by the operator's own test, and
+# the limits are the published max output and a deliberate cap on the context.
 [[model]]
 id = "minimax-m3"
-context_window = 128000
-max_output = 4096
+context_window = 512000
+max_output = 131072
 pricing = "per_token"
 input_per_mtok = 0.30
 output_per_mtok = 1.20
 cache_read_per_mtok = 0.06
 cache_write_per_mtok = 0
-unverified = true
-source = "https://opencode.ai/data/minimax/minimax-m3.md (read 2026-11-25)"
+source = "https://opencode.ai/data/minimax/minimax-m3.md (read 2026-12-15)"
 
-# Rates read 2026-11-25 from https://opencode.ai/data/minimax/minimax-m2-7.md
-# (OpenCode data page: input $0.30, output $1.20, cached input $0.06, cache
-# write $0.38, "list prices from the OpenCode model catalog").
+# minimax-m3.1-flash: MiniMax M3.1 Flash, added by operator decision
+# D-minimax-catalog (2026-12-15). Rates are the operator's: input 0.15, output
+# 0.60, cache read 0.015, cache write 0; they match the OpenCode Go model list
+# (https://opencode.ai/inference/go/v1/models, read 2026-12-15), which also
+# gives the id "minimax-m3.1-flash", a context of 1,000,000 and a max output of
+# 524,288 with no second price tier. Max output is held at 131072, the m3
+# figure, rather than 524288: a request asks the endpoint for this many output
+# tokens, and a smaller figure is the safer default. The list serves this model
+# on the chat-completions API only (recommended_api "chat-completions"; no
+# Messages API entry), which kirsch does not speak yet. Unverified until the
+# operator tests it.
 [[model]]
-id = "minimax-m2.7"
-context_window = 128000
-max_output = 4096
+id = "minimax-m3.1-flash"
+context_window = 1000000
+max_output = 131072
 pricing = "per_token"
-input_per_mtok = 0.30
-output_per_mtok = 1.20
-cache_read_per_mtok = 0.06
-cache_write_per_mtok = 0.38
+input_per_mtok = 0.15
+output_per_mtok = 0.60
+cache_read_per_mtok = 0.015
+cache_write_per_mtok = 0
 unverified = true
-source = "https://opencode.ai/data/minimax/minimax-m2-7.md (read 2026-11-25)"
+source = "https://opencode.ai/inference/go/v1/models (read 2026-12-15)"

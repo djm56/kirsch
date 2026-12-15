@@ -33,7 +33,7 @@ func agentKeys(string) string { return "k" }
 func agentConfig() config.Config {
 	cfg := mainRoleConfig(false)
 	cfg.Provider.Endpoints["quickep"] = config.EndpointConfig{
-		BaseURL: "https://quick.example", Auth: "bearer", APIKeyEnv: "QUICK_KEY", Model: "minimax-m2.7", Thinking: "off",
+		BaseURL: "https://quick.example", Auth: "bearer", APIKeyEnv: "QUICK_KEY", Model: "minimax-m3.1-flash", Thinking: "off",
 	}
 	return cfg
 }
@@ -524,7 +524,7 @@ func TestGrantClearedByStrictProfileStaysClearedOnResume(t *testing.T) {
 // configured and unset; an override row runs with the override made before the
 // profile and after it.
 func TestRoleFollowsPrecedence(t *testing.T) {
-	models := map[string]string{"dflt": "minimax-m3", "chosen": "claude-sonnet-5-5", "quickep": "minimax-m2.7"}
+	models := map[string]string{"dflt": "minimax-m3", "chosen": "claude-sonnet-5-5", "quickep": "minimax-m3.1-flash"}
 	files := map[string]string{
 		"r-main":  profileFile("m.", "role: main"),
 		"r-quick": profileFile("q.", "role: quick"),

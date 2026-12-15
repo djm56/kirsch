@@ -73,7 +73,7 @@ func TestEmbeddedParsesAndPinsIDs(t *testing.T) {
 	}
 	want := []string{
 		"claude-fable-5-1", "claude-haiku-4-5-20251001", "claude-opus-5-5",
-		"claude-sonnet-5-5", "minimax-m2.7", "minimax-m3",
+		"claude-sonnet-5-5", "minimax-m3", "minimax-m3.1-flash",
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("Rows() ids = %v, want %v (sorted)", got, want)
@@ -92,8 +92,9 @@ func TestEmbeddedRowFigures(t *testing.T) {
 		{ID: "claude-opus-5-5", ContextWindow: 1000000, MaxOutput: 128000, InputPerMTok: 4.0, OutputPerMTok: 20.0, CacheReadPerMTok: 0.2, CacheWritePerMTok: 5.0},
 		{ID: "claude-fable-5-1", ContextWindow: 1000000, MaxOutput: 128000, InputPerMTok: 10.0, OutputPerMTok: 50.0, CacheReadPerMTok: 0.25, CacheWritePerMTok: 12.5},
 		{ID: "claude-haiku-4-5-20251001", ContextWindow: 200000, MaxOutput: 64000, InputPerMTok: 1.0, OutputPerMTok: 5.0, CacheReadPerMTok: 0.1, CacheWritePerMTok: 1.25},
-		{ID: "minimax-m3", ContextWindow: 128000, MaxOutput: 4096, InputPerMTok: 0.30, OutputPerMTok: 1.20, CacheReadPerMTok: 0.06, CacheWritePerMTok: 0, Unverified: true},
-		{ID: "minimax-m2.7", ContextWindow: 128000, MaxOutput: 4096, InputPerMTok: 0.30, OutputPerMTok: 1.20, CacheReadPerMTok: 0.06, CacheWritePerMTok: 0.38, Unverified: true},
+		// minimax-m3's window is the 512000 cap (D-m3-context-cap), not the published 1000000.
+		{ID: "minimax-m3", ContextWindow: 512000, MaxOutput: 131072, InputPerMTok: 0.30, OutputPerMTok: 1.20, CacheReadPerMTok: 0.06, CacheWritePerMTok: 0},
+		{ID: "minimax-m3.1-flash", ContextWindow: 1000000, MaxOutput: 131072, InputPerMTok: 0.15, OutputPerMTok: 0.60, CacheReadPerMTok: 0.015, CacheWritePerMTok: 0, Unverified: true},
 	}
 	for _, want := range tests {
 		t.Run(want.ID, func(t *testing.T) {

@@ -13,7 +13,8 @@ func TestForCommandSegments(t *testing.T) {
 		argv []string
 		want Decision
 	}{
-		{"all segments on allowlist", []string{"ls", "&&", "git", "diff"}, DecisionAllow},
+		{"all segments on allowlist", []string{"ls", "&&", "git", "log"}, DecisionAllow},
+		{"git diff is not on the allowlist", []string{"ls", "&&", "git", "diff"}, DecisionAskUser},
 		{"all segments allowlist with pipe", []string{"git", "log", "|", "ls"}, DecisionAllow},
 		{"one segment unknown asks", []string{"ls", "&&", "curl", "x"}, DecisionAskUser},
 		{"first segment unknown asks", []string{"curl", "x", "&&", "ls"}, DecisionAskUser},
@@ -78,7 +79,7 @@ func TestForCommandReasons(t *testing.T) {
 // segments still allow).
 func TestForCommandGrantsDisabledSegments(t *testing.T) {
 	p := New(false, true, true)
-	if got, _ := p.ForCommand([]string{"ls", "&&", "git", "diff"}); got != DecisionAllow {
+	if got, _ := p.ForCommand([]string{"ls", "&&", "git", "log"}); got != DecisionAllow {
 		t.Errorf("control: allowlist segments = %v, want allow", got)
 	}
 	if got, _ := p.ForCommand([]string{"ls", "&&", "make"}); got != DecisionAskUser {

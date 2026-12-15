@@ -66,7 +66,7 @@ func TestGlobalBuiltInEndpointPartialOverride(t *testing.T) {
 	}{
 		// A non-default model, so the model check below can fail if the
 		// override were ignored (Defaults() returns minimax-m3).
-		{"opencode", "minimax-m2.7"},
+		{"opencode", "minimax-m3.1-flash"},
 		{"anthropic", "claude-opus-5-5"},
 	}
 	for _, tc := range cases {
