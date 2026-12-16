@@ -1413,10 +1413,13 @@ these in turn:
   `policy.patch_ask_paths`. Those ask at every level.
 - The patch is a new file, a delete or a rename, and the level does not cover it
   (`edits` covers only changes to existing files; `files` adds new files).
-- The patch changes more than `policy.patch_auto_max_lines` lines, touches a path
+- The patch changes a file's mode or creates an executable file. That asks at every
+  level.
+- The patch changes more than `policy.patch_auto_max_lines` lines (the cap is per
+  patch, and a delete counts every line of the file), touches a path
   outside `policy.patch_auto_paths`, or names several files and one of them asks.
-- Another Kirsch holds the workspace lock. A second instance asks for every patch.
-  `/patches` says so.
+- Another Kirsch holds the workspace lock, or this one could not take it. Either
+  way every patch asks. `/patches` says which.
 - An agent profile with the `careful` or `read-only` preset is in use. Run `/status`
   and look for the `agent` part.
 - The level came from a project file and you have not run `kirsch trust`. A project

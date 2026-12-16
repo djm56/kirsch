@@ -43,15 +43,13 @@ func TestM6D19AcceptanceGlobalAllAppliesProjectAllWaitsForTrust(t *testing.T) {
 	}
 }
 
-// TestM6D19AcceptanceOldKeyActsAsAskAndWarns is the third box:
-// require_approval_for_patches = true or false acts as ask and prints a warning
-// naming policy.patch_approval. Entry point Load with a global file. The box says
-// "true or false" and warns for both; amendment 115 (6) and the operator's answer
-// to Q1 (2026-12-16) attach the warning to false only, because true is the value
-// that behaves as ask already and nothing changes for it. The test pins that
-// reading: true is ask with no warning, false is ask with the warning. The
-// difference from the box's wording is recorded in amendment 119.
-func TestM6D19AcceptanceOldKeyActsAsAskAndWarns(t *testing.T) {
+// TestM6D19AcceptanceOldKeyTrueIsSilentAskFalseWarns is the third box:
+// require_approval_for_patches maps to ask. Entry point Load with a global file.
+// true maps to ask with no warning, and false maps to ask with a warning naming
+// policy.patch_approval. This is the operator's decision of 2026-12-16 (amendment
+// 115 (6), amendment 119 (1)); plan/milestones/milestone-6.md says the same in
+// lines 47 and 70.
+func TestM6D19AcceptanceOldKeyTrueIsSilentAskFalseWarns(t *testing.T) {
 	for _, tc := range []struct {
 		value string
 		warns bool

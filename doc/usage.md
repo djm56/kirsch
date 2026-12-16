@@ -1212,9 +1212,11 @@ You can decide ahead of time that some patches need no card. The setting is
 
 At any level a patch still asks when it touches a file on the build and CI list
 (a Makefile, `package.json`, `go.mod`, `scripts/`, `.github/` and others) or on
-your `policy.patch_ask_paths`, a path outside `policy.patch_auto_paths`, or when
-it changes more than `policy.patch_auto_max_lines` lines (200 by default). A patch
-to several files asks unless each file qualifies. A path on the denylist and
+your `policy.patch_ask_paths`, a path outside `policy.patch_auto_paths`, when it
+changes a file's mode or makes a new file executable, or when it changes more
+than `policy.patch_auto_max_lines` lines (200 by default). The cap is for one
+patch, not a total over several, and a delete counts every line of the file it
+removes. A patch to several files asks unless each file qualifies. A path on the denylist and
 anything under `.kirsch/` is refused outright, at every level; no level approves
 it. The keys, the lists and the glob syntax are in
 [`configuration.md`](configuration.md#patch-approval-levels).
