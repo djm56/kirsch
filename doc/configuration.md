@@ -137,8 +137,12 @@ the files are trusted, the warning also says to run `kirsch trust`.
 in the transcript when Kirsch starts, and is also written to the
 [debug log](#debug-log). That covers a value outside its range or of the wrong
 type, in the global file or the project file, a project value that is not applied,
-and a pair that broke. A warning about any other config key goes to the debug log
-only.
+and a pair that broke. Two warnings about `policy.deny` are shown the same way,
+because a dropped deny rule leaves a command unblocked: a refused entry, and a
+project `policy.deny` that is not a list of strings, which is dropped whole,
+including a list that holds one non-string element. A wrong-type `policy.deny`
+in the global file is not a warning: it is a load error, and Kirsch does not
+start. A warning about any other config key goes to the debug log only.
 
 **Pairs.** Two rules join keys that can each be in range and still break
 Kirsch: `compaction.keep_recent_turns` must be less than `compaction.min_turns`,

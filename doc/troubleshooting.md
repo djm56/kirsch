@@ -1232,11 +1232,19 @@ runner is accepted, and the bare `*` reason reads `would deny every command`.
 Its warning starts `policy.deny entry`.
 
 `kirsch trust` prints the refusal on standard error. The debug log and
-`kirsch doctor` show it too.
+`kirsch doctor` show it too. A refused `policy.deny` entry is also shown as a
+notice in the transcript when Kirsch starts, because a dropped deny entry leaves
+its command unblocked. So is a project `policy.deny` that is not a list of
+strings (a string, a table, or a list with a non-string element such as
+`["git push *", 5]`): the notice says the whole deny list from that file was
+ignored. The same mistake in the global file is a load error and Kirsch does not
+start. A refused allow entry is not shown at start, because the command then
+asks.
 
 If an allow entry with a wildcard used to run a command silently and now asks,
 the path check may be the cause: an argument it covers is a path outside the
-workspace, a denylisted file, or starts with `~`. See
+workspace, a denylisted file, starts with `~`, or has a `..` component (so
+`cat sub/../README.md` asks even though it stays inside the workspace). See
 [Allow entries](configuration.md#allow-entries-and-project-trust).
 
 If a command still asks after you added an entry, the entry may be refused, or

@@ -9,6 +9,7 @@ import (
 
 	"github.com/djm56/kirsch/internal/config"
 	"github.com/djm56/kirsch/internal/tool"
+	"github.com/djm56/kirsch/internal/workspace"
 )
 
 // TestDenyRefusedNoticesTakeOnlyDenyRefusals: of the warnings Load returns, only a
@@ -43,6 +44,65 @@ func TestDenyRefusedNoticeEscapesControlCharacters(t *testing.T) {
 	}
 	if !anyContains(notices, `\x1b`) {
 		t.Errorf("the escape sequence is not shown quoted: %q", notices)
+	}
+}
+
+// TestDenyListIgnoredNoticeEndToEnd: a project policy.deny that is not a list of
+// strings is dropped whole by Load, and through the real Load and buildApp path the
+// start-up notices say so. A list with one non-string element is dropped whole too,
+// so its good entry is lost, and the notice covers it.
+func TestDenyListIgnoredNoticeEndToEnd(t *testing.T) {
+	for name, body := range map[string]string{
+		"a string":               "[policy]\ndeny = \"git push *\"\n",
+		"a list with an integer": "[policy]\ndeny = [\"git push *\", 5]\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newTrustEnv(t, body)
+			_, notices, cfg := startup(t, e)
+			if len(cfg.Policy.Deny) != 0 {
+				t.Errorf("Deny = %q, want none (the list is dropped whole)", cfg.Policy.Deny)
+			}
+			if !anyContains(notices, "policy.deny must be a list of strings", "whole deny list from this file was ignored") {
+				t.Fatalf("no start-up notice for the ignored deny list: %q", notices)
+			}
+		})
+	}
+}
+
+// TestDenyListIgnoredNoticeEscapesControlCharacters: the file path in the notice
+// goes through visible, so a control character in it is shown quoted.
+func TestDenyListIgnoredNoticeEscapesControlCharacters(t *testing.T) {
+	got := denyListIgnoredNotices([]config.Warning{
+		{File: "a\x1b[2Jb/config.toml", Key: "policy.deny", Kind: config.WarnProjectIgnored, Msg: "policy.deny must be a list of strings; ignored"},
+		{File: "p.toml", Key: "context.project_files", Kind: config.WarnProjectIgnored, Msg: "other"},
+	})
+	if len(got) != 1 || strings.ContainsRune(got[0], 0x1b) || !strings.Contains(got[0], `\x1b`) {
+		t.Fatalf("notices = %q, want one with the escape shown quoted", got)
+	}
+}
+
+// TestGlobalDenyWrongTypeFailsLoud: a global policy.deny of the wrong type is not
+// dropped quietly. It is a decode error, so loadStartConfig fails and the program
+// does not start; it needs no start notice. A project file of the same shape is
+// the case that does (TestDenyListIgnoredNoticeEndToEnd).
+func TestGlobalDenyWrongTypeFailsLoud(t *testing.T) {
+	for name, deny := range map[string]string{"a string": `"git push *"`, "a list with an integer": `["git push *", 5]`} {
+		t.Run(name, func(t *testing.T) {
+			e := newTrustEnv(t, "")
+			global := filepath.Join(e.cfgHome, "kirsch", "config.toml")
+			body := fmt.Sprintf("[session]\nstorage_dir = %q\n[policy]\ndeny = %s\n", filepath.Join(e.dataRoot, "sessions"), deny)
+			if err := os.WriteFile(global, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			ws, err := workspace.Detect(e.dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			home, _ := os.UserHomeDir()
+			if _, _, err := loadStartConfig(ws, home); err == nil {
+				t.Fatal("loadStartConfig succeeded; a wrong-type global policy.deny must be a load error")
+			}
+		})
 	}
 }
 
