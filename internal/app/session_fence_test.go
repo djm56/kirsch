@@ -617,6 +617,7 @@ var knownUnfenced = map[string]string{
 	"App.SendStatusWarning":       "unfenced helper; its callers in package app are checked here",
 	"App.sendAsyncSequenceFenced": "fenced sender: its sendSequence call queues fenced items, which deliverItem delivers through deliverIfCurrent",
 	"App.AcquireLock":             "startup lock warnings (cmd/kirsch/main.go), before any turn",
+	"App.sendPatchLevelChanged":   "the status-bar level after the startup lock outcome (AcquireLock only), before any turn; the lock belongs to the process, not to a session generation",
 	"App.ResumeLastSession":       "startup session load (cmd/kirsch/main.go), before any turn",
 	"App.CheckOnboarding":         "startup onboarding check (cmd/kirsch/main.go), before any turn",
 	"App.Resolve":                 "known unfenced: the ApprovalResolvedMsg sent on the TUI's approval callback",
