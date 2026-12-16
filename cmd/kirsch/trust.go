@@ -350,6 +350,23 @@ func limitIgnoredNotices(warnings []config.Warning) []string {
 	return notices
 }
 
+// denyRefusedNotices returns the start-up notice for each policy.deny entry Load
+// refused, in order: warnings of kind config.WarnAllowRefused whose key is
+// "policy.deny". A refused deny entry is dropped, so it fails open: the operator
+// believes a command is blocked and it is not. Operator decision 2026-12-16: it is
+// shown as a transcript notice at start, not only logged. A refused allow entry
+// fails closed (the command asks) and keeps its own route. The text goes through
+// visible, so a control character or escape sequence in the entry is shown quoted.
+func denyRefusedNotices(warnings []config.Warning) []string {
+	var notices []string
+	for _, w := range warnings {
+		if w.Kind == config.WarnAllowRefused && w.Key == "policy.deny" {
+			notices = append(notices, visible(w.String()))
+		}
+	}
+	return notices
+}
+
 // announcePolicyNotices writes each start-up policy notice to the debug log and
 // queues it to the TUI as a transcript notice, in order. The notices are the ones
 // buildApp returns: first one for each project config that was ignored whole

@@ -530,7 +530,8 @@ func loadStartConfig(ws *workspace.Workspace, home string) (config.Config, []con
 // from, and the notices for announcePolicyNotices: first one for each project
 // config that Load ignored whole (warnings, see projectIgnoredNotices), then the
 // trust notices, then the limit warnings Load gave (a value out of range or of
-// the wrong type, see limitIgnoredNotices), then the warnings of
+// the wrong type, see limitIgnoredNotices), then one for each refused policy.deny
+// entry (denyRefusedNotices), then the warnings of
 // cfg.ResolveLimits, which it calls with the trust state before the App copies
 // cfg. run and the start-up tests share it: the order here is the order of a real
 // start.
@@ -540,6 +541,9 @@ func buildApp(ws *workspace.Workspace, cfg *config.Config, warnings []config.War
 	// A limit value Load did not take (out of range, wrong type) is shown as a
 	// notice as well as logged (operator decision 2026-12-16, amendment 117).
 	notices = append(notices, limitIgnoredNotices(warnings)...)
+	// A refused policy.deny entry is dropped and so fails open; it is shown too
+	// (operator decision 2026-12-16).
+	notices = append(notices, denyRefusedNotices(warnings)...)
 	// The tunable limits are resolved with the real trust state, before the App
 	// copies cfg: a project value that loosens a limit applies only when st.Trusted
 	// (Load left cfg with none of them). Their warnings (a value not applied, a pair
