@@ -348,10 +348,24 @@ Whatever the level, these always ask:
 - a change to several files, unless every file in it would be applied without
   asking;
 - a rename, which is checked on both its old path and its new path;
-- a change in which two files resolve to the same path (the same name, a
-  different case, a symlink and its target, or a rename source used again).
-  `apply_patch` refuses such a change outright, because a later part would act
-  on what an earlier part left behind.
+- a change in which two files resolve to the same file: the same name, a
+  different case, the composed and decomposed Unicode forms of a name (NFC and
+  NFD, such as `café.go` written with `é` or with `e` and a combining accent,
+  which macOS treats as one file), the dotless `ı` for `i`, a symlink and its
+  target, any other spelling the filesystem itself says is the same file, two
+  hard links of one file, or a rename source used again. `apply_patch` refuses
+  such a change outright, at every level including `ask`, because a later part
+  would act on what an earlier part left behind. Send one change per file. This
+  also refuses some changes a card could approve before, which now need one
+  change each: a rename chain in order (rename `b` to `c`, then `a` to `b`), a
+  delete of `b` followed by a rename of `a` onto `b`, and an edit of `b`
+  followed by a rename of `b` to `c`. Two hard links are refused although
+  changing one would not harm the other: the check cannot tell a hard link from
+  a second spelling of one name. Compatibility forms, such as a fullwidth letter
+  for its ASCII letter, are not treated as one name, because no supported
+  filesystem does. A file name that only Windows treats as another (a trailing
+  dot or space, an 8.3 short name) is not covered for a file that does not
+  exist yet; Windows is not supported.
 
 A path on the denylist (`.env`, `.env.*`, `*.pem`, `*.key`, the private-key
 files `id_rsa`, `id_dsa`, `id_ecdsa` and `id_ed25519`, and anything under `.git`,
@@ -362,7 +376,9 @@ patches. And a second Kirsch in the same workspace asks for every change,
 whatever its level. So does a Kirsch that could not take the workspace lock for
 any other reason: `/patches` and `/status` then say the lock is unavailable. A
 level above `ask` applies only once this Kirsch holds the lock, so every change
-asks until startup has taken it.
+asks until startup has taken it, and nothing is applied without asking once
+Kirsch has begun to quit. A change whose turn is cancelled after it was approved
+is not written.
 
 A stricter [agent profile](usage.md#agent-profiles) (careful or read-only)
 makes every change ask, and `/patches` is refused while one is in use.
@@ -415,8 +431,12 @@ or more, so `scripts/**` matches everything below `scripts`. A glob with no `/`
 matches only at the workspace root. A glob that is empty, starts with `/`,
 holds a `.` or `..` segment, an empty segment, a backslash, a control character
 or more than three `**` segments, or is longer than 256 bytes, is refused with a
-warning and dropped. Globs in `patch_ask_paths` are matched after case folding,
-so they hold back more; globs in `patch_auto_paths` are matched exactly.
+warning and dropped. Globs in `patch_ask_paths` are matched after case folding
+and Unicode normalisation, so `café/**` holds back a folder whose name is
+written with a composed `é` or with `e` and a combining accent, and the dotless
+`ı` counts as `i`; they hold back more. Globs in `patch_auto_paths` are matched
+exactly, so a path spelled differently from the glob (another case, the other
+normalisation form) is outside it and asks.
 
 ```toml
 # ~/.config/kirsch/config.toml
