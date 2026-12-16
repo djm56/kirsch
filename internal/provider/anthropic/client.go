@@ -72,6 +72,8 @@ type Options struct {
 	Log           *telemetry.Logger                                 // nil: disabled
 	Sleep         func(ctx context.Context, d time.Duration) error  // nil: a timer that honours ctx; a non-cancellation error from Sleep fails the stream as KindUnavailable
 	Lockout       func(status int, h http.Header, body []byte) bool // nil: no lockout signal known
+	MaxAttempts   int                                               // requests one Stream may send, provider.retry_attempts; 0: 3
+	IdleTimeout   time.Duration                                     // fail an attempt that receives no bytes for this long, provider.request_timeout_seconds; 0: 600 s. An idle timeout, never a cap on the whole response
 }
 
 // Client is a provider.Provider over one Messages endpoint.
@@ -88,6 +90,8 @@ type Client struct {
 	log           *telemetry.Logger
 	sleep         func(context.Context, time.Duration) error
 	lockout       func(int, http.Header, []byte) bool
+	maxAttempts   int
+	idleTimeout   time.Duration
 }
 
 var _ provider.Provider = (*Client)(nil)
@@ -122,6 +126,15 @@ func New(o Options) (*Client, error) {
 		return http.ErrUseLastResponse
 	}
 
+	maxAttempts := o.MaxAttempts
+	if maxAttempts < 1 {
+		maxAttempts = defaultMaxAttempts
+	}
+	idleTimeout := o.IdleTimeout
+	if idleTimeout <= 0 {
+		idleTimeout = defaultIdleTimeout
+	}
+
 	return &Client{
 		endpoint:      o.Endpoint,
 		baseURL:       strings.TrimSuffix(o.BaseURL, "/"),
@@ -135,6 +148,8 @@ func New(o Options) (*Client, error) {
 		log:           o.Log,
 		sleep:         o.Sleep,
 		lockout:       o.Lockout,
+		maxAttempts:   maxAttempts,
+		idleTimeout:   idleTimeout,
 	}, nil
 }
 
@@ -161,11 +176,18 @@ func (c *Client) fail(ctx context.Context, onEvent func(provider.StreamEvent), e
 // ctx.Err() unwrapped and emits nothing more, though EventRetrying events may
 // already have been sent.
 //
-// Retries: Stream sends at most maxAttempts requests. isRetryable says which
+// Retries: Stream sends at most c.maxAttempts requests. isRetryable says which
 // failures are retried and retryWait how long each wait lasts, including how a
 // Retry-After header is read and when it is refused. Before each wait Stream
 // sends an EventRetrying, which is not terminal. Nothing is retried once a 200
 // response has begun to stream. A cancelled ctx during a wait returns ctx.Err().
+//
+// Stalls: an attempt that receives no bytes for the idle timeout
+// (Options.IdleTimeout) fails with a "no data from the provider for N s" error.
+// The wait covers the response headers and each gap between reads of the body;
+// bytes arriving restart it, so a long response that keeps sending is never cut.
+// A stall before the headers is retried like any transient network failure; one
+// after the 200 headers is not, as with every failure of a stream that began.
 //
 // Failures carry an ErrorKind; see its constants. A 2xx other than 200 is
 // KindHTTP. Redirects are refused through CheckRedirect on a copy of the
@@ -183,7 +205,7 @@ func (c *Client) Stream(ctx context.Context, req provider.Request, onEvent func(
 	var lastStatus int
 	var lastNetErr error
 	var lastBody []byte
-	for attempt := 1; attempt <= maxAttempts; attempt++ {
+	for attempt := 1; attempt <= c.maxAttempts; attempt++ {
 		status, headers, body, retErr, retry := c.streamAttempt(ctx, attempt, reqBody, onEvent)
 		lastStatus = status
 		lastBody = body
@@ -194,7 +216,7 @@ func (c *Client) Stream(ctx context.Context, req provider.Request, onEvent func(
 		if !retry {
 			return retErr
 		}
-		if attempt < maxAttempts {
+		if attempt < c.maxAttempts {
 			wait, waitErr := c.retryWait(status, headers, attempt)
 			if waitErr != nil {
 				if e, isErr := waitErr.(*Error); isErr {
@@ -223,9 +245,14 @@ func (c *Client) Stream(ctx context.Context, req provider.Request, onEvent func(
 	}
 	var e *Error
 	if lastStatus == 429 {
-		e = &Error{Kind: KindRateLimited, Status: lastStatus, Attempts: maxAttempts, Message: withServerMessage("rate limited", c.serverMessage(lastBody))}
+		e = &Error{Kind: KindRateLimited, Status: lastStatus, Attempts: c.maxAttempts, Message: withServerMessage("rate limited", c.serverMessage(lastBody))}
 	} else {
-		e = &Error{Kind: KindUnavailable, Status: lastStatus, Attempts: maxAttempts, Message: withServerMessage("service unavailable", c.serverMessage(lastBody)), Err: lastNetErr}
+		msg := withServerMessage("service unavailable", c.serverMessage(lastBody))
+		if errors.Is(lastNetErr, errStalled) {
+			// The last attempt got nothing at all; say so rather than the generic text.
+			msg = lastNetErr.Error()
+		}
+		e = &Error{Kind: KindUnavailable, Status: lastStatus, Attempts: c.maxAttempts, Message: msg, Err: lastNetErr}
 	}
 	return c.fail(ctx, onEvent, e)
 }
@@ -233,10 +260,18 @@ func (c *Client) Stream(ctx context.Context, req provider.Request, onEvent func(
 // streamAttempt makes one request. Returns (status, headers, body, error, shouldRetry).
 // Emits error events for fatal failures.
 func (c *Client) streamAttempt(ctx context.Context, attempt int, reqBody []byte, onEvent func(provider.StreamEvent)) (int, http.Header, []byte, error, bool) {
-	resp, err := c.doRequest(ctx, reqBody)
+	// The request goes out on reqCtx, a child of ctx that the idle watch cancels
+	// when no bytes arrive for the idle timeout. ctx itself is never touched, so
+	// the ctx.Err() checks below still mean "the caller cancelled".
+	reqCtx, watch := newIdleWatch(ctx, c.idleTimeout)
+	defer watch.stop()
+	resp, err := c.doRequest(reqCtx, reqBody)
 	if err != nil {
 		if ctx.Err() != nil {
 			return 0, nil, nil, ctx.Err(), false
+		}
+		if watch.stalled.Load() {
+			err = watch.err() // no response headers in time; a timeout, so retried
 		}
 		if !c.isRetryable(0, err, false) {
 			e := &Error{Kind: KindUnavailable, Status: 0, Attempts: attempt, Message: "request failed: " + clip(err.Error(), 200), Err: err}
@@ -244,12 +279,14 @@ func (c *Client) streamAttempt(ctx context.Context, attempt int, reqBody []byte,
 		}
 		return 0, nil, nil, err, true
 	}
+	watch.touch() // the headers are bytes
+	respBody := idleReader{r: resp.Body, w: watch}
 	if resp.StatusCode == 200 {
 		defer func() { _ = resp.Body.Close() }()
-		err := c.decodeStream(ctx, resp.Body, attempt, onEvent)
+		err := c.decodeStream(ctx, respBody, attempt, onEvent)
 		return 200, resp.Header, nil, err, false
 	}
-	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
+	body, readErr := io.ReadAll(io.LimitReader(respBody, maxErrorBody))
 	_ = resp.Body.Close()
 	if readErr != nil && ctx.Err() == nil {
 		c.logErrorBodyReadFailed(readErr, resp.StatusCode)

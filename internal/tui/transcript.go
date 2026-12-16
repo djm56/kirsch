@@ -121,7 +121,7 @@ func (t *TextBlock) SourceText() string {
 }
 
 // ToolCard is one tool invocation. Out holds the full output: the preview is
-// capped at PreviewLines (10 lines) at render time, never to the stored data,
+// capped at ui.preview_lines (10 lines by default) at render time, never to the stored data,
 // because the transcript is "what the user saw" and the user can always open
 // the modal to see the full output.
 type ToolCard struct {

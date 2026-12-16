@@ -17,26 +17,47 @@ import (
 )
 
 const (
-	// maxOutputBytes is the reported output cap: the size Content is cut to,
-	// and the threshold against which Truncated and the elision marker are
-	// decided. Truncate (tool.go) is the single truncation mechanism in this
-	// path — it owns the marker, the rune/line-boundary safety, and the
-	// head/tail split that the model-facing output actually shows.
-	maxOutputBytes = 200 << 10
-
-	// writerSafetyCapBytes bounds capWriter's own buffering so a pathological
-	// command (e.g. `yes`) can't make Invoke hold unbounded memory. It is
-	// deliberately larger than maxOutputBytes: whenever real output exceeds
-	// maxOutputBytes, it still exceeds maxOutputBytes after passing through
-	// capWriter (since writerSafetyCapBytes > maxOutputBytes), so Truncate
-	// always sees over-cap input and always sets the marker and Truncated
-	// correctly. capWriter's own head/tail cut in Write is therefore a
-	// last-resort memory bound, not a second truncation decision — collapsing
-	// what used to be two competing cap points (capWriter's exact-200KB cut
-	// with no marker, and Truncate's 200KB cut with one) into a single
-	// reporting authority.
-	writerSafetyCapBytes = maxOutputBytes * 4
+	// writerSafetyMultiple sets capWriter's own buffering bound, in multiples of
+	// the output cap, so a pathological command (e.g. `yes`) can't make Invoke
+	// hold unbounded memory. The bound (writerSafetyCap) is deliberately larger
+	// than the cap: whenever real output exceeds the cap, it still exceeds it
+	// after passing through capWriter, so Truncate always sees over-cap input
+	// and always sets the marker and Truncated correctly. capWriter's own
+	// head/tail cut in Write is therefore a last-resort memory bound, not a
+	// second truncation decision — collapsing what used to be two competing cap
+	// points (capWriter's exact cut with no marker, and Truncate's cut with
+	// one) into a single reporting authority.
+	writerSafetyMultiple = 4
 )
+
+// commandLimits are the two run_command limits taken from the config for one
+// call. Their defaults, 200 KiB and 300 s, are those of config.Defaults.
+type commandLimits struct {
+	// outputBytes is the reported output cap in bytes (tools.command_output_kib):
+	// the size Content is cut to, and the threshold against which Truncated and the
+	// elision marker are decided. Truncate (tool.go) is the single truncation
+	// mechanism in this path — it owns the marker, the rune/line-boundary safety,
+	// and the head/tail split that the model-facing output actually shows.
+	outputBytes int
+	// maxTimeoutSeconds is the ceiling for timeout_seconds
+	// (tools.max_command_timeout_seconds).
+	maxTimeoutSeconds int
+}
+
+// writerSafetyCap returns the capWriter memory bound for the output cap.
+func (l commandLimits) writerSafetyCap() int { return l.outputBytes * writerSafetyMultiple }
+
+// commandLimits reads tools.command_output_kib and
+// tools.max_command_timeout_seconds from t.Config at call time. With no Config,
+// or values not set (a hand-built Config), they are the defaults.
+func (t *RunCommand) commandLimits() commandLimits {
+	l := config.Limits{}
+	if t.Config != nil {
+		l = t.Config.Limits()
+	}
+	l = l.WithDefaults()
+	return commandLimits{outputBytes: l.CommandOutputKiB << 10, maxTimeoutSeconds: l.MaxCommandTimeoutSeconds}
+}
 
 // CommandPolicy is what RunCommand asks before it runs a command. *policy.Policy
 // is one; the app passes an adapter that reads its current policy on every call,
@@ -49,7 +70,8 @@ type CommandPolicy interface {
 
 // RunCommand runs a shell command with policy approval.
 // Commands must be provided as explicit argv (no shell), environment is filtered
-// to remove secrets, and output is capped at 200KB.
+// to remove secrets, and output is capped at tools.command_output_kib (200 KiB by
+// default).
 type RunCommand struct {
 	WS           *workspace.Workspace
 	Config       *config.Config
@@ -73,9 +95,10 @@ func (t *RunCommand) Description() string {
 		"not a single string. The environment is filtered to remove secrets."
 }
 
-// Schema implements Tool.
+// Schema implements Tool. The timeout_seconds text states the configured
+// ceiling (tools.max_command_timeout_seconds).
 func (t *RunCommand) Schema() json.RawMessage {
-	return json.RawMessage(`{
+	return json.RawMessage(fmt.Sprintf(`{
   "type": "object",
   "properties": {
     "argv": {
@@ -89,12 +112,12 @@ func (t *RunCommand) Schema() json.RawMessage {
     },
     "timeout_seconds": {
       "type": "integer",
-      "description": "Command timeout in seconds. Maximum 300."
+      "description": "Command timeout in seconds. Maximum %d."
     }
   },
   "required": ["argv"],
   "additionalProperties": false
-}`)
+}`, t.commandLimits().maxTimeoutSeconds))
 }
 
 // Invoke implements Tool.
@@ -151,9 +174,9 @@ func (t *RunCommand) Invoke(ctx context.Context, raw json.RawMessage) Result {
 
 	// Resolve timeout. A missing or non-positive value falls back to the
 	// configured default_command_timeout_seconds, with a final hard fallback of
-	// 60s. Values above maxCommandTimeoutSeconds are refused so the schema,
-	// code ceiling, and plan §3 all agree.
-	const maxCommandTimeoutSeconds = 300
+	// 60s. Values above the configured ceiling (tools.max_command_timeout_seconds)
+	// are refused so the schema, code ceiling, and plan §3 all agree.
+	lim := t.commandLimits()
 	timeoutSeconds := in.TimeoutSeconds
 	if timeoutSeconds <= 0 {
 		if t.Config != nil {
@@ -163,9 +186,9 @@ func (t *RunCommand) Invoke(ctx context.Context, raw json.RawMessage) Result {
 			timeoutSeconds = 60
 		}
 	}
-	if timeoutSeconds > maxCommandTimeoutSeconds {
+	if timeoutSeconds > lim.maxTimeoutSeconds {
 		return Fail(KindToolInputInvalid,
-			"timeout_seconds exceeds maximum of %d", maxCommandTimeoutSeconds)
+			"timeout_seconds exceeds maximum of %d", lim.maxTimeoutSeconds)
 	}
 	timeout := time.Duration(timeoutSeconds) * time.Second
 
@@ -207,14 +230,14 @@ func (t *RunCommand) Invoke(ctx context.Context, raw json.RawMessage) Result {
 	// Create a writer that collects output and forwards chunks to ProgressSink.
 	// This avoids pipe-based I/O, which can hang if detached descendant processes
 	// survive the group kill and hold the write end open. Its cap is a memory
-	// safety bound, not the reported truncation point — see writerSafetyCapBytes.
+	// safety bound, not the reported truncation point — see writerSafetyMultiple.
 	// Prefer a sink injected for this invocation (used by the app to route chunks
 	// to the correct tool card); fall back to the struct-level sink for tests.
 	progressSink := progressSinkFrom(ctx)
 	if progressSink == nil {
 		progressSink = t.ProgressSink
 	}
-	outputWriter := &capWriter{cap: writerSafetyCapBytes, progressSink: progressSink}
+	outputWriter := &capWriter{cap: lim.writerSafetyCap(), progressSink: progressSink}
 	cmd.Stdout = outputWriter
 	cmd.Stderr = outputWriter
 
@@ -266,7 +289,7 @@ func (t *RunCommand) Invoke(ctx context.Context, raw json.RawMessage) Result {
 		// Command failed with non-zero exit.
 		if _, ok := waitErr.(*exec.ExitError); ok {
 			// The command ran but exited with an error; include its output.
-			content, truncated := Truncate(output, maxOutputBytes)
+			content, truncated := Truncate(output, lim.outputBytes)
 			return Result{
 				OK:             false,
 				Content:        content,
@@ -279,8 +302,8 @@ func (t *RunCommand) Invoke(ctx context.Context, raw json.RawMessage) Result {
 		return Fail(KindCommandFailed, "failed to run command: %v", waitErr)
 	}
 
-	// Success: return the output, capped at 200KB.
-	content, truncated := Truncate(output, maxOutputBytes)
+	// Success: return the output, capped at tools.command_output_kib.
+	content, truncated := Truncate(output, lim.outputBytes)
 	summary := "completed"
 	if truncated {
 		summary += " (output capped)"
@@ -294,9 +317,10 @@ func (t *RunCommand) Invoke(ctx context.Context, raw json.RawMessage) Result {
 // which could hang if detached descendant processes survive cancellation.
 //
 // capWriter's cap is a memory safety bound, not the truncation callers see:
-// Invoke constructs it with writerSafetyCapBytes (larger than maxOutputBytes)
-// and applies Truncate to its output afterwards. Truncate is what decides
-// Content, Truncated, and the elision marker. See writerSafetyCapBytes for
+// Invoke constructs it with a bound larger than the output cap
+// (commandLimits.writerSafetyCap) and applies Truncate to its output afterwards.
+// Truncate is what decides Content, Truncated, and the elision marker. See
+// writerSafetyMultiple for
 // why that ordering guarantees Truncate always fires correctly.
 type capWriter struct {
 	mu           sync.Mutex

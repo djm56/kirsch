@@ -1346,7 +1346,7 @@ func (m Model) handlePaste(s string) (tea.Model, tea.Cmd) {
 		// should find the answer here rather than infer it from mode().
 		return m, nil
 	}
-	if len(s) > PasteWarnBytes {
+	if len(s) > positiveOr(m.pasteWarnBytes, PasteWarnBytes) {
 		m.askConfirm(ConfirmState{
 			Prompt:  "Paste " + itoa(len(s)/1024) + "KB into the composer?",
 			Action:  ConfirmLargePaste,

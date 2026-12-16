@@ -7,18 +7,35 @@ import (
 	"os"
 	"strings"
 
+	"github.com/djm56/kirsch/internal/config"
 	"github.com/djm56/kirsch/internal/workspace"
 )
 
-// Read limits. plan §3.
+// Read limits. plan §3. DefaultMaxLines is the built-in value of
+// tools.read_file_default_lines; the value in force for a call comes from
+// ReadFile.Config.
 const (
 	MaxFileBytes    = 2 << 20 // 2MB
 	DefaultMaxLines = 500
 	BinarySniffLen  = 8 << 10
 )
 
+// toolLimits returns the effective limits from cfg, with the built-in defaults
+// for a nil cfg or any value not set (a Config not built by Load or Defaults).
+// Each tool that reads a limit calls it per Invoke, so a tool holds no copy.
+func toolLimits(cfg *config.Config) config.Limits {
+	if cfg == nil {
+		return config.Defaults().Limits()
+	}
+	return cfg.Limits().WithDefaults()
+}
+
 // ReadFile reads a text file from the workspace.
-type ReadFile struct{ WS *workspace.Workspace }
+type ReadFile struct {
+	WS *workspace.Workspace
+	// Config supplies tools.read_file_default_lines. Nil means the default.
+	Config *config.Config
+}
 
 type readFileInput struct {
 	Path      string `json:"path"`
@@ -113,8 +130,10 @@ func (t *ReadFile) Invoke(ctx context.Context, raw json.RawMessage) Result {
 	}
 
 	truncated := false
-	if in.EndLine == 0 && end-start+1 > DefaultMaxLines {
-		end = start + DefaultMaxLines - 1
+	// Without an end_line the read stops at tools.read_file_default_lines.
+	maxLines := toolLimits(t.Config).ReadFileDefaultLines
+	if in.EndLine == 0 && end-start+1 > maxLines {
+		end = start + maxLines - 1
 		truncated = true
 	}
 

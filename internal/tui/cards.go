@@ -27,6 +27,10 @@ type renderCtx struct {
 	G        Glyphs
 	Frame    int
 	ShowDur  bool
+	// PreviewLines is the lines a tool card preview shows (ui.preview_lines).
+	// Zero means the default, PreviewLines in styles.go, which is what a renderCtx
+	// built without the Model gets.
+	PreviewLines int
 	// LinkedApprovalOutcome is set when a tool card is linked to an approval.
 	// It carries the approval's outcome so the badge can be rendered at draw time.
 	LinkedApprovalOutcome ApprovalOutcome
@@ -269,7 +273,7 @@ func renderTool(c *ToolCard, ctx renderCtx) []string {
 		return out
 	}
 
-	// Preview: a fenced panel showing the first 10 lines. Tool cards are in preview
+	// Preview: a fenced panel showing the first ui.preview_lines lines (10 by default). Tool cards are in preview
 	// by default (ctx.Expanded = true). The `d` key opens the full output in a modal.
 	const indent = 2
 	outer := ctx.W - indent
@@ -278,9 +282,10 @@ func renderTool(c *ToolCard, ctx renderCtx) []string {
 		inner = 8
 	}
 
+	previewLines := positiveOr(ctx.PreviewLines, PreviewLines)
 	shown := c.Out
-	if len(shown) > PreviewLines {
-		shown = shown[:PreviewLines]
+	if len(shown) > previewLines {
+		shown = shown[:previewLines]
 	}
 
 	body := make([]string, 0, len(shown))
@@ -288,9 +293,9 @@ func renderTool(c *ToolCard, ctx renderCtx) []string {
 		body = append(body, " "+ctx.Sty.CodeBg(pad(truncEnd(ln, inner, ctx.G.Trunc), inner)))
 	}
 	out = append(out, box(indent, "", body, outer, ctx.Sty.Border, ctx)...)
-	if len(c.Out) > PreviewLines {
+	if len(c.Out) > previewLines {
 		out = append(out, strings.Repeat(" ", indent)+ctx.Sty.Muted(
-			fmt.Sprintf("‹%d of %s lines — d full output · Enter collapse›", PreviewLines, comma(len(c.Out)))))
+			fmt.Sprintf("‹%d of %s lines — d full output · Enter collapse›", previewLines, comma(len(c.Out)))))
 	}
 	return out
 }

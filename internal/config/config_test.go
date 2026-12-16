@@ -256,7 +256,11 @@ func TestProjectFileIsAnAllowlist(t *testing.T) {
 			wantKeys: []string{"unknown_table", "unknown_table.x"},
 			// ProjectConfigData is the runtime-only copy of the file's bytes
 			// (amendment 116); every file key is compared against the defaults.
-			check: func(c Config) bool { c.ProjectConfigData = nil; return reflect.DeepEqual(c, base) },
+			check: func(c Config) bool {
+				c.ProjectConfigData = nil
+				c.limits = base.limits // the limits' layer record is not a key (limits.go)
+				return reflect.DeepEqual(c, base)
+			},
 		},
 		{
 			name: "project_files is allowed",

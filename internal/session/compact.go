@@ -66,16 +66,58 @@ type Compaction struct {
 	Usage    agent.Usage // Token usage for the summary model call
 }
 
-// PlanCompaction returns the inclusive message-index range to replace for compaction.
+// CompactionLimits are the two turn counts that shape a compaction (config keys
+// compaction.keep_recent_turns and compaction.min_turns).
+type CompactionLimits struct {
+	// KeepRecentTurns is the number of most recent turns kept verbatim.
+	KeepRecentTurns int
+	// MinTurns is the fewest turns a conversation needs before it is compacted.
+	MinTurns int
+}
+
+// DefaultCompactionLimits returns the built-in limits: keep the last 4 turns,
+// compact from 6 turns up.
+func DefaultCompactionLimits() CompactionLimits {
+	return CompactionLimits{KeepRecentTurns: 4, MinTurns: 6}
+}
+
+// safe returns l with a value below 1 replaced by its default, so the planner
+// never indexes out of range. It does not enforce keep < min: PlanCompactionLimits
+// checks the range it computes instead, and the config layer guarantees the pair.
+func (l CompactionLimits) safe() CompactionLimits {
+	d := DefaultCompactionLimits()
+	if l.KeepRecentTurns < 1 {
+		l.KeepRecentTurns = d.KeepRecentTurns
+	}
+	if l.MinTurns < 1 {
+		l.MinTurns = d.MinTurns
+	}
+	return l
+}
+
+// PlanCompaction returns the inclusive message-index range to replace for compaction,
+// with the built-in limits (keep the last 4 turns, compact from 6 turns up). See
+// PlanCompactionLimits.
+func PlanCompaction(msgs []agent.Message) (from, to int, ok bool) {
+	return PlanCompactionLimits(msgs, DefaultCompactionLimits())
+}
+
+// PlanCompactionLimits returns the inclusive message-index range to replace for
+// compaction, under the given limits.
 //
 // A "turn" starts at a user message containing a BlockText block (a user prompt).
 // A user message containing only tool results continues the current turn.
 //
 // The function returns:
 //   - from: index 1 (keeps index 0 verbatim, compaction starts from index 1)
-//   - to: the index just before the first message of the 4th-from-last turn
-//   - ok: false when there is nothing to compact (<6 turns or empty range)
-func PlanCompaction(msgs []agent.Message) (from, to int, ok bool) {
+//   - to: the index just before the first message of the lim.KeepRecentTurns-th-from-last turn
+//   - ok: false when there is nothing to compact (fewer than lim.MinTurns turns,
+//     or an empty range)
+//
+// A limit below 1 is read as its default. Values that leave no valid range (for
+// example more turns to keep than there are turns) give ok false, never a panic.
+func PlanCompactionLimits(msgs []agent.Message, lim CompactionLimits) (from, to int, ok bool) {
+	lim = lim.safe()
 	if len(msgs) == 0 {
 		return 0, 0, false
 	}
@@ -99,19 +141,23 @@ func PlanCompaction(msgs []agent.Message) (from, to int, ok bool) {
 		}
 	}
 
-	// Fewer than 6 turns: report not ok. From 6 turns up, message 0 and the
-	// last 4 turns are kept and everything between them is compacted.
-	if len(turnStarts) < 6 {
+	// Fewer than MinTurns turns (6 by default): report not ok. From MinTurns up,
+	// message 0 and the last KeepRecentTurns turns (4 by default) are kept and
+	// everything between them is compacted.
+	if len(turnStarts) < lim.MinTurns {
 		return 0, 0, false
 	}
 
 	// from = 1: message 0 is outside the compacted range; compaction starts at index 1.
 	from = 1
 
-	// to: index just before the first message of the 4th-from-last turn.
-	// We want to keep the last 4 turns verbatim.
-	// 4th-from-last turn starts at turnStarts[len(turnStarts)-4].
-	toTurnIdx := len(turnStarts) - 4
+	// to: index just before the first message of the KeepRecentTurns-th-from-last
+	// turn, which starts at turnStarts[len(turnStarts)-KeepRecentTurns]. The index
+	// is checked because a caller may pass keep above the turn count.
+	toTurnIdx := len(turnStarts) - lim.KeepRecentTurns
+	if toTurnIdx < 0 {
+		return 0, 0, false
+	}
 	to = turnStarts[toTurnIdx] - 1
 
 	// Ensure the range is valid (from <= to).
@@ -147,11 +193,18 @@ func PlanCompaction(msgs []agent.Message) (from, to int, ok bool) {
 // measure the compacted result against any budget. All thinking blocks are
 // dropped from the summary request.
 func Compact(ctx context.Context, m agent.Model, msgs []agent.Message, maxTokens int) (*Compaction, error) {
-	req, ok := SummaryRequest(msgs, maxTokens)
+	return CompactLimits(ctx, m, msgs, maxTokens, DefaultCompactionLimits())
+}
+
+// CompactLimits is Compact under the given limits: the range comes from
+// PlanCompactionLimits, and "fewer than 6 turns" above reads "fewer than
+// lim.MinTurns turns".
+func CompactLimits(ctx context.Context, m agent.Model, msgs []agent.Message, maxTokens int, lim CompactionLimits) (*Compaction, error) {
+	req, ok := SummaryRequestLimits(msgs, maxTokens, lim)
 	if !ok {
 		return nil, ErrNothingToCompact
 	}
-	from, to, _ := PlanCompaction(msgs)
+	from, to, _ := PlanCompactionLimits(msgs, lim)
 
 	// Collect the summary text from the model's response.
 	// Usage is captured even if later errors occur (stream, cancellation, or validation).
@@ -239,7 +292,12 @@ func Compact(ctx context.Context, m agent.Model, msgs []agent.Message, maxTokens
 // wants the size of the request before sending it, such as the app's check
 // that it fits a model's context window, reads it from here.
 func SummaryRequest(msgs []agent.Message, maxTokens int) (req agent.Request, ok bool) {
-	from, to, ok := PlanCompaction(msgs)
+	return SummaryRequestLimits(msgs, maxTokens, DefaultCompactionLimits())
+}
+
+// SummaryRequestLimits is SummaryRequest under the given limits.
+func SummaryRequestLimits(msgs []agent.Message, maxTokens int, lim CompactionLimits) (req agent.Request, ok bool) {
+	from, to, ok := PlanCompactionLimits(msgs, lim)
 	if !ok {
 		return agent.Request{}, false
 	}

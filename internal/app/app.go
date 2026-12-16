@@ -805,23 +805,45 @@ func New(ws *workspace.Workspace, cfg config.Config, log *telemetry.Logger) *App
 		rootCtx:          ctx,
 		rootCancel:       cancel,
 		approvals:        make(map[int64]*approval),
-		providerBuilder:  defaultProviderBuilder,
 		catalog:          model.Embedded(),
 		loadProjectCtxFn: prompt.LoadProjectContext,
 		conv:             &agent.Conversation{},
 		touchedFilesSeen: make(map[string]bool),
 	}
+	a.providerBuilder = a.defaultProviderBuilder
 	a.polFlags = a.configPolicyFlags()
 	a.pol = a.buildPolicy(a.polFlags)
 	a.modelInfo = func(id string) model.ModelInfo { return a.catalog.Lookup(id) }
-	a.reg.Register(&tool.ReadFile{WS: ws})
-	a.reg.Register(&tool.ListFiles{WS: ws})
-	a.reg.Register(&tool.SearchCode{WS: ws})
+	a.reg.Register(&tool.ReadFile{WS: ws, Config: &a.cfg})
+	a.reg.Register(&tool.ListFiles{WS: ws, Config: &a.cfg})
+	a.reg.Register(&tool.SearchCode{WS: ws, Config: &a.cfg})
 	a.reg.Register(&tool.GitStatus{WS: ws})
 	a.reg.Register(&tool.GitDiff{WS: ws})
 	a.reg.Register(&tool.ApplyPatch{WS: ws, Approver: &approvalAdapter{app: a}})
 	a.reg.Register(&tool.RunCommand{WS: ws, Config: &a.cfg, Policy: appCommandPolicy{app: a}, Approver: &approvalAdapter{app: a}, ProgressSink: nil})
 	return a
+}
+
+// limits returns the fifteen effective limits from the App's config, with any
+// unset value (a Config not built by config.Load or config.Defaults) read as its
+// built-in default. It reads a.cfg, which is never written after New.
+func (a *App) limits() config.Limits { return a.cfg.Limits().WithDefaults() }
+
+// compactionLimits returns the two compaction turn counts the session package
+// plans with, from the compaction.* keys.
+func (a *App) compactionLimits() session.CompactionLimits {
+	l := a.limits()
+	return session.CompactionLimits{KeepRecentTurns: l.CompactionKeepRecentTurns, MinTurns: l.CompactionMinTurns}
+}
+
+// turnLimits returns the agent.* keys as the agent package's TurnLimits.
+func (a *App) turnLimits() *agent.TurnLimits {
+	l := a.limits()
+	return &agent.TurnLimits{
+		MaxToolRounds:      l.MaxToolRounds,
+		UnknownToolRetries: l.UnknownToolRetries,
+		LoopThreshold:      l.LoopThreshold,
+	}
 }
 
 // SetCatalog replaces the model catalog the App reads. A nil catalog is ignored
@@ -2392,6 +2414,7 @@ func (a *App) Submit(userText string, getenv func(string) string) {
 		MaxTokens: info.MaxOutput,
 		System:    a.promptState(),
 		Recorder:  store,
+		Limits:    a.turnLimits(),
 	}
 
 	// The tool specs are part of the request size, so attach the executor before
@@ -2460,9 +2483,14 @@ func projectTypeName(types []workspace.ProjectType) string {
 	return string(types[0])
 }
 
-// defaultProviderBuilder constructs the real Anthropic/opencode HTTP client.
-func defaultProviderBuilder(endpoint string, ep config.EndpointConfig, key, version, sessionID string, log *telemetry.Logger) (provider.Provider, error) {
+// defaultProviderBuilder constructs the real Anthropic/opencode HTTP client. It is
+// a method so the client gets provider.retry_attempts and
+// provider.request_timeout_seconds (an idle timeout) from the App's config.
+func (a *App) defaultProviderBuilder(endpoint string, ep config.EndpointConfig, key, version, sessionID string, log *telemetry.Logger) (provider.Provider, error) {
+	l := a.limits()
 	return anthropic.New(anthropic.Options{
+		MaxAttempts:   l.ProviderRetryAttempts,
+		IdleTimeout:   time.Duration(l.ProviderRequestTimeoutSeconds) * time.Second,
 		Endpoint:      endpoint,
 		BaseURL:       ep.BaseURL,
 		Auth:          ep.Auth,
@@ -2841,7 +2869,7 @@ func (a *App) RunTurn(ag *agent.Agent, conv *agent.Conversation, userText string
 		if budget < 0 {
 			budget = 0
 		}
-		threshold := budget * 75 / 100
+		threshold := budget * a.limits().CompactionTriggerPercent / 100
 
 		if compParams.estimatedTokens > threshold {
 			// The trigger above is measured against the main model's window.
@@ -2857,7 +2885,7 @@ func (a *App) RunTurn(ag *agent.Agent, conv *agent.Conversation, userText string
 			// resolveCompaction sets a notice only when there is something to
 			// compact, and it is handed to the outbox here, before the summary
 			// request is sent.
-			if _, _, ok := session.PlanCompaction(conv.Messages); ok {
+			if _, _, ok := session.PlanCompactionLimits(conv.Messages, a.compactionLimits()); ok {
 				announce := []tea.Msg{tui.CompactingMsg{}}
 				if target.notice != "" {
 					announce = []tea.Msg{tui.NoticeMsg{Text: target.notice}, tui.CompactingMsg{}}
@@ -3675,7 +3703,7 @@ func (a *App) resolveCompaction(getenv func(string) string, mainModel agent.Mode
 	if name == main {
 		return onMain
 	}
-	if _, _, ok := session.PlanCompaction(conv.Messages); !ok {
+	if _, _, ok := session.PlanCompactionLimits(conv.Messages, a.compactionLimits()); !ok {
 		return onMain
 	}
 
@@ -3687,7 +3715,7 @@ func (a *App) resolveCompaction(getenv func(string) string, mainModel agent.Mode
 
 	info := a.modelInfo(ep.Model)
 	maxTokens := min(info.MaxOutput, outputReserve)
-	req, _ := session.SummaryRequest(conv.Messages, maxTokens)
+	req, _ := session.SummaryRequestLimits(conv.Messages, maxTokens, a.compactionLimits())
 	estimated := estimateTokens(req.System, "", &agent.Conversation{Messages: req.Messages}, emptyTools{})
 	if estimated > info.ContextWindow-maxTokens {
 		onMain.notice = fmt.Sprintf("compaction does not fit %s; compacting on %s", name, main)
@@ -3701,9 +3729,9 @@ func (a *App) resolveCompaction(getenv func(string) string, mainModel agent.Mode
 // compaction.applied. maxTokens caps the summary request's output.
 //
 // It returns the applied Compaction (including its Usage) on success. It returns
-// session.ErrNothingToCompact, with a nil Compaction, when there are fewer than 6
-// turns, an error wrapping context.Canceled when the turn was cancelled, and another
-// error on model or provider failure. On any error conv and the store are untouched.
+// session.ErrNothingToCompact, with a nil Compaction, when there are fewer than
+// compaction.min_turns turns (6 by default), an error wrapping context.Canceled
+// when the turn was cancelled, and another error on model or provider failure. On any error conv and the store are untouched.
 // On every error after the model call began the Compaction is still non-nil, so the
 // caller can record its Usage; it was not applied and must not be used for anything
 // else. A cancel after the summary arrived returns a Compaction that also carries
@@ -3720,7 +3748,7 @@ func (a *App) resolveCompaction(getenv func(string) string, mainModel agent.Mode
 // Callers that bypass Submit and ManualCompact, as tests do, must keep to the
 // same rule themselves.
 func (a *App) runCompaction(ctx context.Context, am agent.Model, conv *agent.Conversation, maxTokens int) (*session.Compaction, error) {
-	comp, err := session.Compact(ctx, am, conv.Messages, maxTokens)
+	comp, err := session.CompactLimits(ctx, am, conv.Messages, maxTokens, a.compactionLimits())
 	// comp may be non-nil even on error, carrying usage from the stream.
 	// Return early on error, but allow callers to record usage from comp before
 	// they switch on the error type.

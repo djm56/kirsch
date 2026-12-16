@@ -54,11 +54,12 @@ const StopMaxTokens = "max_tokens"
 const cutOffResultContent = "not run: the reply was cut off at the output limit before this call was complete; send it again with smaller input, or split the work into smaller steps"
 
 // defaultMaxToolRounds is the default number of tool rounds a Turn is allowed
-// before the max-turn guard trips.
+// before the max-turn guard trips (config key agent.max_tool_rounds).
 const defaultMaxToolRounds = 25
 
-// maxHallucinationRetries is the number of retries the model gets for
-// hallucinated tool names before Turn returns ErrToolNameHallucination.
+// maxHallucinationRetries is the default number of retries the model gets for
+// hallucinated tool names before Turn returns ErrToolNameHallucination (config
+// key agent.unknown_tool_retries).
 const maxHallucinationRetries = 2
 
 // Role is the role of a message sender.
@@ -385,6 +386,48 @@ type Conversation struct {
 	Messages []Message
 }
 
+// TurnLimits are the three configurable limits of a Turn (config keys
+// agent.max_tool_rounds, agent.unknown_tool_retries and agent.loop_threshold).
+// They are plain values passed in at construction, never package variables, so
+// turns with different limits can run side by side.
+type TurnLimits struct {
+	// MaxToolRounds is the number of tool rounds a Turn may use before it returns
+	// ErrMaxTurnsExceeded. A value below 1 means the default, defaultMaxToolRounds.
+	MaxToolRounds int
+	// UnknownToolRetries is the number of retries the model gets for unknown tool
+	// names. Zero is a real value (no retry); a negative value means the default,
+	// maxHallucinationRetries.
+	UnknownToolRetries int
+	// LoopThreshold is the run length at which a repeated call is put to the
+	// user. A value below 1 means the default, loopThreshold.
+	LoopThreshold int
+}
+
+// DefaultTurnLimits returns the built-in limits, the values the agent used
+// before the keys existed.
+func DefaultTurnLimits() TurnLimits {
+	return TurnLimits{
+		MaxToolRounds:      defaultMaxToolRounds,
+		UnknownToolRetries: maxHallucinationRetries,
+		LoopThreshold:      loopThreshold,
+	}
+}
+
+// effective returns l with every unset value replaced by its default.
+func (l TurnLimits) effective() TurnLimits {
+	d := DefaultTurnLimits()
+	if l.MaxToolRounds < 1 {
+		l.MaxToolRounds = d.MaxToolRounds
+	}
+	if l.UnknownToolRetries < 0 {
+		l.UnknownToolRetries = d.UnknownToolRetries
+	}
+	if l.LoopThreshold < 1 {
+		l.LoopThreshold = d.LoopThreshold
+	}
+	return l
+}
+
 // Agent implements the turn state machine for multi-turn conversations.
 type Agent struct {
 	// Model is the provider interface.
@@ -400,6 +443,9 @@ type Agent struct {
 	// keeps the prompt cache friendly. The plan requires the prompt on every
 	// request; storing it on the Agent is a spec-silent design choice.
 	System string
+	// Limits are the turn limits. Nil means the built-in defaults; a non-nil value
+	// is used as given, with TurnLimits' rules for unset fields.
+	Limits *TurnLimits
 }
 
 // Turn runs one user turn: it adds userText to conv, calls the model, invokes the
@@ -472,11 +518,15 @@ func (a *Agent) Turn(ctx context.Context, conv *Conversation, userText string, e
 
 	toolRounds := 0
 	hallucinationRetries := 0
-	guard := &loopGuard{}
+	limits := DefaultTurnLimits()
+	if a.Limits != nil {
+		limits = a.Limits.effective()
+	}
+	guard := &loopGuard{threshold: limits.LoopThreshold}
 
 	for {
-		if toolRounds >= defaultMaxToolRounds {
-			return fmt.Errorf("%w: %d tool rounds exceeded limit of %d", ErrMaxTurnsExceeded, toolRounds, defaultMaxToolRounds)
+		if toolRounds >= limits.MaxToolRounds {
+			return fmt.Errorf("%w: %d tool rounds exceeded limit of %d", ErrMaxTurnsExceeded, toolRounds, limits.MaxToolRounds)
 		}
 
 		req := Request{
@@ -543,7 +593,7 @@ func (a *Agent) Turn(ctx context.Context, conv *Conversation, userText string, e
 		toolRounds++
 		if hasHallucination {
 			hallucinationRetries++
-			if hallucinationRetries > maxHallucinationRetries {
+			if hallucinationRetries > limits.UnknownToolRetries {
 				return fmt.Errorf("%w: model produced unknown tool names %d times", ErrToolNameHallucination, hallucinationRetries)
 			}
 		}

@@ -13,10 +13,13 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/djm56/kirsch/internal/config"
 	"github.com/djm56/kirsch/internal/workspace"
 )
 
-// Search limits. plan §3.
+// Search limits. plan §3. DefaultMaxResults is the built-in value of
+// tools.search_max_results; the value in force for a call comes from
+// SearchCode.Config.
 const (
 	DefaultMaxResults = 50
 	MaxMatchTextLen   = 200
@@ -33,6 +36,8 @@ type SearchCode struct {
 	// ForcePureGo disables the ripgrep backend. Used by the differential test
 	// to run both on one machine.
 	ForcePureGo bool
+	// Config supplies tools.search_max_results. Nil means the default.
+	Config *config.Config
 }
 
 type searchCodeInput struct {
@@ -60,17 +65,17 @@ func (t *SearchCode) Description() string {
 
 // Schema implements Tool.
 func (t *SearchCode) Schema() json.RawMessage {
-	return json.RawMessage(`{
+	return json.RawMessage(fmt.Sprintf(`{
   "type": "object",
   "properties": {
     "query":       {"type": "string",  "description": "Text to find. Literal unless regex is true."},
     "regex":       {"type": "boolean", "description": "Interpret query as a regular expression."},
     "glob":        {"type": "string",  "description": "Limit to paths matching this glob, e.g. *.go"},
-    "max_results": {"type": "integer", "description": "Maximum matches to return. Defaults to 50."}
+    "max_results": {"type": "integer", "description": "Maximum matches to return. Defaults to %d; a larger value is capped at %d."}
   },
   "required": ["query"],
   "additionalProperties": false
-}`)
+}`, toolLimits(t.Config).SearchMaxResults, toolLimits(t.Config).SearchMaxResults))
 }
 
 // Invoke implements Tool.
@@ -82,8 +87,11 @@ func (t *SearchCode) Invoke(ctx context.Context, raw json.RawMessage) Result {
 	if strings.TrimSpace(in.Query) == "" {
 		return Fail(KindToolInputInvalid, "query is required and cannot be empty")
 	}
-	if in.MaxResults <= 0 {
-		in.MaxResults = DefaultMaxResults
+	// tools.search_max_results is both the default for an absent or non-positive
+	// max_results and the cap on a larger one (amendment 115, open question 5).
+	maxResults := toolLimits(t.Config).SearchMaxResults
+	if in.MaxResults <= 0 || in.MaxResults > maxResults {
+		in.MaxResults = maxResults
 	}
 	if in.Regex {
 		if _, err := regexp.Compile(in.Query); err != nil {

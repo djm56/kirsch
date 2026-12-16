@@ -133,6 +133,13 @@ type Options struct {
 	// ui.render_markdown, ui-spec §3.2). The zero value draws every reply plain.
 	RenderMarkdown bool
 
+	// PasteWarnBytes is the paste size above which the user is asked first (config
+	// key ui.paste_warn_kib times 1024). PreviewLines is the lines a tool card
+	// preview shows (ui.preview_lines). Each zero value means the built-in default,
+	// the constants of the same name in styles.go.
+	PasteWarnBytes int
+	PreviewLines   int
+
 	// Commands are the custom Markdown commands loaded at start. Nil means none.
 	Commands []command.Command
 }
@@ -154,6 +161,11 @@ type Model struct {
 	// replies; see mdCache for why it is a pointer.
 	renderMD bool
 	md       *mdCache
+
+	// pasteWarnBytes and previewLines are Options.PasteWarnBytes and
+	// Options.PreviewLines, already defaulted: never zero for a Model built by New.
+	pasteWarnBytes int
+	previewLines   int
 
 	tr         Transcript
 	sel        ItemID
@@ -301,6 +313,14 @@ type itemRow struct {
 	N     int
 }
 
+// positiveOr returns v when it is above zero, otherwise def.
+func positiveOr(v, def int) int {
+	if v > 0 {
+		return v
+	}
+	return def
+}
+
 // New builds a Model with an empty transcript.
 func New(o Options) Model {
 	if o.Now == nil {
@@ -319,6 +339,8 @@ func New(o Options) Model {
 		caps:           o.Caps,
 		rend:           rend,
 		renderMD:       o.RenderMarkdown,
+		pasteWarnBytes: positiveOr(o.PasteWarnBytes, PasteWarnBytes),
+		previewLines:   positiveOr(o.PreviewLines, PreviewLines),
 		md:             newMdCache(),
 		sty:            NewStyles(rend, o.Caps.Colour),
 		gly:            NewGlyphs(o.Caps.Unicode),
@@ -569,6 +591,8 @@ func (m *Model) relayout(lay Layout) {
 			G:        m.gly,
 			Frame:    m.frame,
 			ShowDur:  lay.ShowDuration,
+
+			PreviewLines: m.previewLines,
 		}
 
 		// If this is a tool card with a linked approval, resolve the approval's outcome.

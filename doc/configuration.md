@@ -40,7 +40,8 @@ before it.
 1. **Built-in defaults.** The values in the key reference below.
 2. **Global file.** Your personal settings.
 3. **Project file.** Accepts `context.project_files`, the tightening values in
-   `[policy]`, and `policy.allow`, which applies only once you trust the
+   `[policy]`, the [tunable limits](#tunable-limits) other than `[ui]`, and
+   `policy.allow`, which applies only once you trust the
    project's files (the config, the commands and the agent profiles) exactly as
    they are. Every other key in it is ignored, with a warning that names the key.
    The warning goes to the [debug log](#debug-log). The rules are in
@@ -69,8 +70,10 @@ A project file may set these keys and no others:
 - `policy.require_approval_for_patches` and `policy.require_approval_for_commands`,
   taken only when they are `true`.
 - `policy.allow_session_scoped_grants`, taken only when it is `false`.
+- The [tunable limits](#tunable-limits) of `[agent]`, `[compaction]`, `[tools]`
+  and `[provider]`, under the rules in that section. `[ui]` is global only.
 
-The last two pairs can only tighten the policy, so they need no trust. A
+The two `require_approval` keys and `allow_session_scoped_grants` can only tighten the policy, so they need no trust. A
 project file may not set `policy.env_passthrough` or
 `policy.default_command_timeout_seconds` at all, whatever the value. A value
 of the wrong type is ignored too. Each ignored key gets a warning that names
@@ -92,6 +95,76 @@ inside the workspace.
 
 A project file that sets a key whose name looks like a credential stops
 startup. See [Secrets](#secrets).
+
+## Tunable limits
+
+Fifteen limits are keys you can set. Each has a default equal to the value
+Kirsch used before the key existed, and a range. The key reference lists them
+under `[agent]`, `[compaction]`, `[tools]`, `[provider]` and `[ui]`.
+
+**Out-of-range values.** A value outside its range is ignored, with a warning
+that names the key and the range, and the value from the layer below is kept.
+Kirsch never clamps a value to the nearest end of the range. This holds in each
+file separately. A value of the wrong type in a project file is ignored the same
+way.
+
+**What a project file may do.** A project file is repository content, so it may
+make a limit tighter without trust and loosen one only after you trust the
+project's files (see [Allow entries and project trust](#allow-entries-and-project-trust)).
+Each key follows one of three rules:
+
+- *Lower is tighter.* A project file may set the value at or below the value from
+  the layers beneath it without trust, and above it only after trust:
+  `agent.max_tool_rounds`, `agent.unknown_tool_retries`, `agent.loop_threshold`,
+  `tools.command_output_kib`, `tools.max_command_timeout_seconds`,
+  `tools.read_file_default_lines`, `tools.search_max_results`,
+  `tools.list_max_entries` and `provider.retry_attempts`.
+- *Trust for either direction.* Neither direction is plainly safer, so a project
+  file may change the key only after trust: `compaction.trigger_percent`,
+  `compaction.keep_recent_turns`, `compaction.min_turns` and
+  `provider.request_timeout_seconds`.
+- *Global only.* `ui.paste_warn_kib` and `ui.preview_lines`. A project file's
+  value is ignored with the warning any key outside the project file's allowed
+  set gets.
+
+A project value that is not applied gets a warning that names the key. Until
+the files are trusted, the warning also says to run `kirsch trust`.
+
+**Where the warnings appear.** Every warning about a limit is shown as a notice
+in the transcript when Kirsch starts, and is also written to the
+[debug log](#debug-log). That covers a value outside its range or of the wrong
+type, in the global file or the project file, a project value that is not applied,
+and a pair that broke. A warning about any other config key goes to the debug log
+only.
+
+**Pairs.** Two rules join keys that can each be in range and still break
+Kirsch: `compaction.keep_recent_turns` must be less than `compaction.min_turns`,
+and `policy.default_command_timeout_seconds` must not be more than
+`tools.max_command_timeout_seconds`. They are checked after the layers are
+merged. When they fail, Kirsch finds the highest layer (the project file, then
+the global file) that set either key of the pair, ignores that layer's values for
+the pair's keys, warns with both key names, and keeps the values from the layer
+below. If the pair is still broken, it does the same for the next layer, down to
+the built-in values, which always satisfy it.
+
+Example. A global file that lowers a limit, and a project file that tries to
+change two:
+
+```toml
+# ~/.config/kirsch/config.toml
+[agent]
+max_tool_rounds = 40
+```
+
+```toml
+# <workspace>/.kirsch/config.toml
+[agent]
+max_tool_rounds = 20      # lower: applies at once
+loop_threshold = 8        # higher than the default 3: ignored until you trust the project
+```
+
+Unknown keys still give a warning and never stop startup. A key whose name looks
+like a credential still stops it (see [Secrets](#secrets)).
 
 ## Secrets
 
@@ -133,6 +206,8 @@ Keys are written with their full dotted name, as they appear in the file.
 | Key | Default | Valid values | Scope | What it does |
 |---|---|---|---|---|
 | `provider.default` | `"opencode"` | The name of an endpoint defined under `[provider]`, built-in or your own | Global | Chooses the endpoint that serves model turns. Startup fails when no endpoint has this name. |
+| `provider.retry_attempts` | `3` | A whole number from `1` to `6` | Global; a project file may lower it, and raise it only after trust | The number of requests one model call may send, the first included, so `3` is two retries. A value outside the range is ignored with a warning. |
+| `provider.request_timeout_seconds` | `600` | A whole number from `30` to `3600` | Global; a project file may change it only after trust | How long a model request may go with no bytes arriving before it fails with `no data from the provider for N s`. It covers the wait for the reply to begin and each gap between the pieces of the reply. It is a stall timeout, not a cap on the whole reply: a long reply that keeps arriving is never cut by it. A request that stalls before the reply begins is retried, within `provider.retry_attempts`, like other network failures; one that stalls partway through a reply is not retried. A value outside the range is ignored with a warning. |
 
 Each endpoint has the fields below. The built-in endpoints are
 `opencode` and `anthropic`, and the table gives their defaults. You may define
@@ -176,19 +251,24 @@ in force; see [Agent profiles](usage.md#agent-profiles).
 
 | Key | Default | Valid values | Scope | What it does |
 |---|---|---|---|---|
-| `policy.default_command_timeout_seconds` | `60` | A whole number from `1` to `300` | Global | The timeout for a command the agent runs, when the agent names no timeout of its own. |
+| `policy.default_command_timeout_seconds` | `60` | A whole number of `1` or more, and not more than `tools.max_command_timeout_seconds` (`300` by default) | Global | The timeout for a command the agent runs, when the agent names no timeout of its own. When this value is above `tools.max_command_timeout_seconds`, Kirsch ignores the keys of the pair set in the highest layer that set either one, with a notice naming both keys, and the next lower layer's values stand. If the global file alone breaks the rule, both its keys are dropped and the built-in `60` and `300` apply. If a project file lowers the maximum below the global default, the project value is ignored. |
 | `policy.require_approval_for_patches` | `true` | `true` or `false` | Global; a project file may set `true` | Whether applying a file change asks for your approval first. In this version every file change asks, whatever this is set to. See below. |
 | `policy.require_approval_for_commands` | `true` | `true` or `false` | Global; a project file may set `true` | Whether running a command asks for your approval first. Some commands always ask. See below. |
 | `policy.allow_session_scoped_grants` | `true` | `true` or `false` | Global; a project file may set `false` | Whether an approval can be granted for the rest of the session, not only once. Only commands can be granted: a file change and a shell are never granted. Grants are also off while another Kirsch is running in the same workspace. |
 | `policy.env_passthrough` | `[]` | A list of variable names | Global | Extra environment variables passed to commands the agent runs, on top of `PATH`, `HOME`, and `LANG`. Names ending in `_TOKEN`, `_KEY`, or `_SECRET`, and names starting with `AWS_`, are removed even when listed. The match is case-sensitive: only the upper-case forms are matched, so a listed `my_token` reaches the command, and other secret-looking names, such as `GITHUB_PAT`, are not matched either. |
 | `policy.allow` | `[]` | A list of commands, each written as words separated by spaces, with no quoting. A trailing ` *` lets the entry match longer commands; without it only that exact command matches. | Global; a project file's entries apply only once you trust that file | Commands that run without asking, added to the built-in ones. An entry is refused, with a warning, when it is empty, a bare `*`, led by a shell or runner, or could never match. See [Allow entries and project trust](#allow-entries-and-project-trust). |
 
-The 300-second limit applies to every command. A timeout above 300 is refused,
-whether the agent names it or it comes from `default_command_timeout_seconds`.
-The refusal comes after any approval prompt, so you may be asked to approve a
-command that is then refused. Kirsch still starts with a larger value here, but
-then every command that names no timeout of its own is refused. Keep this
-setting at 300 or below.
+The `tools.max_command_timeout_seconds` limit (300 seconds by default) applies to
+every command. A timeout above it that the agent names is refused. The refusal
+comes after any approval prompt, so you may be asked to approve a command that is
+then refused. The tool description the model sees states the limit in force. A
+`default_command_timeout_seconds` above the limit is not refused command by
+command. At start Kirsch finds the highest layer (the project file, then the
+global file) that set either key of the pair, ignores that layer's keys of the
+pair, and shows a notice naming both keys. The next lower layer's values stand.
+With the global file alone, both its keys are dropped and the built-in `60` and
+`300` apply. With a project file that lowers the maximum below the global
+default, the project value is ignored. See [Tunable limits](#tunable-limits).
 
 **Command approvals.** `require_approval_for_commands` governs commands that
 neither the built-in allowlist nor your allow entries cover. Kirsch decides
@@ -388,6 +468,42 @@ to it, counts as inside.
 Tightening values in a project file need no trust. `policy.allow`, the project's
 slash commands and its agent profiles do.
 
+### `[agent]`
+
+| Key | Default | Valid values | Scope | What it does |
+|---|---|---|---|---|
+| `agent.max_tool_rounds` | `25` | A whole number from `1` to `200` | Global; a project file may lower it, and raise it only after trust | The most tool rounds one turn may run before it stops. |
+| `agent.unknown_tool_retries` | `2` | A whole number from `0` to `5` | Global; a project file may lower it, and raise it only after trust | How many times the model is told it named a tool that does not exist, and asked again, before the turn fails. |
+| `agent.loop_threshold` | `3` | A whole number from `2` to `10` | Global; a project file may lower it, and raise it only after trust | The length of a run of identical tool calls at which the call is put to you instead of being run. With the default `3`, the first two identical calls in a row run and the third waits for your approval. A lower value stops a loop sooner. |
+
+### `[compaction]`
+
+| Key | Default | Valid values | Scope | What it does |
+|---|---|---|---|---|
+| `compaction.trigger_percent` | `75` | A whole number from `50` to `90` | Global; a project file may change it only after trust, in either direction | The share of the model's context budget, in percent, at which compaction starts on its own. The budget is the context window less 4096 tokens kept for the reply. |
+| `compaction.keep_recent_turns` | `4` | A whole number from `2` to `20`, and less than `compaction.min_turns` | Global; a project file may change it only after trust, in either direction | The number of the latest turns a compaction keeps word for word, besides the first message, which is always kept. |
+| `compaction.min_turns` | `6` | A whole number from `4` to `50`, and more than `compaction.keep_recent_turns` | Global; a project file may change it only after trust, in either direction | The number of turns a session needs before it can be compacted. |
+
+`compaction.keep_recent_turns` must be less than `compaction.min_turns`. The
+rule is checked after the files are merged. When a file breaks it, that file's
+values for both keys are ignored, with a warning that names both keys, and the
+values from the layer below are kept. See [Tunable limits](#tunable-limits).
+
+### `[tools]`
+
+| Key | Default | Valid values | Scope | What it does |
+|---|---|---|---|---|
+| `tools.command_output_kib` | `200` | A whole number from `16` to `1024` | Global; a project file may lower it, and raise it only after trust | The most output, in KiB, that `run_command` returns. The `git_diff` tool keeps its own fixed cap. |
+| `tools.max_command_timeout_seconds` | `300` | A whole number from `10` to `1800`, and not less than `policy.default_command_timeout_seconds` | Global; a project file may lower it, and raise it only after trust | The longest timeout `run_command` accepts. A longer one is refused. |
+| `tools.read_file_default_lines` | `500` | A whole number from `50` to `5000` | Global; a project file may lower it, and raise it only after trust | The number of lines `read_file` returns when the call names no end line. |
+| `tools.search_max_results` | `50` | A whole number from `10` to `500` | Global; a project file may lower it, and raise it only after trust | The number of matches `search_code` returns when the call names no `max_results`, and the most it returns when it does. |
+| `tools.list_max_entries` | `1000` | A whole number from `100` to `10000` | Global; a project file may lower it, and raise it only after trust | The most entries `list_files` returns. |
+
+`policy.default_command_timeout_seconds` must not be more than
+`tools.max_command_timeout_seconds`, or every command that names no timeout of
+its own would be refused. The rule is checked after the files are merged and
+works as the `[compaction]` rule above does.
+
 ### `[context]`
 
 | Key | Default | Valid values | Scope | What it does |
@@ -415,6 +531,8 @@ slash commands and its agent profiles do.
 | Key | Default | Valid values | Scope | What it does |
 |---|---|---|---|---|
 | `ui.render_markdown` | `true` | `true` or `false` | Global | When `true`, a finished assistant reply is drawn as formatted markdown. A reply that is still arriving is shown as plain text and is reformatted once it ends. When `false`, every reply is shown as the plain text the model sent. A project file cannot set it. |
+| `ui.paste_warn_kib` | `8` | A whole number from `1` to `1024` | Global | The size of a paste, in KiB, above which Kirsch asks before putting it in the composer. A project file cannot set it. A value outside the range is ignored with a warning. |
+| `ui.preview_lines` | `10` | A whole number from `3` to `100` | Global | The number of lines a tool card shows as its preview; when more lines are hidden, a marker gives the count. A project file cannot set it. A value outside the range is ignored with a warning. |
 
 ### `[telemetry]`
 
