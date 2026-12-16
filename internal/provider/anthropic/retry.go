@@ -14,8 +14,10 @@ import (
 )
 
 const (
-	// maxAttempts is the number of requests one Stream call may send.
-	maxAttempts = 3
+	// defaultMaxAttempts is the number of requests one Stream call may send when
+	// Options.MaxAttempts is not set (config key provider.retry_attempts, 3). The
+	// number in force is Client.maxAttempts.
+	defaultMaxAttempts = 3
 	// maxRetryAfter is the longest Retry-After wait Stream honours.
 	maxRetryAfter = 60 * time.Second
 )
@@ -26,8 +28,10 @@ var retryAfterDigitsOnly = regexp.MustCompile(`^[0-9]+$`)
 // backoffSchedule is the wait before retry n, indexed by the failed attempt
 // number minus one. backoffFor reuses the last entry when attempt runs past it.
 // Stream waits only after an attempt that another follows (client.go checks
-// attempt < maxAttempts), so the entry for the last attempt is never waited on;
-// TestBackoffForSchedule pins the values and the reuse of the last entry.
+// attempt < c.maxAttempts), so the entry for the last attempt is never waited on;
+// TestBackoffForSchedule pins the values and the reuse of the last entry. The
+// configured attempt count goes up to 6 (provider.retry_attempts), so attempts 4
+// and 5 are followed by the last entry, 16 s, again.
 var backoffSchedule = []time.Duration{time.Second, 4 * time.Second, 16 * time.Second}
 
 // backoffFor returns the backoff wait after the given failed attempt (1-based).
@@ -96,6 +100,8 @@ func retryReason(status int, err error) string {
 		return strconv.Itoa(status)
 	}
 	switch {
+	case errors.Is(err, errStalled):
+		return "no data from the provider"
 	case errors.Is(err, syscall.ECONNRESET):
 		return "connection reset"
 	case errors.Is(err, syscall.ECONNREFUSED):
