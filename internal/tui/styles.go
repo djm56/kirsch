@@ -22,11 +22,15 @@ const (
 	DoubleInterrupt = time.Second            // double Ctrl+C window
 )
 
-// PasteWarnBytes is the paste size above which the user is asked first. §7.2.
+// PasteWarnBytes is the default paste size above which the user is asked first
+// (config key ui.paste_warn_kib, 8). §7.2. Options.PasteWarnBytes sets the size
+// in force for a Model.
 const PasteWarnBytes = 8 << 10
 
-// PreviewLines is the number of lines shown in a tool card preview. When a tool
-// card has more output, a marker shows the hidden count. ui-spec §3.3.
+// PreviewLines is the default number of lines shown in a tool card preview
+// (config key ui.preview_lines, 10). When a tool card has more output, a marker
+// shows the hidden count. ui-spec §3.3. Options.PreviewLines sets the number in
+// force for a Model.
 const PreviewLines = 10
 
 // MaxRenderedLineWidth caps a single rendered line. ui-spec §7.1.

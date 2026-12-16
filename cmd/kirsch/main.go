@@ -357,6 +357,10 @@ func run(args []string, stdout, stderr io.Writer) error {
 		Version:        ver,
 		Caps:           tui.DetectCaps(os.Stdout),
 		RenderMarkdown: cfg.UI.RenderMarkdown,
+		// ui.paste_warn_kib and ui.preview_lines: global-only, and resolved by
+		// buildApp above, so cfg holds the values in force.
+		PasteWarnBytes: cfg.UI.PasteWarnKiB << 10,
+		PreviewLines:   cfg.UI.PreviewLines,
 		Session: tui.SessionInfo{
 			Project: info.Project,
 			Branch:  info.Branch,

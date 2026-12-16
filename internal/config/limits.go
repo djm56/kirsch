@@ -186,6 +186,42 @@ func (c Config) Limits() Limits {
 	}
 }
 
+// WithDefaults returns l with unset values replaced by the built-in ones, for a
+// consumer that may be given a Config not built by Load or Defaults (a test's
+// hand-built Config, whose sections are all zero). A Limits that is entirely zero
+// becomes the defaults. Otherwise a field below its range minimum is replaced by
+// its default; agent.unknown_tool_retries, whose range starts at 0, is kept as
+// given. A Config from Load or Defaults is already in range, so it is unchanged.
+func (l Limits) WithDefaults() Limits {
+	d := Defaults().Limits()
+	if l == (Limits{}) {
+		return d
+	}
+	fix := func(v *int, def, min int) {
+		if *v < min {
+			*v = def
+		}
+	}
+	fix(&l.MaxToolRounds, d.MaxToolRounds, 1)
+	fix(&l.LoopThreshold, d.LoopThreshold, 2)
+	fix(&l.CompactionTriggerPercent, d.CompactionTriggerPercent, 1)
+	fix(&l.CompactionKeepRecentTurns, d.CompactionKeepRecentTurns, 1)
+	fix(&l.CompactionMinTurns, d.CompactionMinTurns, 1)
+	fix(&l.CommandOutputKiB, d.CommandOutputKiB, 1)
+	fix(&l.MaxCommandTimeoutSeconds, d.MaxCommandTimeoutSeconds, 1)
+	fix(&l.ReadFileDefaultLines, d.ReadFileDefaultLines, 1)
+	fix(&l.SearchMaxResults, d.SearchMaxResults, 1)
+	fix(&l.ListMaxEntries, d.ListMaxEntries, 1)
+	fix(&l.ProviderRetryAttempts, d.ProviderRetryAttempts, 1)
+	fix(&l.ProviderRequestTimeoutSeconds, d.ProviderRequestTimeoutSeconds, 1)
+	fix(&l.PasteWarnKiB, d.PasteWarnKiB, 1)
+	fix(&l.PreviewLines, d.PreviewLines, 1)
+	if l.UnknownToolRetries < 0 {
+		l.UnknownToolRetries = d.UnknownToolRetries
+	}
+	return l
+}
+
 // limitLayers is what Load keeps of each file layer so ResolveLimits can rebuild
 // the effective values for any trust state. Values here have passed their range
 // check; they are the layers' own values, before direction and pair rules.

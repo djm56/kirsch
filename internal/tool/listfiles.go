@@ -6,14 +6,21 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/djm56/kirsch/internal/config"
 	"github.com/djm56/kirsch/internal/workspace"
 )
 
-// MaxListEntries caps list_files output. plan §3.
+// MaxListEntries is the built-in cap on list_files output, the default of
+// tools.list_max_entries. plan §3. The cap in force for a call comes from
+// ListFiles.Config.
 const MaxListEntries = 1000
 
 // ListFiles walks the workspace, honouring ignore rules.
-type ListFiles struct{ WS *workspace.Workspace }
+type ListFiles struct {
+	WS *workspace.Workspace
+	// Config supplies tools.list_max_entries. Nil means the default.
+	Config *config.Config
+}
 
 type listFilesInput struct {
 	Path          string `json:"path,omitempty"`
@@ -62,10 +69,11 @@ func (t *ListFiles) Invoke(ctx context.Context, raw json.RawMessage) Result {
 
 	var b strings.Builder
 	files, dirs := 0, 0
+	maxEntries := toolLimits(t.Config).ListMaxEntries
 	err := t.WS.Walk(in.Path, workspace.WalkOptions{
 		MaxDepth:      depth,
 		IncludeHidden: in.IncludeHidden,
-		Limit:         MaxListEntries,
+		Limit:         maxEntries,
 	}, func(e workspace.Entry) bool {
 		if ctx.Err() != nil {
 			return false
@@ -95,7 +103,7 @@ func (t *ListFiles) Invoke(ctx context.Context, raw json.RawMessage) Result {
 		summary += fmt.Sprintf(", %d dirs", dirs)
 	}
 	if truncated {
-		summary += fmt.Sprintf(" (capped at %d)", MaxListEntries)
+		summary += fmt.Sprintf(" (capped at %d)", maxEntries)
 	}
 	return OKResult(b.String(), summary, truncated)
 }

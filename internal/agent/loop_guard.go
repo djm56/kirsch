@@ -11,9 +11,9 @@ import (
 	"sort"
 )
 
-// loopThreshold is the run length at which a tool call is put to the user
-// instead of being run: the call that would be the loopThreshold-th identical
-// call in a row is held until it is approved.
+// loopThreshold is the default run length (config key agent.loop_threshold) at
+// which a tool call is put to the user instead of being run: the call that would
+// be the loopThreshold-th identical call in a row is held until it is approved.
 const loopThreshold = 3
 
 // toolErrLoopRejected is the ErrorKind of the result given to a call the user
@@ -59,6 +59,17 @@ type loopGuard struct {
 	key [sha256.Size]byte
 	// run is the number of consecutive calls noted with key.
 	run int
+	// threshold is the run length at which admit asks the user. Zero, the zero
+	// value, means the default, loopThreshold.
+	threshold int
+}
+
+// limit returns the run length at which admit asks the user.
+func (g *loopGuard) limit() int {
+	if g.threshold < 1 {
+		return loopThreshold
+	}
+	return g.threshold
 }
 
 // note counts c as the next call of the turn and returns the length of the run
@@ -97,7 +108,7 @@ func (g *loopGuard) note(c ToolCall) int {
 // failed are passed to note instead and are never put to the user.
 func (g *loopGuard) admit(ctx context.Context, tools Tools, c ToolCall) (bool, error) {
 	repeats := g.note(c)
-	if repeats < loopThreshold {
+	if repeats < g.limit() {
 		return true, nil
 	}
 	ap, ok := tools.(LoopApprover)
