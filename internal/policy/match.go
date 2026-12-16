@@ -153,13 +153,18 @@ func (p *Policy) denied(argv []string) (DenyEntry, bool) {
 		}
 		return DenyEntry{}, false
 	}
+	// end is the index of the separator that closes the run holding i, computed once
+	// per run rather than once per start position.
+	end := -1
 	for i := range argv {
 		if isSeparator(argv[i]) {
 			continue
 		}
-		end := i
-		for end < len(argv) && !isSeparator(argv[end]) {
-			end++
+		if end < i {
+			end = i
+			for end < len(argv) && !isSeparator(argv[end]) {
+				end++
+			}
 		}
 		if e, ok := p.denyHit(argv[i:end]); ok {
 			return e, true

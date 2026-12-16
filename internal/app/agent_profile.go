@@ -111,16 +111,23 @@ func (a *App) buildPolicy(f agent.PolicyFlags) *policy.Policy {
 // workspacePathCheck is the policy.PathCheck over ws. A word passes only when,
 // read as a path, it resolves inside the workspace and is not on the path
 // denylist; both are decided by workspace.Resolve, so symlinks are followed
-// component by component, ".." is applied against what is on disk, and the
-// denylist is matched after Unicode case folding, as it is for the file tools.
+// component by component and the denylist is matched after Unicode case folding,
+// as it is for the file tools.
+//
+// A word with a ".." path component, anywhere in it, never passes. Resolve
+// cleans a path lexically before it walks the disk, so "link/../x" is read as "x"
+// there, while the program the word is handed to follows "link" first and applies
+// ".." to where it points. Failing every such word closes that gap without
+// changing how the file tools resolve paths.
 //
 // A relative word is read against the workspace root, not against the cwd a
-// command runs in. An absolute word passes only when it lies under the root (as
-// given or canonical) and is then checked as the relative path. A word that
-// starts with "~" never passes: the argv is not run by a shell, so nothing here
-// can say what the program will make of it, and a home directory is not the
-// workspace. An empty word has no path to check and passes. A nil workspace
-// passes nothing. Every error is a refusal, so the command asks.
+// command runs in; a symlink in a subfolder that the cwd makes reachable is not
+// seen (a known limit, see amendment 118). An absolute word passes only when it
+// lies under the root (as given or canonical) and is then checked as the relative
+// path. A word that starts with "~" never passes: the argv is not run by a shell,
+// so nothing here can say what the program will make of it, and a home directory
+// is not the workspace. An empty word has no path to check and passes. A nil
+// workspace passes nothing. Every error is a refusal, so the command asks.
 func workspacePathCheck(ws *workspace.Workspace) policy.PathCheck {
 	return func(word string) bool {
 		if ws == nil {
@@ -130,6 +137,9 @@ func workspacePathCheck(ws *workspace.Workspace) policy.PathCheck {
 			return true
 		}
 		if strings.HasPrefix(word, "~") {
+			return false
+		}
+		if hasDotDotComponent(word) {
 			return false
 		}
 		rel := word
@@ -148,6 +158,20 @@ func workspacePathCheck(ws *workspace.Workspace) policy.PathCheck {
 		_, err := ws.Resolve(rel)
 		return err == nil
 	}
+}
+
+// hasDotDotComponent reports whether word, split on "/" (and on the OS separator
+// where that differs), has a component that is exactly "..".
+func hasDotDotComponent(word string) bool {
+	parts := strings.FieldsFunc(word, func(r rune) bool {
+		return r == '/' || r == filepath.Separator
+	})
+	for _, p := range parts {
+		if p == ".." {
+			return true
+		}
+	}
+	return false
 }
 
 // effectivePolicyFlags is the config's policy with profile p (nil for none)

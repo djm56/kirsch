@@ -113,7 +113,6 @@ func TestWorkspacePathCheck(t *testing.T) {
 		{"-v", true},
 		{"README.md", true},
 		{"./sub/file.go", true},
-		{"sub/../README.md", true},
 		{"sub", true},
 		{".", true},
 		{"./...", true},
@@ -124,6 +123,9 @@ func TestWorkspacePathCheck(t *testing.T) {
 		{"..", false},
 		{"../x", false},
 		{"sub/../../x", false},
+		{"sub/../README.md", false}, // no symlink, but any ".." component fails
+		{"a/b/..", false},
+		{"..x/y", true}, // not a ".." component
 		{"/etc/passwd", false},
 		{filepath.Dir(root), false},
 		{root + "-evil/x", false},
@@ -150,6 +152,41 @@ func TestWorkspacePathCheck(t *testing.T) {
 	}
 	if workspacePathCheck(nil)("x") {
 		t.Error("a nil workspace passed a word")
+	}
+}
+
+// TestWorkspacePathCheckDotDotThroughSymlink: with a real symlink link aimed
+// outside the workspace, "link/../x" is cleaned lexically by Resolve to "x" (which
+// passes) while a program would open the symlink target's parent. The check must
+// fail it in the relative form, the root-absolute form and the canonical-absolute
+// form, and must still pass an ordinary word.
+func TestWorkspacePathCheckDotDotThroughSymlink(t *testing.T) {
+	root := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "other", "deep")
+	if err := os.MkdirAll(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "link")); err != nil {
+		t.Fatal(err)
+	}
+	ws, err := workspace.Detect(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := workspacePathCheck(ws)
+
+	for _, word := range []string{
+		"link/../x",
+		"link/../.aws/credentials",
+		filepath.Join(root, "link") + "/../x",
+		filepath.Join(ws.CanonicalRoot, "link") + "/../x",
+	} {
+		if check(word) {
+			t.Errorf("check(%q) passed, want a refusal", word)
+		}
+	}
+	if !check("plain/x") {
+		t.Error("an ordinary word did not pass")
 	}
 }
 
