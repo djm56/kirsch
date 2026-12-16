@@ -369,7 +369,10 @@ func TestTrustCommandRefusedEntriesOnStderr(t *testing.T) {
 // is printed as a quoted string, so a repository cannot draw over the prompt; a
 // plain entry beside it is printed as written.
 func TestTrustCommandQuotesControlCharacters(t *testing.T) {
-	e := newTrustEnv(t, "[policy]\nallow = [\"true\", \"make \\u001b[2K\"]\n")
+	// The escape is followed by "c" (terminal reset), not by "[": a word holding
+	// "[" is a pattern now (plan amendment 118), and "[2K" is a malformed one that
+	// would be refused before it was ever printed.
+	e := newTrustEnv(t, "[policy]\nallow = [\"true\", \"make \\u001bc\"]\n")
 	stdout, _, err := runTrustCmd(t, e, "n\n")
 	if err != nil {
 		t.Fatal(err)
@@ -377,7 +380,7 @@ func TestTrustCommandQuotesControlCharacters(t *testing.T) {
 	if strings.Contains(stdout, "\x1b") {
 		t.Errorf("stdout carries a raw escape: %q", stdout)
 	}
-	if !strings.Contains(stdout, "    allow: \"make \\x1b[2K\"\n") || !strings.Contains(stdout, "    allow: true\n") {
+	if !strings.Contains(stdout, "    allow: \"make \\x1bc\"\n") || !strings.Contains(stdout, "    allow: true\n") {
 		t.Errorf("stdout = %q, want the escaped entry quoted and the plain one bare", stdout)
 	}
 }

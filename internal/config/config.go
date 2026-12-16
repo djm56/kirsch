@@ -152,6 +152,22 @@ type PolicyConfig struct {
 	// as trusted for this workspace (see resolveProject in cmd/kirsch), so
 	// ProjectAllow applies.
 	ProjectAllowTrusted bool `toml:"-"`
+
+	// Deny lists command deny entries, in the form policy.ParseDeny reads. It
+	// holds the global file's entries and then the project file's: a deny rule can
+	// only tighten, so a project entry applies without trust. mergeFile and
+	// mergeProjectFile drop each entry ParseDeny refuses and warn, so every entry
+	// here parses.
+	Deny []string `toml:"deny"`
+}
+
+// DenyEntries returns the deny entries the policy is built from: every entry of
+// Deny, global then project. Every entry parses, so a refusal from ParseDeny
+// here cannot happen for a config that came from Load; a hand-built Config may
+// still carry one, and it is dropped.
+func (p PolicyConfig) DenyEntries() []policy.DenyEntry {
+	entries, _ := policy.ParseDeny(p.Deny)
+	return entries
 }
 
 // AllowEntries returns the entries the policy is built from: Allow, then
@@ -271,8 +287,9 @@ const (
 	// was supplied by the global file or a flag rather than the built-in value,
 	// and the two name different endpoints.
 	WarnModelsMainOverridesDefault
-	// WarnAllowRefused: a policy.allow entry was refused (see policy.ParseAllow)
-	// and dropped. Msg names the entry and the reason.
+	// WarnAllowRefused: a policy.allow or policy.deny entry was refused (see
+	// policy.ParseAllow and policy.ParseDeny) and dropped. Key says which list;
+	// Msg names the entry and the reason.
 	WarnAllowRefused
 	// WarnProjectFileIgnored: the whole project config file was ignored because
 	// it, or the folder holding it, is a symlink, or it is not a regular file.
@@ -529,6 +546,11 @@ func mergeFile(cfg *Config, path string) ([]Warning, error) {
 	cfg.Policy.Allow, allowWarns = checkAllow(cfg.Policy.Allow, path)
 	warns = append(warns, allowWarns...)
 
+	// Same for deny entries.
+	var denyWarns []Warning
+	cfg.Policy.Deny, denyWarns = checkDeny(cfg.Policy.Deny, path)
+	warns = append(warns, denyWarns...)
+
 	// Convert provider.unknown entries to warnings and clear the slice
 	if cfg.Provider.unknown != nil {
 		for _, key := range cfg.Provider.unknown {
@@ -614,6 +636,8 @@ func readProjectConfig(path string) (data []byte, refused string, err error) {
 //     exact bytes (a value only tests read). Whether the entries apply is the
 //     caller's trust decision, made from the manifest of every covered file,
 //     whose config part is cfg.ProjectConfigData.
+//   - deny: parsed with policy.ParseDeny and appended to cfg.Policy.Deny. It
+//     applies without trust, because a deny rule can only tighten.
 //   - require_approval_for_patches and require_approval_for_commands, only when
 //     true.
 //   - allow_session_scoped_grants, only when false.
@@ -771,6 +795,7 @@ func mergeProjectFile(cfg *Config, path string) ([]Warning, error) {
 // ignore warning.
 var projectPolicyKeys = map[string]bool{
 	"policy.allow":                           true,
+	"policy.deny":                            true,
 	"policy.require_approval_for_patches":    true,
 	"policy.require_approval_for_commands":   true,
 	"policy.allow_session_scoped_grants":     true,
@@ -812,6 +837,22 @@ func mergeProjectPolicyKey(cfg *Config, keyStr string, decoded map[string]any, p
 		if len(cfg.Policy.ProjectAllow) > 0 {
 			sum := sha256.Sum256(data)
 			cfg.ProjectConfigSHA256 = hex.EncodeToString(sum[:])
+		}
+		return nil, true
+
+	case "policy.deny":
+		// A deny rule can only tighten, so a project file's entries apply
+		// without trust: they are appended to the global ones.
+		list, ok := toStringList(val)
+		if !ok {
+			return ignored("policy.deny must be a list of strings; ignored"), true
+		}
+		accepted, refused := policy.ParseDeny(list)
+		for _, e := range accepted {
+			cfg.Policy.Deny = append(cfg.Policy.Deny, e.String())
+		}
+		for _, r := range refused {
+			*refusals = append(*refusals, denyRefusedWarning(path, r))
 		}
 		return nil, true
 
@@ -871,6 +912,29 @@ func allowRefusedWarning(path string, r policy.AllowRefusal) Warning {
 		File: path, Key: "policy.allow", Kind: WarnAllowRefused,
 		Msg: fmt.Sprintf("policy.allow entry %q refused: %s", r.Entry, r.Reason),
 	}
+}
+
+// denyRefusedWarning words the warning for one policy.deny entry that
+// policy.ParseDeny refused. It has the same kind as an allow refusal.
+func denyRefusedWarning(path string, r policy.AllowRefusal) Warning {
+	return Warning{
+		File: path, Key: "policy.deny", Kind: WarnAllowRefused,
+		Msg: fmt.Sprintf("policy.deny entry %q refused: %s", r.Entry, r.Reason),
+	}
+}
+
+// checkDeny keeps the entries policy.ParseDeny accepts, in canonical form, and
+// returns a warning for each one it refuses. It returns nil for nil or empty
+// input.
+func checkDeny(entries []string, path string) (kept []string, warns []Warning) {
+	accepted, refused := policy.ParseDeny(entries)
+	for _, e := range accepted {
+		kept = append(kept, e.String())
+	}
+	for _, r := range refused {
+		warns = append(warns, denyRefusedWarning(path, r))
+	}
+	return kept, warns
 }
 
 // checkAllow keeps the entries policy.ParseAllow accepts, in canonical form, and

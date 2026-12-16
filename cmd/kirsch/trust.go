@@ -350,12 +350,50 @@ func limitIgnoredNotices(warnings []config.Warning) []string {
 	return notices
 }
 
+// denyRefusedNotices returns the start-up notice for each policy.deny entry Load
+// refused, in order: warnings of kind config.WarnAllowRefused whose key is
+// "policy.deny". A refused deny entry is dropped, so it fails open: the operator
+// believes a command is blocked and it is not. Operator decision 2026-12-16: it is
+// shown as a transcript notice at start, not only logged. A refused allow entry
+// fails closed (the command asks) and keeps its own route. The text goes through
+// visible, so a control character or escape sequence in the entry is shown quoted.
+func denyRefusedNotices(warnings []config.Warning) []string {
+	var notices []string
+	for _, w := range warnings {
+		if w.Kind == config.WarnAllowRefused && w.Key == "policy.deny" {
+			notices = append(notices, visible(w.String()))
+		}
+	}
+	return notices
+}
+
+// denyListIgnoredNotices returns the start-up notice for each project
+// policy.deny that Load dropped whole because it was not a list of strings (a
+// string, a table, or a list holding any non-string element, which loses its good
+// entries too): warnings of kind config.WarnProjectIgnored whose key is
+// "policy.deny". Dropped, it fails open like a refused entry, and for every entry
+// of the file at once. Operator decision 2026-12-16, extending the one for refused
+// deny entries: it is shown as a transcript notice at start. A wrong-type GLOBAL
+// policy.deny needs none: it is a decode error, so Load fails and the program
+// does not start. The text goes through visible, as for the refused entries.
+func denyListIgnoredNotices(warnings []config.Warning) []string {
+	var notices []string
+	for _, w := range warnings {
+		if w.Kind == config.WarnProjectIgnored && w.Key == "policy.deny" {
+			notices = append(notices, visible(w.String())+": the whole deny list from this file was ignored, so none of its commands are denied")
+		}
+	}
+	return notices
+}
+
 // announcePolicyNotices writes each start-up policy notice to the debug log and
 // queues it to the TUI as a transcript notice, in order. The notices are the ones
 // buildApp returns: first one for each project config that was ignored whole
 // (projectIgnoredNotices), then the trust notices from resolveProject, then the
 // limit warnings: the ones Load gave for a value outside its range or of the
-// wrong type (limitIgnoredNotices), then those of cfg.ResolveLimits (a value that
+// wrong type (limitIgnoredNotices), then one for each refused policy.deny entry
+// (denyRefusedNotices) and one for each project policy.deny dropped whole for its
+// type (denyListIgnoredNotices), then those of cfg.ResolveLimits (a value that
 // needs trust, a pair that broke). The program must be attached first, which is
 // why run calls it after startupPostAttach.
 func announcePolicyNotices(a *app.App, log *telemetry.Logger, notices []string) {

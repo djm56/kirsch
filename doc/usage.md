@@ -1219,6 +1219,32 @@ always asks, so an allow entry never allows one. The rules are in
 command with more than one part, or with an element Kirsch cannot split. A grant
 is one command prefix, so such a command can be approved only once, with `y`.
 
+**There is no "always" key.** The card offers `y`, `a` for the session, `n` and
+`d`. A permanent approval is an `allow` entry you write by hand in `config.toml`.
+
+### Denied commands
+
+A command with a part that matches a `[policy] deny` entry is refused with no
+card, and the tool answers the model with `command denied by policy: matches
+deny entry "git push *"`. The check comes first, before the allowlist, session
+grants and the shell rule, and it holds when `policy.require_approval_for_commands`
+is `false`. A project file's deny entries apply without `kirsch trust`. For
+example:
+
+```toml
+[policy]
+deny = ["git push *", "sudo *", "rm -rf *"]
+```
+
+Deny is a guard against the obvious forms of a command, not a sandbox. It
+matches words as written, so `git -C . push` and `git -c x=y push` are not
+caught by `git push *`, and neither is `env git push` or a script. They are not
+refused. With command approval on they ask, as any other command does; with it
+off, all but the runner form run without asking. Keep command approval on when
+you need certainty. The
+matching rules, and what a wildcard in an allow entry does now, are in
+[`configuration.md`](configuration.md#deny-entries).
+
 ### Project trust in `/status`
 
 When the project has files that one `kirsch trust` covers (its config, commands
