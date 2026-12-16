@@ -205,6 +205,7 @@ func (p *Policy) SetPatchLevel(l PatchLevel) {
 //     profile with a stricter preset sets it.
 //   - level ask: every patch asks.
 //   - an empty file list, or a file with an unknown operation: ask.
+//   - two files of the patch that share a path in any spelling (case-folded): ask.
 //   - more than patch_auto_max_lines changed lines in this patch: ask.
 //   - per file, by level: edits allows modify; files allows modify and create;
 //     all allows every operation. A delete and a rename need all.
@@ -232,12 +233,43 @@ func (p *Policy) ForPatch(d PatchDescription) (Decision, string) {
 	if d.ChangedLines > limit {
 		return DecisionAskUser, fmt.Sprintf("patch changes %d lines, more than patch_auto_max_lines (%d)", d.ChangedLines, limit)
 	}
+	if shared := sharedPatchPath(d.Files); shared != "" {
+		return DecisionAskUser, fmt.Sprintf("more than one change in the patch touches %q", shared)
+	}
 	for _, f := range d.Files {
 		if reason := p.patchFileAsks(level, f); reason != "" {
 			return DecisionAskUser, reason
 		}
 	}
 	return DecisionAllow, "auto-approved by patch level " + level.String()
+}
+
+// sharedPatchPath returns a path that two different files of a patch both touch,
+// or "" when there is none. Every spelling of a file counts (its path, a rename's
+// old path and its aliases) and spellings compare after Unicode case folding, so
+// Small.go and small.go, or a symlink and its target, are one path. The changed
+// lines of such a patch cannot be counted from the disk as it is now, because a
+// later change acts on what an earlier one leaves, so it never auto-approves.
+func sharedPatchPath(files []PatchFile) string {
+	fold := cases.Fold()
+	seen := map[string]bool{}
+	for _, f := range files {
+		own := map[string]string{}
+		for _, s := range append([]string{f.Path, f.OldPath}, f.Aliases...) {
+			if s != "" {
+				own[fold.String(path.Clean(s))] = s
+			}
+		}
+		for key, spelling := range own {
+			if seen[key] {
+				return spelling
+			}
+		}
+		for key := range own {
+			seen[key] = true
+		}
+	}
+	return ""
 }
 
 // patchFileAsks returns why file f needs approval at level, or "" when f may be

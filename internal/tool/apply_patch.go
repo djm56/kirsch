@@ -206,6 +206,8 @@ func (t *ApplyPatch) mapApplyError(err error) Result {
 		return Fail(KindToolInputInvalid, "patch would change line endings: %s", applyErr.Message)
 	case patch.ErrBinaryNotSupported:
 		return Fail(KindToolInputInvalid, "binary files cannot be patched: %s", applyErr.Message)
+	case patch.ErrDuplicatePath:
+		return Fail(KindToolInputInvalid, "patch refused: %s", applyErr.Message)
 	case patch.ErrInvalidState:
 		return Fail(KindInternal, "internal error: %s", applyErr.Message)
 	default:

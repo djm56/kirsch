@@ -81,6 +81,35 @@ func newPatchEnv(t *testing.T, level string) *patchEnv {
 	return e
 }
 
+// holdLock makes e hold the workspace lock through the real AcquireLock, on the
+// env's own temporary storage directory. A level above ask applies only to an
+// instance that holds the lock, so a test that expects auto-approval opts in here
+// (or through newHeldPatchEnv). The level message AcquireLock sends is dropped, so
+// a test that counts PatchLevelChangedMsg sees only its own.
+func (e *patchEnv) holdLock(t *testing.T) {
+	t.Helper()
+	if err := e.AcquireLock(); err != nil {
+		t.Fatalf("AcquireLock: %v", err)
+	}
+	if e.lock == nil {
+		t.Fatal("setup: AcquireLock left no lock held")
+	}
+	if policy.PatchLevel(e.patchLevel.Load()) != policy.PatchAsk {
+		e.waitOutbox()
+		e.mu.Lock()
+		e.msgs = nil
+		e.mu.Unlock()
+	}
+}
+
+// newHeldPatchEnv is newPatchEnv for an instance that holds the workspace lock.
+func newHeldPatchEnv(t *testing.T, level string) *patchEnv {
+	t.Helper()
+	e := newPatchEnv(t, level)
+	e.holdLock(t)
+	return e
+}
+
 // cardCount is how many approval cards have been shown so far.
 func (e *patchEnv) cardCount() int {
 	e.mu.Lock()
@@ -155,7 +184,7 @@ func (e *patchEnv) exists(name string) bool {
 // modify of an existing file applies with no card, and the result says which level
 // approved it; a create shows a card, and applies once it is answered.
 func TestPatchLevelEditsAppliesAModifyWithNoCardAndAsksForACreate(t *testing.T) {
-	e := newPatchEnv(t, "edits")
+	e := newHeldPatchEnv(t, "edits")
 
 	res := applyPatchCall(t, e.App, modifyA)
 	if !res.OK {
@@ -194,7 +223,7 @@ func TestPatchLevelEditsAppliesAModifyWithNoCardAndAsksForACreate(t *testing.T) 
 // toolExecutor.Invoke for the patches and SetPatchLevel, ActiveModelInfo and
 // StatusInfo for the level; the restart is a fresh App over the same config.
 func TestM6D19AcceptanceEditsAskAndAllRefusals(t *testing.T) {
-	e := newPatchEnv(t, "edits")
+	e := newHeldPatchEnv(t, "edits")
 	for _, tc := range []struct {
 		name, diff string
 		asks       bool
@@ -241,8 +270,10 @@ func TestM6D19AcceptanceEditsAskAndAllRefusals(t *testing.T) {
 	}
 	restarted := New(ws, e.cfg, telemetry.Disabled())
 	t.Cleanup(restarted.Close)
-	if got := restarted.ActiveModelInfo().Patches; got != "edits" {
-		t.Errorf("status bar level after a restart = %q, want the configured edits", got)
+	// The restarted App has not taken the lock (e still holds it), so what it
+	// shows in force is ask; its session level is the configured one.
+	if got := restarted.PatchLevelInfo().Session; got != "edits" {
+		t.Errorf("session level after a restart = %q, want the configured edits", got)
 	}
 }
 
@@ -282,7 +313,7 @@ func TestPatchLevelsByOperation(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.level+"/"+tc.name, func(t *testing.T) {
-			e := newPatchEnv(t, tc.level)
+			e := newHeldPatchEnv(t, tc.level)
 			if res := applyPatchCall(t, e.App, tc.diff); !res.OK {
 				t.Fatalf("patch failed: %s", res.Content)
 			}
@@ -295,7 +326,7 @@ func TestPatchLevelsByOperation(t *testing.T) {
 
 // TestPatchBuildFilesAskAtEveryLevel: the built-in ask list holds at all.
 func TestPatchBuildFilesAskAtEveryLevel(t *testing.T) {
-	e := newPatchEnv(t, "all")
+	e := newHeldPatchEnv(t, "all")
 	if res := applyPatchCall(t, e.App, modifyMakefile); !res.OK {
 		t.Fatalf("patch failed: %s", res.Content)
 	}
@@ -309,7 +340,7 @@ func TestPatchBuildFilesAskAtEveryLevel(t *testing.T) {
 func TestApplyPatchNeverOffersSessionApproval(t *testing.T) {
 	for _, level := range []string{"ask", "edits", "files", "all"} {
 		t.Run(level, func(t *testing.T) {
-			e := newPatchEnv(t, level)
+			e := newHeldPatchEnv(t, level)
 			// The Makefile asks at every level, so a card is always shown.
 			if res := applyPatchCall(t, e.App, modifyMakefile); !res.OK {
 				t.Fatalf("patch failed: %s", res.Content)
@@ -333,7 +364,7 @@ func TestPatchLevelAllRefusesDenylistAndKirschPathsWithNoCard(t *testing.T) {
 	}
 	for name, diff := range cases {
 		t.Run(name, func(t *testing.T) {
-			e := newPatchEnv(t, "all")
+			e := newHeldPatchEnv(t, "all")
 			res := applyPatchCall(t, e.App, diff)
 			if res.OK {
 				t.Fatalf("the patch was applied at all: %s", res.Content)
@@ -352,7 +383,7 @@ func TestPatchLevelAllRefusesDenylistAndKirschPathsWithNoCard(t *testing.T) {
 // patch asks whatever the configured level or /patches says, and /patches reports
 // why.
 func TestPatchSecondInstanceAsksAtEveryLevel(t *testing.T) {
-	e := newPatchEnv(t, "all")
+	e := newHeldPatchEnv(t, "all")
 	e.SetConcurrentInstance(true)
 	if res := applyPatchCall(t, e.App, modifyA); !res.OK {
 		t.Fatalf("patch failed: %s", res.Content)
@@ -391,7 +422,7 @@ func (e *patchEnv) strictProfile() {
 // profile every patch asks, though the configured level is all, and /patches is
 // refused with an error naming the profile.
 func TestPatchStricterProfileAlwaysAsksAndRefusesPatchesCommand(t *testing.T) {
-	e := newPatchEnv(t, "all")
+	e := newHeldPatchEnv(t, "all")
 	e.strictProfile()
 	if res := applyPatchCall(t, e.App, modifyA); !res.OK {
 		t.Fatalf("patch failed: %s", res.Content)
@@ -468,7 +499,7 @@ func TestSetPatchLevelRejectsUnknownNames(t *testing.T) {
 // TestSetPatchLevelIsSessionOnly: /patches changes the session's level, can raise
 // it above the configured one, tells the status bar, and never touches the config.
 func TestSetPatchLevelIsSessionOnly(t *testing.T) {
-	e := newPatchEnv(t, "edits")
+	e := newHeldPatchEnv(t, "edits")
 	before := e.cfg.Policy
 
 	if err := e.SetPatchLevel("all"); err != nil {
@@ -497,7 +528,7 @@ func TestSetPatchLevelIsSessionOnly(t *testing.T) {
 // resume: both start at the configured level, since the session file never holds
 // the level).
 func TestPatchLevelIsNotPersistedAcrossNewSessionsOrRestarts(t *testing.T) {
-	e := newPatchEnv(t, "edits")
+	e := newHeldPatchEnv(t, "edits")
 	if err := e.SetPatchLevel("all"); err != nil {
 		t.Fatalf("SetPatchLevel: %v", err)
 	}
@@ -529,7 +560,7 @@ func TestPatchLevelIsNotPersistedAcrossNewSessionsOrRestarts(t *testing.T) {
 // that points at a file on the ask list does not carry a patch past the list. The
 // patch names link.txt, and the canonical path is Makefile.
 func TestPatchThroughASymlinkIsDecidedByTheTarget(t *testing.T) {
-	e := newPatchEnv(t, "all")
+	e := newHeldPatchEnv(t, "all")
 	if err := os.Symlink("Makefile", filepath.Join(e.repo, "link.txt")); err != nil {
 		t.Skipf("symlinks are not available: %v", err)
 	}
@@ -546,7 +577,7 @@ func TestPatchThroughASymlinkIsDecidedByTheTarget(t *testing.T) {
 // TestPatchAutoApprovalIsLogged: the auto-approval note is in the tool result the
 // session log records, and only there for a patch the level approved.
 func TestPatchAutoApprovalIsLogged(t *testing.T) {
-	e := newPatchEnv(t, "files")
+	e := newHeldPatchEnv(t, "files")
 	res := applyPatchCall(t, e.App, createNew)
 	if !res.OK {
 		t.Fatalf("create failed: %s", res.Content)
@@ -560,7 +591,7 @@ func TestPatchAutoApprovalIsLogged(t *testing.T) {
 // resolved is never auto-approved. The control is the same request with a path
 // that resolves.
 func TestDecidePatchAsksWhenAPathCannotBeResolved(t *testing.T) {
-	e := newPatchEnv(t, "all")
+	e := newHeldPatchEnv(t, "all")
 	auto, _ := e.decidePatch(patchRequestFor("a.go"))
 	if !auto {
 		t.Fatal("a plain modify at all was not auto-approved (control)")
@@ -603,7 +634,7 @@ func TestPatchDeleteCountsTheWholeFileAgainstTheLineCap(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			e := newPatchEnv(t, "all")
+			e := newHeldPatchEnv(t, "all")
 			e.writeLines(t, "big.go", tc.lines)
 			res := applyPatchCall(t, e.App, tc.diff)
 			if !res.OK {
@@ -625,7 +656,7 @@ func TestPatchDeleteCountsTheWholeFileAgainstTheLineCap(t *testing.T) {
 // (missing, a directory, binary, over the size bound, unreadable) asks. A 3-line
 // delete is the control.
 func TestDecidePatchCountsDeleteAndRenameLinesFromDisk(t *testing.T) {
-	e := newPatchEnv(t, "all")
+	e := newHeldPatchEnv(t, "all")
 	e.writeLines(t, "big.go", 500)
 	e.writeLines(t, "small.go", 3)
 	if err := os.WriteFile(filepath.Join(e.repo, "blob.bin"), []byte("a\x00b\n"), 0o644); err != nil {
@@ -684,7 +715,7 @@ func TestDecidePatchCountsDeleteAndRenameLinesFromDisk(t *testing.T) {
 // the process cannot read cannot be counted, so deleting it asks. Skipped when the
 // process can read it anyway (running as root).
 func TestDecidePatchAsksForAnUnreadableDeleteTarget(t *testing.T) {
-	e := newPatchEnv(t, "all")
+	e := newHeldPatchEnv(t, "all")
 	e.writeLines(t, "secret.go", 3)
 	p := filepath.Join(e.repo, "secret.go")
 	if err := os.Chmod(p, 0); err != nil {
@@ -726,7 +757,7 @@ func TestPatchModeChangesAlwaysAsk(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.level+"/"+tc.name, func(t *testing.T) {
-			e := newPatchEnv(t, tc.level)
+			e := newHeldPatchEnv(t, tc.level)
 			res := applyPatchCall(t, e.App, tc.diff)
 			if !res.OK {
 				t.Fatalf("patch failed: %s", res.Content)
@@ -735,6 +766,170 @@ func TestPatchModeChangesAlwaysAsk(t *testing.T) {
 				t.Errorf("card shown = %v, want %v", asked, tc.asks)
 			}
 		})
+	}
+}
+
+// sharedPathEnv is a held patchEnv at level all for the CR-1 tests: big.go has
+// 5,000 lines, small.go has 3, and link.go is a symlink to small.go. It skips the
+// test when symlinks are not available.
+func sharedPathEnv(t *testing.T) *patchEnv {
+	t.Helper()
+	e := newHeldPatchEnv(t, "all")
+	e.writeLines(t, "big.go", 5000)
+	e.writeLines(t, "small.go", 3)
+	if err := os.Symlink("small.go", filepath.Join(e.repo, "link.go")); err != nil {
+		t.Skipf("symlinks are not available: %v", err)
+	}
+	return e
+}
+
+// read returns the content of name in the repository.
+func (e *patchEnv) read(t *testing.T, name string) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(e.repo, name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+// TestPatchSharedPathIsRefusedAtAll is the reader for CR-1. Entry point
+// toolExecutor.Invoke at level all, cap 200, with a 5,000-line big.go and a
+// 3-line small.go. A patch in which two changes resolve to one path (the second
+// acting on what the first leaves) is refused before any card, and no file changes.
+func TestPatchSharedPathIsRefusedAtAll(t *testing.T) {
+	const (
+		renameBigToSmall = "diff --git a/big.go b/small.go\nrename from big.go\nrename to small.go\n"
+		deleteSmall      = "diff --git a/small.go b/small.go\ndeleted file mode 100644\n"
+		modifySmall      = "--- a/small.go\n+++ b/small.go\n@@ -1,3 +1,4 @@\n x := 1\n x := 1\n x := 1\n+x := 2\n"
+		modifyLink       = "--- a/link.go\n+++ b/link.go\n@@ -1,3 +1,4 @@\n x := 1\n x := 1\n x := 1\n+x := 2\n"
+	)
+	cases := []struct{ name, diff string }{
+		{"rename onto small.go, then delete it", renameBigToSmall + deleteSmall},
+		// The modify needs its own header: without one the parser reads its hunk as
+		// part of the rename.
+		{"rename onto small.go, then modify it", renameBigToSmall + "diff --git a/small.go b/small.go\n" + modifySmall},
+		{"two modifies of one path", modifySmall + modifySmall},
+		{"a modify through a symlink alias of the same file", modifySmall + modifyLink},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := sharedPathEnv(t)
+			big, small := e.read(t, "big.go"), e.read(t, "small.go")
+			res := applyPatchCall(t, e.App, tc.diff)
+			if res.OK {
+				t.Fatalf("the patch was applied: %s", res.Content)
+			}
+			if !strings.Contains(res.Content, "both touch") {
+				t.Errorf("result %q does not say two changes touch one path", res.Content)
+			}
+			if n := e.cardCount(); n != 0 {
+				t.Errorf("a refused patch showed %d cards, want none", n)
+			}
+			if e.read(t, "big.go") != big || e.read(t, "small.go") != small {
+				t.Error("a file changed although the patch was refused")
+			}
+		})
+	}
+}
+
+// TestDecidePatchAsksWhenTwoChangesShareAPath is the reader for CR-1 at the
+// policy layer, so it holds even for a patch apply_patch would not refuse. Entry
+// point decidePatch at level all. Each request has two changes on one path, in
+// the cleaned, case-folded or symlink-resolved spelling, and asks; two changes on
+// different paths are the control and are auto-approved.
+func TestDecidePatchAsksWhenTwoChangesShareAPath(t *testing.T) {
+	e := sharedPathEnv(t)
+	modify := func(p string) patch.FileChange {
+		return patch.FileChange{Op: patch.OpModify, Path: p, Hunks: []patch.Hunk{{Lines: []patch.HunkLine{{Prefix: '+', Content: "x"}}}}}
+	}
+	cases := []struct {
+		name    string
+		changes []patch.FileChange
+		auto    bool
+	}{
+		{"rename onto small.go, then delete it", []patch.FileChange{
+			{Op: patch.OpRename, OldPath: "big.go", Path: "small.go"},
+			{Op: patch.OpDelete, Path: "small.go"},
+		}, false},
+		{"rename onto small.go, then modify it", []patch.FileChange{
+			{Op: patch.OpRename, OldPath: "big.go", Path: "small.go"},
+			modify("small.go"),
+		}, false},
+		{"two modifies of one path", []patch.FileChange{modify("a.go"), modify("a.go")}, false},
+		{"one path in two spellings", []patch.FileChange{modify("a.go"), modify("./sub/../a.go")}, false},
+		{"paths that differ only in case", []patch.FileChange{modify("a.go"), modify("A.go")}, false},
+		{"a symlink and its target", []patch.FileChange{modify("small.go"), modify("link.go")}, false},
+		{"a rename source reused", []patch.FileChange{
+			{Op: patch.OpRename, OldPath: "c.go", Path: "free.go"},
+			modify("c.go"),
+		}, false},
+		{"two files on different paths (control)", []patch.FileChange{modify("a.go"), modify("b.go")}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := tool.ApprovalRequest{Operation: policy.OperationPatch, Changes: tc.changes}
+			if auto, _ := e.decidePatch(req); auto != tc.auto {
+				t.Errorf("auto-approved = %v, want %v", auto, tc.auto)
+			}
+		})
+	}
+}
+
+// TestPatchOfTwoDifferentFilesStillAutoApproves: entry point
+// toolExecutor.Invoke at level all. A normal patch of two files on different
+// paths applies with no card, and the result says which level approved it.
+func TestPatchOfTwoDifferentFilesStillAutoApproves(t *testing.T) {
+	e := newHeldPatchEnv(t, "all")
+	diff := modifyA + "--- a/b.go\n+++ b/b.go\n@@ -1 +1,2 @@\n package main\n+// two\n"
+	res := applyPatchCall(t, e.App, diff)
+	if !res.OK {
+		t.Fatalf("patch failed: %s", res.Content)
+	}
+	if n := e.cardCount(); n != 0 {
+		t.Errorf("a two-file patch showed %d cards, want none", n)
+	}
+	if !strings.Contains(res.Content, "auto-approved by patch level all") {
+		t.Errorf("result %q does not say the level approved it", res.Content)
+	}
+	if !strings.Contains(e.read(t, "a.go"), "// one") || !strings.Contains(e.read(t, "b.go"), "// two") {
+		t.Error("a file of the patch was not changed")
+	}
+}
+
+// TestPatchAskedWhenTheLockWasNeverTaken is the reader for W-a. Entry points
+// toolExecutor.Invoke, PatchLevelInfo and StatusInfo. An App on which AcquireLock
+// never ran, configured at all, asks for every patch, says why, and the patch a
+// user answers carries no auto-approval note (S-d).
+func TestPatchAskedWhenTheLockWasNeverTaken(t *testing.T) {
+	e := newPatchEnv(t, "all")
+	res := applyPatchCall(t, e.App, modifyA)
+	if !res.OK {
+		t.Fatalf("patch failed: %s", res.Content)
+	}
+	if n := e.cardCount(); n != 1 {
+		t.Errorf("cards at all with no lock taken = %d, want 1", n)
+	}
+	if strings.Contains(res.Content, "auto-approved") {
+		t.Errorf("a patch answered by the user says %q", res.Content)
+	}
+	info := e.PatchLevelInfo()
+	if info.Session != "all" || info.Effective != "ask" || !strings.Contains(info.Reason, "lock") {
+		t.Errorf("PatchLevelInfo = %+v, want session all, effective ask and a reason naming the lock", info)
+	}
+	if got := e.ActiveModelInfo().Patches; got != "ask" {
+		t.Errorf("status bar level = %q, want ask", got)
+	}
+	if auto, _ := e.decidePatch(patchRequestFor("a.go")); auto {
+		t.Error("decidePatch auto-approved with no lock taken")
+	}
+
+	// Once this instance holds the lock the same App applies the level (control).
+	if err := e.AcquireLock(); err != nil {
+		t.Fatalf("AcquireLock: %v", err)
+	}
+	if got := e.PatchLevelInfo().Effective; got != "all" {
+		t.Errorf("effective level after AcquireLock = %q, want all", got)
 	}
 }
 
@@ -790,7 +985,7 @@ func TestPatchFailedLockCheckAsksAtEveryLevel(t *testing.T) {
 // then fails at commit because its folder is read-only. The result still says the
 // level approved it. Skipped when the process can write to a read-only folder.
 func TestPatchAutoApprovalNoteSurvivesAFailedApply(t *testing.T) {
-	e := newPatchEnv(t, "all")
+	e := newHeldPatchEnv(t, "all")
 	dir := filepath.Join(e.repo, "ro")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)

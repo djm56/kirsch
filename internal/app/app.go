@@ -1151,10 +1151,10 @@ func (a *App) loadAndStoreSessionPrompt(getenv func(string) string) {
 // the event. Other errors are logged but do not block startup: the lock is advisory
 // and a real error should not prevent the instance from running.
 //
-// Any outcome other than "this instance holds the lock" (held elsewhere, or the
-// lock could not be taken at all) forces every patch to ask, whatever the patch
-// level (patch_level.go, effectivePatchLevel), and the status bar is sent the level
-// now in force, since it was first built before the lock was tried.
+// Every patch asks, whatever the patch level, until this instance holds the lock
+// (patch_level.go, effectivePatchLevel): before AcquireLock has run, when the lock
+// is held elsewhere and when it could not be taken at all. The status bar is
+// sent the level now in force, since it was first built before the lock was tried.
 func (a *App) AcquireLock() error {
 	root, err := a.stateRoot()
 	if err != nil {
@@ -1168,6 +1168,11 @@ func (a *App) AcquireLock() error {
 	lock, err := session.Acquire(root, a.ws.CanonicalRoot)
 	if err == nil {
 		a.lock = lock
+		// The status bar was built at ask, the level in force before the lock was
+		// held; tell it the level now in force. At ask nothing changes.
+		if policy.PatchLevel(a.patchLevel.Load()) != policy.PatchAsk {
+			a.sendPatchLevelChanged()
+		}
 		return nil
 	}
 

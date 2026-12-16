@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"golang.org/x/text/cases"
 )
 
 // ApplyError represents an error during patch application.
@@ -25,6 +27,8 @@ const (
 	ErrLineEnding         ApplyErrorKind = "line_ending_mismatch"
 	ErrBinaryNotSupported ApplyErrorKind = "binary_not_supported"
 	ErrInvalidState       ApplyErrorKind = "invalid_state"
+	// ErrDuplicatePath means two changes of one patch resolve to the same path.
+	ErrDuplicatePath ApplyErrorKind = "duplicate_path"
 )
 
 func (e *ApplyError) Error() string {
@@ -227,6 +231,45 @@ func (m HunkMove) Offset() int { return m.Applied - m.Declared }
 // header says.
 func (h *StageHandle) Moves() []HunkMove { return h.moves }
 
+// checkDistinctPaths returns an ErrDuplicatePath error when two different
+// changes touch the same path, whether as the target or as a rename source.
+// Stage builds every change's new content from the files as they are now, but
+// Commit applies the changes in order, so a later change would act on what an
+// earlier one left behind and could overwrite or delete a file the first change
+// moved there. Refusing the patch is the only safe answer; paths compare after
+// Unicode case folding because common filesystems treat Small.go and small.go
+// as one file. Callers pass resolved paths, so a symlink spelling of a path is
+// already its target. One change naming a path twice (a rename onto itself) is
+// not a duplicate.
+func checkDistinctPaths(changes []FileChange) error {
+	fold := cases.Fold()
+	seen := make(map[string]int, len(changes))
+	for i, c := range changes {
+		own := map[string]bool{}
+		for _, p := range []string{c.Path, c.OldPath} {
+			if p == "" {
+				continue
+			}
+			key := fold.String(filepath.Clean(p))
+			if own[key] {
+				continue
+			}
+			own[key] = true
+			if first, dup := seen[key]; dup {
+				return &ApplyError{
+					Kind: ErrDuplicatePath,
+					Message: fmt.Sprintf("changes %d and %d of the patch both touch %s; send one change per file",
+						first+1, i+1, p),
+				}
+			}
+		}
+		for key := range own {
+			seen[key] = i
+		}
+	}
+	return nil
+}
+
 // Stage runs Phase 1 of patch application: applies each change to a temp file
 // in its directory, validating as it goes. On success, returns a handle whose
 // Commit method will atomically commit the validated changes. On failure,
@@ -237,9 +280,15 @@ func (h *StageHandle) Moves() []HunkMove { return h.moves }
 // checkpoint, or other suspension point where an error or panic might occur,
 // it MUST ensure Discard is called if the approval flow does not complete.
 // Temp files are not automatically cleaned up if the handle is abandoned.
+//
+// Stage refuses, with ErrDuplicatePath and before touching the disk, a patch in
+// which two changes name the same path (see checkDistinctPaths).
 func Stage(changes []FileChange) (*StageHandle, error) {
 	if len(changes) == 0 {
 		return &StageHandle{state: StateStaged}, nil
+	}
+	if err := checkDistinctPaths(changes); err != nil {
+		return nil, err
 	}
 
 	// Phase 1: Apply each change to a temp file in its directory, validating as we go

@@ -60,8 +60,9 @@ func TestSecondInstanceStatusBarDoesNotShowTheConfiguredPatchLevel(t *testing.T)
 		Status:  second.ActiveModelInfo(),
 	})
 	model, _ = model.Update(tea.WindowSizeMsg{Width: 160, Height: 30})
-	if !strings.Contains(model.View(), "patches all") {
-		t.Fatalf("the status bar built before the lock outcome does not show patches all (control):\n%s", model.View())
+	// Before the lock outcome the level in force is ask, whatever the config says.
+	if strings.Contains(model.View(), "patches all") {
+		t.Fatalf("the status bar built before the lock outcome shows patches all:\n%s", model.View())
 	}
 
 	oldSession, oldOnboarding := startSessionCheck, onboardingCheck
@@ -96,5 +97,65 @@ func TestSecondInstanceStatusBarDoesNotShowTheConfiguredPatchLevel(t *testing.T)
 	}
 	if got := levels[len(levels)-1].Level; got != "ask" {
 		t.Errorf("last PatchLevelChangedMsg level = %q, want ask", got)
+	}
+}
+
+// TestFirstInstanceStatusBarShowsThePatchLevelOnceTheLockIsHeld is the control
+// for the test above, through the same startup order: the status bar is built at
+// ask, and once startupPostAttach has taken the workspace lock the instance is
+// sent its configured level (all).
+func TestFirstInstanceStatusBarShowsThePatchLevelOnceTheLockIsHeld(t *testing.T) {
+	root, err := filepath.Abs(filepath.Join("..", "..", "testdata", "repo-small"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws, err := workspace.Detect(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Defaults()
+	cfg.Session.StorageDir = filepath.Join(t.TempDir(), "sessions")
+	cfg.Policy.PatchApproval = "all"
+
+	a := app.New(ws, cfg, telemetry.Disabled())
+	defer a.Close()
+	var mu sync.Mutex
+	var msgs []tea.Msg
+	a.SetSendFn(func(m any) {
+		mu.Lock()
+		defer mu.Unlock()
+		msgs = append(msgs, m)
+	})
+	if got := a.ActiveModelInfo().Patches; got != "ask" {
+		t.Fatalf("status bar level before the lock is taken = %q, want ask", got)
+	}
+
+	oldSession, oldOnboarding := startSessionCheck, onboardingCheck
+	startSessionCheck = func(*app.App) {}
+	onboardingCheck = func(*app.App) {}
+	defer func() { startSessionCheck, onboardingCheck = oldSession, oldOnboarding }()
+
+	p := tea.NewProgram(tui.New(tui.Options{
+		Version: "0.1.0-test",
+		Caps:    tui.Caps{Colour: false, Unicode: false},
+		Session: tui.SessionInfo{Project: "test-project", Branch: "main"},
+		Status:  a.ActiveModelInfo(),
+	}), tea.WithOutput(io.Discard), tea.WithInput(nil))
+	if err := startupPostAttach(a, p, "0.1.0-test", func(*app.App) error { return nil }); err != nil {
+		t.Fatalf("startupPostAttach: %v", err)
+	}
+
+	var last string
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline) && last == ""; time.Sleep(time.Millisecond) {
+		mu.Lock()
+		for _, m := range msgs {
+			if l, ok := m.(tui.PatchLevelChangedMsg); ok {
+				last = l.Level
+			}
+		}
+		mu.Unlock()
+	}
+	if last != "all" {
+		t.Errorf("last PatchLevelChangedMsg level = %q after the lock was taken, want all", last)
 	}
 }

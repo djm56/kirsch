@@ -76,8 +76,9 @@ type PatchLevelInfo struct {
 	Session string
 	// Configured is the level the layers and the agent preset resolve to at start.
 	Configured string
-	// Effective is the level a patch is decided at now: ask while another Kirsch
-	// holds the workspace lock or a stricter agent profile is in use, else Session.
+	// Effective is the level a patch is decided at now: ask unless this Kirsch
+	// holds the workspace lock (not yet taken, held by another Kirsch and a failed
+	// lock check all give ask) and no stricter agent profile is in use, else Session.
 	Effective string
 	// Reason says why Effective is not Session, or is empty when it is.
 	Reason string
@@ -95,18 +96,21 @@ func (a *App) PatchLevelInfo() PatchLevelInfo {
 	}
 }
 
-// lockForcesAsk says whether the workspace lock outcome forces every patch to ask,
+// lockForcesAsk says whether the workspace lock state forces every patch to ask,
 // and why. The single-instance guard (§7) must be known to be held by this
-// instance for a level above ask to apply: another instance holding the lock, and
-// a lock that could not be taken at all (a failed state root or a real error from
-// Acquire), each force ask. Before AcquireLock has run at all nothing is forced; a
-// started Kirsch runs it before its first turn.
+// instance for a level above ask to apply, so the default is ask: only a.lock, set
+// by a successful AcquireLock and cleared by Close, lifts it. Another instance
+// holding the lock, a lock that could not be taken at all (a failed state root or
+// a real error from Acquire) and AcquireLock not having run yet each force ask. A
+// started Kirsch runs AcquireLock before its first turn.
 func (a *App) lockForcesAsk() (string, bool) {
 	switch {
 	case a.concurrentInstance:
 		return "another Kirsch is running here, so every patch asks", true
 	case a.lockUnavailable:
 		return "the workspace lock is unavailable, so every patch asks", true
+	case a.lock == nil:
+		return "this Kirsch does not hold the workspace lock, so every patch asks", true
 	}
 	return "", false
 }
@@ -138,8 +142,8 @@ func (a *App) effectivePatchLevel() (policy.PatchLevel, string) {
 // operation is running (the rule of /model and /agent), an error wrapping
 // ErrPatchLevelStrict while a stricter agent profile is in use, and an error that
 // lists the four names for any other value. With another Kirsch running, or with
-// the workspace lock unavailable, the level is accepted and recorded but every
-// patch still asks, and PatchLevelInfo says so.
+// the workspace lock unavailable or not yet taken, the level is accepted and
+// recorded but every patch still asks, and PatchLevelInfo says so.
 //
 // On success the TUI is sent a PatchLevelChangedMsg for the status bar.
 func (a *App) SetPatchLevel(name string) error {
@@ -215,6 +219,10 @@ const maxCountedFileBytes = 4 << 20
 // the canonical workspace-relative spelling after symlinks differs from the
 // cleaned one it is added as an alias, so a symlink cannot carry a file past a
 // path list. ok is false when a path cannot be resolved; the caller then asks.
+// Two changes that share a path in any of those spellings (case-folded) make
+// policy.ForPatch ask, since a later change acts on what an earlier one leaves
+// and the disk counts below would be stale; apply_patch also refuses such a patch
+// outright (patch.ErrDuplicatePath) before approval is reached.
 //
 // The changed-line count of a patch is, per file:
 //   - modify, create: the added plus the removed lines of every hunk;
@@ -359,10 +367,12 @@ func patchOp(op patch.Op) policy.PatchOp {
 // decidePatch is the reader of the patch level: it decides whether req, an
 // apply_patch approval request, may be answered without asking. It returns true
 // and the level's name only when the policy allows the patch. It asks (false)
-// when another Kirsch holds the workspace lock or the lock could not be taken,
-// when a path could not be resolved or a file whose lines must be counted could
-// not be read, and for everything the policy asks for, which includes every patch
-// under a stricter agent profile (the policy is then forced to ask).
+// unless this Kirsch holds the workspace lock (another Kirsch holds it, the lock
+// could not be taken, or AcquireLock has not run), when a path could not be
+// resolved or a file whose lines must be counted could not be read, and for
+// everything the policy asks for, which includes every patch under a stricter
+// agent profile (the policy is then forced to ask) and a patch in which two
+// changes touch the same path.
 //
 // It is consulted only for a patch that apply_patch already parsed, resolved and
 // dry-run; a denylisted path or .kirsch/ was refused there, before any approval,
