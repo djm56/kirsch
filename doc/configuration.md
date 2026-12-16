@@ -328,25 +328,40 @@ covers two arguments. So `cat *.md` matches `cat README.md`, and not
 arguments. The first word must be a plain command name. A word with none of
 those characters matches only itself.
 
+A backslash in a word after the first is also part of the pattern language: it
+escapes the next character, with no warning. `grep a\.b` now matches the
+argument `a.b` and no longer matches `a\.b`, and `echo \*` matches a literal
+`*`. A backslash in the first word is refused.
+
 **Path check.** Wildcards are checked so they do not reach files you did not
 mean. When a pattern word, or a trailing `*`, covers an argument, that argument
 is read as a path against the workspace root. It must resolve inside the
-workspace, after following symbolic links and `..`, and it must not be on the
-[path denylist](usage.md) (`.env`, `*.pem`, `*.key`, `.git`, `.kirsch`, `.ssh`,
+workspace, after following symbolic links, and it must not hold a `..` path
+component anywhere (so `sub/../README.md` asks even though it is safe: the
+program follows a link before it applies `..`, which a text check cannot see),
+and it must not be on the [path denylist](usage.md) (`.env`, `*.pem`, `*.key`, `.git`, `.kirsch`, `.ssh`,
 SSH private keys). Otherwise the entry does not match, and the command asks. A
 word that starts with `~`, and an absolute path outside the workspace, never
 pass. Words you wrote in the entry without a wildcard are not checked. Every
 covered argument is checked against the denylist, even one that does not look
 like a path, such as `id_rsa`. The check does not read an option written as
 `--file=.env`, and it reads a relative path against the workspace root, not the
-folder the command runs in. When the check cannot tell, it fails and the command
-asks.
+folder the command runs in. That has a known limit: when a subfolder holds a
+symbolic link to a place outside the workspace, and the command runs in that
+subfolder, a relative word that is safe from the root (`foo`, with `sub/foo` a
+link to outside) can reach the outside file. The same reading means a bare
+`config.toml` run from `.kirsch` is not caught. When the check cannot tell, it
+fails and the command asks.
 
 **This changed in this version, and it can widen or narrow what you wrote.**
 
 - An existing entry that holds `*`, `?` or `[` in a word before the end used to
   treat it as an ordinary character. It is now a pattern, so it matches more
   than it did. Check your `policy.allow` entries for these characters.
+- An existing entry that holds a backslash in a later word used to treat it as
+  an ordinary character. It now escapes the next character, with no warning, so
+  `grep a\.b` matches `a.b` and no longer `a\.b`. A backslash in the first word
+  is refused.
 - An existing entry that ends in ` *` now asks when a word it covers is a path
   outside the workspace, or on the denylist, or starts with `~`. For example,
   `make *` no longer runs `make -C ../other` silently.
@@ -519,7 +534,7 @@ agent to run, even if you click `y` by mistake or have a broad allow entry.
 [policy]
 deny = [
   "git push *",         # any push, with any arguments
-  "git push --force*",  # also written as a pattern: one argument
+  "git push --force* *", # a pattern word (--force, --force-with-lease), then any arguments
   "sudo *",             # a runner is a valid first word in a deny entry
   "rm -rf *",
 ]
@@ -558,6 +573,11 @@ asks, or runs when command approval is off.
 **Refused entries.** An entry is refused, with a warning, when it is empty, a bare
 `*`, has a wildcard in its first word, holds a malformed pattern (an unclosed
 `[`), or could never match (see [Allow entries](#allow-entries-and-project-trust)).
+A refused deny entry is dropped, so the command it was meant to block is no
+longer blocked. Kirsch therefore shows the warning as a notice in the
+transcript when it starts, and also writes it to the debug log and `kirsch
+doctor`. A refused allow entry is not shown there: the command it would have
+allowed asks instead.
 
 **What deny is not.** Deny is a guard against the obvious forms of a command. It
 is not a sandbox. It sees the words of the command as written. So `git -C . push`
