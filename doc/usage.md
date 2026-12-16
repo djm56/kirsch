@@ -699,6 +699,8 @@ not complete either, because `/agent` and `/approvals` share it.
 | `/copy code` | Copy the last code block in the last reply |
 | `/copy code N` | Copy code block N, counted from 1, in the last reply |
 | `/reload` | Read the global custom command folder and the global agent profile folder again, and report what it found. The project's folders are not read again; a project edit needs `kirsch trust` and a restart. See [Custom slash commands](#custom-slash-commands) and [Agent profiles](#agent-profiles) |
+| `/patches` | Show the session's patch approval level and the configured one |
+| `/patches LEVEL` | Set the patch approval level for this session only: `ask`, `edits`, `files` or `all`. See [Patches](#patches) |
 
 An unknown command produces a dim hint under the composer, never an error card,
 and is **never sent to the model**. A name that matches a custom command is run as
@@ -912,7 +914,9 @@ instructions. Kirsch adds them to the system prompt under the heading
 ### Policy presets
 
 - `default` changes nothing. Approvals follow your configuration.
-- `careful` makes every command ask for approval. That includes the commands that
+- `careful` makes every patch ask for approval, whatever the
+  [patch approval level](#patches) is, and makes every command ask for approval.
+  That includes the commands that
   normally run without asking: the built-in list, and any `[policy] allow` entries
   from your global config or your trusted project file. It also turns off approvals
   for the session, so a command approved earlier does not stay approved.
@@ -1135,7 +1139,9 @@ become a dim `·`.
 
 ## The approval model
 
-A patch appears as a card and waits, and no setting turns that off. A command
+A patch appears as a card and waits, unless you have chosen a
+[patch approval level](#patches) above `ask`; the default is `ask`, so with no
+configuration every patch waits. A command
 runs without a card when it matches the built-in allowlist exactly, with no
 further arguments, or one of your `[policy] allow` entries, or when a session
 grant covers it. A command joined to another with `&&`, `||`, `;`, `|` or a
@@ -1190,6 +1196,66 @@ running in the workspace, in which case a fresh session starts. A grant you
 clear with `/approvals` is recorded in the session log as cleared, so it stays
 cleared after `kirsch resume`. A new session, including one started with
 `/new`, starts with none.
+
+### Patches
+
+By default every patch, a change to your files, shows a card and waits for you.
+You can decide ahead of time that some patches need no card. The setting is
+`policy.patch_approval`, with four levels:
+
+| Level | Applied without a card | Still asks |
+|---|---|---|
+| `ask` (the default) | Nothing | Every patch |
+| `edits` | A patch that only edits existing files | A new file, a delete, a rename |
+| `files` | Edits and new files | A delete, a rename |
+| `all` | Every kind of patch | Only what is listed below |
+
+At any level a patch still asks when it touches a file on the build and CI list
+(a Makefile, `package.json`, `go.mod`, `scripts/`, `.github/` and others) or on
+your `policy.patch_ask_paths`, a path outside `policy.patch_auto_paths`, or when
+it changes more than `policy.patch_auto_max_lines` lines (200 by default). A patch
+to several files asks unless each file qualifies. A path on the denylist and
+anything under `.kirsch/` is refused outright, at every level; no level approves
+it. The keys, the lists and the glob syntax are in
+[`configuration.md`](configuration.md#patch-approval-levels).
+
+**What you see.** A patch the level approves shows no approval card. Its tool
+card says `(auto-approved by patch level edits)`, with the level's name, and the
+session log records the same words. When the level is above `ask`, the status bar
+shows `patches LEVEL` after the model, and `/status` has a `patches` part. At
+`ask` the status bar shows nothing for patches.
+
+**`/patches`.** With no argument it shows the session's level and the configured
+one. `/patches LEVEL` changes the level for this session only:
+
+- It is yours to raise: typing it is the approval, so `/patches all` works even
+  when your configuration says `ask`.
+- It is never saved. A new session (`/new`), a resumed session and the next start
+  all begin at the configured level.
+- It is refused while a turn or a compaction is running, and while an
+  [agent profile](#agent-profiles) with the `careful` or `read-only` preset is in
+  use: that profile makes every patch ask.
+- It cannot approve what is refused. The denylist and `.kirsch/` stay refused.
+- The `a` key is never offered on a patch card, at any level. There is no "always
+  approve patches" grant.
+
+**Another Kirsch in the same workspace.** When a second Kirsch runs in a workspace
+where the lock is held, every patch in the second one asks, whatever its level.
+`/patches` then shows the level you set and says that every patch asks.
+
+**The risk, in plain terms.** At `edits` or above, a patch applied without a card
+together with a command that runs without a card runs code with no prompt at all.
+The agent can edit a `_test.go` file, which `edits` applies silently, and then run
+`go test`, which is on the built-in allowlist: the test file's code runs on your
+machine and you see neither step as a prompt. A Makefile, a package script or a CI
+file works the same way. The build and CI list is on the ask list by default for
+this reason. Add anything else of that kind in your project to
+`policy.patch_ask_paths`, and use `edits` or `files` before `all`. You can still
+read each applied patch on its tool card and in `/diff` afterwards.
+
+An old `require_approval_for_patches` key still works as an alias of
+`patch_approval = "ask"`; `false` gets a warning that names `policy.patch_approval`,
+because that key has never turned patch approval off.
 
 ### Command splitting
 

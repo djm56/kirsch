@@ -71,8 +71,12 @@ A project file may set these keys and no others:
   trust, in addition to the global ones. See
   [Deny entries](#deny-entries).
 - `policy.require_approval_for_patches` and `policy.require_approval_for_commands`,
-  taken only when they are `true`.
+  taken only when they are `true`. For patches, `true` is the level `ask`.
 - `policy.allow_session_scoped_grants`, taken only when it is `false`.
+- The four patch keys, `policy.patch_approval`, `policy.patch_auto_paths`,
+  `policy.patch_ask_paths` and `policy.patch_auto_max_lines`. Each only
+  tightens without trust and loosens only after trust. See
+  [Patch approval levels](#patch-approval-levels).
 - The [tunable limits](#tunable-limits) of `[agent]`, `[compaction]`, `[tools]`
   and `[provider]`, under the rules in that section. `[ui]` is global only.
 
@@ -259,7 +263,11 @@ in force; see [Agent profiles](usage.md#agent-profiles).
 | Key | Default | Valid values | Scope | What it does |
 |---|---|---|---|---|
 | `policy.default_command_timeout_seconds` | `60` | A whole number of `1` or more, and not more than `tools.max_command_timeout_seconds` (`300` by default) | Global | The timeout for a command the agent runs, when the agent names no timeout of its own. When this value is above `tools.max_command_timeout_seconds`, Kirsch ignores the keys of the pair set in the highest layer that set either one, with a notice naming both keys, and the next lower layer's values stand. If the global file alone breaks the rule, both its keys are dropped and the built-in `60` and `300` apply. If a project file lowers the maximum below the global default, the project value is ignored. |
-| `policy.require_approval_for_patches` | `true` | `true` or `false` | Global; a project file may set `true` | Whether applying a file change asks for your approval first. In this version every file change asks, whatever this is set to. See below. |
+| `policy.require_approval_for_patches` | `true` | `true` or `false` | Global; a project file may set `true` | The old patch switch, kept as an alias of `policy.patch_approval`. `true` means `patch_approval = "ask"`. `false` also means `ask`, with a warning that names `policy.patch_approval`: this key has never turned patch approval off, and still does not. When `policy.patch_approval` is set as well, it wins. See [Patch approval levels](#patch-approval-levels). |
+| `policy.patch_approval` | `"ask"` | `"ask"`, `"edits"`, `"files"` or `"all"` | Global; a project file may lower it, and raise it only after trust | Which file changes are applied without asking. `ask`: every change asks. `edits`: a change that only edits existing files applies; a new file, a delete and a rename ask. `files`: edits and new files apply; a delete and a rename ask. `all`: every change applies. At every level, the paths in `policy.patch_ask_paths`, the paths outside `policy.patch_auto_paths` and a change over `policy.patch_auto_max_lines` still ask, and a path on the denylist or under `.kirsch/` is refused. Any other value is ignored with a warning. See [Patch approval levels](#patch-approval-levels). |
+| `policy.patch_auto_paths` | `["**"]` (the whole workspace) | A list of globs, relative to the workspace | Global; a project file may narrow it, and widen it only after trust | Where automatic approval applies. A change that touches a path outside these globs asks. The glob syntax is in [Patch approval levels](#patch-approval-levels). An empty list, or one with no usable entry, is ignored with a warning and the whole workspace is kept; to stop automatic approval set `policy.patch_approval = "ask"`. |
+| `policy.patch_ask_paths` | `[]` | A list of globs, relative to the workspace | Global and project; a project file's entries apply without trust | Paths that always ask, at every level. The build and CI files in [Patch approval levels](#patch-approval-levels) are always on this list as well; your entries are added to them. There is no key to remove a built-in entry. |
+| `policy.patch_auto_max_lines` | `200` | A whole number from `1` to `10000` | Global; a project file may lower it, and raise it only after trust | The most lines a change may add and remove together and still apply without asking. A change that changes more lines asks. A value outside the range is ignored with a warning, and the value from the layer below is kept. |
 | `policy.require_approval_for_commands` | `true` | `true` or `false` | Global; a project file may set `true` | Whether running a command asks for your approval first. Some commands always ask. See below. |
 | `policy.allow_session_scoped_grants` | `true` | `true` or `false` | Global; a project file may set `false` | Whether an approval can be granted for the rest of the session, not only once. Only commands can be granted: a file change and a shell are never granted. Grants are also off while another Kirsch is running in the same workspace. |
 | `policy.env_passthrough` | `[]` | A list of variable names | Global | Extra environment variables passed to commands the agent runs, on top of `PATH`, `HOME`, and `LANG`. Names ending in `_TOKEN`, `_KEY`, or `_SECRET`, and names starting with `AWS_`, are removed even when listed. The match is case-sensitive: only the upper-case forms are matched, so a listed `my_token` reaches the command, and other secret-looking names, such as `GITHUB_PAT`, are not matched either. |
@@ -305,10 +313,104 @@ each command in this order:
    covers it. When the setting is `false`, every other command runs without
    asking.
 
-**File-change approvals.** `require_approval_for_patches` is read at startup,
-but the code that applies file changes never checks it. In this version every
-file change asks for your approval, whatever the value. Setting it to `false`
-does not turn that prompt off.
+### Patch approval levels
+
+By default every file change the agent makes asks for your approval, one change
+at a time. `policy.patch_approval` lets you decide ahead of time that some
+changes need no prompt. It is your decision, made in your own config, or for one
+session with the [`/patches`](usage.md#patches) command. A project file cannot
+raise it for you unless you have run `kirsch trust`, and the model never can.
+
+| Level | Applied without asking | Still asks |
+|---|---|---|
+| `ask` (the default) | Nothing | Every change |
+| `edits` | A change that only edits existing files | A new file, a delete, a rename |
+| `files` | Edits and new files | A delete, a rename |
+| `all` | Every kind of change | Only what the rules below hold back |
+
+Whatever the level, these always ask:
+
+- a path that matches `policy.patch_ask_paths`, or the built-in list below;
+- a path outside `policy.patch_auto_paths`;
+- a change that adds and removes more than `policy.patch_auto_max_lines` lines
+  (a line you replace counts twice, once removed and once added);
+- a change to several files, unless every file in it would be applied without
+  asking;
+- a rename, which is checked on both its old path and its new path.
+
+A path on the denylist (`.env`, `.env.*`, `*.pem`, `*.key`, the private-key
+files `id_rsa`, `id_dsa`, `id_ecdsa` and `id_ed25519`, and anything under `.git`,
+`.kirsch` or `.ssh`) is refused at every level,
+including `all`, before any approval is asked. Nothing here approves it. Two more rules hold at every
+level. The `a` key is never offered on a file change: there is no "always" for
+patches. And a second Kirsch in the same workspace asks for every change,
+whatever its level.
+
+A stricter [agent profile](usage.md#agent-profiles) (careful or read-only)
+makes every change ask, and `/patches` is refused while one is in use.
+
+**Security warning.** At `edits` or above, a change that applies without a
+prompt, together with a command that runs without a prompt, runs code with no
+prompt at all. Example: the agent edits a `_test.go` file, which `edits`
+applies silently, and then runs `go test`, which is on the built-in allowlist.
+The test file's code runs on your machine without you seeing either step. The
+same holds for a Makefile, a package script or a CI file that an allowed
+command or a later CI run executes. That is why the build and CI files below
+ask by default at every level.
+
+**Build and CI files ask by default.** The following paths are the built-in
+part of `policy.patch_ask_paths`. A level above `ask` still asks for them. Names
+without a folder match in any folder, so a nested `go.mod` is covered, and
+the match ignores upper and lower case:
+
+```text
+**/Makefile   **/GNUmakefile   **/*.mk
+.github/**   .gitlab/**   .gitlab-ci.yml   .circleci/**
+**/package.json   **/go.mod   **/go.sum
+scripts/**
+**/Dockerfile   **/Jenkinsfile   **/Taskfile.yml   **/justfile
+```
+
+The entries you put in `policy.patch_ask_paths` are added to this list. There
+is no key to remove one of them: a level of `all` still asks for these files,
+and you approve those changes one at a time.
+
+**Glob syntax.** A glob is relative to the workspace and uses `/` on every
+system. Each segment follows Go's `path.Match`: `*` matches any run of
+characters except `/` (a leading dot included), `?` matches one character, and
+`[a-z]` matches a class. A segment that is exactly `**` matches any number of
+whole folders. In the middle or at the start it may match none, so
+`**/Makefile` matches `Makefile` and `a/b/Makefile`. At the end it matches one
+or more, so `scripts/**` matches everything below `scripts`. A glob with no `/`
+matches only at the workspace root. A glob that is empty, starts with `/`,
+holds a `.` or `..` segment, an empty segment, a backslash, a control character
+or more than three `**` segments, or is longer than 256 bytes, is refused with a
+warning and dropped. Globs in `patch_ask_paths` are matched after case folding,
+so they hold back more; globs in `patch_auto_paths` are matched exactly.
+
+```toml
+# ~/.config/kirsch/config.toml
+[policy]
+patch_approval = "edits"          # edits to existing files apply; the rest ask
+patch_auto_paths = ["src/**", "internal/**", "docs/**"]
+patch_ask_paths = ["migrations/**", "**/*.sql"]   # added to the built-in list
+patch_auto_max_lines = 100        # a bigger change asks
+```
+
+**In a project file.** `<workspace>/.kirsch/config.toml` may set these keys, by
+direction. It may lower `patch_approval` toward `ask`, add to `patch_ask_paths`,
+lower `patch_auto_max_lines` and narrow `patch_auto_paths` (a list whose every
+entry equals a global entry or sits under a global `dir/**` entry) without
+trust. It may raise the level, widen the auto paths or raise the line cap only
+after `kirsch trust`; until then the value is ignored with a warning naming the
+key, and the tightening values still apply.
+
+**The old key.** `require_approval_for_patches = true` is the same as
+`patch_approval = "ask"`. `false` is the same too, and warns: the key never
+turned approval off in any earlier version (the code that applies a change did
+not read it), so every change always asked, and mapping `false` to a higher
+level would have loosened existing configs on upgrade. When both keys are set,
+`patch_approval` wins. To approve changes automatically, set `patch_approval`.
 
 ### Allow entries and project trust
 

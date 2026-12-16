@@ -1400,6 +1400,38 @@ configuration asks about still ask. See
 [The approval model](usage.md#the-approval-model) and
 [Policy presets](usage.md#policy-presets).
 
+### A patch still asks though I set a patch level
+
+**What you see.** You set `policy.patch_approval` to `edits`, `files` or `all`, and a
+patch still shows an approval card. Or `/patches` shows a level, and the status bar
+shows none.
+
+**Why.** A level above `ask` approves a patch only when nothing holds it back. Check
+these in turn:
+
+- The patch touches a file on the build and CI list, or on your
+  `policy.patch_ask_paths`. Those ask at every level.
+- The patch is a new file, a delete or a rename, and the level does not cover it
+  (`edits` covers only changes to existing files; `files` adds new files).
+- The patch changes more than `policy.patch_auto_max_lines` lines, touches a path
+  outside `policy.patch_auto_paths`, or names several files and one of them asks.
+- Another Kirsch holds the workspace lock. A second instance asks for every patch.
+  `/patches` says so.
+- An agent profile with the `careful` or `read-only` preset is in use. Run `/status`
+  and look for the `agent` part.
+- The level came from a project file and you have not run `kirsch trust`. A project
+  file may lower the level freely, but a raise is ignored until trusted, with a
+  warning that names the key. Warnings about patch keys are shown as notices when
+  Kirsch starts, and are also in the debug log.
+- You used the old `require_approval_for_patches` key, which means `ask`.
+
+The status bar shows `patches LEVEL` only above `ask`; `/patches` always shows the
+session's level and the configured one.
+
+**What to do.** Run `/patches` to see the level and, when it is held at `ask`, the
+reason. See [Patches](usage.md#patches) and
+[Patch approval levels](configuration.md#patch-approval-levels).
+
 ---
 
 ## If the report does not explain it
