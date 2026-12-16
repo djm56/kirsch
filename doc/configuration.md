@@ -347,7 +347,11 @@ Whatever the level, these always ask:
   is binary or is over 4 MiB makes a delete or a rename onto it ask;
 - a change to several files, unless every file in it would be applied without
   asking;
-- a rename, which is checked on both its old path and its new path.
+- a rename, which is checked on both its old path and its new path;
+- a change in which two files resolve to the same path (the same name, a
+  different case, a symlink and its target, or a rename source used again).
+  `apply_patch` refuses such a change outright, because a later part would act
+  on what an earlier part left behind.
 
 A path on the denylist (`.env`, `.env.*`, `*.pem`, `*.key`, the private-key
 files `id_rsa`, `id_dsa`, `id_ecdsa` and `id_ed25519`, and anything under `.git`,
@@ -356,7 +360,9 @@ including `all`, before any approval is asked. Nothing here approves it. Two mor
 level. The `a` key is never offered on a file change: there is no "always" for
 patches. And a second Kirsch in the same workspace asks for every change,
 whatever its level. So does a Kirsch that could not take the workspace lock for
-any other reason: `/patches` and `/status` then say the lock is unavailable.
+any other reason: `/patches` and `/status` then say the lock is unavailable. A
+level above `ask` applies only once this Kirsch holds the lock, so every change
+asks until startup has taken it.
 
 A stricter [agent profile](usage.md#agent-profiles) (careful or read-only)
 makes every change ask, and `/patches` is refused while one is in use.
