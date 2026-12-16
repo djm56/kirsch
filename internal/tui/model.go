@@ -107,6 +107,16 @@ type AgentChoice struct {
 	Current     bool
 }
 
+// PatchLevelsInfo is what the PatchLevels callback returns for /patches. All four
+// are plain strings, so internal/tui imports no policy package. Session, Configured
+// and Effective are level names; Reason is empty unless Effective is not Session.
+type PatchLevelsInfo struct {
+	Session    string
+	Configured string
+	Effective  string
+	Reason     string
+}
+
 // DiffResult is what the GetDiff callback returns for /diff. A clean tree is
 // empty Lines with empty Err. Truncated reports that Lines was cut to CapBytes;
 // CapBytes is the cap that applied (zero when unknown).
@@ -236,6 +246,16 @@ type Model struct {
 	// handler. Nil means no route is wired; an Enter in the picker then
 	// shows the notice noAgentSwitchNotice.
 	SetAgent func(name string) error
+	// PatchLevels reports the patch levels /patches shows: the session's, the
+	// configured one, the one in force and the reason when it is not the session's.
+	// Nil means no route is wired, and /patches shows noPatchesNotice.
+	PatchLevels func() PatchLevelsInfo
+	// SetPatchLevel sets the session's patch level to the named one (ask, edits,
+	// files or all) and returns the App's refusal when it cannot: while a turn or
+	// compaction runs, and under a stricter agent profile. It never writes the
+	// config, does not block and makes no network call. Nil means no route is
+	// wired, and /patches shows noPatchesNotice.
+	SetPatchLevel func(level string) error
 	// Reload re-reads the custom command directories and returns the commands,
 	// and the warnings of that read and of any other reload the caller adds to
 	// it (cmd/kirsch adds the agent profiles'), each naming what it is about.

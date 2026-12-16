@@ -343,7 +343,11 @@ func projectIgnoredNotices(warnings []config.Warning) []string {
 func limitIgnoredNotices(warnings []config.Warning) []string {
 	var notices []string
 	for _, w := range warnings {
-		if w.Kind == config.WarnLimitIgnored {
+		// The patch approval keys (config.WarnPatchIgnored) take the same route: a
+		// level that was not taken, an unusable glob and the old
+		// require_approval_for_patches = false all change what the operator thinks
+		// is in force.
+		if w.Kind == config.WarnLimitIgnored || w.Kind == config.WarnPatchIgnored {
 			notices = append(notices, visible(w.String()))
 		}
 	}

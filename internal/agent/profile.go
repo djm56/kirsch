@@ -91,7 +91,9 @@ type Profile struct {
 // may not import the config package, so the caller copies its own values in
 // and out.
 type PolicyFlags struct {
-	// RequirePatchApproval is true when a patch must be approved.
+	// RequirePatchApproval is true when every patch must be approved, whatever the
+	// patch level. The config leaves it false and the patch level decides how often
+	// a patch asks (amendment 119); a stricter preset sets it true.
 	RequirePatchApproval bool
 	// RequireCommandApproval is true when a command must be approved.
 	RequireCommandApproval bool

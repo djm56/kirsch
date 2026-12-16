@@ -1,0 +1,416 @@
+package policy
+
+import (
+	"fmt"
+	"path"
+	"strings"
+
+	"golang.org/x/text/cases"
+)
+
+// This file holds patch approval levels (plan amendment 115 (6), built in
+// amendment 119): the four levels, the glob lists that refine them, the
+// description of a patch that ForPatch decides from, and the glob syntax of the
+// path lists. Nothing here imports another internal package: the caller turns a
+// parsed patch into a PatchDescription.
+
+// PatchLevel is how much of a patch the policy approves without asking.
+type PatchLevel uint8
+
+// The four patch levels, from the strictest. The zero value is PatchAsk, so a
+// Policy that was never given rules asks for every patch, as it always did.
+const (
+	// PatchAsk asks for every patch. It is the default and today's behaviour.
+	PatchAsk PatchLevel = iota
+	// PatchEdits approves a patch that only changes existing files.
+	PatchEdits
+	// PatchFiles approves changes and new files; a delete and a rename ask.
+	PatchFiles
+	// PatchAll approves every operation, still subject to the refinements.
+	PatchAll
+)
+
+// PatchLevelNames are the level names a config file or /patches may use, in the
+// order of the levels.
+var PatchLevelNames = []string{"ask", "edits", "files", "all"}
+
+// String returns the level's name, or "ask" for a value that is not a level.
+func (l PatchLevel) String() string {
+	if int(l) < len(PatchLevelNames) {
+		return PatchLevelNames[l]
+	}
+	return PatchLevelNames[PatchAsk]
+}
+
+// ParsePatchLevel reads a level name, exactly as written in lower case. ok is
+// false for anything else, an empty string included.
+func ParsePatchLevel(s string) (PatchLevel, bool) {
+	for i, n := range PatchLevelNames {
+		if s == n {
+			return PatchLevel(i), true
+		}
+	}
+	return PatchAsk, false
+}
+
+// PatchOp is the operation a patch performs on one file.
+type PatchOp uint8
+
+// The four operations of a file in a patch.
+const (
+	PatchModify PatchOp = iota
+	PatchCreate
+	PatchDelete
+	PatchRename
+)
+
+// PatchFile describes one file of a patch for ForPatch.
+type PatchFile struct {
+	// Op is the operation. A value that is not one of the four asks.
+	Op PatchOp
+	// Path is the workspace-relative path with forward slashes: the file for a
+	// modify, create or delete, and the new path for a rename.
+	Path string
+	// OldPath is the rename source, and empty for every other operation.
+	OldPath string
+	// Aliases are other workspace-relative spellings of the same files, such as
+	// the paths left after symlinks are followed. A path list is matched against
+	// each of them as well, so a link cannot carry a file past a list.
+	Aliases []string
+}
+
+// PatchDescription is what ForPatch decides from: the files of a patch and the
+// number of lines it changes.
+type PatchDescription struct {
+	// Files lists every file the patch touches. An empty list asks.
+	Files []PatchFile
+	// ChangedLines is the added lines plus the removed lines, over every file. A
+	// line that is replaced is one removed and one added, so it counts twice.
+	ChangedLines int
+}
+
+// DefaultPatchAutoMaxLines is the built-in patch_auto_max_lines.
+const DefaultPatchAutoMaxLines = 200
+
+// defaultPatchAskPaths is the built-in part of patch_ask_paths: build and CI
+// files, which an allowlisted command or a CI run executes. Names carry a
+// leading "**/" so a nested Makefile or go.mod is held as well as the root one.
+// They are matched after Unicode case folding (see matchesAskPath).
+var defaultPatchAskPaths = []string{
+	"**/Makefile", "**/GNUmakefile", "**/*.mk",
+	".github/**", ".gitlab/**", ".gitlab-ci.yml", ".circleci/**",
+	"**/package.json", "**/go.mod", "**/go.sum",
+	"scripts/**",
+	"**/Dockerfile", "**/Jenkinsfile", "**/Taskfile.yml", "**/justfile",
+}
+
+// DefaultPatchAskPaths returns a copy of the built-in patch_ask_paths entries,
+// the build and CI files that ask at every level.
+func DefaultPatchAskPaths() []string {
+	return append([]string(nil), defaultPatchAskPaths...)
+}
+
+// PatchRules are the settings ForPatch reads, from the config.
+type PatchRules struct {
+	// Level is the level at start. SetPatchLevel changes it for the session.
+	Level PatchLevel
+	// AutoPaths are the globs where auto-approval applies. Empty means the whole
+	// workspace.
+	AutoPaths []string
+	// AskPaths are globs that always ask. They are added to the built-in list
+	// (DefaultPatchAskPaths); nothing removes a built-in entry.
+	AskPaths []string
+	// AutoMaxLines is the most changed lines a patch may hold and still be
+	// auto-approved. Zero or less means DefaultPatchAutoMaxLines.
+	AutoMaxLines int
+}
+
+// patchRules is PatchRules in the form ForPatch reads: the ask list already
+// holds the built-in entries and every list is case-folded where it is matched.
+type patchRules struct {
+	autoPaths    []string
+	askPaths     []string
+	autoMaxLines int
+}
+
+// WithPatchRules sets the patch level and its refinements and returns p. Call it
+// while building the policy, before it is shared: it is not safe to call while
+// other goroutines use p. A policy without it asks for every patch. Use
+// SetPatchLevel to change the level afterwards.
+func (p *Policy) WithPatchRules(r PatchRules) *Policy {
+	rules := patchRules{autoMaxLines: r.AutoMaxLines}
+	if rules.autoMaxLines <= 0 {
+		rules.autoMaxLines = DefaultPatchAutoMaxLines
+	}
+	rules.autoPaths = append([]string(nil), r.AutoPaths...)
+	rules.askPaths = append(DefaultPatchAskPaths(), r.AskPaths...)
+	p.patch = rules
+	p.patchLevel.Store(uint32(r.Level))
+	return p
+}
+
+// PatchLevel returns the level ForPatch uses now.
+func (p *Policy) PatchLevel() PatchLevel {
+	return PatchLevel(p.patchLevel.Load())
+}
+
+// SetPatchLevel sets the level ForPatch uses. It is safe to call while the
+// policy is in use. It changes nothing else: the refinements, the force-ask
+// setting of New and the denylist all apply as before.
+func (p *Policy) SetPatchLevel(l PatchLevel) {
+	if l > PatchAll {
+		l = PatchAsk
+	}
+	p.patchLevel.Store(uint32(l))
+}
+
+// ForPatch decides whether a patch is applied without asking. It returns
+// DecisionAllow, with a reason that names the level, only when the level, the
+// operations, the path lists and the size all allow it; every other case is
+// DecisionAskUser. It never returns DecisionDeny: a denylisted path and .kirsch/
+// are refused earlier, when the tool resolves each path (workspace.Resolve), and
+// a patch that touches one never reaches the approval at all.
+//
+// The rules, in order:
+//   - requireApprovalForPatches (the first argument of New and
+//     NewWithoutAllowlist that concerns patches) set: every patch asks. An agent
+//     profile with a stricter preset sets it.
+//   - level ask: every patch asks.
+//   - an empty file list, or a file with an unknown operation: ask.
+//   - more than patch_auto_max_lines changed lines: ask.
+//   - per file, by level: edits allows modify; files allows modify and create;
+//     all allows every operation. A delete and a rename need all.
+//   - per file, at any level: a path (a rename's old path and new path, and every
+//     alias) that matches patch_ask_paths, or that is outside patch_auto_paths,
+//     asks.
+//
+// A patch of several files is allowed only when every one of its files is.
+func (p *Policy) ForPatch(d PatchDescription) (Decision, string) {
+	if p.requireApprovalForPatches {
+		return DecisionAskUser, "every patch requires approval"
+	}
+	level := p.PatchLevel()
+	if level == PatchAsk {
+		return DecisionAskUser, "file patches require approval"
+	}
+	if len(d.Files) == 0 {
+		return DecisionAskUser, "patch lists no files"
+	}
+	limit := p.patch.autoMaxLines
+	if limit <= 0 {
+		limit = DefaultPatchAutoMaxLines
+	}
+	if d.ChangedLines > limit {
+		return DecisionAskUser, fmt.Sprintf("patch changes %d lines, more than patch_auto_max_lines (%d)", d.ChangedLines, limit)
+	}
+	for _, f := range d.Files {
+		if reason := p.patchFileAsks(level, f); reason != "" {
+			return DecisionAskUser, reason
+		}
+	}
+	return DecisionAllow, "auto-approved by patch level " + level.String()
+}
+
+// patchFileAsks returns why file f needs approval at level, or "" when f may be
+// auto-approved.
+func (p *Policy) patchFileAsks(level PatchLevel, f PatchFile) string {
+	var opOK bool
+	switch f.Op {
+	case PatchModify:
+		opOK = level >= PatchEdits
+	case PatchCreate:
+		opOK = level >= PatchFiles
+	case PatchDelete, PatchRename:
+		opOK = level >= PatchAll
+	}
+	if !opOK {
+		return fmt.Sprintf("%s of %q needs approval at patch level %s", patchOpName(f.Op), f.Path, level)
+	}
+	spellings := append([]string{f.Path}, f.Aliases...)
+	if f.OldPath != "" {
+		spellings = append(spellings, f.OldPath)
+	}
+	for _, s := range spellings {
+		if protectedPath(s) {
+			return fmt.Sprintf("%q is under a protected folder and is never auto-approved", s)
+		}
+		if matchesAskPath(p.patch.askPaths, s) {
+			return fmt.Sprintf("%q matches patch_ask_paths", s)
+		}
+		if !matchesAutoPath(p.patch.autoPaths, s) {
+			return fmt.Sprintf("%q is outside patch_auto_paths", s)
+		}
+	}
+	return ""
+}
+
+// protectedPath reports whether name has a path segment that is .kirsch or .git,
+// compared after case folding. The workspace layer refuses a patch to .kirsch/
+// and to the denylist before approval is ever asked, so such a patch does not
+// reach ForPatch; this is the second line, so that even a caller that skipped
+// that check never gets an automatic approval for these folders. It is not the
+// denylist, which lives in internal/workspace and may not be imported here.
+func protectedPath(name string) bool {
+	for _, seg := range strings.Split(cases.Fold().String(name), "/") {
+		if seg == ".kirsch" || seg == ".git" {
+			return true
+		}
+	}
+	return false
+}
+
+// patchOpName words an operation for a reason. An unknown value reads "this
+// operation".
+func patchOpName(op PatchOp) string {
+	switch op {
+	case PatchModify:
+		return "modify"
+	case PatchCreate:
+		return "create"
+	case PatchDelete:
+		return "delete"
+	case PatchRename:
+		return "rename"
+	}
+	return "this operation"
+}
+
+// matchesAskPath reports whether name matches any glob of the ask list. Both are
+// case-folded first, so Makefile and makefile are one name: the filesystems that
+// treat them as one file are common. A glob that does not parse counts as a
+// match, so the patch asks.
+func matchesAskPath(globs []string, name string) bool {
+	folded := cases.Fold().String(name)
+	for _, g := range globs {
+		ok, valid := matchGlob(cases.Fold().String(g), folded)
+		if ok || !valid {
+			return true
+		}
+	}
+	return false
+}
+
+// matchesAutoPath reports whether name is inside the auto-approval paths: no
+// globs means the whole workspace. The match is exact, not case-folded, because
+// folding would widen what auto-approves. A glob that does not parse matches
+// nothing, so the patch asks.
+func matchesAutoPath(globs []string, name string) bool {
+	if len(globs) == 0 {
+		return true
+	}
+	for _, g := range globs {
+		if ok, _ := matchGlob(g, name); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// maxGlobLen and maxDoubleStars bound a glob so matching stays cheap: each "**"
+// segment can try every split of the rest of the path.
+const (
+	maxGlobLen     = 256
+	maxDoubleStars = 3
+)
+
+// matchGlob matches the slash-separated workspace-relative path name against
+// pattern. The syntax is Go's path.Match for each segment (`*`, `?` and
+// `[...]`, none of which matches a `/`), with one addition: a segment that is
+// exactly `**` matches any number of whole segments. In the middle or at the
+// start of a pattern it may match none, so `**/Makefile` matches both `Makefile`
+// and `a/b/Makefile`. At the end it matches one or more, so `scripts/**`
+// matches everything below scripts and not `scripts` itself. A pattern with no
+// `/` matches only a name at the workspace root. A `*` matches a leading dot.
+// valid is false when the pattern has a syntax error, and then ok is false.
+func matchGlob(pattern, name string) (ok, valid bool) {
+	if validateGlob(pattern) != "" {
+		return false, false
+	}
+	return matchSegments(strings.Split(pattern, "/"), strings.Split(name, "/")), true
+}
+
+// matchSegments is the recursive part of matchGlob.
+func matchSegments(pat, name []string) bool {
+	for len(pat) > 0 {
+		if pat[0] == "**" {
+			for len(pat) > 1 && pat[1] == "**" {
+				pat = pat[1:]
+			}
+			if len(pat) == 1 {
+				return len(name) > 0
+			}
+			for i := 0; i <= len(name); i++ {
+				if matchSegments(pat[1:], name[i:]) {
+					return true
+				}
+			}
+			return false
+		}
+		if len(name) == 0 {
+			return false
+		}
+		if ok, err := path.Match(pat[0], name[0]); err != nil || !ok {
+			return false
+		}
+		pat, name = pat[1:], name[1:]
+	}
+	return len(name) == 0
+}
+
+// validateGlob returns why pattern is not a usable path glob, or "" when it is.
+// A usable glob is non-empty, within maxGlobLen bytes, relative (no leading `/`),
+// free of empty segments, `.` and `..` segments and of control characters and
+// backslashes, holds at most maxDoubleStars `**` segments, and has segments that
+// path.Match accepts. A `**` inside a longer segment (`a**`) is two ordinary
+// `*` and is accepted.
+func validateGlob(pattern string) string {
+	switch {
+	case pattern == "":
+		return "is empty"
+	case len(pattern) > maxGlobLen:
+		return fmt.Sprintf("is longer than %d bytes", maxGlobLen)
+	case strings.HasPrefix(pattern, "/"):
+		return "must be relative to the workspace, not start with /"
+	case strings.ContainsRune(pattern, '\\'):
+		return `must not contain a backslash`
+	}
+	stars := 0
+	for _, r := range pattern {
+		if r < 0x20 || r == 0x7f {
+			return "must not contain a control character"
+		}
+	}
+	for _, seg := range strings.Split(pattern, "/") {
+		switch seg {
+		case "":
+			return "has an empty path segment"
+		case ".", "..":
+			return `must not contain a "." or ".." segment`
+		case "**":
+			stars++
+			continue
+		}
+		if _, err := path.Match(seg, ""); err != nil {
+			return fmt.Sprintf("is not a valid glob: %v", err)
+		}
+	}
+	if stars > maxDoubleStars {
+		return fmt.Sprintf("has more than %d ** segments", maxDoubleStars)
+	}
+	return ""
+}
+
+// ParsePatchGlobs checks a patch_auto_paths or patch_ask_paths list. It returns
+// the entries that are usable globs, in order and unchanged, and a refusal for
+// each one that is not, naming the entry and the reason. It reads nothing but
+// the entries.
+func ParsePatchGlobs(entries []string) (kept []string, refused []AllowRefusal) {
+	for _, e := range entries {
+		if reason := validateGlob(e); reason != "" {
+			refused = append(refused, AllowRefusal{Entry: e, Reason: reason})
+			continue
+		}
+		kept = append(kept, e)
+	}
+	return kept, refused
+}

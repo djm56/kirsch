@@ -632,6 +632,8 @@ var fencedCallers = map[string][]string{
 	"App.ClearGrants":           {"currentGen()"},
 	"App.SetMainEndpoint":       {"currentGen()"},
 	"App.sendAgentChange":       {"currentGen()"},
+	"App.SetPatchLevel":         {"currentGen()"},
+	"App.NewSession":            {"currentGen()"},
 	"App.RunTurn":               {"gen"},
 	"App.flushStore":            {"gen"},
 	"App.recordCompactionUsage": {"gen"},

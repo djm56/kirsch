@@ -3357,8 +3357,9 @@ func TestToolExecutorRecordsTouchedFilesOnlyForSuccessfulPatches(t *testing.T) {
 	a := New(ws, config.Config{
 		Policy: config.PolicyConfig{RequireApprovalForPatches: true},
 	}, telemetry.Disabled())
-	// apply_patch always asks for approval. The test answers "once" on the way
-	// the TUI would, so a patch that reaches approval is committed.
+	// This config sets no patch_approval, so the level is ask and every patch asks
+	// (amendment 119; before it apply_patch always asked). The test answers "once"
+	// on the way the TUI would, so a patch that reaches approval is committed.
 	a.sendFn = func(msg any) {
 		if req, ok := msg.(tui.ApprovalRequestedMsg); ok {
 			a.Resolve(req.ID, ApprovalOutcomeOnce)

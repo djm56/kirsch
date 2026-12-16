@@ -334,11 +334,13 @@ func mergeProjectLimitKey(cfg *Config, keyStr string, decoded map[string]any, pa
 // not come from Load is left unchanged and gets no warnings. Range warnings are
 // not repeated here: Load returned them.
 func (c *Config) ResolveLimits(trusted bool) []Warning {
+	// The patch approval keys follow the same trust state and the same direction
+	// idea; resolvePatch (patch.go) applies them and returns its warnings first.
+	warns := c.resolvePatch(trusted)
 	l := &c.limits
 	if !l.loaded {
-		return nil
+		return warns
 	}
-	var warns []Warning
 	g := make(map[string]int, len(l.global))
 	for k, v := range l.global {
 		g[k] = v

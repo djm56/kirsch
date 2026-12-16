@@ -509,6 +509,8 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case AgentChangedMsg:
 		m.status.Agent = SanitizeSingleLine(msg.Name)
+	case PatchLevelChangedMsg:
+		m.status.Patches = SanitizeSingleLine(msg.Level)
 		m.relayout(m.layout())
 		return m, nil
 
@@ -1771,6 +1773,10 @@ func (m Model) runSlash(cmd, args string, lay Layout) (tea.Model, tea.Cmd) {
 		if info.Agent != "" {
 			parts = append(parts, "agent "+SanitizeSingleLine(info.Agent))
 		}
+		// Patch approval: worded by the app, shown as given when it is not empty.
+		if info.Patches != "" {
+			parts = append(parts, SanitizeSingleLine(info.Patches))
+		}
 		parts = append(parts,
 			"base_url "+info.BaseURLHost,
 			"key source "+info.KeySource,
@@ -1841,6 +1847,8 @@ func (m Model) runSlash(cmd, args string, lay Layout) (tea.Model, tea.Cmd) {
 		m.modelCommand()
 	case "agent":
 		m.agentCommand()
+	case "patches":
+		m.patchesCommand(args)
 	case "diff":
 		if m.GetDiff == nil {
 			m.notice("working tree diff not available")
@@ -2047,6 +2055,62 @@ func (m *Model) agentCommand() {
 	}
 	m.openModal(ModalState{Kind: ModalPicker, Title: "agent", Lines: lines, Agents: picks, Sel: sel})
 	m.keepSelectionInView(m.layout())
+}
+
+// The notices /patches shows when it cannot answer or change the level.
+const (
+	patchesBusyNotice = "cannot change the patch level while a turn or compaction is running"
+	noPatchesNotice   = "patch levels are not available"
+)
+
+// patchesCommand is /patches. With no argument it shows the session's patch
+// level and the configured one, and why the level in force differs when it does.
+// With one it sets the session's level to ask, edits, files or all through
+// SetPatchLevel and shows the result. It never writes the config, and it cannot
+// pass the denylist: that is refused before any approval is asked.
+//
+// While busy (a turn, or a compaction, which sets busy too) it changes nothing
+// and shows patchesBusyNotice, as /model and /agent do; with no route to the App
+// it shows noPatchesNotice. The App's own refusals, a stricter agent profile
+// among them, are shown with the error's text. More than one argument is refused
+// with a usage line. Every string comes from the App's fixed names, except an
+// error's text, which is cleaned as a single line.
+func (m *Model) patchesCommand(args string) {
+	if m.PatchLevels == nil || m.SetPatchLevel == nil {
+		m.notice(noPatchesNotice)
+		return
+	}
+	if args == "" {
+		m.notice(patchLevelsText(m.PatchLevels()))
+		return
+	}
+	if strings.ContainsAny(args, " \t") {
+		m.notice("usage: /patches [ask|edits|files|all]")
+		return
+	}
+	if m.busy.Active {
+		m.notice(patchesBusyNotice)
+		return
+	}
+	if err := m.SetPatchLevel(args); err != nil {
+		m.notice(SanitizeSingleLine(err.Error()))
+		return
+	}
+	m.notice(patchLevelsText(m.PatchLevels()))
+}
+
+// patchLevelsText words the /patches answer: "patch level edits (configured
+// ask)", with the level in force and the reason when another Kirsch or a stricter
+// agent profile holds it at ask.
+func patchLevelsText(info PatchLevelsInfo) string {
+	text := "patch level " + SanitizeSingleLine(info.Session)
+	if info.Configured != info.Session {
+		text += " (configured " + SanitizeSingleLine(info.Configured) + ")"
+	}
+	if info.Reason != "" {
+		text += "; in force: " + SanitizeSingleLine(info.Effective) + ", " + SanitizeSingleLine(info.Reason)
+	}
+	return text
 }
 
 // keepSelectionInView moves the picker's scroll offset the least that shows the

@@ -236,119 +236,98 @@ func TestShellsCanNeverBeAllowlisted(t *testing.T) {
 	}
 }
 
-// TestForPatchNeverAllows verifies that ForPatch never returns DecisionAllow,
-// per the specification's principle #1. Patches always require approval.
+// modifyOf builds a patch description of modifications of the named files, one
+// changed line each.
+func modifyOf(paths ...string) PatchDescription {
+	d := PatchDescription{ChangedLines: len(paths)}
+	for _, p := range paths {
+		d.Files = append(d.Files, PatchFile{Op: PatchModify, Path: p})
+	}
+	return d
+}
+
+// TestForPatchNeverAllows verifies that, at the default level (ask), no input
+// makes ForPatch return DecisionAllow, per principle #1 as amendment 119 reads
+// it: a patch is approved individually unless the operator chose a higher level.
+// It was "ForPatch never allows" before patch levels existed; the protective
+// intent stands for ask, and for the forced-ask setting an agent profile sets at
+// every level (TestForPatchForcedAskBeatsEveryLevel).
 func TestForPatchNeverAllows(t *testing.T) {
 	cases := []struct {
-		name  string
-		files []string
+		name string
+		desc PatchDescription
 	}{
-		{
-			name:  "ordinary path",
-			files: []string{"main.go"},
-		},
-		{
-			name:  "multiple files",
-			files: []string{"main.go", "util.go", "config.go"},
-		},
-		{
-			name:  "nested path",
-			files: []string{"internal/app/app.go"},
-		},
-		{
-			name:  "single file root",
-			files: []string{"README.md"},
-		},
+		{"ordinary path", modifyOf("main.go")},
+		{"multiple files", modifyOf("main.go", "util.go", "config.go")},
+		{"nested path", modifyOf("internal/app/app.go")},
+		{"single file root", modifyOf("README.md")},
+		{"no files", PatchDescription{}},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			p := New(true, true, true)
-			got, _ := p.ForPatch(tc.files)
-			if got == DecisionAllow {
-				t.Errorf("ForPatch(%v) = DecisionAllow, but patches must never be auto-allowed", tc.files)
+			for name, p := range map[string]*Policy{
+				"New, no rules":     New(true, false, true),
+				"rules at ask":      New(true, false, true).WithPatchRules(PatchRules{Level: PatchAsk}),
+				"New, forced ask":   New(true, true, true),
+				"without allowlist": NewWithoutAllowlist(true, false, true),
+			} {
+				if got, _ := p.ForPatch(tc.desc); got == DecisionAllow {
+					t.Errorf("%s: ForPatch(%+v) = DecisionAllow at level ask", name, tc.desc)
+				}
 			}
 		})
 	}
 }
 
-// TestForPatchNoConfigurationAllows verifies that ForPatch never returns
-// DecisionAllow across various file inputs and settings. This is a binding
-// principle (#1) — no configuration can make ForPatch auto-allow patches.
+// TestForPatchForcedAskBeatsEveryLevel: the forced-ask setting (the first bool
+// New takes for patches, which a stricter agent profile sets) asks for every
+// patch at every level, so no level raises a profile's strictness.
+func TestForPatchForcedAskBeatsEveryLevel(t *testing.T) {
+	for _, level := range []PatchLevel{PatchAsk, PatchEdits, PatchFiles, PatchAll} {
+		p := New(true, true, true).WithPatchRules(PatchRules{Level: level})
+		if got, _ := p.ForPatch(modifyOf("main.go")); got != DecisionAskUser {
+			t.Errorf("level %s with forced ask: ForPatch = %v, want DecisionAskUser", level, got)
+		}
+	}
+}
+
+// TestForPatchNoConfigurationAllows verifies that, at the default level (ask),
+// no grants setting and no session grant makes ForPatch allow a patch: session
+// grants are for commands only and a patch is never granted. Before patch levels
+// this asserted that no configuration allowed a patch at all; that is no longer
+// true (a level of edits or above allows), so the claim is kept for ask, and the
+// two paths no level may allow are pinned by TestForPatchNeverAllowsProtectedPaths.
 func TestForPatchNoConfigurationAllows(t *testing.T) {
 	cases := []struct {
 		name                     string
-		files                    []string
+		desc                     PatchDescription
 		allowSessionScopedGrants bool
 		setupGrants              bool
 	}{
-		// Empty and basic file cases
-		{
-			name:                     "empty files list, grants disabled",
-			files:                    []string{},
-			allowSessionScopedGrants: false,
-			setupGrants:              false,
-		},
-		{
-			name:                     "single file, grants disabled",
-			files:                    []string{"README.md"},
-			allowSessionScopedGrants: false,
-			setupGrants:              false,
-		},
-		{
-			name:                     "multiple files, grants disabled",
-			files:                    []string{"main.go", "util.go"},
-			allowSessionScopedGrants: false,
-			setupGrants:              false,
-		},
-		{
-			name:                     "nested path, grants disabled",
-			files:                    []string{"internal/app/app.go"},
-			allowSessionScopedGrants: false,
-			setupGrants:              false,
-		},
-		// Same cases with grants enabled (but no grants recorded)
-		{
-			name:                     "empty files list, grants enabled",
-			files:                    []string{},
-			allowSessionScopedGrants: true,
-			setupGrants:              false,
-		},
-		{
-			name:                     "single file, grants enabled",
-			files:                    []string{"README.md"},
-			allowSessionScopedGrants: true,
-			setupGrants:              false,
-		},
-		// Same cases with grants enabled AND grants recorded
-		{
-			name:                     "single file, grants enabled with active grant",
-			files:                    []string{"README.md"},
-			allowSessionScopedGrants: true,
-			setupGrants:              true,
-		},
-		{
-			name:                     "multiple files, grants enabled with active grant",
-			files:                    []string{"main.go", "util.go"},
-			allowSessionScopedGrants: true,
-			setupGrants:              true,
-		},
+		{"empty files list, grants disabled", PatchDescription{}, false, false},
+		{"single file, grants disabled", modifyOf("README.md"), false, false},
+		{"multiple files, grants disabled", modifyOf("main.go", "util.go"), false, false},
+		{"nested path, grants disabled", modifyOf("internal/app/app.go"), false, false},
+		{"empty files list, grants enabled", PatchDescription{}, true, false},
+		{"single file, grants enabled", modifyOf("README.md"), true, false},
+		{"single file, grants enabled with active grant", modifyOf("README.md"), true, true},
+		{"multiple files, grants enabled with active grant", modifyOf("main.go", "util.go"), true, true},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			p := New(true, true, true)
+			p := New(true, false, true).WithPatchRules(PatchRules{Level: PatchAsk})
 			// Set the grants configuration flag
 			p.allowSessionScopedGrants = tc.allowSessionScopedGrants
 			// If requested, set up some grants (even though ForPatch should ignore them)
 			if tc.setupGrants && tc.allowSessionScopedGrants {
-				p.Grant(OperationCommand, []string{"go", "test"})
-				p.Grant(OperationCommand, []string{"git", "diff"})
+				_ = p.Grant(OperationCommand, []string{"go", "test"})
+				_ = p.Grant(OperationCommand, []string{"git", "diff"})
 			}
-			got, _ := p.ForPatch(tc.files)
-			if got == DecisionAllow {
-				t.Errorf("ForPatch(%v) with grants=%v, active=%v = DecisionAllow, but ForPatch must never allow",
-					tc.files, tc.allowSessionScopedGrants, tc.setupGrants)
+			if got, _ := p.ForPatch(tc.desc); got == DecisionAllow {
+				t.Errorf("ForPatch(%+v) with grants=%v, active=%v = DecisionAllow at level ask",
+					tc.desc, tc.allowSessionScopedGrants, tc.setupGrants)
 			}
 		})
 	}
@@ -1324,19 +1303,27 @@ func TestAllowSessionScopedGrants(t *testing.T) {
 	}
 }
 
-// TestRequireApprovalForPatches controls whether patches require user approval.
-// When true, ForPatch asks; when false, it allows immediately.
+// TestRequireApprovalForPatches: the bool is the forced-ask setting. True asks
+// at every level. False used to allow every patch (the key had no reader, so it
+// never took effect); since amendment 119 and operator decision Q1 of 2026-12-16
+// it leaves the decision to the level, which is ask by default, so false asks
+// too and only a level above ask allows.
 func TestRequireApprovalForPatches(t *testing.T) {
-	files := []string{"main.go"}
+	desc := modifyOf("main.go")
 
 	pAsk := New(true, true, true)
-	if got, _ := pAsk.ForPatch(files); got != DecisionAskUser {
+	if got, _ := pAsk.ForPatch(desc); got != DecisionAskUser {
 		t.Errorf("true: ForPatch = %v, want DecisionAskUser", got)
 	}
 
-	pAllow := New(true, false, true)
-	if got, _ := pAllow.ForPatch(files); got != DecisionAllow {
-		t.Errorf("false: ForPatch = %v, want DecisionAllow", got)
+	pFalse := New(true, false, true)
+	if got, _ := pFalse.ForPatch(desc); got != DecisionAskUser {
+		t.Errorf("false, default level: ForPatch = %v, want DecisionAskUser (false no longer allows)", got)
+	}
+
+	pEdits := New(true, false, true).WithPatchRules(PatchRules{Level: PatchEdits})
+	if got, _ := pEdits.ForPatch(desc); got != DecisionAllow {
+		t.Errorf("false, level edits: ForPatch = %v, want DecisionAllow (control: the level decides)", got)
 	}
 }
 
@@ -1383,7 +1370,7 @@ func TestNewWithoutAllowlist(t *testing.T) {
 	if got, _ := without.ForCommand(granted); got != DecisionAllow {
 		t.Errorf("after the grant: %v, want DecisionAllow", got)
 	}
-	if got, _ := without.ForPatch(nil); got != DecisionAskUser {
+	if got, _ := without.ForPatch(PatchDescription{}); got != DecisionAskUser {
 		t.Errorf("ForPatch = %v, want DecisionAskUser (the settings are kept)", got)
 	}
 }

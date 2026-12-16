@@ -176,9 +176,16 @@ func TestProjectPolicyTightensEachRequireKey(t *testing.T) {
 				t.Fatalf("setup: global %s = false did not take", tc.key)
 			}
 
+			// A global require_approval_for_patches = false now warns, once (operator
+			// decision Q1 of 2026-12-16, amendment 119): it maps to "ask" and the
+			// warning says so. Nothing else may warn.
+			wantWarns := 0
+			if tc.key == "require_approval_for_patches" {
+				wantWarns = 1
+			}
 			cfg, warns, err := Load(Options{GlobalPath: g, ProjectPath: pr})
-			if err != nil || len(warns) != 0 {
-				t.Fatalf("Load: %v, warnings %v", err, warns)
+			if err != nil || len(warns) != wantWarns {
+				t.Fatalf("Load: %v, warnings %v, want %d", err, warns, wantWarns)
 			}
 			if !tc.got(cfg.Policy) {
 				t.Errorf("%s = false after a project file set it true over a global false", tc.key)
