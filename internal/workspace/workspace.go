@@ -18,7 +18,8 @@ import (
 	"time"
 
 	"github.com/go-git/go-git/v5/plumbing/format/gitignore"
-	"golang.org/x/text/cases"
+
+	"github.com/djm56/kirsch/internal/pathkey"
 )
 
 // Violation is returned when a path escapes the workspace or hits the
@@ -294,7 +295,8 @@ func contained(p, root string) bool {
 // checkDenylist refuses paths that no tool may touch.
 //
 // Each segment, and the base name, is compared after full Unicode case folding
-// (foldName), and that is a correctness requirement rather than leniency. A
+// and the rest of pathkey.Key (foldName), and that is a correctness requirement
+// rather than leniency. A
 // case-insensitive filesystem resolves a name by case folding, so on it `.ENV`
 // and `.env` name the same bytes on disk, and a denylist that compares bytes, or
 // folds less than the filesystem does, is bypassable there by changing the
@@ -311,12 +313,14 @@ func contained(p, root string) bool {
 // names, and matched those two code points and no others; foldName maps each to
 // the ASCII letter APFS matched.
 //
-// No Unicode normalisation is applied, because none can alias a denied name:
-// they are all ASCII, and the only code points whose canonical decomposition is
-// ASCII (golang.org/x/text/unicode/norm NFD, checked over every code point) are
-// U+212A (to K, which folding already handles), U+037E (to ;) and U+1FEF (to `),
-// and neither ; nor ` appears in a denied name. The APFS probe above agrees: no
-// other code point matched.
+// foldName now also normalises (it is pathkey.Key, shared with the patch
+// layers), but no normalisation can alias a denied name on its own: they are all
+// ASCII, and the only code points whose canonical decomposition is ASCII
+// (golang.org/x/text/unicode/norm NFD, checked over every code point) are U+212A
+// (to K, which folding already handles), U+037E (to ;) and U+1FEF (to `), and
+// neither ; nor ` appears in a denied name. The APFS probe above agrees: no other
+// code point matched. What Key adds for the denylist is the dotless ı (see
+// foldName).
 //
 // On a case-sensitive filesystem this refuses a file genuinely named `.ENV`
 // that is distinct from `.env`. That is the right trade: declining to read an
@@ -350,16 +354,26 @@ func checkDenylist(rel string) error {
 	return nil
 }
 
-// foldName returns name after full Unicode case folding (golang.org/x/text/cases
-// Fold), the form checkDenylist compares. Every entry in denyPrefixes and
-// denyPatterns is ASCII and lower case, which folding leaves unchanged, so the
-// entries are compared as written; TestDenyEntriesAreFoldedASCII pins that.
+// foldName returns name as pathkey.Key gives it, the form checkDenylist
+// compares: NFD, full Unicode case folding, a simple upper-case pass and a second
+// fold, then NFC. Every entry in denyPrefixes and denyPatterns is ASCII and lower
+// case, which Key leaves unchanged, so the entries are compared as written;
+// TestDenyEntriesAreFoldedASCII pins that.
 //
-// internal/policy folds shell names the same way (shellKey). The two are kept as
-// separate one-line helpers rather than a shared package: each package states
-// its own rule, and neither imports the other.
+// Key does everything full folding did (the long s and Kelvin sign spellings
+// above) and more, so the denylist only grows. The one addition that reaches a
+// denied name is the upper-case pass: the dotless ı upper-cases to I, so .gıt,
+// .kırsch and ıd_rsa are refused. A filesystem that compares names through an
+// upper-case table (exFAT, FAT, NTFS) can treat them as .git, .kirsch and id_rsa;
+// APFS does not (the probe above), and on it refusing them only declines oddly
+// named files. The normalisation steps reach no denied name, for the reason the
+// checkDenylist docblock gives.
+//
+// internal/patch and internal/policy compare patch paths through the same Key,
+// so the three cannot drift. internal/policy's shellKey is a separate rule for
+// command names and still folds only.
 func foldName(name string) string {
-	return cases.Fold().String(name)
+	return pathkey.Key(name)
 }
 
 // IsViolation reports whether err is a containment or denylist refusal.

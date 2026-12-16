@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"golang.org/x/text/cases"
+	"github.com/djm56/kirsch/internal/pathkey"
 )
 
 // ApplyError represents an error during patch application.
@@ -231,43 +231,110 @@ func (m HunkMove) Offset() int { return m.Applied - m.Declared }
 // header says.
 func (h *StageHandle) Moves() []HunkMove { return h.moves }
 
-// checkDistinctPaths returns an ErrDuplicatePath error when two different
-// changes touch the same path, whether as the target or as a rename source.
+// CheckDistinctPaths returns an ErrDuplicatePath error when two different
+// changes touch the same file, whether as the target or as a rename source.
 // Stage builds every change's new content from the files as they are now, but
 // Commit applies the changes in order, so a later change would act on what an
 // earlier one left behind and could overwrite or delete a file the first change
-// moved there. Refusing the patch is the only safe answer; paths compare after
-// Unicode case folding because common filesystems treat Small.go and small.go
-// as one file. Callers pass resolved paths, so a symlink spelling of a path is
-// already its target. One change naming a path twice (a rename onto itself) is
-// not a duplicate.
-func checkDistinctPaths(changes []FileChange) error {
-	fold := cases.Fold()
-	seen := make(map[string]int, len(changes))
+// moved there. Refusing the patch is the only safe answer.
+//
+// Two paths are the same file when either test says so:
+//
+//   - their keys match (pathkey.Key over the cleaned path): one spelling in
+//     NFC and NFD, in another case, or with a letter an upper-case table merges.
+//     This needs no disk, so it holds for paths that do not exist yet;
+//   - the filesystem says so (sameOnDisk): the nearest part of each path that
+//     exists is one file by os.SameFile and the rest of the two paths, below
+//     it, have the same key. For a path that exists, that is its own identity,
+//     so any spelling the filesystem resolves to one file (its own case table,
+//     its own normalisation) is caught whatever the key says.
+//
+// The second test also refuses two hard links of one file. That is
+// conservative, not required: Commit replaces and removes names, not the file
+// behind them, so a change to one link leaves the file the other link names as
+// it was, and the line counts taken before the patch stay true. But os.SameFile
+// cannot tell a hard link from a second spelling of one name, and a patch that
+// names two links of one file is rare, so it is refused with the rest.
+//
+// Paths must be resolved (absolute, symlinks followed), as apply_patch's
+// workspace resolution gives them, so a symlink spelling of a path is already
+// its target. One change naming a path twice (a rename onto itself, or a
+// case-only rename) is not a duplicate. It reads the disk with os.Stat and
+// writes nothing.
+func CheckDistinctPaths(changes []FileChange) error {
+	type spelled struct {
+		change int
+		path   string
+		key    string
+		id     diskIdentity
+	}
+	var all []spelled
 	for i, c := range changes {
-		own := map[string]bool{}
 		for _, p := range []string{c.Path, c.OldPath} {
 			if p == "" {
 				continue
 			}
-			key := fold.String(filepath.Clean(p))
-			if own[key] {
+			clean := filepath.Clean(p)
+			all = append(all, spelled{change: i, path: p, key: pathkey.Key(clean), id: identify(clean)})
+		}
+	}
+	// Quadratic in the paths of the patch, which a model sends a handful of;
+	// os.SameFile has no key to hash on.
+	for j := range all {
+		for k := 0; k < j; k++ {
+			a, b := all[k], all[j]
+			if a.change == b.change {
 				continue
 			}
-			own[key] = true
-			if first, dup := seen[key]; dup {
+			if a.key == b.key || sameOnDisk(a.id, b.id) {
 				return &ApplyError{
 					Kind: ErrDuplicatePath,
 					Message: fmt.Sprintf("changes %d and %d of the patch both touch %s; send one change per file",
-						first+1, i+1, p),
+						a.change+1, b.change+1, b.path),
 				}
 			}
 		}
-		for key := range own {
-			seen[key] = i
-		}
 	}
 	return nil
+}
+
+// diskIdentity is where a path stands on disk: the nearest part of it that
+// exists (the path itself when it exists), and the key of what lies below that
+// part. anchor is nil when nothing up to the root could be statted.
+type diskIdentity struct {
+	anchor os.FileInfo
+	rest   string
+}
+
+// identify returns the disk identity of the clean path p. It stats p, then each
+// parent in turn, until one exists; the names it walked past are joined with
+// "/" and keyed, so two paths below one folder compare their missing tails by
+// pathkey.Key. Any stat error, not only "does not exist", moves up a level: the
+// answer is then decided by a folder above and the key, never by a guess.
+func identify(p string) diskIdentity {
+	var tail []string
+	for cur := p; ; {
+		if info, err := os.Stat(cur); err == nil {
+			for l, r := 0, len(tail)-1; l < r; l, r = l+1, r-1 {
+				tail[l], tail[r] = tail[r], tail[l]
+			}
+			return diskIdentity{anchor: info, rest: pathkey.Key(strings.Join(tail, "/"))}
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return diskIdentity{}
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+// sameOnDisk reports whether a and b are one file by the filesystem's own
+// answer: both anchors exist, os.SameFile says they are one, and the missing
+// tails below them have the same key. A path that exists never matches one
+// that does not, since the filesystem has just said they are different names.
+func sameOnDisk(a, b diskIdentity) bool {
+	return a.anchor != nil && b.anchor != nil && a.rest == b.rest && os.SameFile(a.anchor, b.anchor)
 }
 
 // Stage runs Phase 1 of patch application: applies each change to a temp file
@@ -281,13 +348,19 @@ func checkDistinctPaths(changes []FileChange) error {
 // it MUST ensure Discard is called if the approval flow does not complete.
 // Temp files are not automatically cleaned up if the handle is abandoned.
 //
-// Stage refuses, with ErrDuplicatePath and before touching the disk, a patch in
-// which two changes name the same path (see checkDistinctPaths).
+// Every path in changes, targets and rename sources, must be resolved: absolute,
+// cleaned, and with symlinks already followed, as apply_patch's workspace
+// resolution gives them. Stage does not resolve or contain paths itself, and the
+// duplicate check below relies on a symlink spelling having been replaced by its
+// target.
+//
+// Stage refuses, with ErrDuplicatePath and before writing anything, a patch in
+// which two changes name the same file (see CheckDistinctPaths).
 func Stage(changes []FileChange) (*StageHandle, error) {
 	if len(changes) == 0 {
 		return &StageHandle{state: StateStaged}, nil
 	}
-	if err := checkDistinctPaths(changes); err != nil {
+	if err := CheckDistinctPaths(changes); err != nil {
 		return nil, err
 	}
 
@@ -609,7 +682,8 @@ func (h *StageHandle) Discard() error {
 }
 
 // ApplyToAbsPath applies a set of file changes to absolute paths.
-// All paths in changes must be absolute. This function implements atomicity:
+// All paths in changes must be resolved, as Stage requires: absolute, cleaned and
+// with symlinks followed. This function implements atomicity:
 // changes are applied to temp files in the same directories, validated,
 // then renamed into place. If any operation fails, previously renamed files
 // are reverted from backups.

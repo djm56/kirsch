@@ -79,6 +79,16 @@ func TestForPatchRefinements(t *testing.T) {
 		{"alias outside auto paths", []string{"src/**"}, nil, 0, PatchDescription{Files: []PatchFile{{Op: PatchModify, Path: "src/a.go", Aliases: []string{"elsewhere/a.go"}}}}, false},
 		{"invalid ask glob asks", nil, []string{"[bad"}, 0, one(PatchModify, "a.go", 1), false},
 		{"invalid auto glob matches nothing", []string{"[bad"}, nil, 0, one(PatchModify, "a.go", 1), false},
+		// S2: the ask list is matched by pathkey.Key, so an NFC glob holds the NFD
+		// spelling of the same folder and the reverse; the auto list stays exact, so
+		// the other spelling of an auto glob asks rather than widening it.
+		{"NFC ask glob holds the NFD path", nil, []string{"café/**"}, 0, one(PatchModify, "café/a.go", 1), false},
+		{"NFD ask glob holds the NFC path", nil, []string{"café/**"}, 0, one(PatchModify, "café/a.go", 1), false},
+		{"NFC ask glob, other folder (control)", nil, []string{"café/**"}, 0, one(PatchModify, "cafe/a.go", 1), true},
+		{"built-in ask glob holds a dotless-i spelling", nil, nil, 0, one(PatchModify, "sub/MAKEFıLE", 1), false},
+		{"NFC auto glob does not take the NFD path", []string{"café/**"}, nil, 0, one(PatchModify, "café/a.go", 1), false},
+		{"NFC auto glob takes the NFC path (control)", []string{"café/**"}, nil, 0, one(PatchModify, "café/a.go", 1), true},
+		{"protected folder with a dotless i", nil, nil, 0, one(PatchModify, ".gıt/config", 1), false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

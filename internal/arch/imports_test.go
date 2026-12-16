@@ -82,6 +82,12 @@ var forbidden = map[string][]string{
 	"internal/projectfiles": {
 		"internal",
 	},
+	// The path key is a leaf: internal/patch, internal/policy and
+	// internal/workspace all compare file names through it, so it must import
+	// none of them, or any package of ours (plan amendment 119 (15)).
+	"internal/pathkey": {
+		"internal",
+	},
 	"internal/session": {
 		"internal/tui",
 		"internal/provider",
@@ -245,6 +251,9 @@ func TestGuardedPackagesAreReal(t *testing.T) {
 	}
 	if !exists["internal/projectfiles"] {
 		t.Error("internal/projectfiles not found; the rule table or the module path is wrong")
+	}
+	if !exists["internal/pathkey"] {
+		t.Error("internal/pathkey not found; the rule table or the module path is wrong")
 	}
 	if !exists["internal/doctor"] {
 		t.Error("internal/doctor not found; the rule table or the module path is wrong")

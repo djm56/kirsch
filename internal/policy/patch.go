@@ -5,14 +5,15 @@ import (
 	"path"
 	"strings"
 
-	"golang.org/x/text/cases"
+	"github.com/djm56/kirsch/internal/pathkey"
 )
 
 // This file holds patch approval levels (plan amendment 115 (6), built in
 // amendment 119): the four levels, the glob lists that refine them, the
 // description of a patch that ForPatch decides from, and the glob syntax of the
-// path lists. Nothing here imports another internal package: the caller turns a
-// parsed patch into a PatchDescription.
+// path lists. The only package of ours it imports is internal/pathkey, a leaf
+// that gives every layer the same key for one file's spellings; the caller turns
+// a parsed patch into a PatchDescription.
 
 // PatchLevel is how much of a patch the policy approves without asking.
 type PatchLevel uint8
@@ -108,7 +109,7 @@ const DefaultPatchAutoMaxLines = 200
 // `make -C`, a nested package.json or Cargo.toml through a workspace, a nested
 // conftest.py or scripts/ folder through the test runner or a build step, and a
 // stray nested file asking costs one card at worst. They are matched after
-// Unicode case folding (see matchesAskPath).
+// pathkey.Key, which folds case and Unicode normalisation (see matchesAskPath).
 //
 // The list is a guard against the common files, not a complete one.
 var defaultPatchAskPaths = []string{
@@ -154,7 +155,8 @@ type PatchRules struct {
 }
 
 // patchRules is PatchRules in the form ForPatch reads: the ask list already
-// holds the built-in entries and every list is case-folded where it is matched.
+// holds the built-in entries; the ask list is keyed (pathkey.Key) where it is
+// matched and the auto list is matched exactly.
 type patchRules struct {
 	autoPaths    []string
 	askPaths     []string
@@ -205,7 +207,8 @@ func (p *Policy) SetPatchLevel(l PatchLevel) {
 //     profile with a stricter preset sets it.
 //   - level ask: every patch asks.
 //   - an empty file list, or a file with an unknown operation: ask.
-//   - two files of the patch that share a path in any spelling (case-folded): ask.
+//   - two files of the patch that share a path in any spelling (compared by
+//     pathkey.Key, so case and NFC or NFD do not tell them apart): ask.
 //   - more than patch_auto_max_lines changed lines in this patch: ask.
 //   - per file, by level: edits allows modify; files allows modify and create;
 //     all allows every operation. A delete and a rename need all.
@@ -246,18 +249,21 @@ func (p *Policy) ForPatch(d PatchDescription) (Decision, string) {
 
 // sharedPatchPath returns a path that two different files of a patch both touch,
 // or "" when there is none. Every spelling of a file counts (its path, a rename's
-// old path and its aliases) and spellings compare after Unicode case folding, so
-// Small.go and small.go, or a symlink and its target, are one path. The changed
-// lines of such a patch cannot be counted from the disk as it is now, because a
-// later change acts on what an earlier one leaves, so it never auto-approves.
+// old path and its aliases) and spellings compare by pathkey.Key after
+// path.Clean, the key internal/patch's CheckDistinctPaths uses too: Small.go and
+// small.go, café.go in NFC and in NFD, or a symlink and its target (through the
+// alias) are one path. The changed lines of such a patch cannot be counted from
+// the disk as it is now, because a later change acts on what an earlier one
+// leaves, so it never auto-approves. It reads nothing but files; the
+// filesystem's own answer (os.SameFile) is asked by the caller, which holds the
+// disk (see App.decidePatch).
 func sharedPatchPath(files []PatchFile) string {
-	fold := cases.Fold()
 	seen := map[string]bool{}
 	for _, f := range files {
 		own := map[string]string{}
 		for _, s := range append([]string{f.Path, f.OldPath}, f.Aliases...) {
 			if s != "" {
-				own[fold.String(path.Clean(s))] = s
+				own[pathkey.Key(path.Clean(s))] = s
 			}
 		}
 		for key, spelling := range own {
@@ -309,13 +315,13 @@ func (p *Policy) patchFileAsks(level PatchLevel, f PatchFile) string {
 }
 
 // protectedPath reports whether name has a path segment that is .kirsch or .git,
-// compared after case folding. The workspace layer refuses a patch to .kirsch/
+// compared by pathkey.Key. The workspace layer refuses a patch to .kirsch/
 // and to the denylist before approval is ever asked, so such a patch does not
 // reach ForPatch; this is the second line, so that even a caller that skipped
 // that check never gets an automatic approval for these folders. It is not the
 // denylist, which lives in internal/workspace and may not be imported here.
 func protectedPath(name string) bool {
-	for _, seg := range strings.Split(cases.Fold().String(name), "/") {
+	for _, seg := range strings.Split(pathkey.Key(name), "/") {
 		if seg == ".kirsch" || seg == ".git" {
 			return true
 		}
@@ -340,13 +346,17 @@ func patchOpName(op PatchOp) string {
 }
 
 // matchesAskPath reports whether name matches any glob of the ask list. Both are
-// case-folded first, so Makefile and makefile are one name: the filesystems that
-// treat them as one file are common. A glob that does not parse counts as a
-// match, so the patch asks.
+// put through pathkey.Key first, so Makefile and makefile, or a folder named in
+// NFC in the glob and in NFD in the path, are one name: the filesystems that
+// treat them as one file are common. Key changes no glob character (`*`, `?`,
+// `[`, `]`, `-`, `^` and `/` are ASCII that no case mapping or normalisation
+// touches). A glob that does not parse counts as a match, so the patch asks;
+// that includes a glob Key has grown past maxGlobLen, the one way keying can
+// make a valid glob invalid.
 func matchesAskPath(globs []string, name string) bool {
-	folded := cases.Fold().String(name)
+	keyed := pathkey.Key(name)
 	for _, g := range globs {
-		ok, valid := matchGlob(cases.Fold().String(g), folded)
+		ok, valid := matchGlob(pathkey.Key(g), keyed)
 		if ok || !valid {
 			return true
 		}
@@ -355,9 +365,11 @@ func matchesAskPath(globs []string, name string) bool {
 }
 
 // matchesAutoPath reports whether name is inside the auto-approval paths: no
-// globs means the whole workspace. The match is exact, not case-folded, because
-// folding would widen what auto-approves. A glob that does not parse matches
-// nothing, so the patch asks.
+// globs means the whole workspace. The match is exact, neither case-folded nor
+// normalised, because either would widen what auto-approves: on a filesystem
+// that tells café.go in NFC and in NFD apart, a glob for one would then approve
+// the other, a different file. A spelling that differs from the glob therefore
+// asks. A glob that does not parse matches nothing, so the patch asks.
 func matchesAutoPath(globs []string, name string) bool {
 	if len(globs) == 0 {
 		return true

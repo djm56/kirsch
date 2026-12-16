@@ -26,6 +26,15 @@ func TestForPatchAsksWhenTwoFilesShareAPath(t *testing.T) {
 			{Op: PatchDelete, Path: "b.go"},
 		}, DecisionAskUser},
 		{"alias of the other file", []PatchFile{mod("link.go", "real.go"), mod("real.go")}, DecisionAskUser},
+		// C-1 of the step 2d review: café.go in NFC and in NFD is one file on APFS
+		// and HFS+, and the worked shape renames a big file onto one spelling and
+		// deletes the other.
+		{"NFC rename target, NFD delete", []PatchFile{
+			{Op: PatchRename, OldPath: "big.go", Path: "café.go"},
+			{Op: PatchDelete, Path: "café.go"},
+		}, DecisionAskUser},
+		{"NFC and NFD folder spellings", []PatchFile{mod("café/a.go"), mod("CAFÉ/A.go")}, DecisionAskUser},
+		{"dotless i and i", []PatchFile{mod("ı.go"), mod("i.go")}, DecisionAskUser},
 		{"a rename onto itself is one file", []PatchFile{{Op: PatchRename, OldPath: "a.go", Path: "a.go"}}, DecisionAllow},
 		{"different paths", []PatchFile{mod("a.go"), mod("b.go")}, DecisionAllow},
 	}
