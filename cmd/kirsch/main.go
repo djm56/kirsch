@@ -353,14 +353,11 @@ func run(args []string, stdout, stderr io.Writer) error {
 	commandWarnings, agentWarnings = startupWarnings(project, commandWarnings, agentWarnings)
 
 	info := a.WorkspaceInfo()
-	m := tui.New(tui.Options{
-		Version:        ver,
-		Caps:           tui.DetectCaps(os.Stdout),
-		RenderMarkdown: cfg.UI.RenderMarkdown,
-		// ui.paste_warn_kib and ui.preview_lines: global-only, and resolved by
-		// buildApp above, so cfg holds the values in force.
-		PasteWarnBytes: cfg.UI.PasteWarnKiB << 10,
-		PreviewLines:   cfg.UI.PreviewLines,
+	// ui.paste_warn_kib and ui.preview_lines: global-only, and resolved by
+	// buildApp above, so cfg holds the values in force.
+	m := tui.New(withUILimits(tui.Options{
+		Version: ver,
+		Caps:    tui.DetectCaps(os.Stdout),
 		Session: tui.SessionInfo{
 			Project: info.Project,
 			Branch:  info.Branch,
@@ -368,7 +365,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 		},
 		Status:   a.ActiveModelInfo(),
 		Commands: customCommands,
-	})
+	}, cfg.UI))
 	wireCallbacks(&m, a, log)
 	m.Reload = reloader(loadCommands, a)
 
@@ -407,6 +404,17 @@ func run(args []string, stdout, stderr io.Writer) error {
 
 	_, err = p.Run()
 	return err
+}
+
+// withUILimits returns o with the fields that come from the [ui] config section
+// set: RenderMarkdown, PasteWarnBytes (ui.paste_warn_kib in bytes) and
+// PreviewLines. Other fields of o are kept. It is a function of its own so a
+// test can check that the two limit keys reach the TUI.
+func withUILimits(o tui.Options, ui config.UIConfig) tui.Options {
+	o.RenderMarkdown = ui.RenderMarkdown
+	o.PasteWarnBytes = ui.PasteWarnKiB << 10
+	o.PreviewLines = ui.PreviewLines
+	return o
 }
 
 // commandDirs returns the global and project custom command directories:

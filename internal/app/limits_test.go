@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -127,6 +128,41 @@ func TestAppWiresTheLimitsIntoItsConsumers(t *testing.T) {
 	tl := a.turnLimits()
 	if tl.MaxToolRounds != 7 || tl.UnknownToolRetries != 0 || tl.LoopThreshold != 5 {
 		t.Errorf("turnLimits = %+v, want 7, 0, 5", *tl)
+	}
+}
+
+// TestSubmitPassesAgentLimitsToTheAgent drives a real Submit with
+// agent.max_tool_rounds 2 against a model that asks for a tool on every round. The
+// turn must stop after two model requests with the max-turns error; if Submit did
+// not hand its limits to the agent, the default of 25 would let the script run on.
+func TestSubmitPassesAgentLimitsToTheAgent(t *testing.T) {
+	toolStep := func(id string) *scriptProvider {
+		call := &provider.ToolCall{ID: id, Name: "read_file", Input: json.RawMessage(`{"path":"missing-` + id + `.txt"}`)}
+		return &scriptProvider{events: []provider.StreamEvent{
+			{Type: provider.EventToolCallStart, ToolCall: call},
+			{Type: provider.EventToolCallEnd, ToolCall: call},
+			{Type: provider.EventMessageDone, StopReason: provider.StopToolUse},
+		}}
+	}
+	var steps []*scriptProvider
+	for _, id := range []string{"c1", "c2", "c3", "c4", "c5"} {
+		steps = append(steps, toolStep(id))
+	}
+	prov := &seqProvider{steps: steps}
+
+	e := newCompactionEnvOn(t, "", 8192)
+	e.a.cfg.Agent = config.AgentConfig{MaxToolRounds: 2, UnknownToolRetries: 2, LoopThreshold: 99}
+	e.a.providerBuilder = func(string, config.EndpointConfig, string, string, string, *telemetry.Logger) (provider.Provider, error) {
+		return prov, nil
+	}
+	msgs := e.submit()
+
+	te := findMsg[tui.TurnErrorMsg](msgs)
+	if te == nil || te.Kind != "max_turns_exceeded" {
+		t.Fatalf("want a max_turns_exceeded turn error; messages %#v", msgs)
+	}
+	if got := prov.calls(); got != 2 {
+		t.Fatalf("model got %d requests, want 2 (agent.max_tool_rounds)", got)
 	}
 }
 

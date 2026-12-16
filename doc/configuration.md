@@ -251,7 +251,7 @@ in force; see [Agent profiles](usage.md#agent-profiles).
 
 | Key | Default | Valid values | Scope | What it does |
 |---|---|---|---|---|
-| `policy.default_command_timeout_seconds` | `60` | A whole number of `1` or more, and not more than `tools.max_command_timeout_seconds` (`300` by default) | Global | The timeout for a command the agent runs, when the agent names no timeout of its own. A value above `tools.max_command_timeout_seconds` is ignored at start, with a notice naming both keys, and the default of `60` is used. |
+| `policy.default_command_timeout_seconds` | `60` | A whole number of `1` or more, and not more than `tools.max_command_timeout_seconds` (`300` by default) | Global | The timeout for a command the agent runs, when the agent names no timeout of its own. When this value is above `tools.max_command_timeout_seconds`, Kirsch ignores the keys of the pair set in the highest layer that set either one, with a notice naming both keys, and the next lower layer's values stand. If the global file alone breaks the rule, both its keys are dropped and the built-in `60` and `300` apply. If a project file lowers the maximum below the global default, the project value is ignored. |
 | `policy.require_approval_for_patches` | `true` | `true` or `false` | Global; a project file may set `true` | Whether applying a file change asks for your approval first. In this version every file change asks, whatever this is set to. See below. |
 | `policy.require_approval_for_commands` | `true` | `true` or `false` | Global; a project file may set `true` | Whether running a command asks for your approval first. Some commands always ask. See below. |
 | `policy.allow_session_scoped_grants` | `true` | `true` or `false` | Global; a project file may set `false` | Whether an approval can be granted for the rest of the session, not only once. Only commands can be granted: a file change and a shell are never granted. Grants are also off while another Kirsch is running in the same workspace. |
@@ -263,8 +263,12 @@ every command. A timeout above it that the agent names is refused. The refusal
 comes after any approval prompt, so you may be asked to approve a command that is
 then refused. The tool description the model sees states the limit in force. A
 `default_command_timeout_seconds` above the limit is not refused command by
-command: at start Kirsch ignores it, shows a notice naming both keys, and uses
-`60`. See [Tunable limits](#tunable-limits).
+command. At start Kirsch finds the highest layer (the project file, then the
+global file) that set either key of the pair, ignores that layer's keys of the
+pair, and shows a notice naming both keys. The next lower layer's values stand.
+With the global file alone, both its keys are dropped and the built-in `60` and
+`300` apply. With a project file that lowers the maximum below the global
+default, the project value is ignored. See [Tunable limits](#tunable-limits).
 
 **Command approvals.** `require_approval_for_commands` governs commands that
 neither the built-in allowlist nor your allow entries cover. Kirsch decides
