@@ -142,9 +142,10 @@ type ToolsConfig struct {
 	ListMaxEntries           int `toml:"list_max_entries"`
 }
 
-// Limits is the fifteen effective limits as one flat value, for the consumers of
-// step 3 of m6-d17 to take. Obtain it with Config.Limits after the caller has
-// called ResolveLimits with the trust state.
+// Limits is the fifteen effective limits as one flat value, which the consumers
+// (the agent, compaction, the tools, the provider client and the TUI) are given.
+// Obtain it with Config.Limits after the caller has called ResolveLimits with the
+// trust state.
 type Limits struct {
 	MaxToolRounds                 int // agent.max_tool_rounds
 	UnknownToolRetries            int // agent.unknown_tool_retries

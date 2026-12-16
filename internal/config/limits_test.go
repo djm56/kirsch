@@ -93,6 +93,17 @@ func TestLimitDefaults(t *testing.T) {
 	}
 }
 
+// TestLimitDefaultsSatisfyThePairs: the built-in values satisfy both pair rules.
+// ResolveLimits relies on this: it falls back to the built-in values when a layer's
+// pair breaks, and the result must always satisfy the rule.
+func TestLimitDefaultsSatisfyThePairs(t *testing.T) {
+	for _, p := range limitPairs {
+		if a, b := limitDefault(p.a), limitDefault(p.b); !p.ok(a, b) {
+			t.Errorf("the built-in %s = %d and %s = %d break the rule that %s", p.a, a, p.b, b, p.rule)
+		}
+	}
+}
+
 // TestLimitRangeGlobal: for every key, both ends of the range are accepted and a
 // value one below or one above is ignored with a warning that names the key and
 // the range; the built-in value stays.
@@ -122,8 +133,11 @@ func TestLimitRangeGlobal(t *testing.T) {
 }
 
 // TestLimitRangeProject is the same for the project layer, resolved as trusted
-// so that only the range decides. A global value sits beneath, and an out-of-range
-// project value leaves that one standing. ui.* keys are ignored in a project file.
+// so that only the range decides. Both ends of the range apply; a value one
+// outside is ignored with a warning naming the file, the key and the range, and
+// the default stays, as there is no global file here. (A global value beneath an
+// out-of-range project value is TestLimitGlobalSurvivesOutOfRangeProject.) ui.*
+// keys are ignored in a project file.
 func TestLimitRangeProject(t *testing.T) {
 	for _, s := range limitSpecs {
 		t.Run(s.key, func(t *testing.T) {
@@ -153,6 +167,36 @@ func TestLimitRangeProject(t *testing.T) {
 				}
 				if !hasWarn(warns, pp, s.key, s.rangeText()) {
 					t.Errorf("project %s = %d: no warning naming file, key and range: %v", s.key, v, warns)
+				}
+			}
+		})
+	}
+}
+
+// TestLimitGlobalSurvivesOutOfRangeProject: a global value sits beneath the
+// project layer, and an out-of-range project value, which Load ignores, leaves it
+// standing. For every key a project file may set, the global file sets the low end
+// of the range (a value that is not the default, so it can be told apart), the
+// project file sets a value one outside either end, and the value in force after a
+// trusted resolve is still the global one, with the range warning from Load.
+func TestLimitGlobalSurvivesOutOfRangeProject(t *testing.T) {
+	for _, s := range limitSpecs {
+		if s.dir == globalOnly {
+			continue
+		}
+		t.Run(s.key, func(t *testing.T) {
+			gv := s.min
+			if gv == s.def {
+				gv = s.max
+			}
+			for _, v := range []int{s.min - 1, s.max + 1} {
+				cfg, warns, _, pp := limitFiles(t, fmt.Sprintf("%s%s = %d\n", partners[s.key], s.key, gv), fmt.Sprintf("%s = %d\n", s.key, v))
+				cfg.ResolveLimits(true)
+				if got := valueOf(cfg, s.key); got != gv {
+					t.Errorf("global %d, project %d: effective %d, want the global value", gv, v, got)
+				}
+				if !hasWarn(warns, pp, s.key, s.rangeText()) {
+					t.Errorf("project %d: no range warning naming file, key and range: %v", v, warns)
 				}
 			}
 		})

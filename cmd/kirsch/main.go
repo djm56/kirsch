@@ -521,17 +521,21 @@ func loadStartConfig(ws *workspace.Workspace, home string) (config.Config, []con
 // loader may use. It returns the App, the projectState the commands are loaded
 // from, and the notices for announcePolicyNotices: first one for each project
 // config that Load ignored whole (warnings, see projectIgnoredNotices), then the
-// trust notices, then the warnings of cfg.ResolveLimits, which it calls with the
-// trust state before the App copies cfg. run and the start-up tests share it: the order here is the order
-// of a real start.
+// trust notices, then the limit warnings Load gave (a value out of range or of
+// the wrong type, see limitIgnoredNotices), then the warnings of
+// cfg.ResolveLimits, which it calls with the trust state before the App copies
+// cfg. run and the start-up tests share it: the order here is the order of a real
+// start.
 func buildApp(ws *workspace.Workspace, cfg *config.Config, warnings []config.Warning, log *telemetry.Logger) (*app.App, projectState, []string) {
 	st := resolveProject(cfg, ws.Root, ws.CanonicalRoot)
 	notices := append(projectIgnoredNotices(warnings), st.Notices...)
+	// A limit value Load did not take (out of range, wrong type) is shown as a
+	// notice as well as logged (operator decision 2026-12-16, amendment 117).
+	notices = append(notices, limitIgnoredNotices(warnings)...)
 	// The tunable limits are resolved with the real trust state, before the App
 	// copies cfg: a project value that loosens a limit applies only when st.Trusted
 	// (Load left cfg with none of them). Their warnings (a value not applied, a pair
-	// that broke) follow the trust notices as transcript notices and go to the debug
-	// log with them.
+	// that broke) follow as transcript notices and go to the debug log with them.
 	for _, w := range cfg.ResolveLimits(st.Trusted) {
 		notices = append(notices, visible(w.String()))
 	}

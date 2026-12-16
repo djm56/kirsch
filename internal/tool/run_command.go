@@ -17,20 +17,6 @@ import (
 )
 
 const (
-	// maxOutputBytes is the default reported output cap (config key
-	// tools.command_output_kib, 200): the size Content is cut to,
-	// and the threshold against which Truncated and the elision marker are
-	// decided. Truncate (tool.go) is the single truncation mechanism in this
-	// path — it owns the marker, the rune/line-boundary safety, and the
-	// head/tail split that the model-facing output actually shows. The cap in
-	// force for a call is commandLimits().outputBytes.
-	maxOutputBytes = 200 << 10
-
-	// maxCommandTimeoutSeconds is the default ceiling for a command's
-	// timeout_seconds (config key tools.max_command_timeout_seconds, 300). The
-	// ceiling in force for a call is commandLimits().maxTimeoutSeconds.
-	maxCommandTimeoutSeconds = 300
-
 	// writerSafetyMultiple sets capWriter's own buffering bound, in multiples of
 	// the output cap, so a pathological command (e.g. `yes`) can't make Invoke
 	// hold unbounded memory. The bound (writerSafetyCap) is deliberately larger
@@ -45,11 +31,16 @@ const (
 )
 
 // commandLimits are the two run_command limits taken from the config for one
-// call.
+// call. Their defaults, 200 KiB and 300 s, are those of config.Defaults.
 type commandLimits struct {
-	// outputBytes is the reported output cap in bytes.
+	// outputBytes is the reported output cap in bytes (tools.command_output_kib):
+	// the size Content is cut to, and the threshold against which Truncated and the
+	// elision marker are decided. Truncate (tool.go) is the single truncation
+	// mechanism in this path — it owns the marker, the rune/line-boundary safety,
+	// and the head/tail split that the model-facing output actually shows.
 	outputBytes int
-	// maxTimeoutSeconds is the ceiling for timeout_seconds.
+	// maxTimeoutSeconds is the ceiling for timeout_seconds
+	// (tools.max_command_timeout_seconds).
 	maxTimeoutSeconds int
 }
 

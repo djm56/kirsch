@@ -143,6 +143,15 @@ func TestLimitsOfAHandBuiltConfigAreTheDefaults(t *testing.T) {
 	}
 }
 
+// tinyRequest is a one-message request for the provider tests.
+func tinyRequest() provider.Request {
+	msg := provider.Message{
+		Role:    provider.RoleUser,
+		Content: []provider.Block{{Kind: provider.BlockText, Text: "hi"}},
+	}
+	return provider.Request{Model: "m", MaxTokens: 8, Messages: []provider.Message{msg}}
+}
+
 // providerFor builds the App's real provider client against srv with the given
 // two provider limits.
 func providerFor(t *testing.T, srv *httptest.Server, attempts, timeoutSeconds int) provider.Provider {
@@ -175,9 +184,7 @@ func TestProviderRequestTimeoutSecondsReachesTheClient(t *testing.T) {
 	p := providerFor(t, srv, 1, 1)
 
 	start := time.Now()
-	err := p.Stream(context.Background(), provider.Request{Model: "m", MaxTokens: 8,
-		Messages: []provider.Message{{Role: provider.RoleUser, Content: []provider.Block{{Kind: provider.BlockText, Text: "hi"}}}}},
-		func(provider.StreamEvent) {})
+	err := p.Stream(context.Background(), tinyRequest(), func(provider.StreamEvent) {})
 	if err == nil || !strings.Contains(err.Error(), "no data from the provider for 1 s") {
 		t.Fatalf("err = %v, want the stall text for 1 s", err)
 	}
@@ -198,9 +205,7 @@ func TestProviderRetryAttemptsReachesTheClient(t *testing.T) {
 	t.Cleanup(srv.Close)
 	p := providerFor(t, srv, 2, 600)
 
-	_ = p.Stream(context.Background(), provider.Request{Model: "m", MaxTokens: 8,
-		Messages: []provider.Message{{Role: provider.RoleUser, Content: []provider.Block{{Kind: provider.BlockText, Text: "hi"}}}}},
-		func(provider.StreamEvent) {})
+	_ = p.Stream(context.Background(), tinyRequest(), func(provider.StreamEvent) {})
 	if got := n.Load(); got != 2 {
 		t.Fatalf("server saw %d requests, want 2", got)
 	}

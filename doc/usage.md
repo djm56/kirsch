@@ -1117,7 +1117,7 @@ Every tool call appears in the transcript as a card, collapsed by default:
 ```
 
 Glyph, tool name, what it acted on, the result, and how long it took. By default,
-a tool card opens as a preview showing the first 10 lines. When lines are hidden,
+a tool card opens as a preview showing the first 10 lines (`ui.preview_lines`). When lines are hidden,
 a marker reads `‹10 of 4,181 lines — d full output · Enter collapse›`. `Enter`
 toggles between preview and collapsed (head only). `d` opens the whole thing in a
 modal. The 10-line preview keeps the scrollback legible while tools are running.

@@ -333,11 +333,31 @@ func projectIgnoredNotices(warnings []config.Warning) []string {
 	return notices
 }
 
+// limitIgnoredNotices returns the start-up notice for each warning in warnings of
+// kind config.WarnLimitIgnored, in order: a limit key whose value Load did not
+// take, because it was outside its range or not a whole number, in the global or
+// the project file. Operator decision 2026-12-16 (amendment 117): these are shown
+// as transcript notices at start, so an operator who sets a limit out of range
+// sees that it was not used. Other warnings give none; they are shown on their
+// own route.
+func limitIgnoredNotices(warnings []config.Warning) []string {
+	var notices []string
+	for _, w := range warnings {
+		if w.Kind == config.WarnLimitIgnored {
+			notices = append(notices, visible(w.String()))
+		}
+	}
+	return notices
+}
+
 // announcePolicyNotices writes each start-up policy notice to the debug log and
 // queues it to the TUI as a transcript notice, in order. The notices are the ones
 // buildApp returns: first one for each project config that was ignored whole
-// (projectIgnoredNotices), then the trust notices from resolveProject. The program
-// must be attached first, which is why run calls it after startupPostAttach.
+// (projectIgnoredNotices), then the trust notices from resolveProject, then the
+// limit warnings: the ones Load gave for a value outside its range or of the
+// wrong type (limitIgnoredNotices), then those of cfg.ResolveLimits (a value that
+// needs trust, a pair that broke). The program must be attached first, which is
+// why run calls it after startupPostAttach.
 func announcePolicyNotices(a *app.App, log *telemetry.Logger, notices []string) {
 	for _, n := range notices {
 		log.Warn("policy", "detail", n)
