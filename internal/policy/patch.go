@@ -77,6 +77,10 @@ type PatchFile struct {
 	// the paths left after symlinks are followed. A path list is matched against
 	// each of them as well, so a link cannot carry a file past a list.
 	Aliases []string
+	// ModeChange is true when the patch changes the file's mode, or creates it
+	// with an execute bit. A mode change asks at every level: setting an
+	// executable bit can make a file run that did not before.
+	ModeChange bool
 }
 
 // PatchDescription is what ForPatch decides from: the files of a patch and the
@@ -84,24 +88,48 @@ type PatchFile struct {
 type PatchDescription struct {
 	// Files lists every file the patch touches. An empty list asks.
 	Files []PatchFile
-	// ChangedLines is the added lines plus the removed lines, over every file. A
-	// line that is replaced is one removed and one added, so it counts twice.
+	// ChangedLines is the lines this one patch changes, over every file. For a
+	// modify or a create it is the added lines plus the removed lines, so a line
+	// that is replaced counts twice. For a delete it is every line of the file as
+	// it is on disk, whatever hunks the patch carries, since a delete removes the
+	// whole file; a rename counts its edits as a modify does, plus the lines of a
+	// file at the new path that it replaces. It is a count for this patch alone,
+	// never a total across patches.
 	ChangedLines int
 }
 
 // DefaultPatchAutoMaxLines is the built-in patch_auto_max_lines.
 const DefaultPatchAutoMaxLines = 200
 
-// defaultPatchAskPaths is the built-in part of patch_ask_paths: build and CI
-// files, which an allowlisted command or a CI run executes. Names carry a
-// leading "**/" so a nested Makefile or go.mod is held as well as the root one.
-// They are matched after Unicode case folding (see matchesAskPath).
+// defaultPatchAskPaths is the built-in part of patch_ask_paths: build, CI and
+// tooling files that run code on their own, which an allowlisted command, a git
+// hook, an editor or a CI run executes. Every entry carries a leading "**/", so a
+// nested copy is held as well as the root one: a nested Makefile runs through
+// `make -C`, a nested package.json or Cargo.toml through a workspace, a nested
+// conftest.py or scripts/ folder through the test runner or a build step, and a
+// stray nested file asking costs one card at worst. They are matched after
+// Unicode case folding (see matchesAskPath).
+//
+// The list is a guard against the common files, not a complete one.
 var defaultPatchAskPaths = []string{
-	"**/Makefile", "**/GNUmakefile", "**/*.mk",
-	".github/**", ".gitlab/**", ".gitlab-ci.yml", ".circleci/**",
+	// make and task runners
+	"**/Makefile", "**/GNUmakefile", "**/*.mk", "**/Taskfile.yml", "**/justfile",
+	"**/Rakefile", "**/CMakeLists.txt", "**/noxfile.py", "**/tox.ini",
+	// package, project and build manifests that carry scripts or build code
 	"**/package.json", "**/go.mod", "**/go.sum",
-	"scripts/**",
-	"**/Dockerfile", "**/Jenkinsfile", "**/Taskfile.yml", "**/justfile",
+	"**/pyproject.toml", "**/setup.py", "**/setup.cfg", "**/conftest.py",
+	"**/Cargo.toml", "**/build.rs", "**/Gemfile",
+	"**/Dockerfile",
+	// hooks and tools that run when a folder is entered, a commit is made or a
+	// project is opened
+	"**/.envrc", "**/.husky/**", "**/.pre-commit-config.yaml", "**/.vscode/tasks.json",
+	// folders of scripts
+	"**/scripts/**",
+	// CI and release configuration
+	"**/.github/**", "**/.gitlab/**", "**/.gitlab-ci.yml", "**/.circleci/**",
+	"**/.buildkite/**", "**/.travis.yml", "**/azure-pipelines.yml",
+	"**/bitbucket-pipelines.yml", "**/.goreleaser.yml", "**/.goreleaser.yaml",
+	"**/Jenkinsfile",
 }
 
 // DefaultPatchAskPaths returns a copy of the built-in patch_ask_paths entries,
@@ -177,9 +205,10 @@ func (p *Policy) SetPatchLevel(l PatchLevel) {
 //     profile with a stricter preset sets it.
 //   - level ask: every patch asks.
 //   - an empty file list, or a file with an unknown operation: ask.
-//   - more than patch_auto_max_lines changed lines: ask.
+//   - more than patch_auto_max_lines changed lines in this patch: ask.
 //   - per file, by level: edits allows modify; files allows modify and create;
 //     all allows every operation. A delete and a rename need all.
+//   - per file, at any level: a mode change, or a new file created executable, asks.
 //   - per file, at any level: a path (a rename's old path and new path, and every
 //     alias) that matches patch_ask_paths, or that is outside patch_auto_paths,
 //     asks.
@@ -225,6 +254,9 @@ func (p *Policy) patchFileAsks(level PatchLevel, f PatchFile) string {
 	}
 	if !opOK {
 		return fmt.Sprintf("%s of %q needs approval at patch level %s", patchOpName(f.Op), f.Path, level)
+	}
+	if f.ModeChange {
+		return fmt.Sprintf("%q changes a file mode or creates an executable file, which always asks", f.Path)
 	}
 	spellings := append([]string{f.Path}, f.Aliases...)
 	if f.OldPath != "" {

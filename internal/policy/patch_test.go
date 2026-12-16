@@ -185,9 +185,22 @@ func TestDefaultPatchAskPathsAskAtEveryLevel(t *testing.T) {
 		"Makefile", "sub/Makefile", "GNUmakefile", "rules.mk", "x/y/rules.mk",
 		".github/workflows/ci.yml", ".gitlab/ci/a.yml", ".gitlab-ci.yml", ".circleci/config.yml",
 		"package.json", "web/package.json", "go.mod", "tools/go.mod", "go.sum",
-		"scripts/build.sh", "scripts/a/b.sh",
+		"scripts/build.sh", "scripts/a/b.sh", "src/scripts/x.js", "a/b/scripts/c/d.sh",
 		"Dockerfile", "svc/Dockerfile", "Jenkinsfile", "Taskfile.yml", "justfile",
 		"makefile", "MAKEFILE", "PACKAGE.JSON",
+		// Files that run code on their own, added by m6-d19 fix round 1, each at the
+		// root and nested.
+		".envrc", "app/.envrc", ".husky/pre-commit", "web/.husky/_/husky.sh",
+		".pre-commit-config.yaml", "x/.pre-commit-config.yaml",
+		".vscode/tasks.json", "x/.vscode/tasks.json",
+		"pyproject.toml", "py/pyproject.toml", "setup.py", "py/setup.py", "setup.cfg",
+		"conftest.py", "tests/conftest.py", "tox.ini", "noxfile.py",
+		"Cargo.toml", "crates/a/Cargo.toml", "build.rs", "crates/a/build.rs",
+		"Rakefile", "Gemfile", "CMakeLists.txt", "lib/CMakeLists.txt",
+		"azure-pipelines.yml", "bitbucket-pipelines.yml",
+		".buildkite/pipeline.yml", ".travis.yml", ".goreleaser.yml", ".goreleaser.yaml",
+		"sub/.github/workflows/ci.yml", "sub/.gitlab-ci.yml", "sub/Jenkinsfile",
+		"CARGO.TOML",
 	}
 	p := patchPolicy(PatchAll, nil, []string{"docs/**"}, 0)
 	for _, f := range held {
@@ -195,7 +208,7 @@ func TestDefaultPatchAskPathsAskAtEveryLevel(t *testing.T) {
 			t.Errorf("%q: ForPatch = %v, want DecisionAskUser (built-in ask path)", f, got)
 		}
 	}
-	for _, f := range []string{"main.go", "internal/app/app_test.go", "README.md", "scripts.txt", "src/scripts/x.js", "pkg.json"} {
+	for _, f := range []string{"main.go", "internal/app/app_test.go", "README.md", "scripts.txt", "src/scriptsx/x.js", "pkg.json", "src/envrc.md", "src/build.go", "setup.go"} {
 		if got, reason := p.ForPatch(one(PatchModify, f, 1)); got != DecisionAllow {
 			t.Errorf("%q: ForPatch = %v (%s), want DecisionAllow (control)", f, got, reason)
 		}
@@ -209,6 +222,29 @@ func TestDefaultPatchAskPathsAskAtEveryLevel(t *testing.T) {
 		got[0] = "changed"
 		if defaultPatchAskPaths[0] == "changed" {
 			t.Error("DefaultPatchAskPaths returned the package's slice, not a copy")
+		}
+	}
+}
+
+// TestForPatchModeChangeAsksAtEveryLevel: entry point Policy.ForPatch. A file
+// flagged ModeChange asks at every level, for every operation that a level would
+// otherwise allow; the same file without the flag is the control.
+func TestForPatchModeChangeAsksAtEveryLevel(t *testing.T) {
+	for _, level := range []PatchLevel{PatchEdits, PatchFiles, PatchAll} {
+		for _, op := range []PatchOp{PatchModify, PatchCreate, PatchDelete, PatchRename} {
+			f := PatchFile{Op: op, Path: "src/run.sh"}
+			if op == PatchRename {
+				f.OldPath = "src/old.sh"
+			}
+			p := patchPolicy(level, nil, nil, 0)
+			covered := op == PatchModify || (op == PatchCreate && level >= PatchFiles) || level == PatchAll
+			if got, _ := p.ForPatch(PatchDescription{Files: []PatchFile{f}}); (got == DecisionAllow) != covered {
+				t.Fatalf("level %s, op %d: control without ModeChange = %v, want allowed = %v", level, op, got, covered)
+			}
+			f.ModeChange = true
+			if got, reason := p.ForPatch(PatchDescription{Files: []PatchFile{f}}); got != DecisionAskUser {
+				t.Errorf("level %s, op %d with a mode change: ForPatch = %v (%s), want DecisionAskUser", level, op, got, reason)
+			}
 		}
 	}
 }
