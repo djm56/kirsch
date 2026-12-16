@@ -517,11 +517,20 @@ func loadStartConfig(ws *workspace.Workspace, home string) (config.Config, []con
 // loader may use. It returns the App, the projectState the commands are loaded
 // from, and the notices for announcePolicyNotices: first one for each project
 // config that Load ignored whole (warnings, see projectIgnoredNotices), then the
-// trust notices. run and the start-up tests share it: the order here is the order
+// trust notices, then the warnings of cfg.ResolveLimits, which it calls with the
+// trust state before the App copies cfg. run and the start-up tests share it: the order here is the order
 // of a real start.
 func buildApp(ws *workspace.Workspace, cfg *config.Config, warnings []config.Warning, log *telemetry.Logger) (*app.App, projectState, []string) {
 	st := resolveProject(cfg, ws.Root, ws.CanonicalRoot)
 	notices := append(projectIgnoredNotices(warnings), st.Notices...)
+	// The tunable limits are resolved with the real trust state, before the App
+	// copies cfg: a project value that loosens a limit applies only when st.Trusted
+	// (Load left cfg with none of them). Their warnings (a value not applied, a pair
+	// that broke) follow the trust notices as transcript notices and go to the debug
+	// log with them.
+	for _, w := range cfg.ResolveLimits(st.Trusted) {
+		notices = append(notices, visible(w.String()))
+	}
 	a := app.New(ws, *cfg, log)
 	// What /status reports, and where the profile loader gets the project
 	// profiles: both from the one Set the trust decision was made on. The commands

@@ -34,13 +34,21 @@ import (
 // M3/M4 are still parsed and validated here: a key that silently does nothing
 // is worse than one that does not exist.
 type Config struct {
-	Provider  ProviderConfig  `toml:"provider"`
-	Models    ModelsConfig    `toml:"models"`
-	Policy    PolicyConfig    `toml:"policy"`
-	Context   ContextConfig   `toml:"context"`
-	Session   SessionConfig   `toml:"session"`
-	UI        UIConfig        `toml:"ui"`
-	Telemetry TelemetryConfig `toml:"telemetry"`
+	Provider   ProviderConfig   `toml:"provider"`
+	Models     ModelsConfig     `toml:"models"`
+	Policy     PolicyConfig     `toml:"policy"`
+	Context    ContextConfig    `toml:"context"`
+	Session    SessionConfig    `toml:"session"`
+	UI         UIConfig         `toml:"ui"`
+	Telemetry  TelemetryConfig  `toml:"telemetry"`
+	Agent      AgentConfig      `toml:"agent"`
+	Compaction CompactionConfig `toml:"compaction"`
+	Tools      ToolsConfig      `toml:"tools"`
+
+	// limits are the layers behind the fifteen tunable limits (limits.go). They
+	// let ResolveLimits rebuild the effective values once the caller knows the
+	// trust state. No file sets it.
+	limits limitLayers
 
 	// ProjectConfigSHA256 is the SHA-256, in lower-case hex, of the exact bytes
 	// of the project config file. mergeProjectFile sets it only when that file
@@ -68,6 +76,11 @@ type ProviderConfig struct {
 	Default   string
 	Endpoints map[string]EndpointConfig
 	unknown   []string // endpoint keys this version does not recognise; reported as warnings
+	// RetryAttempts is provider.retry_attempts and RequestTimeoutSeconds is
+	// provider.request_timeout_seconds (amendment 115 (3)). Both are effective
+	// values; see ResolveLimits.
+	RetryAttempts         int
+	RequestTimeoutSeconds int
 	// defaultSet is true when the global file (UnmarshalTOML) or ApplyFlags
 	// supplied Default, as opposed to the built-in value. Load warns about a
 	// conflict with [models].main only when it is true.
@@ -177,6 +190,12 @@ type SessionConfig struct {
 type UIConfig struct {
 	// RenderMarkdown draws a finished assistant reply as markdown. Default true.
 	RenderMarkdown bool `toml:"render_markdown"`
+	// PasteWarnKiB is the paste size in KiB above which the user is asked first.
+	// Default 8, range 1-1024. Global only.
+	PasteWarnKiB int `toml:"paste_warn_kib"`
+	// PreviewLines is the lines shown in a tool card preview. Default 10, range
+	// 3-100. Global only.
+	PreviewLines int `toml:"preview_lines"`
 }
 
 // TelemetryConfig governs the debug log.
@@ -202,9 +221,11 @@ func Defaults() Config {
 					Model:     "claude-sonnet-5-5", PromptCaching: true, Thinking: "off",
 				},
 			},
+			RetryAttempts:         3,
+			RequestTimeoutSeconds: 600,
 		},
 		Policy: PolicyConfig{
-			DefaultCommandTimeoutSeconds: 60,
+			DefaultCommandTimeoutSeconds: defaultCommandTimeoutSeconds,
 			RequireApprovalForPatches:    true,
 			RequireApprovalForCommands:   true,
 			AllowSessionScopedGrants:     true,
@@ -218,8 +239,16 @@ func Defaults() Config {
 			StorageDir: "~/.local/share/kirsch/sessions",
 			AutoResume: true,
 		},
-		UI:        UIConfig{RenderMarkdown: true},
+		UI:        UIConfig{RenderMarkdown: true, PasteWarnKiB: 8, PreviewLines: 10},
 		Telemetry: TelemetryConfig{DebugLog: false},
+		Agent:     AgentConfig{MaxToolRounds: 25, UnknownToolRetries: 2, LoopThreshold: 3},
+		Compaction: CompactionConfig{
+			TriggerPercent: 75, KeepRecentTurns: 4, MinTurns: 6,
+		},
+		Tools: ToolsConfig{
+			CommandOutputKiB: 200, MaxCommandTimeoutSeconds: 300, ReadFileDefaultLines: 500,
+			SearchMaxResults: 50, ListMaxEntries: 1000,
+		},
 	}
 }
 
@@ -251,6 +280,11 @@ const (
 	// the caller shows this one loudly (amendment 116, operator decision of
 	// 2026-12-15).
 	WarnProjectFileIgnored
+	// WarnLimitIgnored: a value of one of the tunable limits (limits.go) was not
+	// applied: out of its range, a project value that needs trust, a project value
+	// of the wrong type, or a value that broke a cross-key pair. Key names the key
+	// and Msg says why, with the range or both keys where they matter.
+	WarnLimitIgnored
 )
 
 // Warning is a non-fatal configuration problem. Unknown keys produce these;
@@ -269,8 +303,8 @@ func (w Warning) String() string {
 		if w.Msg != "" {
 			return fmt.Sprintf("%s: %s", w.File, w.Msg)
 		}
-		return fmt.Sprintf("%s: key %q ignored (a project config may set only [context].project_files, policy.allow and tightening [policy] values)", w.File, w.Key)
-	case WarnModelsMainOverridesDefault, WarnAllowRefused, WarnProjectFileIgnored:
+		return fmt.Sprintf("%s: key %q ignored (a project config may set only [context].project_files, policy.allow and tightening [policy] values, and the tunable limits other than [ui])", w.File, w.Key)
+	case WarnModelsMainOverridesDefault, WarnAllowRefused, WarnProjectFileIgnored, WarnLimitIgnored:
 		return fmt.Sprintf("%s: %s", w.File, w.Msg)
 	case WarnUnknownKey:
 		if w.Key != "" {
@@ -312,6 +346,20 @@ func (p *ProviderConfig) UnmarshalTOML(data any) error {
 			} else {
 				return fmt.Errorf("provider.default must be a string")
 			}
+			continue
+		}
+		// The two limits under [provider]. They are stored as decoded; the range
+		// check and the layer rules are applied by the caller (limits.go).
+		if key == "retry_attempts" || key == "request_timeout_seconds" {
+			n, isInt := val.(int64)
+			if !isInt {
+				return fmt.Errorf("provider.%s must be a whole number", key)
+			}
+			dst := &p.RetryAttempts
+			if key != "retry_attempts" {
+				dst = &p.RequestTimeoutSeconds
+			}
+			*dst = int(n)
 			continue
 		}
 
@@ -391,6 +439,7 @@ func (p *ProviderConfig) UnmarshalTOML(data any) error {
 // flags, merged per key.
 func Load(o Options) (Config, []Warning, error) {
 	cfg := Defaults()
+	cfg.limits.loaded = true
 	var warns []Warning
 
 	if o.GlobalPath != "" {
@@ -412,6 +461,11 @@ func Load(o Options) (Config, []Warning, error) {
 	if o.Flags != nil {
 		ApplyFlags(&cfg, o.Flags)
 	}
+	// Fail closed: until the caller knows the project is trusted, nothing from the
+	// project file that needs trust applies. The caller runs ResolveLimits with the
+	// real trust state; the warnings of this untrusted pass are dropped, because
+	// they would be wrong for a trusted project and that call returns them.
+	_ = cfg.ResolveLimits(false)
 	if cfg.Provider.defaultSet && cfg.Models.Main != "" && cfg.Models.Main != cfg.Provider.Default {
 		warns = append(warns, Warning{
 			File: o.GlobalPath, Key: "models.main", Kind: WarnModelsMainOverridesDefault,
@@ -466,6 +520,9 @@ func mergeFile(cfg *Config, path string) ([]Warning, error) {
 	for _, key := range md.Undecoded() {
 		warns = append(warns, Warning{File: path, Key: key.String(), Kind: WarnUnknownKey})
 	}
+
+	// Range-check the tunable limits this file set; see limits.go.
+	warns = append(warns, cfg.noteGlobalLimits(md, path)...)
 
 	// Keep only the allow entries policy.ParseAllow accepts; warn for the rest.
 	var allowWarns []Warning
@@ -564,6 +621,12 @@ func readProjectConfig(path string) (data []byte, refused string, err error) {
 // A value of those three that would loosen the global policy gets a warning, as
 // do the other [policy] keys (env_passthrough, default_command_timeout_seconds).
 //
+// The thirteen tunable limits a project file may set (every key of limitSpecs
+// except ui.*) are range-checked and recorded in cfg.limits.project, not applied:
+// whether one applies depends on its direction rule and on trust, which the
+// caller decides afterwards (Config.ResolveLimits). The two ui.* keys are global
+// only and take the generic ignore warning.
+//
 // The file is read by readProjectConfig: a file that is a symlink or not
 // regular, or that sits in a symlinked folder, is ignored whole with one
 // warning. An accepted file's bytes are kept in cfg.ProjectConfigData.
@@ -596,6 +659,7 @@ func mergeProjectFile(cfg *Config, path string) ([]Warning, error) {
 	}
 	// The file is accepted: these are the bytes trust will cover.
 	cfg.ProjectConfigData = data
+	cfg.limits.projectPath = path
 
 	var warns []Warning
 	// Refusal warnings for policy.allow entries. They are appended after the
@@ -605,13 +669,16 @@ func mergeProjectFile(cfg *Config, path string) ([]Warning, error) {
 
 	// Known top-level config sections
 	knownSections := map[string]bool{
-		"provider":  true,
-		"models":    true,
-		"policy":    true,
-		"context":   true,
-		"session":   true,
-		"ui":        true,
-		"telemetry": true,
+		"provider":   true,
+		"models":     true,
+		"policy":     true,
+		"context":    true,
+		"session":    true,
+		"ui":         true,
+		"telemetry":  true,
+		"agent":      true,
+		"compaction": true,
+		"tools":      true,
 	}
 
 	// Walk every leaf key of the project file. context.project_files is merged
@@ -655,6 +722,12 @@ func mergeProjectFile(cfg *Config, path string) ([]Warning, error) {
 		}
 
 		if w, handled := mergeProjectPolicyKey(cfg, keyStr, decoded, path, data, &allowRefusals); handled {
+			warns = append(warns, w...)
+			continue
+		}
+		// The tunable limits a project file may set are only recorded here;
+		// ResolveLimits applies them once the trust state is known.
+		if w, handled := mergeProjectLimitKey(cfg, keyStr, decoded, path); handled {
 			warns = append(warns, w...)
 			continue
 		}
