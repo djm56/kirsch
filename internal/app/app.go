@@ -711,7 +711,12 @@ type App struct {
 	// lock guards against concurrent instances in the same workspace. Acquired
 	// at startup before session initialization. If ErrLockHeld is returned, the
 	// app marks itself as running-concurrently and disables session grants.
-	lock                  *session.Lock
+	lock *session.Lock
+	// lockHeld is true from a successful AcquireLock until Close begins. It is
+	// what the patch level reads (lockForcesAsk), from tool goroutines that may
+	// outlive Close's grace period, so it is an atomic and is cleared before Close
+	// cancels anything; lock itself is touched only by AcquireLock and Close.
+	lockHeld              atomic.Bool
 	concurrentInstance    bool // true if another instance holds the lock
 	lockUnavailable       bool // true if AcquireLock failed for a reason other than ErrLockHeld
 	sessionGrantsDisabled bool // true if session grants should be disabled
@@ -1168,6 +1173,7 @@ func (a *App) AcquireLock() error {
 	lock, err := session.Acquire(root, a.ws.CanonicalRoot)
 	if err == nil {
 		a.lock = lock
+		a.lockHeld.Store(true)
 		// The status bar was built at ask, the level in force before the lock was
 		// held; tell it the level now in force. At ask nothing changes.
 		if policy.PatchLevel(a.patchLevel.Load()) != policy.PatchAsk {
@@ -1213,7 +1219,13 @@ func (a *App) AcquireLock() error {
 // longer draining its message channel — so an unbounded Wait here deadlocks
 // the whole process on quit. Shutdown paths must not be able to hang: a
 // straggler goroutine is a smaller problem than a program that will not exit.
+//
+// Before anything else Close clears lockHeld, so from that moment no patch is
+// auto-approved by the patch level (lockForcesAsk), even by a straggler still
+// running when the lock is released below; such a straggler falls through to an
+// approval card, which the cancelled root context answers as cancelled.
 func (a *App) Close() {
+	a.lockHeld.Store(false)
 	a.rootCancel()
 
 	done := make(chan struct{})
@@ -3572,7 +3584,7 @@ func (a *App) RequestToolApproval(ctx context.Context, req tool.ApprovalRequest)
 	// one place the level is read (decidePatch). Every other case, including every
 	// patch at the default level ask, falls through to the card below, as before.
 	if req.Operation == policy.OperationPatch {
-		if auto, level := a.decidePatch(req); auto {
+		if auto, level := a.decidePatch(ctx, req); auto {
 			a.log.Info("patch auto-approved", "level", level, "files", len(req.Changes))
 			if w, ok := ctx.Value(approvalWaitKey{}).(*approvalWait); ok {
 				w.autoLevel.Store(level)

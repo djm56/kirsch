@@ -2,6 +2,7 @@ package app
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -98,18 +99,23 @@ func (a *App) PatchLevelInfo() PatchLevelInfo {
 
 // lockForcesAsk says whether the workspace lock state forces every patch to ask,
 // and why. The single-instance guard (§7) must be known to be held by this
-// instance for a level above ask to apply, so the default is ask: only a.lock, set
-// by a successful AcquireLock and cleared by Close, lifts it. Another instance
-// holding the lock, a lock that could not be taken at all (a failed state root or
-// a real error from Acquire) and AcquireLock not having run yet each force ask. A
-// started Kirsch runs AcquireLock before its first turn.
+// instance for a level above ask to apply, so the default is ask: only
+// a.lockHeld, set by a successful AcquireLock and cleared as the first step of
+// Close, lifts it. Another instance holding the lock, a lock that could not be
+// taken at all (a failed state root or a real error from Acquire), AcquireLock not
+// having run yet and a Close that has begun each force ask. A started Kirsch runs
+// AcquireLock before its first turn.
+//
+// It reads a.lockHeld, an atomic, and never a.lock: a tool goroutine still
+// running past Close's grace period calls this while Close clears a.lock, and
+// reading the pointer there would be a data race (step 2d review, W-2).
 func (a *App) lockForcesAsk() (string, bool) {
 	switch {
 	case a.concurrentInstance:
 		return "another Kirsch is running here, so every patch asks", true
 	case a.lockUnavailable:
 		return "the workspace lock is unavailable, so every patch asks", true
-	case a.lock == nil:
+	case !a.lockHeld.Load():
 		return "this Kirsch does not hold the workspace lock, so every patch asks", true
 	}
 	return "", false
@@ -219,10 +225,12 @@ const maxCountedFileBytes = 4 << 20
 // the canonical workspace-relative spelling after symlinks differs from the
 // cleaned one it is added as an alias, so a symlink cannot carry a file past a
 // path list. ok is false when a path cannot be resolved; the caller then asks.
-// Two changes that share a path in any of those spellings (case-folded) make
-// policy.ForPatch ask, since a later change acts on what an earlier one leaves
-// and the disk counts below would be stale; apply_patch also refuses such a patch
-// outright (patch.ErrDuplicatePath) before approval is reached.
+// Two changes that share a path in any of those spellings (compared by
+// pathkey.Key) make policy.ForPatch ask, since a later change acts on what an
+// earlier one leaves and the disk counts below would be stale; apply_patch also
+// refuses such a patch outright (patch.ErrDuplicatePath) before approval is
+// reached. The second return value is the changes with every path replaced by
+// its resolved absolute form, for decidePatch's disk-identity check.
 //
 // The changed-line count of a patch is, per file:
 //   - modify, create: the added plus the removed lines of every hunk;
@@ -238,8 +246,9 @@ const maxCountedFileBytes = 4 << 20
 //
 // A file the patch gives an executable bit or any other mode change is flagged
 // (PatchFile.ModeChange) so the policy asks for it.
-func (a *App) describePatch(changes []patch.FileChange) (policy.PatchDescription, bool) {
+func (a *App) describePatch(changes []patch.FileChange) (policy.PatchDescription, []patch.FileChange, bool) {
 	var d policy.PatchDescription
+	resolved := make([]patch.FileChange, 0, len(changes))
 	for _, c := range changes {
 		f := policy.PatchFile{
 			Op: patchOp(c.Op),
@@ -247,19 +256,23 @@ func (a *App) describePatch(changes []patch.FileChange) (policy.PatchDescription
 			// in CreateMode, and only a plain file (no execute bit) is not a change.
 			ModeChange: c.NewMode != 0 || c.CreateMode&0o111 != 0,
 		}
+		r := c
 		var abs string
 		var ok bool
 		if f.Path, abs, f.Aliases, ok = a.patchPathSpellings(c.Path, f.Aliases); !ok {
-			return policy.PatchDescription{}, false
+			return policy.PatchDescription{}, nil, false
 		}
+		r.Path = abs
 		if c.OldPath != "" {
-			var old string
-			if old, _, f.Aliases, ok = a.patchPathSpellings(c.OldPath, f.Aliases); !ok {
-				return policy.PatchDescription{}, false
+			var old, oldAbs string
+			if old, oldAbs, f.Aliases, ok = a.patchPathSpellings(c.OldPath, f.Aliases); !ok {
+				return policy.PatchDescription{}, nil, false
 			}
 			f.OldPath = old
+			r.OldPath = oldAbs
 		}
 		d.Files = append(d.Files, f)
+		resolved = append(resolved, r)
 
 		hunkLines := 0
 		for _, h := range c.Hunks {
@@ -274,7 +287,7 @@ func (a *App) describePatch(changes []patch.FileChange) (policy.PatchDescription
 			n, err := countFileLines(abs)
 			if err != nil {
 				a.log.Debug("patch asks: cannot count the lines of a delete", "path", f.Path, "error", err)
-				return policy.PatchDescription{}, false
+				return policy.PatchDescription{}, nil, false
 			}
 			d.ChangedLines += n
 		case patch.OpRename:
@@ -287,13 +300,13 @@ func (a *App) describePatch(changes []patch.FileChange) (policy.PatchDescription
 				// Nothing at the new path is replaced.
 			default:
 				a.log.Debug("patch asks: cannot count the lines of a rename target", "path", f.Path, "error", err)
-				return policy.PatchDescription{}, false
+				return policy.PatchDescription{}, nil, false
 			}
 		default:
 			d.ChangedLines += hunkLines
 		}
 	}
-	return d, true
+	return d, resolved, true
 }
 
 // countFileLines returns the number of lines in the regular file at abs: the
@@ -368,21 +381,32 @@ func patchOp(op patch.Op) policy.PatchOp {
 // apply_patch approval request, may be answered without asking. It returns true
 // and the level's name only when the policy allows the patch. It asks (false)
 // unless this Kirsch holds the workspace lock (another Kirsch holds it, the lock
-// could not be taken, or AcquireLock has not run), when a path could not be
-// resolved or a file whose lines must be counted could not be read, and for
-// everything the policy asks for, which includes every patch under a stricter
-// agent profile (the policy is then forced to ask) and a patch in which two
-// changes touch the same path.
+// could not be taken, AcquireLock has not run, or Close has begun), when ctx or
+// the App's root context is done, when a path could not be resolved or a file
+// whose lines must be counted could not be read, when two changes name one file
+// by the filesystem's own answer (patch.CheckDistinctPaths over the resolved
+// paths, which asks os.SameFile), and for everything the policy asks for, which
+// includes every patch under a stricter agent profile (the policy is then forced
+// to ask) and a patch in which two changes share a path by pathkey.Key.
+//
+// The lock and the contexts are checked first and again last, after the disk has
+// been read, so a Close or a cancellation that starts while the patch is being
+// described is seen. What it cannot see is a Close that starts after it returns;
+// apply_patch checks ctx once more just before Commit (tool.ApplyPatch.Invoke).
 //
 // It is consulted only for a patch that apply_patch already parsed, resolved and
 // dry-run; a denylisted path or .kirsch/ was refused there, before any approval,
 // and is never decided here.
-func (a *App) decidePatch(req tool.ApprovalRequest) (auto bool, level string) {
-	if _, forced := a.lockForcesAsk(); forced {
+func (a *App) decidePatch(ctx context.Context, req tool.ApprovalRequest) (auto bool, level string) {
+	if a.patchAutoBlocked(ctx) {
 		return false, ""
 	}
-	desc, ok := a.describePatch(req.Changes)
+	desc, resolved, ok := a.describePatch(req.Changes)
 	if !ok {
+		return false, ""
+	}
+	if err := patch.CheckDistinctPaths(resolved); err != nil {
+		a.log.Debug("patch asks", "reason", err.Error())
 		return false, ""
 	}
 	pol := a.policy() // read once, so the decision and the level come from one policy
@@ -390,5 +414,23 @@ func (a *App) decidePatch(req tool.ApprovalRequest) (auto bool, level string) {
 		a.log.Debug("patch asks", "reason", reason)
 		return false, ""
 	}
+	if a.patchAutoBlocked(ctx) {
+		return false, ""
+	}
 	return true, pol.PatchLevel().String()
+}
+
+// patchAutoBlocked reports whether nothing may be auto-approved now: the lock
+// state forces ask (lockForcesAsk, which includes a Close that has begun), ctx is
+// done (the turn was cancelled), or the App's root context is done (Close
+// cancelled it). Every field it reads is an atomic or a context, so a tool
+// goroutine may call it while Close runs.
+func (a *App) patchAutoBlocked(ctx context.Context) bool {
+	if _, forced := a.lockForcesAsk(); forced {
+		return true
+	}
+	if ctx.Err() != nil {
+		return true
+	}
+	return a.rootCtx != nil && a.rootCtx.Err() != nil
 }

@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -592,11 +593,11 @@ func TestPatchAutoApprovalIsLogged(t *testing.T) {
 // that resolves.
 func TestDecidePatchAsksWhenAPathCannotBeResolved(t *testing.T) {
 	e := newHeldPatchEnv(t, "all")
-	auto, _ := e.decidePatch(patchRequestFor("a.go"))
+	auto, _ := e.decidePatch(context.Background(), patchRequestFor("a.go"))
 	if !auto {
 		t.Fatal("a plain modify at all was not auto-approved (control)")
 	}
-	auto, _ = e.decidePatch(patchRequestFor("../outside.go"))
+	auto, _ = e.decidePatch(context.Background(), patchRequestFor("../outside.go"))
 	if auto {
 		t.Error("a path outside the workspace was auto-approved")
 	}
@@ -704,7 +705,7 @@ func TestDecidePatchCountsDeleteAndRenameLinesFromDisk(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if auto, _ := e.decidePatch(changeRequest(tc.c)); auto != tc.auto {
+			if auto, _ := e.decidePatch(context.Background(), changeRequest(tc.c)); auto != tc.auto {
 				t.Errorf("auto-approved = %v, want %v", auto, tc.auto)
 			}
 		})
@@ -726,7 +727,7 @@ func TestDecidePatchAsksForAnUnreadableDeleteTarget(t *testing.T) {
 		_ = f.Close()
 		t.Skip("the file is readable despite mode 000 (running as root?)")
 	}
-	if auto, _ := e.decidePatch(changeRequest(patch.FileChange{Op: patch.OpDelete, Path: "secret.go"})); auto {
+	if auto, _ := e.decidePatch(context.Background(), changeRequest(patch.FileChange{Op: patch.OpDelete, Path: "secret.go"})); auto {
 		t.Error("a delete of an unreadable file was auto-approved")
 	}
 }
@@ -864,12 +865,15 @@ func TestDecidePatchAsksWhenTwoChangesShareAPath(t *testing.T) {
 			{Op: patch.OpRename, OldPath: "c.go", Path: "free.go"},
 			modify("c.go"),
 		}, false},
+		// C-1 of the step 2d review, by the key: a modify reads nothing from the
+		// disk here, so this row asks through pathkey.Key on every filesystem.
+		{"one new name in NFC and in NFD", []patch.FileChange{modify("café.go"), modify("café.go")}, false},
 		{"two files on different paths (control)", []patch.FileChange{modify("a.go"), modify("b.go")}, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			req := tool.ApprovalRequest{Operation: policy.OperationPatch, Changes: tc.changes}
-			if auto, _ := e.decidePatch(req); auto != tc.auto {
+			if auto, _ := e.decidePatch(context.Background(), req); auto != tc.auto {
 				t.Errorf("auto-approved = %v, want %v", auto, tc.auto)
 			}
 		})
@@ -920,7 +924,7 @@ func TestPatchAskedWhenTheLockWasNeverTaken(t *testing.T) {
 	if got := e.ActiveModelInfo().Patches; got != "ask" {
 		t.Errorf("status bar level = %q, want ask", got)
 	}
-	if auto, _ := e.decidePatch(patchRequestFor("a.go")); auto {
+	if auto, _ := e.decidePatch(context.Background(), patchRequestFor("a.go")); auto {
 		t.Error("decidePatch auto-approved with no lock taken")
 	}
 
@@ -1010,4 +1014,156 @@ func TestPatchAutoApprovalNoteSurvivesAFailedApply(t *testing.T) {
 	if want := "auto-approved by patch level all"; !strings.Contains(res.Content, want) {
 		t.Errorf("failed result %q does not say %q", res.Content, want)
 	}
+}
+
+// The NFC and NFD spellings of one name, as Go string escapes so an editor that
+// normalises this file cannot make them equal.
+const (
+	cafeNFC = "café.go"
+	cafeNFD = "café.go"
+)
+
+// TestPatchNFCAndNFDSpellingsAreRefusedAtAll is the reader for C-1 of the step
+// 2d review. Entry point toolExecutor.Invoke at level all, cap 200, with a
+// 5,000-line big.go and a 3-line café.go written in NFC. The worked shape: rename
+// big.go onto café.go in NFC, then delete (or modify) café.go in NFD. On APFS and
+// HFS+ both spellings are one file, the counts would be 0 and 3, and the patch
+// would auto-approve and lose both files. It is refused before any card, and
+// both files are byte-identical. Skipped where the filesystem tells the
+// spellings apart (Linux CI), as in cmd/kirsch/trust_test.go; there
+// TestDecidePatchAsksWhenTwoChangesShareAPath and the key tests still run.
+func TestPatchNFCAndNFDSpellingsAreRefusedAtAll(t *testing.T) {
+	renameOnto := "diff --git a/big.go b/" + cafeNFC + "\nrename from big.go\nrename to " + cafeNFC + "\n"
+	cases := []struct{ name, second string }{
+		{"rename onto NFC, then delete NFD", "diff --git a/" + cafeNFD + " b/" + cafeNFD + "\ndeleted file mode 100644\n"},
+		{"rename onto NFC, then modify NFD", "diff --git a/" + cafeNFD + " b/" + cafeNFD + "\n--- a/" + cafeNFD + "\n+++ b/" + cafeNFD +
+			"\n@@ -1,3 +1,4 @@\n x := 1\n x := 1\n x := 1\n+x := 2\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newHeldPatchEnv(t, "all")
+			e.writeLines(t, "big.go", 5000)
+			e.writeLines(t, cafeNFC, 3)
+			a, err := os.Stat(filepath.Join(e.repo, cafeNFC))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if b, err := os.Stat(filepath.Join(e.repo, cafeNFD)); err != nil || !os.SameFile(a, b) {
+				t.Skip("the filesystem tells NFC and NFD spellings apart")
+			}
+			big, cafe := e.read(t, "big.go"), e.read(t, cafeNFC)
+
+			res := applyPatchCall(t, e.App, renameOnto+tc.second)
+			if res.OK {
+				t.Fatalf("the patch was applied: %s", res.Content)
+			}
+			if !strings.Contains(res.Content, "both touch") || !strings.Contains(res.Content, "one change per file") {
+				t.Errorf("result %q does not say two changes touch one file and to send one change per file", res.Content)
+			}
+			if n := e.cardCount(); n != 0 {
+				t.Errorf("a refused patch showed %d cards, want none", n)
+			}
+			if e.read(t, "big.go") != big {
+				t.Error("big.go changed although the patch was refused")
+			}
+			if e.read(t, cafeNFC) != cafe {
+				t.Error("café.go changed although the patch was refused")
+			}
+		})
+	}
+}
+
+// TestDecidePatchAsksForTwoHardLinksOfOneFile: entry point decidePatch at level
+// all. Two modifies of hard.go and one.go, two hard links of one file, have
+// different keys, so only the filesystem's answer (patch.CheckDistinctPaths,
+// os.SameFile) joins them; decidePatch asks. Refusing two links is conservative
+// (see CheckDistinctPaths). The control, two different files, auto-approves.
+func TestDecidePatchAsksForTwoHardLinksOfOneFile(t *testing.T) {
+	e := newHeldPatchEnv(t, "all")
+	e.writeLines(t, "one.go", 3)
+	if err := os.Link(filepath.Join(e.repo, "one.go"), filepath.Join(e.repo, "hard.go")); err != nil {
+		t.Skipf("hard links are not available: %v", err)
+	}
+	modify := func(p string) patch.FileChange {
+		return patch.FileChange{Op: patch.OpModify, Path: p, Hunks: []patch.Hunk{{Lines: []patch.HunkLine{{Prefix: '+', Content: "x"}}}}}
+	}
+	req := tool.ApprovalRequest{Operation: policy.OperationPatch, Changes: []patch.FileChange{modify("one.go"), modify("hard.go")}}
+	if auto, _ := e.decidePatch(context.Background(), req); auto {
+		t.Error("two hard links of one file were auto-approved")
+	}
+	req.Changes = []patch.FileChange{modify("one.go"), modify("a.go")}
+	if auto, _ := e.decidePatch(context.Background(), req); !auto {
+		t.Error("control: two different files were not auto-approved")
+	}
+}
+
+// TestDecidePatchAsksOnceCancelledOrClosed is the reader for W-2 of the step 2d
+// review. Entry points decidePatch, RequestToolApproval and Close at level all.
+// A done context is never auto-approved, and RequestToolApproval with one gives
+// no allow without a card; once Close has begun nothing is auto-approved and PatchLevelInfo says
+// the lock is not held. The control, a live context before Close, auto-approves.
+func TestDecidePatchAsksOnceCancelledOrClosed(t *testing.T) {
+	e := newHeldPatchEnv(t, "all")
+	req := patchRequestFor("a.go")
+	if auto, _ := e.decidePatch(context.Background(), req); !auto {
+		t.Fatal("control: a plain modify at all was not auto-approved")
+	}
+
+	done, cancel := context.WithCancel(context.Background())
+	cancel()
+	if auto, _ := e.decidePatch(done, req); auto {
+		t.Error("a cancelled context was auto-approved")
+	}
+	// The env answers every card "once", like a user pressing y, so the card path
+	// may still return allow; what must not happen is an allow with no card.
+	before := e.cardCount()
+	if got := e.RequestToolApproval(done, req); (got == policy.DecisionAllow || got == policy.DecisionSession) && e.cardCount() == before {
+		t.Errorf("RequestToolApproval with a cancelled context = %v with no card: it was auto-approved", got)
+	}
+
+	e.Close()
+	if auto, _ := e.decidePatch(context.Background(), req); auto {
+		t.Error("a patch was auto-approved after Close began")
+	}
+	if info := e.PatchLevelInfo(); info.Effective != "ask" || !strings.Contains(info.Reason, "lock") {
+		t.Errorf("PatchLevelInfo after Close = %+v, want effective ask and a reason naming the lock", info)
+	}
+}
+
+// TestCloseWhileAPatchIsDecidedIsRaceFree is the -race reader for W-2. Entry
+// points decidePatch and Close at level all. Goroutines decide patches in a loop,
+// the way a tool goroutine that outlived Close's grace period does, while Close
+// runs and releases the lock. The race detector fails the test if the lock state
+// is read unsynchronised (the old a.lock read); after Close has returned, no
+// decision auto-approves. Which decisions before that approve is timing and is
+// not asserted: no deterministic interleaving exists without a hook inside Close,
+// and the property that matters (no approval once Close has begun) is pinned by
+// TestDecidePatchAsksOnceCancelledOrClosed.
+func TestCloseWhileAPatchIsDecidedIsRaceFree(t *testing.T) {
+	e := newHeldPatchEnv(t, "all")
+	req := patchRequestFor("a.go")
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				e.decidePatch(context.Background(), req)
+				e.PatchLevelInfo()
+			}
+		}()
+	}
+	time.Sleep(10 * time.Millisecond)
+	e.Close()
+	if auto, _ := e.decidePatch(context.Background(), req); auto {
+		t.Error("a patch was auto-approved after Close returned")
+	}
+	close(stop)
+	wg.Wait()
 }

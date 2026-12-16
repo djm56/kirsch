@@ -307,6 +307,56 @@ func TestApplyPatchDenialWritesNothing(t *testing.T) {
 	}
 }
 
+// cancellingApprover approves, and cancels the caller's context before it
+// returns: a turn cancelled, or an App closed, while approval was decided.
+type cancellingApprover struct{ cancel context.CancelFunc }
+
+func (c cancellingApprover) Request(context.Context, ApprovalRequest) policy.Decision {
+	c.cancel()
+	return policy.DecisionAllow
+}
+
+func (cancellingApprover) Resolve(int64, policy.Decision) {}
+
+// TestApplyPatchCancelledAfterApprovalWritesNothing is the reader for W-2 of
+// the step 2d review at the tool layer. Entry point ApplyPatch.Invoke. The
+// approver allows the patch, but the context is done by the time it returns, so
+// Invoke stops before Commit: a cancelled result, the target unchanged, and no
+// temp file left. The control is the same patch with a live context, which
+// commits.
+func TestApplyPatchCancelledAfterApprovalWritesNothing(t *testing.T) {
+	const diff = "--- a/file.txt\n+++ b/file.txt\n@@ -1,3 +1,3 @@\n line1\n-line2\n+new line2\n line3\n"
+	original := []byte("line1\nline2\nline3\n")
+	raw, _ := json.Marshal(applyPatchInput{Diff: diff})
+
+	ws := newTestWorkspace(t)
+	testFile := filepath.Join(ws.Root, "file.txt")
+	if err := os.WriteFile(testFile, original, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	before := countFilesInDir(t, ws.Root)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	result := (&ApplyPatch{WS: ws, Approver: cancellingApprover{cancel: cancel}}).Invoke(ctx, raw)
+	if result.OK || result.Error == nil || result.Error.Kind != KindCancelled {
+		t.Fatalf("result = %+v, want a %s failure", result, KindCancelled)
+	}
+	if got, _ := os.ReadFile(testFile); string(got) != string(original) {
+		t.Errorf("file.txt = %q, want it unchanged", got)
+	}
+	if after := countFilesInDir(t, ws.Root); after != before {
+		t.Errorf("files in the workspace: %d before, %d after; a temp file was left", before, after)
+	}
+
+	// Control: the same patch with a live context commits.
+	if res := (&ApplyPatch{WS: ws, Approver: newFakeApprover(policy.DecisionAllow)}).Invoke(context.Background(), raw); !res.OK {
+		t.Fatalf("control: %+v", res)
+	}
+	if got, _ := os.ReadFile(testFile); string(got) != "line1\nnew line2\nline3\n" {
+		t.Errorf("control: file.txt = %q, want the patch applied", got)
+	}
+}
+
 // TestApplyPatchApprovalCommits verifies that approval commits the staged content
 // and the committed bytes are correct (not re-applied).
 func TestApplyPatchApprovalCommits(t *testing.T) {

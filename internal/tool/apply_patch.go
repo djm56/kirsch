@@ -14,6 +14,8 @@ import (
 // ApplyPatch applies a unified diff to files in the workspace.
 // The order of operations is critical: parse → resolve → dry-run → approval → commit.
 // No approval prompt is shown for patches that would fail or escape the workspace.
+// A context done by the time approval returns stops the patch before commit,
+// with nothing written.
 type ApplyPatch struct {
 	WS       *workspace.Workspace
 	Approver Approver
@@ -51,7 +53,9 @@ func (t *ApplyPatch) Name() string { return "apply_patch" }
 // Description implements Tool.
 func (t *ApplyPatch) Description() string {
 	return "Apply a unified diff to files in the workspace. " +
-		"The diff is validated before requesting approval, and patches always require user approval."
+		"The diff is validated before anything is applied. Depending on the operator's patch level, " +
+		"the patch is either shown to the user for approval or applied without asking. " +
+		"Send one change per file: a patch that changes, renames or deletes the same file twice is refused."
 }
 
 // Schema implements Tool.
@@ -143,6 +147,16 @@ func (t *ApplyPatch) Invoke(ctx context.Context, raw json.RawMessage) Result {
 		return Fail(KindPolicyDenied, "patch rejected")
 	}
 
+	// A turn cancelled, or an App closing, while approval was decided must not
+	// write. Nothing on disk has changed yet: Stage wrote only temp files, which
+	// the Discard below removes, so stopping here is always safe. This narrows,
+	// and cannot close, the window in which a patch approved just before Close
+	// commits after Close has released the workspace lock (plan amendment 119 (8)).
+	if ctx.Err() != nil {
+		_ = handle.Discard()
+		return Fail(KindCancelled, "patch not applied: the turn was cancelled before it was written")
+	}
+
 	commitErr := handle.Commit()
 	if commitErr != nil {
 		return t.mapApplyError(commitErr)
@@ -224,7 +238,7 @@ func (t *ApplyPatch) mapApplyErrorKind(kind patch.ApplyErrorKind, message string
 	// Map the error kind to a tool.Kind. Every kind from patch is listed explicitly.
 	switch kind {
 	// Already handled above
-	case patch.ErrPatchConflict, patch.ErrLineEnding, patch.ErrBinaryNotSupported, patch.ErrInvalidState:
+	case patch.ErrPatchConflict, patch.ErrLineEnding, patch.ErrBinaryNotSupported, patch.ErrDuplicatePath, patch.ErrInvalidState:
 		return Fail(KindInternal, "error kind already handled: %s", kind)
 
 	// IO and file errors
