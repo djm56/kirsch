@@ -570,3 +570,249 @@ func TestDecidePatchAsksWhenAPathCannotBeResolved(t *testing.T) {
 		t.Error("a path outside the workspace was auto-approved")
 	}
 }
+
+// writeLines writes name in the repository with n lines.
+func (e *patchEnv) writeLines(t *testing.T, name string, n int) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(e.repo, name), []byte(strings.Repeat("x := 1\n", n)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// changeRequest is an approval request for one parsed change.
+func changeRequest(c patch.FileChange) tool.ApprovalRequest {
+	return tool.ApprovalRequest{Operation: policy.OperationPatch, Changes: []patch.FileChange{c}}
+}
+
+// TestPatchDeleteCountsTheWholeFileAgainstTheLineCap is the reader for C1. Entry
+// point toolExecutor.Invoke at level all, whose default cap is 200 lines. A delete
+// removes the whole file whatever its hunks say, so a 500-line file asks whether
+// the patch carries no hunk or one `-` line, while a 3-line file is auto-approved
+// (the control, so the asks are the cap and not the delete).
+func TestPatchDeleteCountsTheWholeFileAgainstTheLineCap(t *testing.T) {
+	cases := []struct {
+		name  string
+		lines int
+		diff  string
+		asks  bool
+	}{
+		{"500 lines, no hunk", 500, "diff --git a/big.go b/big.go\ndeleted file mode 100644\n", true},
+		{"500 lines, one-line hunk", 500, "--- a/big.go\n+++ /dev/null\n@@ -1 +0,0 @@\n-x := 1\n", true},
+		{"3 lines, full hunk", 3, "--- a/big.go\n+++ /dev/null\n@@ -1,3 +0,0 @@\n-x := 1\n-x := 1\n-x := 1\n", false},
+		{"3 lines, no hunk", 3, "diff --git a/big.go b/big.go\ndeleted file mode 100644\n", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newPatchEnv(t, "all")
+			e.writeLines(t, "big.go", tc.lines)
+			res := applyPatchCall(t, e.App, tc.diff)
+			if !res.OK {
+				t.Fatalf("delete failed: %s", res.Content)
+			}
+			if asked := e.cardCount() == 1; asked != tc.asks {
+				t.Errorf("card shown = %v, want %v", asked, tc.asks)
+			}
+			if e.exists("big.go") {
+				t.Error("big.go still exists after the delete was answered")
+			}
+		})
+	}
+}
+
+// TestDecidePatchCountsDeleteAndRenameLinesFromDisk: entry point decidePatch at
+// level all. The lines of a delete are the file's own; a rename counts its hunk
+// lines and the lines of a file it replaces; and a target that cannot be counted
+// (missing, a directory, binary, over the size bound, unreadable) asks. A 3-line
+// delete is the control.
+func TestDecidePatchCountsDeleteAndRenameLinesFromDisk(t *testing.T) {
+	e := newPatchEnv(t, "all")
+	e.writeLines(t, "big.go", 500)
+	e.writeLines(t, "small.go", 3)
+	if err := os.WriteFile(filepath.Join(e.repo, "blob.bin"), []byte("a\x00b\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	huge := make([]byte, maxCountedFileBytes+1)
+	for i := range huge {
+		huge[i] = '\n'
+	}
+	if err := os.WriteFile(filepath.Join(e.repo, "huge.txt"), huge, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var plus201 []patch.HunkLine
+	for range 201 {
+		plus201 = append(plus201, patch.HunkLine{Prefix: '+', Content: "x"})
+	}
+
+	cases := []struct {
+		name string
+		c    patch.FileChange
+		auto bool
+	}{
+		{"delete 3-line file", patch.FileChange{Op: patch.OpDelete, Path: "small.go"}, true},
+		{"delete 500-line file, no hunk", patch.FileChange{Op: patch.OpDelete, Path: "big.go"}, false},
+		{"delete 500-line file, one-line hunk", patch.FileChange{
+			Op: patch.OpDelete, Path: "big.go",
+			Hunks: []patch.Hunk{{Lines: []patch.HunkLine{{Prefix: '-', Content: "x"}}}},
+		}, false},
+		{"delete a missing file", patch.FileChange{Op: patch.OpDelete, Path: "nope.go"}, false},
+		{"delete a directory", patch.FileChange{Op: patch.OpDelete, Path: "sub"}, false},
+		{"delete a binary file", patch.FileChange{Op: patch.OpDelete, Path: "blob.bin"}, false},
+		{"delete a file over the size bound", patch.FileChange{Op: patch.OpDelete, Path: "huge.txt"}, false},
+		{"pure rename to a free path", patch.FileChange{Op: patch.OpRename, OldPath: "c.go", Path: "free.go"}, true},
+		{"rename onto a 500-line file", patch.FileChange{Op: patch.OpRename, OldPath: "c.go", Path: "big.go"}, false},
+		{"rename onto a 3-line file", patch.FileChange{Op: patch.OpRename, OldPath: "c.go", Path: "small.go"}, true},
+		{"rename onto a binary file", patch.FileChange{Op: patch.OpRename, OldPath: "c.go", Path: "blob.bin"}, false},
+		{"rename with edits past the cap", patch.FileChange{
+			Op: patch.OpRename, OldPath: "c.go", Path: "free.go",
+			Hunks: []patch.Hunk{{Lines: plus201}},
+		}, false},
+		{"rename with a small edit", patch.FileChange{
+			Op: patch.OpRename, OldPath: "c.go", Path: "free.go",
+			Hunks: []patch.Hunk{{Lines: plus201[:5]}},
+		}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if auto, _ := e.decidePatch(changeRequest(tc.c)); auto != tc.auto {
+				t.Errorf("auto-approved = %v, want %v", auto, tc.auto)
+			}
+		})
+	}
+}
+
+// TestDecidePatchAsksForAnUnreadableDeleteTarget: entry point decidePatch. A file
+// the process cannot read cannot be counted, so deleting it asks. Skipped when the
+// process can read it anyway (running as root).
+func TestDecidePatchAsksForAnUnreadableDeleteTarget(t *testing.T) {
+	e := newPatchEnv(t, "all")
+	e.writeLines(t, "secret.go", 3)
+	p := filepath.Join(e.repo, "secret.go")
+	if err := os.Chmod(p, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(p, 0o644) })
+	if f, err := os.Open(p); err == nil {
+		_ = f.Close()
+		t.Skip("the file is readable despite mode 000 (running as root?)")
+	}
+	if auto, _ := e.decidePatch(changeRequest(patch.FileChange{Op: patch.OpDelete, Path: "secret.go"})); auto {
+		t.Error("a delete of an unreadable file was auto-approved")
+	}
+}
+
+// TestPatchModeChangesAlwaysAsk is the reader for W1. Entry point
+// toolExecutor.Invoke. A mode-only patch asks at edits and at all; a new file
+// with mode 100755 asks at files and at all; a new file with mode 100644 at files
+// is the control and is auto-approved.
+func TestPatchModeChangesAlwaysAsk(t *testing.T) {
+	const (
+		modeOnly   = "diff --git a/a.go b/a.go\nold mode 100644\nnew mode 100755\n"
+		newExec    = "diff --git a/run.sh b/run.sh\nnew file mode 100755\n--- /dev/null\n+++ b/run.sh\n@@ -0,0 +1 @@\n+echo hi\n"
+		newPlain   = "diff --git a/plain.txt b/plain.txt\nnew file mode 100644\n--- /dev/null\n+++ b/plain.txt\n@@ -0,0 +1 @@\n+hi\n"
+		modeAndLoc = "diff --git a/a.go b/a.go\nold mode 100644\nnew mode 100755\n--- a/a.go\n+++ b/a.go\n@@ -1 +1,2 @@\n package main\n+// one\n"
+	)
+	cases := []struct {
+		level, name, diff string
+		asks              bool
+	}{
+		{"edits", "mode-only modify", modeOnly, true},
+		{"files", "mode-only modify", modeOnly, true},
+		{"all", "mode-only modify", modeOnly, true},
+		{"edits", "mode change with an edit", modeAndLoc, true},
+		{"files", "new executable file", newExec, true},
+		{"all", "new executable file", newExec, true},
+		{"files", "new plain file (control)", newPlain, false},
+		{"all", "new plain file (control)", newPlain, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.level+"/"+tc.name, func(t *testing.T) {
+			e := newPatchEnv(t, tc.level)
+			res := applyPatchCall(t, e.App, tc.diff)
+			if !res.OK {
+				t.Fatalf("patch failed: %s", res.Content)
+			}
+			if asked := e.cardCount() == 1; asked != tc.asks {
+				t.Errorf("card shown = %v, want %v", asked, tc.asks)
+			}
+		})
+	}
+}
+
+// brokenLockEnv is a patchEnv at level all whose workspace lock cannot be taken:
+// the session storage directory sits under a regular file, so session.Acquire
+// fails with an error that is not ErrLockHeld. AcquireLock has been run.
+func brokenLockEnv(t *testing.T) *patchEnv {
+	t.Helper()
+	e := newPatchEnv(t, "all")
+	blocker := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(blocker, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	e.cfg.Session.StorageDir = filepath.Join(blocker, "sessions")
+	if err := e.AcquireLock(); err != nil {
+		t.Fatalf("AcquireLock: %v", err)
+	}
+	return e
+}
+
+// TestPatchFailedLockCheckAsksAtEveryLevel is the reader for W2. Entry points
+// AcquireLock, toolExecutor.Invoke, PatchLevelInfo and StatusInfo. A lock that
+// fails for a reason other than ErrLockHeld makes every patch ask, whatever the
+// level, and /patches and /status say why.
+func TestPatchFailedLockCheckAsksAtEveryLevel(t *testing.T) {
+	e := brokenLockEnv(t)
+	if e.ConcurrentInstance() {
+		t.Fatal("a failed lock check set concurrentInstance; the test needs the other error path")
+	}
+	if res := applyPatchCall(t, e.App, modifyA); !res.OK {
+		t.Fatalf("patch failed: %s", res.Content)
+	}
+	if n := e.cardCount(); n != 1 {
+		t.Errorf("cards at all with a failed lock check = %d, want 1", n)
+	}
+	info := e.PatchLevelInfo()
+	if info.Session != "all" || info.Effective != "ask" || !strings.Contains(info.Reason, "lock") {
+		t.Errorf("PatchLevelInfo = %+v, want session all, effective ask and a reason naming the lock", info)
+	}
+	if got := e.StatusInfo(func(string) string { return "" }).Patches; !strings.Contains(got, "patches ask") || !strings.Contains(got, "lock") {
+		t.Errorf("/status part = %q, want it to say ask and name the lock", got)
+	}
+	if got := e.ActiveModelInfo().Patches; got != "ask" {
+		t.Errorf("status bar level = %q, want ask", got)
+	}
+	if got := e.patchLevelMsgs(); len(got) == 0 || got[len(got)-1] != "ask" {
+		t.Errorf("PatchLevelChangedMsg levels = %q, want the last to be ask", got)
+	}
+}
+
+// TestPatchAutoApprovalNoteSurvivesAFailedApply is the reader for W4. Entry point
+// toolExecutor.Invoke at level all. A delete of a small file is auto-approved, and
+// then fails at commit because its folder is read-only. The result still says the
+// level approved it. Skipped when the process can write to a read-only folder.
+func TestPatchAutoApprovalNoteSurvivesAFailedApply(t *testing.T) {
+	e := newPatchEnv(t, "all")
+	dir := filepath.Join(e.repo, "ro")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	e.writeLines(t, "ro/x.go", 3)
+	if err := os.Chmod(dir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+	if f, err := os.Create(filepath.Join(dir, "probe")); err == nil {
+		_ = f.Close()
+		t.Skip("a read-only folder is writable (running as root?)")
+	}
+
+	res := applyPatchCall(t, e.App, "diff --git a/ro/x.go b/ro/x.go\ndeleted file mode 100644\n")
+	if res.OK {
+		t.Fatalf("the delete succeeded in a read-only folder: %s", res.Content)
+	}
+	if n := e.cardCount(); n != 0 {
+		t.Fatalf("cards = %d, want 0: the level should have approved it", n)
+	}
+	if want := "auto-approved by patch level all"; !strings.Contains(res.Content, want) {
+		t.Errorf("failed result %q does not say %q", res.Content, want)
+	}
+}

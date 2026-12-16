@@ -450,10 +450,13 @@ func (te *toolExecutor) Invoke(ctx context.Context, c agent.ToolCall) agent.Tool
 	// Track touched files when apply_patch succeeds.
 	if res.OK && c.Name == "apply_patch" {
 		te.app.recordTouchedFilesFromDiff(c.Input)
-		// A patch a level approved without a card says so on its card and in the
-		// session log (the tool.completed content), so an auto-approved change is
-		// never silent. The note is added only to a patch that applied; one that
-		// failed after the level approved it has nothing to report.
+	}
+	// A patch a level approved without a card says so on its card and in the
+	// session log (the tool.completed content), so an auto-approved change is
+	// never silent. The note is added whether the apply then succeeded or failed:
+	// a patch that failed after the level approved it may have left files half
+	// changed, and the record must say no person approved it.
+	if c.Name == "apply_patch" {
 		if level, _ := wait.autoLevel.Load().(string); level != "" {
 			note := fmt.Sprintf(autoApprovalNote, level)
 			res.Content += note
@@ -710,6 +713,7 @@ type App struct {
 	// app marks itself as running-concurrently and disables session grants.
 	lock                  *session.Lock
 	concurrentInstance    bool // true if another instance holds the lock
+	lockUnavailable       bool // true if AcquireLock failed for a reason other than ErrLockHeld
 	sessionGrantsDisabled bool // true if session grants should be disabled
 
 	// turnCount numbers turns for turn.started/completed events.
@@ -1146,11 +1150,18 @@ func (a *App) loadAndStoreSessionPrompt(getenv func(string) string) {
 // (which skips resume and disables session grants), sends a status warning, and logs
 // the event. Other errors are logged but do not block startup: the lock is advisory
 // and a real error should not prevent the instance from running.
+//
+// Any outcome other than "this instance holds the lock" (held elsewhere, or the
+// lock could not be taken at all) forces every patch to ask, whatever the patch
+// level (patch_level.go, effectivePatchLevel), and the status bar is sent the level
+// now in force, since it was first built before the lock was tried.
 func (a *App) AcquireLock() error {
 	root, err := a.stateRoot()
 	if err != nil {
 		// Log but do not block on state root errors. The lock is best-effort.
 		a.log.Debug("lock state root error", "error", err)
+		a.lockUnavailable = true
+		a.sendPatchLevelChanged()
 		return nil
 	}
 
@@ -1166,13 +1177,17 @@ func (a *App) AcquireLock() error {
 		a.concurrentInstance = true
 		a.sessionGrantsDisabled = true
 		a.SendStatusWarning("another Kirsch is running here")
+		a.sendPatchLevelChanged()
 		return nil
 	}
 
 	// Real error: log at Warn level and send a status warning so the user knows
-	// the single-instance guard is off. The lock is advisory and best-effort.
+	// the single-instance guard is off. The lock is advisory and best-effort, but
+	// without it nothing says no other Kirsch is writing here, so patches ask.
 	a.log.Warn("lock unavailable — single-instance guard off", "error", err)
+	a.lockUnavailable = true
 	a.SendStatusWarning("lock unavailable — single-instance guard off")
+	a.sendPatchLevelChanged()
 	return nil
 }
 
