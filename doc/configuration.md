@@ -67,13 +67,16 @@ A project file may set these keys and no others:
 - `policy.allow`. Its entries apply only after you trust the project's files
   exactly as they are. See
   [Allow entries and project trust](#allow-entries-and-project-trust).
+- `policy.deny`. A deny rule can only tighten, so its entries apply without
+  trust, in addition to the global ones. See
+  [Deny entries](#deny-entries).
 - `policy.require_approval_for_patches` and `policy.require_approval_for_commands`,
   taken only when they are `true`.
 - `policy.allow_session_scoped_grants`, taken only when it is `false`.
 - The [tunable limits](#tunable-limits) of `[agent]`, `[compaction]`, `[tools]`
   and `[provider]`, under the rules in that section. `[ui]` is global only.
 
-The two `require_approval` keys and `allow_session_scoped_grants` can only tighten the policy, so they need no trust. A
+`policy.deny`, the two `require_approval` keys and `allow_session_scoped_grants` can only tighten the policy, so they need no trust. A
 project file may not set `policy.env_passthrough` or
 `policy.default_command_timeout_seconds` at all, whatever the value. A value
 of the wrong type is ignored too. Each ignored key gets a warning that names
@@ -256,7 +259,8 @@ in force; see [Agent profiles](usage.md#agent-profiles).
 | `policy.require_approval_for_commands` | `true` | `true` or `false` | Global; a project file may set `true` | Whether running a command asks for your approval first. Some commands always ask. See below. |
 | `policy.allow_session_scoped_grants` | `true` | `true` or `false` | Global; a project file may set `false` | Whether an approval can be granted for the rest of the session, not only once. Only commands can be granted: a file change and a shell are never granted. Grants are also off while another Kirsch is running in the same workspace. |
 | `policy.env_passthrough` | `[]` | A list of variable names | Global | Extra environment variables passed to commands the agent runs, on top of `PATH`, `HOME`, and `LANG`. Names ending in `_TOKEN`, `_KEY`, or `_SECRET`, and names starting with `AWS_`, are removed even when listed. The match is case-sensitive: only the upper-case forms are matched, so a listed `my_token` reaches the command, and other secret-looking names, such as `GITHUB_PAT`, are not matched either. |
-| `policy.allow` | `[]` | A list of commands, each written as words separated by spaces, with no quoting. A trailing ` *` lets the entry match longer commands; without it only that exact command matches. | Global; a project file's entries apply only once you trust that file | Commands that run without asking, added to the built-in ones. An entry is refused, with a warning, when it is empty, a bare `*`, led by a shell or runner, or could never match. See [Allow entries and project trust](#allow-entries-and-project-trust). |
+| `policy.allow` | `[]` | A list of commands, each written as words separated by spaces, with no quoting. A trailing ` *` lets the entry match longer commands; without it only that exact command matches. A word holding `*`, `?` or `[` is a pattern that matches one argument. | Global; a project file's entries apply only once you trust that file | Commands that run without asking, added to the built-in ones. An entry is refused, with a warning, when it is empty, a bare `*`, led by a shell or runner, has a wildcard in its first word, holds a malformed bracket pattern, or could never match. See [Allow entries and project trust](#allow-entries-and-project-trust). |
+| `policy.deny` | `[]` | A list of commands in the same form as `policy.allow`. | Global and project; a project file's entries apply without trust | Commands that are refused outright, with no prompt, whether or not command approval is on. A deny match beats allow entries and session grants. An entry is refused, with a warning, when it is empty, a bare `*`, has a wildcard in its first word, holds a malformed bracket pattern, or could never match. A shell or runner is allowed as the first word. See [Deny entries](#deny-entries). |
 
 The `tools.max_command_timeout_seconds` limit (300 seconds by default) applies to
 every command. A timeout above it that the agent names is refused. The refusal
@@ -274,6 +278,8 @@ default, the project value is ignored. See [Tunable limits](#tunable-limits).
 neither the built-in allowlist nor your allow entries cover. Kirsch decides
 each command in this order:
 
+0. A command with a part that matches a [deny entry](#deny-entries) is
+   refused, whatever the setting. It never asks.
 1. Shells and runners always ask, even when the setting is `false`. They form
    a named set: shells, and programs that run another command from their
    arguments, such as `sh`, `env`, `xargs`, `timeout`, `sudo` and `ssh`. A
@@ -311,8 +317,41 @@ whether the project's slash commands and agent profiles load.
 words are matched against the start of the command's argument list. So
 `go test` matches `go test` and nothing longer. A trailing ` *` makes the
 entry extendable: `go test *` matches `go test ./...` and
-`go test -run Parse ./internal/config`. A `*` anywhere but the end is an
-ordinary word.
+`go test -run Parse ./internal/config`.
+
+**Wildcards.** Any word that holds `*`, `?` or `[` is a pattern, read the way
+Go's `path.Match` reads it. A pattern word matches exactly one argument of the
+command: `*` matches any run of characters, `?` one character, and `[ab]` or
+`[a-z]` one character from the class. A pattern never matches a `/` and never
+covers two arguments. So `cat *.md` matches `cat README.md`, and not
+`cat docs/a.md` or `cat a.md b.md`. A last word of `*` still means any further
+arguments. The first word must be a plain command name. A word with none of
+those characters matches only itself.
+
+**Path check.** Wildcards are checked so they do not reach files you did not
+mean. When a pattern word, or a trailing `*`, covers an argument, that argument
+is read as a path against the workspace root. It must resolve inside the
+workspace, after following symbolic links and `..`, and it must not be on the
+[path denylist](usage.md) (`.env`, `*.pem`, `*.key`, `.git`, `.kirsch`, `.ssh`,
+SSH private keys). Otherwise the entry does not match, and the command asks. A
+word that starts with `~`, and an absolute path outside the workspace, never
+pass. Words you wrote in the entry without a wildcard are not checked. Every
+covered argument is checked against the denylist, even one that does not look
+like a path, such as `id_rsa`. The check does not read an option written as
+`--file=.env`, and it reads a relative path against the workspace root, not the
+folder the command runs in. When the check cannot tell, it fails and the command
+asks.
+
+**This changed in this version, and it can widen or narrow what you wrote.**
+
+- An existing entry that holds `*`, `?` or `[` in a word before the end used to
+  treat it as an ordinary character. It is now a pattern, so it matches more
+  than it did. Check your `policy.allow` entries for these characters.
+- An existing entry that ends in ` *` now asks when a word it covers is a path
+  outside the workspace, or on the denylist, or starts with `~`. For example,
+  `make *` no longer runs `make -C ../other` silently.
+- The built-in entries and session grants are unchanged. A grant is always a
+  literal command: a `*` in a granted command is an ordinary character.
 
 **Matching is per part.** When a command is joined with `&&`, `||`, `;`, `|`
 or a newline, each part must match an entry on its own. Exactness holds per
@@ -326,6 +365,8 @@ other entries still apply. An entry is refused when:
 - it is empty, or it is a bare `*`;
 - its first word is a shell or runner, such as `sh` or `env`. Such a command
   always asks, so no entry can allow it;
+- its first word holds a wildcard (`*  build` is refused);
+- a word holds a malformed pattern, such as an unclosed `[`;
 - it could never match: it holds `&&`, `||`, `;`, `|` or a newline inside a
   word, or `$(`, a backtick or `eval`.
 
@@ -466,7 +507,66 @@ by comparing path text, so another spelling of the same folder, or a symlink
 to it, counts as inside.
 
 Tightening values in a project file need no trust. `policy.allow`, the project's
-slash commands and its agent profiles do.
+slash commands and its agent profiles do. `policy.deny` is a tightening value.
+
+### Deny entries
+
+Deny entries refuse a command outright. Use them for commands you never want the
+agent to run, even if you click `y` by mistake or have a broad allow entry.
+
+```toml
+# ~/.config/kirsch/config.toml, or <workspace>/.kirsch/config.toml
+[policy]
+deny = [
+  "git push *",         # any push, with any arguments
+  "git push --force*",  # also written as a pattern: one argument
+  "sudo *",             # a runner is a valid first word in a deny entry
+  "rm -rf *",
+]
+```
+
+**Form.** An entry is written like an allow entry: words separated by spaces, a
+trailing ` *` for any further arguments, and the same patterns (`*`, `?`, `[...]`)
+in the later words, each matching one argument. `git push *` matches `git push`
+too, with nothing after it. Without the trailing `*` the entry matches only that
+exact command.
+
+**The first word** is the command name. It is matched by base name after case
+folding, the way shells and runners are, so `Git push *` and `/usr/bin/git push *`
+are one rule, and it matches `GIT` or `/opt/bin/git` in a command. The first word
+may not hold a wildcard. A shell or runner is allowed there, which allow entries
+do not permit, so `sudo *` and `env *` work.
+
+**Order.** Deny is checked first, per part of the command (see
+[Command splitting](usage.md#command-splitting)). A part that matches refuses the
+whole command, with a `policy_denied` result that names the entry, and nothing
+asks. It beats allow entries and session grants. It applies when
+`policy.require_approval_for_commands` is `false` too, and under every agent
+profile. No path check applies to deny entries: they match the words as written.
+
+**Global and project.** Both lists apply. A project file's entries need no
+trust, because a deny can only tighten.
+
+**A command Kirsch cannot split.** A command with `$(`, a backtick, `eval`, an
+operator inside an argument, or an empty part cannot be cut into parts reliably.
+For those, deny is checked from every argument onward, up to the next separator,
+so a denied command inside one is still found. The price is that a denied command
+named in the arguments of such a command, as in `echo a|b git push`, is refused
+too. A command like that which no deny entry matches is decided as before: it
+asks, or runs when command approval is off.
+
+**Refused entries.** An entry is refused, with a warning, when it is empty, a bare
+`*`, has a wildcard in its first word, holds a malformed pattern (an unclosed
+`[`), or could never match (see [Allow entries](#allow-entries-and-project-trust)).
+
+**What deny is not.** Deny is a guard against the obvious forms of a command. It
+is not a sandbox. It sees the words of the command as written. So `git -C . push`
+and `git -c x=y push` are not caught by `git push *`, because the option words
+sit where the entry expects `push`. The same holds for `env git push`, `git
+push` inside a script, and any program that runs another. Those commands are not
+refused: they ask like any other command when command approval is on, and a shell
+or runner asks even when it is off. If you need certainty, keep
+`policy.require_approval_for_commands` on and read each card.
 
 ### `[agent]`
 

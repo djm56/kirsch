@@ -3,6 +3,7 @@ package app
 import (
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -14,6 +15,7 @@ import (
 	"github.com/djm56/kirsch/internal/session"
 	"github.com/djm56/kirsch/internal/tool"
 	"github.com/djm56/kirsch/internal/tui"
+	"github.com/djm56/kirsch/internal/workspace"
 )
 
 // This file holds the App's side of agent profiles (internal/agent/profile.go):
@@ -92,11 +94,60 @@ func (a *App) configPolicyFlags() agent.PolicyFlags {
 // over the config's allowlist entries, which holds the entries New always adds as
 // well. With it false it is policy.NewWithoutAllowlist, which holds no entry at
 // all, so no command is pre-approved.
+//
+// Either way the policy holds the config's deny entries (global and project),
+// which no agent profile can drop, and the path check for allow wildcards. Deny
+// entries refuse a command even when the allowlist is off.
 func (a *App) buildPolicy(f agent.PolicyFlags) *policy.Policy {
+	var p *policy.Policy
 	if !f.UseAllowlist {
-		return policy.NewWithoutAllowlist(f.AllowSessionGrants, f.RequirePatchApproval, f.RequireCommandApproval)
+		p = policy.NewWithoutAllowlist(f.AllowSessionGrants, f.RequirePatchApproval, f.RequireCommandApproval)
+	} else {
+		p = policy.New(f.AllowSessionGrants, f.RequirePatchApproval, f.RequireCommandApproval, a.cfg.Policy.AllowEntries()...)
 	}
-	return policy.New(f.AllowSessionGrants, f.RequirePatchApproval, f.RequireCommandApproval, a.cfg.Policy.AllowEntries()...)
+	return p.WithDeny(a.cfg.Policy.DenyEntries()...).WithPathCheck(workspacePathCheck(a.ws))
+}
+
+// workspacePathCheck is the policy.PathCheck over ws. A word passes only when,
+// read as a path, it resolves inside the workspace and is not on the path
+// denylist; both are decided by workspace.Resolve, so symlinks are followed
+// component by component, ".." is applied against what is on disk, and the
+// denylist is matched after Unicode case folding, as it is for the file tools.
+//
+// A relative word is read against the workspace root, not against the cwd a
+// command runs in. An absolute word passes only when it lies under the root (as
+// given or canonical) and is then checked as the relative path. A word that
+// starts with "~" never passes: the argv is not run by a shell, so nothing here
+// can say what the program will make of it, and a home directory is not the
+// workspace. An empty word has no path to check and passes. A nil workspace
+// passes nothing. Every error is a refusal, so the command asks.
+func workspacePathCheck(ws *workspace.Workspace) policy.PathCheck {
+	return func(word string) bool {
+		if ws == nil {
+			return false
+		}
+		if word == "" {
+			return true
+		}
+		if strings.HasPrefix(word, "~") {
+			return false
+		}
+		rel := word
+		if filepath.IsAbs(word) {
+			rel = ""
+			for _, root := range []string{ws.CanonicalRoot, ws.Root} {
+				if r, err := filepath.Rel(root, word); err == nil && r != ".." && !strings.HasPrefix(r, ".."+string(filepath.Separator)) {
+					rel = r
+					break
+				}
+			}
+			if rel == "" {
+				return false
+			}
+		}
+		_, err := ws.Resolve(rel)
+		return err == nil
+	}
 }
 
 // effectivePolicyFlags is the config's policy with profile p (nil for none)

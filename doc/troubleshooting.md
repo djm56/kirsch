@@ -1210,8 +1210,9 @@ Replace the `.kirsch` folder link with a real folder. Making the file a regular
 file inside the linked folder changes nothing.
 
 Kirsch refuses an allow entry, and does not use it, when the entry is empty, a
-bare `*`, led by a shell or runner, or could never match. The warning reads, for
-the entry in question:
+bare `*`, led by a shell or runner, has a wildcard in its first word, holds a
+malformed pattern, or could never match. The warning reads, for the entry in
+question:
 
 ```text
 warning: <file>: policy.allow entry "<entry>" refused: <reason>
@@ -1222,10 +1223,21 @@ The reason is one of these:
 - `entry is empty`
 - `a bare "*" would allow every command`
 - `a shell or runner cannot be allowlisted`
+- `the first word must be a literal command name; a wildcard (*, ?, [ or a backslash) is not allowed there`
+- `the word "<word>" is not a valid pattern (syntax error in pattern)`
 - `the entry contains a separator, operator, "$(", a backtick or "eval" and could never match`
+
+A `policy.deny` entry is refused for the same reasons, except that a shell or
+runner is accepted, and the bare `*` reason reads `would deny every command`.
+Its warning starts `policy.deny entry`.
 
 `kirsch trust` prints the refusal on standard error. The debug log and
 `kirsch doctor` show it too.
+
+If an allow entry with a wildcard used to run a command silently and now asks,
+the path check may be the cause: an argument it covers is a path outside the
+workspace, a denylisted file, or starts with `~`. See
+[Allow entries](configuration.md#allow-entries-and-project-trust).
 
 If a command still asks after you added an entry, the entry may be refused, or
 the command may not match it on its own. A command joined to another with

@@ -5,6 +5,7 @@ package policy
 
 import (
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -70,6 +71,29 @@ type Policy struct {
 	// grants records session-scoped command prefixes approved by the user.
 	// Protected by mu.
 	grants [][]string
+	// deny holds the `[policy] deny` entries. ForCommand checks them first.
+	// Set by WithDeny before the policy is shared; never written after.
+	deny []DenyEntry
+	// pathCheck is the injected path check for words an allow wildcard covers
+	// (see PathCheck). Set by WithPathCheck before the policy is shared; never
+	// written after. Nil means path-like words are never matched by a wildcard.
+	pathCheck PathCheck
+}
+
+// WithDeny sets the deny entries and returns p. Deny entries refuse a command
+// whether or not command approval is required, before any allow entry, session
+// grant or shell check (see ForCommand). Call it while building the policy,
+// before it is shared: it is not safe to call while other goroutines use p.
+func (p *Policy) WithDeny(entries ...DenyEntry) *Policy {
+	p.deny = append([]DenyEntry(nil), entries...)
+	return p
+}
+
+// WithPathCheck sets the path check for allow wildcards and returns p. Call it
+// while building the policy, before it is shared. See PathCheck.
+func (p *Policy) WithPathCheck(check PathCheck) *Policy {
+	p.pathCheck = check
+	return p
 }
 
 // New creates a Policy with the built-in allowlist, the three policy settings
@@ -114,6 +138,11 @@ func newPolicy(allowlist []allowlistEntry, allowSessionScopedGrants, requireAppr
 // ForCommand decides whether a command is allowed, requires user approval, or
 // is denied. It returns the decision and a human-readable reason.
 //
+// Deny entries are checked first, before everything below, whether or not
+// command approval is required: a command with a segment that matches a deny
+// entry is refused whole with DecisionDeny, and the reason names the entry. An
+// argv that cannot be split is scanned as Policy.denied says.
+//
 // A shell as argv[0], or as the element right after any separator element
 // (see leadsShell), always asks, whatever the settings and whether or not the
 // argv can be split. That check walks argv itself and does not depend on
@@ -122,6 +151,10 @@ func newPolicy(allowlist []allowlistEntry, allowSessionScopedGrants, requireAppr
 // unmatchable command asks, and a matchable one is allowed only when every
 // segment is matched by an allowlist entry or a session grant.
 func (p *Policy) ForCommand(argv []string) (Decision, string) {
+	if entry, hit := p.denied(argv); hit {
+		return DecisionDeny, fmt.Sprintf("matches deny entry %q", entry.String())
+	}
+
 	// A shell leading argv or any segment always asks, before any split.
 	if leadsShell(argv) {
 		return DecisionAskUser, "shell commands require approval"
@@ -160,24 +193,27 @@ func (p *Policy) ForCommand(argv []string) (Decision, string) {
 	return DecisionAllow, "matched allowlist"
 }
 
-// matchesAllowlist reports whether one segment matches any allowlist entry.
+// matchesAllowlist reports whether one segment matches any allowlist entry, by
+// glob and with the path check (see matchesAllowEntry).
 func (p *Policy) matchesAllowlist(seg []string) bool {
 	for _, entry := range p.allowlist {
-		if matchesPattern(entry.prefix, entry.extendable, seg) {
+		if p.matchesAllowEntry(entry, seg) {
 			return true
 		}
 	}
 	return false
 }
 
-// matchesGrant reports whether one segment matches a session grant. The caller
-// must hold p.mu for reading.
+// matchesGrant reports whether one segment matches a session grant. A grant is
+// a literal argv prefix: it is matched with matchesLiteral, never as a glob, so a
+// `*`, `?` or `[` in a granted command is an ordinary character, and no path
+// check applies. The caller must hold p.mu for reading.
 func (p *Policy) matchesGrant(seg []string) bool {
 	if !p.allowSessionScopedGrants {
 		return false
 	}
 	for _, grant := range p.grants {
-		if matchesPattern(grant, true, seg) { // grants always extend
+		if matchesLiteral(grant, true, seg) { // grants always extend
 			return true
 		}
 	}
@@ -385,32 +421,4 @@ func isShell(argv []string) bool {
 		return false
 	}
 	return shellNames[shellKey(filepath.Base(argv[0]))]
-}
-
-// matchesPattern checks if argv matches an allowlist/grant pattern.
-// If extendable is true, matches if argv starts with the prefix pattern.
-// If extendable is false, matches only if argv exactly equals the pattern.
-func matchesPattern(pattern []string, extendable bool, argv []string) bool {
-	if len(pattern) == 0 {
-		return false
-	}
-
-	// Check if argv has the pattern as a prefix
-	if len(argv) < len(pattern) {
-		return false
-	}
-
-	for i, p := range pattern {
-		if argv[i] != p {
-			return false
-		}
-	}
-
-	// If extendable, any argv with this prefix matches
-	if extendable {
-		return true
-	}
-
-	// If not extendable, argv must be exactly this length
-	return len(argv) == len(pattern)
 }
