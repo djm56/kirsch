@@ -59,29 +59,43 @@ func matchesLiteral(pattern []string, extendable bool, argv []string) bool {
 // then every further element an extendable pattern consumed. It is what the path
 // check reads. It is nil when matched is false.
 func matchesGlob(pattern []string, extendable bool, argv []string) (matched bool, wild []string) {
-	if len(pattern) == 0 || len(argv) < len(pattern) {
+	if !matchesShape(pattern, extendable, argv) {
 		return false, nil
+	}
+	for i, p := range pattern {
+		if isGlobWord(p) {
+			wild = append(wild, argv[i])
+		}
+	}
+	if extendable {
+		wild = append(wild, argv[len(pattern):]...)
+	}
+	return true, wild
+}
+
+// matchesShape is the matching half of matchesGlob: it reports whether argv
+// matches pattern by the same rules, but collects nothing. The cost is in
+// proportion to len(pattern), never to len(argv): a trailing wildcard of an
+// extendable pattern accepts the rest of argv without reading or copying it. The
+// deny path uses it because a deny entry has no path check and so needs no
+// covered words; the allow path goes through matchesGlob, which adds them.
+func matchesShape(pattern []string, extendable bool, argv []string) bool {
+	if len(pattern) == 0 || len(argv) < len(pattern) {
+		return false
 	}
 	for i, p := range pattern {
 		if !isGlobWord(p) {
 			if argv[i] != p {
-				return false, nil
+				return false
 			}
 			continue
 		}
 		ok, err := path.Match(p, argv[i])
 		if err != nil || !ok {
-			return false, nil
+			return false
 		}
-		wild = append(wild, argv[i])
 	}
-	if extendable {
-		return true, append(wild, argv[len(pattern):]...)
-	}
-	if len(argv) != len(pattern) {
-		return false, nil
-	}
-	return true, wild
+	return extendable || len(argv) == len(pattern)
 }
 
 // pathWordOK reports whether one word a wildcard covered passes the path check.
@@ -114,12 +128,13 @@ func (p *Policy) matchesAllowEntry(entry allowlistEntry, seg []string) bool {
 	return true
 }
 
-// matches reports whether seg matches the deny entry. The first word is compared
-// by the base name of argv[0] after case folding, the way isShell reads it; the
-// rest of the entry matches by glob, as in an allow entry. There is no path
-// check: a deny entry matches the words as they are written.
-func (e DenyEntry) matches(seg []string) bool {
-	if len(seg) == 0 || shellKey(filepath.Base(seg[0])) != e.key {
+// matchesKey reports whether the non-empty seg matches the deny entry. key is
+// the base name of seg[0] after case folding, the way isShell reads it (denyHit
+// computes it once per segment, because folding allocates, and not once per
+// entry); the rest of the entry matches by glob, as in an allow entry. There is no
+// path check: a deny entry matches the words as they are written.
+func (e DenyEntry) matchesKey(key string, seg []string) bool {
+	if key != e.key {
 		return false
 	}
 	rest := e.prefix[1:]
@@ -128,8 +143,9 @@ func (e DenyEntry) matches(seg []string) bool {
 		// extendable entry takes any.
 		return e.extendable || len(seg) == 1
 	}
-	matched, _ := matchesGlob(rest, e.extendable, seg[1:])
-	return matched
+	// matchesShape, not matchesGlob: no covered words are collected, so a match
+	// costs in proportion to the entry, not to the length of seg.
+	return matchesShape(rest, e.extendable, seg[1:])
 }
 
 // denied returns the first deny entry that a segment of argv matches. A
@@ -175,8 +191,12 @@ func (p *Policy) denied(argv []string) (DenyEntry, bool) {
 
 // denyHit returns the first deny entry seg matches.
 func (p *Policy) denyHit(seg []string) (DenyEntry, bool) {
+	if len(seg) == 0 {
+		return DenyEntry{}, false
+	}
+	key := shellKey(filepath.Base(seg[0]))
 	for _, e := range p.deny {
-		if e.matches(seg) {
+		if e.matchesKey(key, seg) {
 			return e, true
 		}
 	}

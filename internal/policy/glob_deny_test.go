@@ -3,9 +3,71 @@ package policy
 import (
 	"path"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 )
+
+// TestMatchesShapeAgreesWithMatchesGlob: the deny path's matcher and the allow
+// path's matcher give the same yes or no, so splitting them changed no result.
+func TestMatchesShapeAgreesWithMatchesGlob(t *testing.T) {
+	for _, pattern := range [][]string{{"push", "*"}, {"push", "--force*"}, {"*.md"}, {"a", "?", "c"}, {"x"}, {"["}, {}} {
+		for _, extendable := range []bool{true, false} {
+			for _, argv := range [][]string{{}, {"push"}, {"push", "o", "m"}, {"push", "--force-x"}, {"R.md"}, {"a", "b", "c"}, {"a", "b", "c", "d"}, {"x"}} {
+				want, _ := matchesGlob(pattern, extendable, argv)
+				if got := matchesShape(pattern, extendable, argv); got != want {
+					t.Errorf("matchesShape(%q, %v, %q) = %v, matchesGlob says %v", pattern, extendable, argv, got, want)
+				}
+			}
+		}
+	}
+}
+
+// TestDenyMatchCostDoesNotGrowWithArgv pins that a deny match does not copy the
+// words a trailing "*" covers. The argv is unsplittable (a "$(" word), so denied
+// scans it from every element, and the matching entry sits first or last behind a
+// very long run. Bytes allocated are counted rather than time, so the check is
+// not flaky: copying the tail even once per call would allocate megabytes here.
+func TestDenyMatchCostDoesNotGrowWithArgv(t *testing.T) {
+	const n = 200000
+	filler := make([]string, n)
+	for i := range filler {
+		filler[i] = "x"
+	}
+	first := append(append([]string{"git", "push"}, filler...), "$(id)")
+	last := append(append(append([]string{}, filler...), "$(id)", "git", "push", "origin"), "main")
+	p := newTestPolicy(t, nil, []string{"git push *", "git push --force*", "rm -rf *", "sudo *", "curl *"})
+
+	for name, argv := range map[string][]string{"match first": first, "match last": last} {
+		if _, hit := p.denied(argv); !hit {
+			t.Fatalf("%s: no deny hit; the test no longer exercises the deny path", name)
+		}
+		const runs = 20
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		for range runs {
+			p.denied(argv)
+		}
+		runtime.ReadMemStats(&after)
+		got := after.TotalAlloc - before.TotalAlloc
+		if name == "match first" {
+			// One start position is tried. One copy of the tail is n * 16 bytes (3.2
+			// MB), so any per-call copy shows as tens of MB over the runs. The bound
+			// is far above allocator noise.
+			if got > 1<<20 {
+				t.Errorf("%s: %d bytes allocated over %d calls on an argv of %d words; a deny match must not copy the covered words", name, got, runs, len(argv))
+			}
+			continue
+		}
+		// Every word is tried as a start, and folding the command name allocates a
+		// little each time, so the cost is linear in the words. A per-word budget
+		// well above that still fails a copy of the rest of the run per position,
+		// which would be n * 16 bytes per word.
+		if perWord := got / runs / uint64(len(argv)); perWord > 512 {
+			t.Errorf("%s: %d bytes per word per call; a deny match must cost in proportion to the entry, not the rest of the argv", name, perWord)
+		}
+	}
+}
 
 // fakePathCheck stands in for the workspace check the app injects. A word
 // passes when, read as a relative path, it stays inside the root and no segment
