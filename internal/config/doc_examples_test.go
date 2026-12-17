@@ -25,7 +25,9 @@ import (
 //     every warning it gives must tell the reader to run kirsch trust.
 //     "# invalid example": the block is deliberately wrong, to show a refusal or a
 //     warning. It must give at least one warning or an error, so the marker cannot
-//     hide a block that quietly became valid.
+//     hide a block that quietly became valid. The check needs only one warning,
+//     so an invalid block holds one bad value: with several, the others would
+//     keep it passing after one of them stopped being refused.
 //   - A block with no marker must load with no warning and no error, in both trust
 //     states, and the merged config must pass Validate.
 //
@@ -254,7 +256,7 @@ func TestDocExamples_LoadWithoutWarnings(t *testing.T) {
 	}{
 		{"doc/configuration.md", true, 8},
 		{"doc/wiki/Configuration.md", false, 4},
-		{"doc/wiki/Command-approvals.md", false, 5},
+		{"doc/wiki/Command-approvals.md", false, 8},
 		{"doc/wiki/Patch-approval.md", false, 6},
 	}
 	for _, pg := range pages {

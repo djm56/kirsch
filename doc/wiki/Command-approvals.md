@@ -2,7 +2,7 @@
 
 How Kirsch decides whether a command the agent wants to run runs silently, asks you, or is refused. Setup for the files themselves is on [Configuration](Configuration); the same decision for file changes is on [Patch approval](Patch-approval). The exact reference is in [`doc/configuration.md`](https://github.com/djm56/kirsch/blob/main/doc/configuration.md#policy).
 
-> **Version note.** Wildcards in allow entries, `[policy] deny` and the path check on wildcard-covered words were added after v0.1.5 (see *Unreleased* in the [changelog](https://github.com/djm56/kirsch/blob/main/CHANGELOG.md)). A v0.1.5 build does not read `deny`: it logs an unknown-key warning and refuses nothing. On v0.1.5 a `*` in an allow entry is an ordinary character.
+> **Version note.** `[policy] allow`, `[policy] deny`, wildcards in allow entries, the path check on wildcard-covered words and project trust are in the code after v0.1.5 and will ship in v0.2.0. A v0.1.5 build ignores them: it has no `allow` or `deny` setting, so `deny` refuses nothing and only the built-in list runs silently. The *Unreleased* section of the [changelog](https://github.com/djm56/kirsch/blob/main/CHANGELOG.md) lists deny, wildcards and the path check; it does not yet list `[policy] allow` or project trust.
 
 ## How a command is decided
 
@@ -122,13 +122,34 @@ deny = ["npm publish *", "terraform apply *"]
 allow = ["go test ./...", "cat *.md"]
 ```
 
-**Entries Kirsch refuses.** Each of these four gets a warning and is dropped, and the file's other entries still apply. The first has a wildcard in its first word, the second a shell as its first word, the third is a bare `*`, and the fourth has an unclosed bracket:
+**Entries Kirsch refuses.** Each of the four entries below gets a warning and is dropped, and the file's other entries still apply. Each is its own block, so that a test checks every one: the first has a wildcard in its first word, the second a shell as its first word, the third is a bare `*`, and the fourth has an unclosed bracket:
 
 ```toml
 # ~/.config/kirsch/config.toml
 # invalid example
 [policy]
-allow = ["*  build", "sh *", "*", "go test [a"]
+allow = ["*  build"]
+```
+
+```toml
+# ~/.config/kirsch/config.toml
+# invalid example
+[policy]
+allow = ["sh *"]
+```
+
+```toml
+# ~/.config/kirsch/config.toml
+# invalid example
+[policy]
+allow = ["*"]
+```
+
+```toml
+# ~/.config/kirsch/config.toml
+# invalid example
+[policy]
+allow = ["go test [a"]
 ```
 
 ## Warnings
