@@ -327,7 +327,12 @@ func readStrictness(t *testing.T, a *App) strictness {
 			t.Fatalf("the tool's policy decides %v for %v where the App's policy decides %v", d2, argv, d1)
 		}
 	}
-	patch, _ := pol.ForPatch(nil)
+	// A plain edit of an ordinary file: it asks at the level ask and is allowed at
+	// edits and above, unless the policy is forced to ask (a stricter profile).
+	patch, _ := pol.ForPatch(policy.PatchDescription{
+		Files:        []policy.PatchFile{{Op: policy.PatchModify, Path: "src/a.go"}},
+		ChangedLines: 1,
+	})
 	cmd, _ := pol.ForCommand([]string{"unlisted-cmd"})
 	listed, _ := pol.ForCommand([]string{"make", "build"})
 	builtin, _ := pol.ForCommand([]string{"go", "test"})
@@ -362,7 +367,12 @@ func TestPolicyNeverLooserThanConfig(t *testing.T) {
 	loosenedSomewhere := false
 	for bits := 0; bits < 16; bits++ {
 		cfg := agentConfig()
-		cfg.Policy.RequireApprovalForPatches = bits&1 != 0
+		// The patch dimension is the level: ask (every patch asks) or edits (a plain
+		// edit applies). The old boolean no longer decides anything (amendment 119).
+		cfg.Policy.PatchApproval = "edits"
+		if bits&1 != 0 {
+			cfg.Policy.PatchApproval = "ask"
+		}
 		cfg.Policy.RequireApprovalForCommands = bits&2 != 0
 		cfg.Policy.AllowSessionScopedGrants = bits&4 != 0
 		if bits&8 != 0 {

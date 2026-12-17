@@ -172,6 +172,22 @@ func TestCheckDenylistRefusesEveryFoldedSpelling(t *testing.T) {
 	}
 }
 
+// TestCheckDenylistRefusesUpperCaseTableSpellings calls checkDenylist directly.
+// The denylist compares names by pathkey.Key, whose upper-case pass makes the
+// dotless ı (U+0131) one with i, as an upper-case-table filesystem (exFAT, FAT,
+// NTFS) may; full folding alone keeps them apart. Each denied name holding an i
+// is refused in that spelling. The control is an allowed name with a dotless ı.
+func TestCheckDenylistRefusesUpperCaseTableSpellings(t *testing.T) {
+	for _, p := range []string{".gıt/config", ".kırsch/config.toml", "ıd_rsa", "sub/ıd_ed25519", ".GıT/hooks/pre-commit"} {
+		if err := checkDenylist(p); !IsViolation(err) {
+			t.Errorf("checkDenylist(%q) = %v, want a violation", p, err)
+		}
+	}
+	if err := checkDenylist("dır/a.go"); err != nil {
+		t.Errorf("control: checkDenylist(dır/a.go) = %v, want nil", err)
+	}
+}
+
 // TestResolveRefusesFoldedSpellingsOfRealFiles drives Resolve, the entry point
 // every tool calls, against a workspace holding a real .kirsch/config.toml and a
 // real server.key. Each folded spelling is refused. Where the filesystem folds

@@ -62,9 +62,18 @@ type Policy struct {
 	// allowSessionScopedGrants controls whether Grant() is enabled (config: allow_session_scoped_grants).
 	// Set during New() and never written after; no lock needed for reads.
 	allowSessionScopedGrants bool
-	// requireApprovalForPatches controls whether ForPatch asks the user.
+	// requireApprovalForPatches, when true, makes ForPatch ask for every patch
+	// whatever the patch level is. An agent profile with a stricter preset sets
+	// it; the config alone never does, because the level (patch.go) is how the
+	// config says how often patches ask.
 	// Set during New() and never written after; no lock needed for reads.
 	requireApprovalForPatches bool
+	// patch holds the lists and the line cap ForPatch reads. Set by
+	// WithPatchRules before the policy is shared; never written after.
+	patch patchRules
+	// patchLevel is the level ForPatch uses. It is atomic so SetPatchLevel can
+	// change it while the policy is in use.
+	patchLevel AtomicPatchLevel
 	// requireApprovalForCommands controls whether non-allowlist commands ask the user.
 	// Set during New() and never written after; no lock needed for reads.
 	requireApprovalForCommands bool
@@ -100,6 +109,11 @@ func (p *Policy) WithPathCheck(check PathCheck) *Policy {
 // sourced from configuration, and any extra allow entries. Extra entries come
 // from ParseAllow and are added after the built-in ones; they never replace
 // them. The allowlist is fixed from here on.
+//
+// requireApprovalForPatches true makes every patch ask, whatever the patch
+// level; false leaves it to the level, which is ask until WithPatchRules gives
+// another (so false no longer allows every patch, as it did before amendment
+// 119).
 func New(allowSessionScopedGrants, requireApprovalForPatches, requireApprovalForCommands bool, extra ...AllowEntry) *Policy {
 	allowlist := []allowlistEntry{
 		{prefix: []string{"go", "build"}, extendable: false},
@@ -218,16 +232,6 @@ func (p *Policy) matchesGrant(seg []string) bool {
 		}
 	}
 	return false
-}
-
-// ForPatch decides whether a patch may be applied. If requireApprovalForPatches
-// is false, patches are allowed without asking; otherwise all patches require
-// explicit approval.
-func (p *Policy) ForPatch(files []string) (Decision, string) {
-	if !p.requireApprovalForPatches {
-		return DecisionAllow, "patch approval not required"
-	}
-	return DecisionAskUser, "file patches always require approval"
 }
 
 // CanApproveForSession returns whether an operation type may be approved for the

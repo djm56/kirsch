@@ -19,9 +19,9 @@
     │ Ctrl+G        bottom, re-pin         j/k ↑/↓   ⋯ │
  · W│ PgUp/PgDn     scroll                 g/G       ⋯ │?
  · A│                                      Esc       ⋯ │st
- · W│ browsing                                         │
-    │ ↑/↓           select card/reply      commands    │
-    │ PgUp/PgDn j/k scroll                 /help  /st⋯ │
+ · W│ browsing                             commands    │
+    │ ↑/↓           select card/reply      /help  /st⋯ │
+    │ PgUp/PgDn j/k scroll                 /files  /a⋯ │
     ├──────────────────── ↓ 4 more ────────────────────┤
     │ j/k scroll · g/G top/bottom · Esc or ? closes    │
     └──────────────────────────────────────────────────┘

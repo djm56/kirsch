@@ -418,13 +418,13 @@ status+composer     unchanged, still live                    muted     248  #a8a
          │ Ctrl+G        bottom, re-pin         j/k ↑/↓   scroll      │
          │ PgUp/PgDn     scroll                 g/G       top/bottom  │
          │                                      Esc       close       │
-         │ browsing                                                   │
-         │ ↑/↓           select card/reply      commands              │
-         │ PgUp/PgDn j/k scroll                 /help  /status  /diff │
-         │ Enter         toggle preview         /files  /approvals    │
-         │ d             diff / content         /new  /model  /agent  │
-         │ g/G End       top / bottom, re-pin   /compact  /quit       │
-         │ c             copy reply             /exit  /copy  /reload │
+         │ browsing                             commands              │
+         │ ↑/↓           select card/reply      /help  /status  /diff │
+         │ PgUp/PgDn j/k scroll                 /files  /approvals    │
+         │ Enter         toggle preview         /new  /model  /agent  │
+         │ d             diff / content         /compact  /quit       │
+         │ g/G End       top / bottom, re-pin   /exit  /copy  /reload │
+         │ c             copy reply             /patches              │
          ├────────────────────────────────────────────────────────────┤
          │ kirsch v0.1.3-dev · Esc or ? closes                        │
          └────────────────────────────────────────────────────────────┘

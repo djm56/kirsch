@@ -287,6 +287,10 @@ type approvalWaitKey struct{}
 // internal/tool/run_command.go).
 type approvalWait struct {
 	ns atomic.Int64
+	// autoLevel holds the name (a string) of the patch level that approved this
+	// call's patch without asking, or nothing when the patch asked. Invoke reads it
+	// after the tool returns to say so on the result.
+	autoLevel atomic.Value
 }
 
 // Request implements tool.Approver. When ctx carries an approvalWait, the time
@@ -447,6 +451,18 @@ func (te *toolExecutor) Invoke(ctx context.Context, c agent.ToolCall) agent.Tool
 	if res.OK && c.Name == "apply_patch" {
 		te.app.recordTouchedFilesFromDiff(c.Input)
 	}
+	// A patch a level approved without a card says so on its card and in the
+	// session log (the tool.completed content), so an auto-approved change is
+	// never silent. The note is added whether the apply then succeeded or failed:
+	// a patch that failed after the level approved it may have left files half
+	// changed, and the record must say no person approved it.
+	if c.Name == "apply_patch" {
+		if level, _ := wait.autoLevel.Load().(string); level != "" {
+			note := fmt.Sprintf(autoApprovalNote, level)
+			res.Content += note
+			res.DisplaySummary += note
+		}
+	}
 
 	msg := tui.ToolCompletedMsg{
 		ID: id, Name: c.Name, Target: target,
@@ -532,6 +548,12 @@ type App struct {
 	pol      *policy.Policy
 	polFlags agent.PolicyFlags
 	polMu    sync.RWMutex
+	// patchLevel is the session's patch level: the configured
+	// level at start, and what /patches last set. It is held here and not only in
+	// pol because a switch of agent profile replaces pol; buildPolicy gives the new
+	// one this level. It is never written to the session file, so a resumed
+	// session starts at the configured level (patch_level.go).
+	patchLevel policy.AtomicPatchLevel
 
 	program *tea.Program
 	// sendFn overrides delivery. Tests set it; production leaves it nil and
@@ -689,8 +711,14 @@ type App struct {
 	// lock guards against concurrent instances in the same workspace. Acquired
 	// at startup before session initialization. If ErrLockHeld is returned, the
 	// app marks itself as running-concurrently and disables session grants.
-	lock                  *session.Lock
+	lock *session.Lock
+	// lockHeld is true from a successful AcquireLock until Close begins. It is
+	// what the patch level reads (lockForcesAsk), from tool goroutines that may
+	// outlive Close's grace period, so it is an atomic and is cleared before Close
+	// cancels anything; lock itself is touched only by AcquireLock and Close.
+	lockHeld              atomic.Bool
 	concurrentInstance    bool // true if another instance holds the lock
+	lockUnavailable       bool // true if AcquireLock failed for a reason other than ErrLockHeld
 	sessionGrantsDisabled bool // true if session grants should be disabled
 
 	// turnCount numbers turns for turn.started/completed events.
@@ -811,6 +839,7 @@ func New(ws *workspace.Workspace, cfg config.Config, log *telemetry.Logger) *App
 		touchedFilesSeen: make(map[string]bool),
 	}
 	a.providerBuilder = a.defaultProviderBuilder
+	a.patchLevel.Store(a.configuredPatchLevel())
 	a.polFlags = a.configPolicyFlags()
 	a.pol = a.buildPolicy(a.polFlags)
 	a.modelInfo = func(id string) model.ModelInfo { return a.catalog.Lookup(id) }
@@ -1126,17 +1155,30 @@ func (a *App) loadAndStoreSessionPrompt(getenv func(string) string) {
 // (which skips resume and disables session grants), sends a status warning, and logs
 // the event. Other errors are logged but do not block startup: the lock is advisory
 // and a real error should not prevent the instance from running.
+//
+// Every patch asks, whatever the patch level, until this instance holds the lock
+// (patch_level.go, effectivePatchLevel): before AcquireLock has run, when the lock
+// is held elsewhere and when it could not be taken at all. The status bar is
+// sent the level now in force, since it was first built before the lock was tried.
 func (a *App) AcquireLock() error {
 	root, err := a.stateRoot()
 	if err != nil {
 		// Log but do not block on state root errors. The lock is best-effort.
 		a.log.Debug("lock state root error", "error", err)
+		a.lockUnavailable = true
+		a.sendPatchLevelChanged()
 		return nil
 	}
 
 	lock, err := session.Acquire(root, a.ws.CanonicalRoot)
 	if err == nil {
 		a.lock = lock
+		a.lockHeld.Store(true)
+		// The status bar was built at ask, the level in force before the lock was
+		// held; tell it the level now in force. At ask nothing changes.
+		if a.patchLevel.Load() != policy.PatchAsk {
+			a.sendPatchLevelChanged()
+		}
 		return nil
 	}
 
@@ -1146,13 +1188,17 @@ func (a *App) AcquireLock() error {
 		a.concurrentInstance = true
 		a.sessionGrantsDisabled = true
 		a.SendStatusWarning("another Kirsch is running here")
+		a.sendPatchLevelChanged()
 		return nil
 	}
 
 	// Real error: log at Warn level and send a status warning so the user knows
-	// the single-instance guard is off. The lock is advisory and best-effort.
+	// the single-instance guard is off. The lock is advisory and best-effort, but
+	// without it nothing says no other Kirsch is writing here, so patches ask.
 	a.log.Warn("lock unavailable — single-instance guard off", "error", err)
+	a.lockUnavailable = true
 	a.SendStatusWarning("lock unavailable — single-instance guard off")
+	a.sendPatchLevelChanged()
 	return nil
 }
 
@@ -1173,7 +1219,13 @@ func (a *App) AcquireLock() error {
 // longer draining its message channel — so an unbounded Wait here deadlocks
 // the whole process on quit. Shutdown paths must not be able to hang: a
 // straggler goroutine is a smaller problem than a program that will not exit.
+//
+// Before anything else Close clears lockHeld, so from that moment no patch is
+// auto-approved by the patch level (lockForcesAsk), even by a straggler still
+// running when the lock is released below; such a straggler falls through to an
+// approval card, which the cancelled root context answers as cancelled.
 func (a *App) Close() {
+	a.lockHeld.Store(false)
 	a.rootCancel()
 
 	done := make(chan struct{})
@@ -1550,8 +1602,15 @@ func (a *App) NewSession(getenv func(string) string) error {
 		h()
 	}
 
+	levelBefore := a.patchLevel.Load()
 	if err := a.installSession(store, layout, sessionID, origin); err != nil {
 		return err
+	}
+	// installSession put the patch level back to the configured one. Tell the
+	// status bar when that moved it; installSession bumped the generation, so this
+	// message is fenced to the new session.
+	if a.patchLevel.Load() != levelBefore {
+		a.sendAsyncSequenceFenced(a.currentGen(), []tea.Msg{a.patchLevelChangedMsg()})
 	}
 
 	// C52: a fresh provider session id, so the provider sees a new conversation.
@@ -1626,6 +1685,9 @@ func (a *App) installSession(store *session.Store, layout *session.Layout, sessi
 	a.mu.Unlock()
 
 	a.policy().ClearGrants()
+	// A new session starts at the configured patch level, as it starts with no
+	// grants; what /patches set belonged to the session it replaced.
+	a.resetPatchLevel() // NewSession tells the TUI, after the generation is bumped
 
 	// Last, so a late message from the old session is fenced out from here on.
 	// bumpGeneration also waits for any delivery of the old generation that is
@@ -2127,7 +2189,7 @@ func (a *App) ActiveModelInfo() tui.Status {
 		return tui.Status{}
 	}
 	info := a.catalog.Lookup(ep.Model)
-	return tui.Status{Endpoint: epName, Model: info.ID, ContextWindow: info.ContextWindow, Agent: a.agentName()}
+	return tui.Status{Endpoint: epName, Model: info.ID, ContextWindow: info.ContextWindow, Agent: a.agentName(), Patches: a.patchLevelStatus()}
 }
 
 // StatusInfo returns the plain facts the /status command needs. It never
@@ -2205,6 +2267,7 @@ func (a *App) StatusInfo(getenv func(string) string) tui.StatusInfoMsg {
 		Budget:             budget,
 		ProjectTrust:       a.projectTrustPart(),
 		Agent:              a.agentName(),
+		Patches:            a.patchStatusPart(),
 	}
 }
 
@@ -3517,6 +3580,19 @@ func (a *App) Resolve(id int64, outcome ApprovalOutcome) {
 //     DecisionAllow if grant failed)
 //   - ApprovalOutcomeDeny or ApprovalOutcomeCancelled → DecisionDeny (deny the operation)
 func (a *App) RequestToolApproval(ctx context.Context, req tool.ApprovalRequest) policy.Decision {
+	// A patch the patch level approves is answered here, with no card: this is the
+	// one place the level is read (decidePatch). Every other case, including every
+	// patch at the default level ask, falls through to the card below, as before.
+	if req.Operation == policy.OperationPatch {
+		if auto, level := a.decidePatch(ctx, req); auto {
+			a.log.Info("patch auto-approved", "level", level, "files", len(req.Changes))
+			if w, ok := ctx.Value(approvalWaitKey{}).(*approvalWait); ok {
+				w.autoLevel.Store(level)
+			}
+			return policy.DecisionAllow
+		}
+	}
+
 	// Convert tool.ApprovalRequest to app.ApprovalRequest, carrying over the
 	// invocation-mapped ID and the operation payload.
 	appReq := ApprovalRequest{

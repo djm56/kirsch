@@ -50,6 +50,10 @@ type Config struct {
 	// trust state. No file sets it.
 	limits limitLayers
 
+	// patch are the layers behind the patch approval keys (patch.go), kept for the
+	// same reason as limits. No file sets it.
+	patch patchLayers
+
 	// ProjectConfigSHA256 is the SHA-256, in lower-case hex, of the exact bytes
 	// of the project config file. mergeProjectFile sets it only when that file
 	// holds at least one accepted policy.allow entry; it is empty otherwise.
@@ -128,11 +132,31 @@ type EndpointConfig struct {
 
 // PolicyConfig governs approvals and command execution.
 type PolicyConfig struct {
-	DefaultCommandTimeoutSeconds int      `toml:"default_command_timeout_seconds"`
-	RequireApprovalForPatches    bool     `toml:"require_approval_for_patches"`
-	RequireApprovalForCommands   bool     `toml:"require_approval_for_commands"`
-	AllowSessionScopedGrants     bool     `toml:"allow_session_scoped_grants"`
-	EnvPassthrough               []string `toml:"env_passthrough"`
+	DefaultCommandTimeoutSeconds int `toml:"default_command_timeout_seconds"`
+	// RequireApprovalForPatches is the old patch switch, kept as an alias of
+	// PatchApproval: true and false both map to the level "ask", and false adds a
+	// warning, because the key never turned approval off (amendment 119). Nothing
+	// reads it to decide a patch; read PatchApproval.
+	RequireApprovalForPatches  bool     `toml:"require_approval_for_patches"`
+	RequireApprovalForCommands bool     `toml:"require_approval_for_commands"`
+	AllowSessionScopedGrants   bool     `toml:"allow_session_scoped_grants"`
+	EnvPassthrough             []string `toml:"env_passthrough"`
+
+	// PatchApproval is the patch approval level: "ask", "edits", "files" or "all".
+	// After Load and ResolveLimits it holds the effective value, always one of the
+	// four; an empty value (a hand-built Config) reads as "ask". See patch.go.
+	PatchApproval string `toml:"patch_approval"`
+	// PatchAutoPaths are the globs where automatic approval applies. Empty means
+	// the whole workspace. After ResolveLimits it holds the effective list.
+	PatchAutoPaths []string `toml:"patch_auto_paths"`
+	// PatchAskPaths are globs that always ask, whatever the level. The built-in
+	// build and CI list (policy.DefaultPatchAskPaths) is always in force besides
+	// them; these entries are added to it. After ResolveLimits it holds the
+	// effective list, the project's entries included.
+	PatchAskPaths []string `toml:"patch_ask_paths"`
+	// PatchAutoMaxLines is the most changed lines a patch may hold and still be
+	// approved automatically. Default 200, range 1-10000.
+	PatchAutoMaxLines int `toml:"patch_auto_max_lines"`
 
 	// Allow lists extra command allowlist entries from the global file, in the
 	// form policy.ParseAllow reads. mergeFile drops each entry ParseAllow
@@ -246,6 +270,8 @@ func Defaults() Config {
 			RequireApprovalForCommands:   true,
 			AllowSessionScopedGrants:     true,
 			EnvPassthrough:               []string{},
+			PatchApproval:                "ask",
+			PatchAutoMaxLines:            policy.DefaultPatchAutoMaxLines,
 		},
 		Context: ContextConfig{
 			ProjectFiles:           []string{"AGENTS.md", "CLAUDE.md"},
@@ -302,6 +328,11 @@ const (
 	// of the wrong type, or a value that broke a cross-key pair. Key names the key
 	// and Msg says why, with the range or both keys where they matter.
 	WarnLimitIgnored
+	// WarnPatchIgnored: a value of one of the patch approval keys (patch.go) was
+	// not applied: not one of the allowed values, out of range, an unusable glob,
+	// a project value that needs trust, or the old require_approval_for_patches =
+	// false, which maps to "ask". Key names the key and Msg says why.
+	WarnPatchIgnored
 )
 
 // Warning is a non-fatal configuration problem. Unknown keys produce these;
@@ -321,7 +352,7 @@ func (w Warning) String() string {
 			return fmt.Sprintf("%s: %s", w.File, w.Msg)
 		}
 		return fmt.Sprintf("%s: key %q ignored (a project config may set only [context].project_files, policy.allow and tightening [policy] values, and the tunable limits other than [ui])", w.File, w.Key)
-	case WarnModelsMainOverridesDefault, WarnAllowRefused, WarnProjectFileIgnored, WarnLimitIgnored:
+	case WarnModelsMainOverridesDefault, WarnAllowRefused, WarnProjectFileIgnored, WarnLimitIgnored, WarnPatchIgnored:
 		return fmt.Sprintf("%s: %s", w.File, w.Msg)
 	case WarnUnknownKey:
 		if w.Key != "" {
@@ -457,6 +488,8 @@ func (p *ProviderConfig) UnmarshalTOML(data any) error {
 func Load(o Options) (Config, []Warning, error) {
 	cfg := Defaults()
 	cfg.limits.loaded = true
+	cfg.patch.loaded = true
+	cfg.patch.global = defaultPatchValues()
 	var warns []Warning
 
 	if o.GlobalPath != "" {
@@ -540,6 +573,9 @@ func mergeFile(cfg *Config, path string) ([]Warning, error) {
 
 	// Range-check the tunable limits this file set; see limits.go.
 	warns = append(warns, cfg.noteGlobalLimits(md, path)...)
+
+	// Check the patch approval keys this file set; see patch.go.
+	warns = append(warns, cfg.notePatchGlobal(md, path)...)
 
 	// Keep only the allow entries policy.ParseAllow accepts; warn for the rest.
 	var allowWarns []Warning
@@ -639,7 +675,10 @@ func readProjectConfig(path string) (data []byte, refused string, err error) {
 //   - deny: parsed with policy.ParseDeny and appended to cfg.Policy.Deny. It
 //     applies without trust, because a deny rule can only tighten.
 //   - require_approval_for_patches and require_approval_for_commands, only when
-//     true.
+//     true. For patches, true is the level ask.
+//   - patch_approval, patch_auto_paths, patch_ask_paths and patch_auto_max_lines:
+//     checked and recorded, not applied; ResolveLimits applies them by direction
+//     and trust (patch.go).
 //   - allow_session_scoped_grants, only when false.
 //
 // A value of those three that would loosen the global policy gets a warning, as
@@ -746,6 +785,11 @@ func mergeProjectFile(cfg *Config, path string) ([]Warning, error) {
 		}
 
 		if w, handled := mergeProjectPolicyKey(cfg, keyStr, decoded, path, data, &allowRefusals); handled {
+			warns = append(warns, w...)
+			continue
+		}
+		// The patch approval keys are recorded the same way (patch.go).
+		if w, handled := mergeProjectPatchKey(cfg, keyStr, decoded, path); handled {
 			warns = append(warns, w...)
 			continue
 		}
@@ -866,6 +910,7 @@ func mergeProjectPolicyKey(cfg *Config, keyStr string, decoded map[string]any, p
 		}
 		if keyStr == "policy.require_approval_for_patches" {
 			cfg.Policy.RequireApprovalForPatches = true
+			cfg.noteProjectPatchAlias() // true is the level ask, a tightening
 		} else {
 			cfg.Policy.RequireApprovalForCommands = true
 		}

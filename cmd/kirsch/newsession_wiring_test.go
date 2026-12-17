@@ -87,7 +87,10 @@ func TestSlashNewThroughRealWiringStartsANewSession(t *testing.T) {
 	m := tui.New(tui.Options{Version: "0.1.0-test", Caps: tui.Caps{Colour: false, Unicode: false}})
 	wireCallbacks(&m, a, log)
 	var tm tea.Model = m
-	tm, _ = tm.Update(tea.WindowSizeMsg{Width: 200, Height: 30})
+	// 240 columns: sessionIDPattern needs the /status line unwrapped around the
+	// session part, and the line grew by the "patches" part (amendment 119), which
+	// at 200 columns wrapped it.
+	tm, _ = tm.Update(tea.WindowSizeMsg{Width: 240, Height: 30})
 
 	// The session StartNewSession created is still empty, and an empty
 	// session is deliberately removed when /new replaces it (m5-d17a). The

@@ -737,6 +737,13 @@ func wireCallbacks(m *tui.Model, a *app.App, log *telemetry.Logger) {
 	// SetAgent wires the picker's Enter to App.SetAgent. Its error text is what
 	// the TUI shows.
 	m.SetAgent = a.SetAgent
+	// PatchLevels and SetPatchLevel wire /patches to App.PatchLevelInfo and
+	// App.SetPatchLevel. The TUI is given level names and the reason as strings.
+	m.PatchLevels = func() tui.PatchLevelsInfo {
+		i := a.PatchLevelInfo()
+		return tui.PatchLevelsInfo{Session: i.Session, Configured: i.Configured, Effective: i.Effective, Reason: i.Reason}
+	}
+	m.SetPatchLevel = a.SetPatchLevel
 	// GetDiff wires the /diff command to read the working tree.
 	m.GetDiff = func() tui.DiffResult {
 		return a.GetDiff()

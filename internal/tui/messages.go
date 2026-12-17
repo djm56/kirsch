@@ -215,6 +215,13 @@ type AgentChangedMsg struct {
 	Name string
 }
 
+// PatchLevelChangedMsg tells the status bar which patch level is in force: "ask",
+// "edits", "files" or "all". It is a plain string, so internal/tui imports no
+// policy package.
+type PatchLevelChangedMsg struct {
+	Level string
+}
+
 // BudgetMsg carries the estimated token count and model context window so the
 // status bar can show the budget indicator. It crosses the TUI-implementation
 // boundary as plain ints, so internal/tui imports no provider package.
@@ -286,6 +293,9 @@ type StatusInfoMsg struct {
 	// Agent is the active agent profile's name, or empty for none, which omits
 	// the part.
 	Agent string
+	// Patches is the patch approval part, already worded by the app ("patches
+	// edits", or with what differs in brackets); empty omits it.
+	Patches string
 }
 
 // DiffResultMsg delivers the outcome of the /diff command's GetDiff call, which

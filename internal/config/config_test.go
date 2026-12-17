@@ -259,6 +259,7 @@ func TestProjectFileIsAnAllowlist(t *testing.T) {
 			check: func(c Config) bool {
 				c.ProjectConfigData = nil
 				c.limits = base.limits // the limits' layer record is not a key (limits.go)
+				c.patch = base.patch   // nor is the patch keys' layer record (patch.go)
 				return reflect.DeepEqual(c, base)
 			},
 		},

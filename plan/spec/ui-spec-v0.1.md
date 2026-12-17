@@ -704,7 +704,9 @@ custom commands follow the two columns under a
 `custom commands` heading, one row each, `/name  description`, with `(project)`
 after a project command; a row is kept within the modal's text width by cutting the description, and the name too if it alone would leave no room for the tag, never the tag. That section makes the overlay taller only when custom
 commands exist, and a taller overlay scrolls like any modal. The left column keeps its height,
-so the minimum stays 80×28. `?` is still bound, and the footer's `Esc or ?
+so the minimum stays 80×28. From m6-d19 (amendment 119) `/patches` follows `/reload` on a row of
+its own, the last row of the commands column, and the blank row above the `commands` heading
+is dropped so that the overlay still fits 80×28 (screen 06 in `kirsch-ui-screens.md`). `?` is still bound, and the footer's `Esc or ?
 closes` names it.
 
 ### 4.3 Confirm prompt
@@ -878,6 +880,7 @@ trimmed, unparsed, except for `/copy` (below).
 | `/copy code` | Copies the last fenced code block in the last assistant reply (v0.1.3, amendment 101) |
 | `/copy code N` | Copies block N, counted from 1, in the last assistant reply (v0.1.3, amendment 101) |
 | `/reload` | Re-reads the custom command directories, and the agent profiles after them (`TestReloaderRereadsProfilesAfterCommands`); notice `reloaded <N> custom commands`, then one notice per warning, the profiles' after the commands' (m6-d12, amendment 111; profiles m6-d13, amendment 112) |
+| `/patches` | With no argument, a notice with the session's patch level, the configured one, and the level in force with its reason when that is `ask` though the session level is higher. With `ask`, `edits`, `files` or `all`, sets the session's patch level (the status bar shows ` · patches LEVEL` above `ask`; `/status` has a `patches` part); never written to a file. Refused with a notice while a turn or compaction runs, under a stricter agent profile, and for any other word (the notice lists the four names) (m6-d19, amendment 119) |
 | `/name args` | A custom Markdown command (m6-d12, amendment 111), see below. Only a name that is not a built-in reaches it |
 
 **Custom commands (m6-d12, amendment 111).** A `.md` file in `~/.config/kirsch/commands`
@@ -1023,8 +1026,9 @@ and **never sent to the model**. A `/command` that is neither a built-in nor a c
 command is unknown; a custom command is sent, but as its expansion and never as the
 `/name` line. `Tab` completes a unique prefix over the built-ins and the custom commands.
 `/copy` was appended last in the command list, and from amendment 111 `/reload` is
-appended after it, so `/exit  /copy  /reload` is the last row of the help overlay's
-commands column. `/c` and `/co` are ambiguous between `/compact` and `/copy`, and complete
+appended after it, so `/exit  /copy  /reload` is the row above the last of the help overlay's
+commands column; from m6-d19 (amendment 119) `/patches` is appended after `/reload` and is
+the last row, and `/p` completes to it. `/c` and `/co` are ambiguous between `/compact` and `/copy`, and complete
 nothing; from m6-d13 `/a` is ambiguous and completes nothing, while `/ap` and `/ag`
 complete (`TestAgentIsABuiltInCommand`).
 

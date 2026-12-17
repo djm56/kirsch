@@ -83,7 +83,11 @@ func (a *App) policy() *policy.Policy {
 // entries (config.PolicyConfig.AllowEntries).
 func (a *App) configPolicyFlags() agent.PolicyFlags {
 	return agent.PolicyFlags{
-		RequirePatchApproval:   a.cfg.Policy.RequireApprovalForPatches,
+		// The config never forces every patch to ask through this flag: how often a
+		// patch asks is the patch level (policy.patch_approval), held by the policy
+		// and changed by /patches. The flag is true only under a stricter agent
+		// profile (Profile.Tighten), where it makes every patch ask at every level.
+		RequirePatchApproval:   false,
 		RequireCommandApproval: a.cfg.Policy.RequireApprovalForCommands,
 		AllowSessionGrants:     a.cfg.Policy.AllowSessionScopedGrants,
 		UseAllowlist:           true,
@@ -105,7 +109,9 @@ func (a *App) buildPolicy(f agent.PolicyFlags) *policy.Policy {
 	} else {
 		p = policy.New(f.AllowSessionGrants, f.RequirePatchApproval, f.RequireCommandApproval, a.cfg.Policy.AllowEntries()...)
 	}
-	return p.WithDeny(a.cfg.Policy.DenyEntries()...).WithPathCheck(workspacePathCheck(a.ws))
+	return p.WithDeny(a.cfg.Policy.DenyEntries()...).
+		WithPathCheck(workspacePathCheck(a.ws)).
+		WithPatchRules(a.patchRules())
 }
 
 // workspacePathCheck is the policy.PathCheck over ws. A word passes only when,

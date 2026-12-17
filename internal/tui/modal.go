@@ -890,7 +890,11 @@ func (m Model) confirmRow(prompt string, w int) string {
 func helpLines(custom ...command.Command) []string {
 	left := helpColumn(13, "composing", "browsing")
 	right := helpColumn(9, "approval", "modal")
-	right = append(right, "", "commands")
+	// No blank row above "commands": the list grew by /patches (amendment 119) and
+	// the help overlay at 80x28, which both columns fill to the last row, would
+	// otherwise clip by one row. The left column's "browsing" heading sits on the
+	// same row.
+	right = append(right, "commands")
 	var cmds []string
 	for _, c := range SlashCommands {
 		cmds = append(cmds, "/"+c)

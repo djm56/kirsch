@@ -21,13 +21,13 @@
          │ Ctrl+G        bottom, re-pin         j/k ↑/↓   scroll      │
  Goodbye,│ PgUp/PgDn     scroll                 g/G       top/bottom  │
          │                                      Esc       close       │
- ┃ · mode│ browsing                                                   │pic.com
- ┃ · key │ ↑/↓           select card/reply      commands              │1 ·
- ┃ sessio│ PgUp/PgDn j/k scroll                 /help  /status  /diff │e
-         │ Enter         toggle preview         /files  /approvals    │
-         │ d             diff / content         /new  /model  /agent  │
-         │ g/G End       top / bottom, re-pin   /compact  /quit       │
-         │ c             copy reply             /exit  /copy  /reload │
+ ┃ · mode│ browsing                             commands              │pic.com
+ ┃ · key │ ↑/↓           select card/reply      /help  /status  /diff │1 ·
+ ┃ sessio│ PgUp/PgDn j/k scroll                 /files  /approvals    │e
+         │ Enter         toggle preview         /new  /model  /agent  │
+         │ d             diff / content         /compact  /quit       │
+         │ g/G End       top / bottom, re-pin   /exit  /copy  /reload │
+         │ c             copy reply             /patches              │
          ├────────────────────────────────────────────────────────────┤
          │ kirsch v0.1.5-dev · Esc or ? closes                        │
          └────────────────────────────────────────────────────────────┘

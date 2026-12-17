@@ -10,6 +10,7 @@ import (
 type Status struct {
 	Endpoint        string   // endpoint name, e.g. "anthropic"; the status bar shows "Endpoint/Model" when it is set
 	Agent           string   // active agent profile's name; empty for none, and then the status bar shows no agent
+	Patches         string   // patch level in force: "ask", "edits", "files" or "all"; the status bar shows it only when it is not "ask"
 	Model           string   // e.g. "claude-sonnet-5-5"
 	Family          string   // precomputed for the truncation ladder; derived from Model if empty
 	Tokens          int      // last call's total tokens; shown only while no session totals exist (SessionTokens* all zero)
@@ -47,7 +48,8 @@ const outputReserve = 4096
 // and the bare model otherwise; the family-only rung is always the bare family.
 // With Status.Agent set, "model" is that followed by " · agent NAME" on every rung
 // that has a model, and one more rung, the model without the agent, comes before
-// the family-only rung.
+// the family-only rung. A Status.Patches other than "ask" adds " · patches LEVEL"
+// after the agent in the same way, and is dropped with it.
 //
 // Narrower than the wide layout no token figure is shown. The per-call figure
 // (Status.Tokens) is never a fallback once session totals exist.
@@ -165,6 +167,13 @@ func (m Model) statusRow(lay Layout) string {
 	shown := label
 	if m.status.Agent != "" {
 		shown = label + dot + "agent " + m.status.Agent
+	}
+	// A patch level above the default follows the agent as "patches LEVEL", so an
+	// operator never has automatic approval on without the bar saying so. At "ask",
+	// the default, nothing is drawn: the bar is unchanged for everyone who has not
+	// raised it. It is dropped with the agent on the rung that keeps the model alone.
+	if p := m.status.Patches; p != "" && p != "ask" {
+		shown += dot + "patches " + SanitizeSingleLine(p)
 	}
 
 	candidates := []variant{}
