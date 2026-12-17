@@ -184,7 +184,7 @@ Git write ops:               not exposed to the model in v0.1
 Network:                     no special tool in v0.1; run_command handles it via approval
 ```
 
-The path denylist is matched on the cleaned workspace-relative path: each segment against `.git`, `.kirsch` and `.ssh`, and the base name against `.env`, `.env.*`, `*.pem`, `*.key`, `id_rsa`, `id_dsa`, `id_ecdsa` and `id_ed25519`, after full Unicode case folding (`golang.org/x/text/cases`), so `.ENV`, `.kirſch` (U+017F, long s) and `server.Key` (U+212A, Kelvin sign) are refused like the names they fold to. No Unicode normalisation is applied; none can reach these ASCII names. *Amendment 51.*
+The path denylist is matched on the cleaned workspace-relative path: each segment against `.git`, `.kirsch` and `.ssh`, and the base name against `.env`, `.env.*`, `*.pem`, `*.key`, `id_rsa`, `id_dsa`, `id_ecdsa` and `id_ed25519`, after full Unicode case folding (`golang.org/x/text/cases`), so `.ENV`, `.kirſch` (U+017F, long s) and `server.Key` (U+212A, Kelvin sign) are refused like the names they fold to. *Amendment 51.* Since amendment 119 (15) the names are compared through `pathkey.Key` (`internal/pathkey/pathkey.go`; `internal/workspace/workspace.go`, `checkDenylist`): NFD, full folding, a simple upper-case pass, a second fold, then NFC, the same key the patch checks use. The normalisation steps reach no denied name on their own, because every denied name is ASCII; what the key adds is the upper-case pass, under which the dotless `ı` counts as `i`, so `.gıt`, `.kırsch` and `ıd_*` are refused as well. The denylist only grows.
 
 ### Command allowlist entries and splitting
 

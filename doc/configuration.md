@@ -955,6 +955,164 @@ before these checks.
 An unknown key is a warning, not an error, unless its name looks like a
 credential. A config file written for a newer Kirsch still starts an older one.
 
+## Common setups
+
+Copy-ready examples, one group of keys at a time. Each block names the file it
+belongs in on its first line. A test loads every block on this page's
+`Common setups` section, and on the wiki pages under `doc/wiki/`, through the real
+config loader, so none of them warns. A block marked `# needs trust` holds values
+that a project file applies only after `kirsch trust`; until then Kirsch ignores
+those values and says so. The rules behind each group are in the sections above.
+
+### Project trust
+
+A project file may tighten the policy at once. Its `allow` entries, and any value
+that loosens something, apply only after you trust the project's files with
+`kirsch trust`. This project file holds allow entries, so it needs trust:
+
+```toml
+# <workspace>/.kirsch/config.toml
+# needs trust
+[policy]
+allow = ["go test ./...", "go vet ./...", "cat *.md"]
+```
+
+```bash
+kirsch trust            # lists the project's files and asks
+```
+
+Trust holds only while the files stay exactly as you trusted them. Change one by
+a byte, add a command or a profile, and Kirsch asks you to run `kirsch trust`
+again. A project file that only tightens needs no trust; see
+[Allow entries and project trust](#allow-entries-and-project-trust).
+
+### Tunable limits
+
+A global file that sets limits on all five tables. Each value is inside its range;
+a value outside it is ignored with a warning, never clamped:
+
+```toml
+# ~/.config/kirsch/config.toml
+[agent]
+max_tool_rounds = 40
+loop_threshold = 4
+
+[compaction]
+trigger_percent = 70
+keep_recent_turns = 4
+min_turns = 8
+
+[tools]
+command_output_kib = 100
+max_command_timeout_seconds = 600
+search_max_results = 100
+
+[provider]
+retry_attempts = 4
+request_timeout_seconds = 120
+
+[ui]
+paste_warn_kib = 16
+preview_lines = 20
+```
+
+A project file that lowers two limits applies at once, with no trust:
+
+```toml
+# <workspace>/.kirsch/config.toml
+[agent]
+max_tool_rounds = 15
+
+[tools]
+command_output_kib = 64
+```
+
+A project file that raises a limit, or changes a `compaction` key, is ignored
+until you trust it:
+
+```toml
+# <workspace>/.kirsch/config.toml
+# needs trust
+[agent]
+max_tool_rounds = 60
+
+[compaction]
+trigger_percent = 65
+```
+
+### Deny entries
+
+A global deny list for commands the agent should never run, even if you approve a
+card by mistake or an allow entry is broad:
+
+```toml
+# ~/.config/kirsch/config.toml
+[policy]
+deny = ["git push *", "git push --force* *", "sudo *", "rm -rf *"]
+```
+
+A project file may add its own deny entries with no trust:
+
+```toml
+# <workspace>/.kirsch/config.toml
+[policy]
+deny = ["npm publish *", "terraform apply *"]
+```
+
+Deny is a guard against the obvious forms of a command, not a sandbox: `git -C .
+push` and `git -c x=y push` are not caught by `git push *`. See
+[Deny entries](#deny-entries).
+
+### Wildcards in allow entries
+
+A word that holds `*`, `?` or `[` matches exactly one argument and never a `/`.
+`go test ./internal/*` matches `go test ./internal/config` and not
+`go test ./internal/config/sub`; `cat *.md` matches `cat README.md` and not
+`cat docs/a.md`:
+
+```toml
+# ~/.config/kirsch/config.toml
+[policy]
+allow = [
+  "go test ./...",
+  "go test ./internal/*",
+  "cat *.md",
+  "ls *",
+]
+```
+
+An entry whose first word is a wildcard, a shell or runner, or a bare `*` is
+refused with a warning. **An existing entry that holds `*`, `?` or `[` is now a
+pattern, and matches more than it did.** See the list under
+[Allow entries and project trust](#allow-entries-and-project-trust).
+
+### Patch levels
+
+A global file that approves edits to existing files without a card, only in the
+folders you name, with test files and a few extra files held back:
+
+```toml
+# ~/.config/kirsch/config.toml
+[policy]
+patch_approval = "edits"
+patch_auto_paths = ["cmd/**", "internal/**", "doc/**"]
+patch_ask_paths = ["**/*_test.go", "**/testdata/**", "migrations/**", "**/Procfile"]
+patch_auto_max_lines = 100
+```
+
+A project file may lower the level, with no trust:
+
+```toml
+# <workspace>/.kirsch/config.toml
+[policy]
+patch_approval = "ask"
+```
+
+**Security cost.** At `edits` or above, an auto-approved patch plus a command that
+runs without a prompt runs code with no prompt at all: a `_test.go` edit, then
+`go test`. Put every file that a command of yours runs on `patch_ask_paths`, as the
+example above does for test files. See [Patch approval levels](#patch-approval-levels).
+
 ## Example
 
 A global file that switches the default endpoint and turns on the debug log:
