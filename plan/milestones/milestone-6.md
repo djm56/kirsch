@@ -49,7 +49,7 @@ A session holds several configured endpoints, picks the model per role, switches
 | m6-d14 | Docs and ADR | all | `doc/configuration.md`, `doc/usage.md`, `doc/providers.md` (new), `plan/adr/0010-*.md`, `README.md`, `CHANGELOG.md`, `doc/how-it-works.md` (new), and the slash-command coverage test | 5 | S36 passes; new slash-command coverage test passes; one CHANGELOG line per user-visible change |
 | m6-d15 | Acceptance and tag | all | repository | gate | Checklist all-green; live smoke on two endpoints; CI green; tag `v0.2.0` |
 
-Order: the operator merges PR #1; then m6-d16 to m6-d20, in that order; then m6-d14; then m6-d15. m6-d16 to m6-d20 (wave 5a) record the operator's 2026-12-15 decisions D-trust-single and D-config-* / D-policy-* / D-patch-* (`plan/PROGRESS.md`, amendment 115 in `plan/spec/kirsch-plan.md` §11). They are built in two missions: m6-d16 and m6-d17, then m6-d18 to m6-d20. Each build deliverable adds its own keys to `doc/configuration.md`, because `internal/config/key_coverage_test.go` fails otherwise; m6-d20 adds the worked examples and the wiki pages.
+Order: m6-d16 to m6-d20, in that order; then a path-check working-folder mission (decided 2026-12-16); then m6-d14; then m6-d15. m6-d16 to m6-d20 (wave 5a) record the operator's 2026-12-15 decisions D-trust-single and D-config-* / D-policy-* / D-patch-* (`plan/PROGRESS.md`, amendment 115 in `plan/spec/kirsch-plan.md` §11). They are built in two missions: m6-d16 and m6-d17, then m6-d18 to m6-d20. Each build deliverable adds its own keys to `doc/configuration.md`, because `internal/config/key_coverage_test.go` fails otherwise; m6-d20 adds the worked examples and the wiki pages.
 
 ## Acceptance (operator)
 

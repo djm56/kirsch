@@ -267,7 +267,7 @@ in force; see [Agent profiles](usage.md#agent-profiles).
 | `policy.patch_approval` | `"ask"` | `"ask"`, `"edits"`, `"files"` or `"all"` | Global; a project file may lower it, and raise it only after trust | Which file changes are applied without asking. `ask`: every change asks. `edits`: a change that only edits existing files applies; a new file, a delete and a rename ask. `files`: edits and new files apply; a delete and a rename ask. `all`: every change applies. At every level, the paths in `policy.patch_ask_paths`, the paths outside `policy.patch_auto_paths`, a mode change and a change over `policy.patch_auto_max_lines` still ask, and a path on the denylist or under `.kirsch/` is refused. Any other value is ignored with a warning. See [Patch approval levels](#patch-approval-levels). |
 | `policy.patch_auto_paths` | `["**"]` (the whole workspace) | A list of globs, relative to the workspace | Global; a project file may narrow it, and widen it only after trust | Where automatic approval applies. A change that touches a path outside these globs asks. The glob syntax is in [Patch approval levels](#patch-approval-levels). An empty list, or one with no usable entry, is ignored with a warning and the whole workspace is kept; to stop automatic approval set `policy.patch_approval = "ask"`. |
 | `policy.patch_ask_paths` | `[]` | A list of globs, relative to the workspace | Global and project; a project file's entries apply without trust | Paths that always ask, at every level. The build and CI files in [Patch approval levels](#patch-approval-levels) are always on this list as well; your entries are added to them. There is no key to remove a built-in entry. |
-| `policy.patch_auto_max_lines` | `200` | A whole number from `1` to `10000` | Global; a project file may lower it, and raise it only after trust | The most lines one change may touch and still apply without asking: lines added and removed together, or, for a delete, every line of the file. The cap is for one change, not a total over several. A change that touches more lines asks. A value outside the range is ignored with a warning, and the value from the layer below is kept. |
+| `policy.patch_auto_max_lines` | `200` | A whole number from `1` to `10000` | Global; a project file may lower it, and raise it only after trust | The most lines one patch may touch and still apply without asking, as a total over all its files: lines added and removed together, or, for a delete, every line of the file. The cap is a total for the whole patch, not a limit per file, and it does not add up across separate patches. A patch that touches more lines asks. A value outside the range is ignored with a warning, and the value from the layer below is kept. |
 | `policy.require_approval_for_commands` | `true` | `true` or `false` | Global; a project file may set `true` | Whether running a command asks for your approval first. Some commands always ask. See below. |
 | `policy.allow_session_scoped_grants` | `true` | `true` or `false` | Global; a project file may set `false` | Whether an approval can be granted for the rest of the session, not only once. Only commands can be granted: a file change and a shell are never granted. Grants are also off while another Kirsch is running in the same workspace. |
 | `policy.env_passthrough` | `[]` | A list of variable names | Global | Extra environment variables passed to commands the agent runs, on top of `PATH`, `HOME`, and `LANG`. Names ending in `_TOKEN`, `_KEY`, or `_SECRET`, and names starting with `AWS_`, are removed even when listed. The match is case-sensitive: only the upper-case forms are matched, so a listed `my_token` reaches the command, and other secret-looking names, such as `GITHUB_PAT`, are not matched either. |
@@ -338,15 +338,17 @@ Whatever the level, these always ask:
 - a path that matches `policy.patch_ask_paths`, or the built-in list below;
 - a path outside `policy.patch_auto_paths`;
 - a change to a file's mode, or a new file made executable;
-- a change that touches more than `policy.patch_auto_max_lines` lines. The cap
-  is for one change, not a total over several. For an edit it counts the lines
+- a patch that touches more than `policy.patch_auto_max_lines` lines. The cap
+  is a total over all the files in the patch, not a limit per file, and it does
+  not add up across separate patches. For an edit it counts the lines
   added and removed (a line you replace counts twice, once removed and once
   added). For a delete it counts every line the file holds now, whatever the
   change says, because a delete removes the whole file. A rename counts its edits
   the same way, plus the lines of a file it replaces. A file that cannot be read,
   is binary or is over 4 MiB makes a delete or a rename onto it ask;
 - a change to several files, unless every file in it would be applied without
-  asking;
+  asking. The line total above is checked as well, so a patch can ask when each
+  file alone would pass but together they go over the cap;
 - a rename, which is checked on both its old path and its new path;
 - a change in which two files resolve to the same file: the same name, a
   different case, the composed and decomposed Unicode forms of a name (NFC and
@@ -954,6 +956,164 @@ before these checks.
 
 An unknown key is a warning, not an error, unless its name looks like a
 credential. A config file written for a newer Kirsch still starts an older one.
+
+## Common setups
+
+Copy-ready examples, one group of keys at a time. Each block names the file it
+belongs in on its first line. A test loads every block on this page's
+`Common setups` section, and on the wiki pages under `doc/wiki/`, through the real
+config loader, so none of them warns. A block marked `# needs trust` holds values
+that a project file applies only after `kirsch trust`; until then Kirsch ignores
+those values and says so. The rules behind each group are in the sections above.
+
+### Project trust
+
+A project file may tighten the policy at once. Its `allow` entries, and any value
+that loosens something, apply only after you trust the project's files with
+`kirsch trust`. This project file holds allow entries, so it needs trust:
+
+```toml
+# <workspace>/.kirsch/config.toml
+# needs trust
+[policy]
+allow = ["go test ./...", "go vet ./...", "cat *.md"]
+```
+
+```bash
+kirsch trust            # lists the project's files and asks
+```
+
+Trust holds only while the files stay exactly as you trusted them. Change one by
+a byte, add a command or a profile, and Kirsch asks you to run `kirsch trust`
+again. A project file that only tightens needs no trust; see
+[Allow entries and project trust](#allow-entries-and-project-trust).
+
+### Tunable limits
+
+A global file that sets limits on all five tables. Each value is inside its range;
+a value outside it is ignored with a warning, never clamped:
+
+```toml
+# ~/.config/kirsch/config.toml
+[agent]
+max_tool_rounds = 40
+loop_threshold = 4
+
+[compaction]
+trigger_percent = 70
+keep_recent_turns = 4
+min_turns = 8
+
+[tools]
+command_output_kib = 100
+max_command_timeout_seconds = 600
+search_max_results = 100
+
+[provider]
+retry_attempts = 4
+request_timeout_seconds = 120
+
+[ui]
+paste_warn_kib = 16
+preview_lines = 20
+```
+
+A project file that lowers two limits applies at once, with no trust:
+
+```toml
+# <workspace>/.kirsch/config.toml
+[agent]
+max_tool_rounds = 15
+
+[tools]
+command_output_kib = 64
+```
+
+A project file that raises a limit, or changes a `compaction` key, is ignored
+until you trust it:
+
+```toml
+# <workspace>/.kirsch/config.toml
+# needs trust
+[agent]
+max_tool_rounds = 60
+
+[compaction]
+trigger_percent = 65
+```
+
+### Deny entries
+
+A global deny list for commands the agent should never run, even if you approve a
+card by mistake or an allow entry is broad:
+
+```toml
+# ~/.config/kirsch/config.toml
+[policy]
+deny = ["git push *", "git push --force* *", "sudo *", "rm -rf *"]
+```
+
+A project file may add its own deny entries with no trust:
+
+```toml
+# <workspace>/.kirsch/config.toml
+[policy]
+deny = ["npm publish *", "terraform apply *"]
+```
+
+Deny is a guard against the obvious forms of a command, not a sandbox: `git -C .
+push` and `git -c x=y push` are not caught by `git push *`. See
+[Deny entries](#deny-entries).
+
+### Wildcards in allow entries
+
+A word that holds `*`, `?` or `[` matches exactly one argument and never a `/`.
+`go test ./internal/*` matches `go test ./internal/config` and not
+`go test ./internal/config/sub`; `cat *.md` matches `cat README.md` and not
+`cat docs/a.md`:
+
+```toml
+# ~/.config/kirsch/config.toml
+[policy]
+allow = [
+  "go test ./...",
+  "go test ./internal/*",
+  "cat *.md",
+  "ls *",
+]
+```
+
+An entry whose first word is a wildcard, a shell or runner, or a bare `*` is
+refused with a warning. **An existing entry that holds `*`, `?` or `[` is now a
+pattern, and matches more than it did.** See the list under
+[Allow entries and project trust](#allow-entries-and-project-trust).
+
+### Patch levels
+
+A global file that approves edits to existing files without a card, only in the
+folders you name, with test files and a few extra files held back:
+
+```toml
+# ~/.config/kirsch/config.toml
+[policy]
+patch_approval = "edits"
+patch_auto_paths = ["cmd/**", "internal/**", "doc/**"]
+patch_ask_paths = ["**/*_test.go", "**/testdata/**", "migrations/**", "**/Procfile"]
+patch_auto_max_lines = 100
+```
+
+A project file may lower the level, with no trust:
+
+```toml
+# <workspace>/.kirsch/config.toml
+[policy]
+patch_approval = "ask"
+```
+
+**Security cost.** At `edits` or above, an auto-approved patch plus a command that
+runs without a prompt runs code with no prompt at all: a `_test.go` edit, then
+`go test`. Put every file that a command of yours runs on `patch_ask_paths`, as the
+example above does for test files. See [Patch approval levels](#patch-approval-levels).
 
 ## Example
 
