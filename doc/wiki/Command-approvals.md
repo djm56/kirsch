@@ -1,182 +1,163 @@
-# Configuration
+# Command approvals
 
-How to set Kirsch up: where the files live, how the layers combine, what project trust gates, and the limits you can tune. This page is a guide with worked examples. The complete list of keys is the [key reference in `doc/configuration.md`](https://github.com/djm56/kirsch/blob/main/doc/configuration.md#key-reference).
+How Kirsch decides whether a command the agent wants to run runs silently, asks you, or is refused. Setup for the files themselves is on [Configuration](Configuration); the same decision for file changes is on [Patch approval](Patch-approval). The exact reference is in [`doc/configuration.md`](https://github.com/djm56/kirsch/blob/main/doc/configuration.md#policy).
 
-Two companion pages cover the policy keys in depth: [Command approvals](Command-approvals) and [Patch approval](Patch-approval).
+> **Version note.** `[policy] allow`, `[policy] deny`, wildcards in allow entries, the path check on wildcard-covered words and project trust are in the code after v0.1.5 and will ship in v0.2.0. A v0.1.5 build ignores them: it has no `allow` or `deny` setting, so `deny` refuses nothing and only the built-in list runs silently. The *Unreleased* section of the [changelog](https://github.com/djm56/kirsch/blob/main/CHANGELOG.md) lists deny, wildcards and the path check; it does not yet list `[policy] allow` or project trust.
 
-> **Version note.** Project trust and `kirsch trust`, `[policy] allow`, `[policy] deny`, wildcards in allow entries, the tunable limits and the patch approval levels described here are in the code after v0.1.5 and will ship in v0.2.0. A v0.1.5 build ignores these settings. That matters most for `deny`, which protects nothing on v0.1.5. The *Unreleased* section of the [changelog](https://github.com/djm56/kirsch/blob/main/CHANGELOG.md) lists the limits, deny, wildcards and the patch levels; it does not yet list `[policy] allow` or project trust.
+## How a command is decided
 
-Kirsch runs with no configuration file at all. Every key has a default, and a missing file is not an error. Start with nothing and add only what you need.
+Kirsch runs a command with no shell, so it works on the argument list, cut into parts at each element that is exactly `&&`, `||`, `;`, `|` or a newline. It decides in this order:
 
-## Where the files live
+1. **Deny first.** A command with a part that matches a `[policy] deny` entry is refused, whatever else is set. It never asks.
+2. **Shells and runners always ask.** `sh`, `bash`, `env`, `xargs`, `timeout`, `sudo`, `ssh` and the like ask even when `policy.require_approval_for_commands` is `false`. No allow entry can allow one.
+3. **The allowlist runs silently.** The built-in list is exactly `go build`, `go test`, `git log` and `ls`, each with nothing after it. Your `[policy] allow` entries are added to it.
+4. **Every part must qualify.** A command joined with `&&`, `||`, `;`, `|` or a newline runs silently only when each part matches on its own. A command holding `$(`, a backtick or `eval` never matches.
+5. **Anything else asks**, unless a session grant covers it, or you set `require_approval_for_commands = false`, in which case it runs.
 
-| Scope | Path | Notes |
-|---|---|---|
-| Global | `$XDG_CONFIG_HOME/kirsch/config.toml` | Used when `XDG_CONFIG_HOME` is set and not empty. |
-| Global | `~/.config/kirsch/config.toml` | Used otherwise. |
-| Project | `.kirsch/config.toml` at the workspace root | The workspace is the enclosing Git repository, or the directory named with `--workspace`. |
+## Allow entries
 
-Beside the global `config.toml` there are optional `models.toml` (your own model rows), `commands/` (slash commands) and `agents/` (agent profiles) folders, and the project may hold `.kirsch/commands` and `.kirsch/agents`. They are covered in [`doc/configuration.md`](https://github.com/djm56/kirsch/blob/main/doc/configuration.md#where-the-config-files-live).
+An entry is words separated by spaces, with no quoting. It is matched against the start of the command's argument list.
 
-API keys are never read from a config file. A key whose name looks like a credential (`api_key`, `token`, `secret`, `password`) stops startup. Name the environment variable with `api_key_env` and export it in your shell.
+- Without a trailing ` *` the entry matches only that exact command. `go test ./...` runs `go test ./...` and nothing longer.
+- A trailing ` *` lets it match longer commands. `go test *` matches `go test ./...` and `go test -run Parse ./internal/config`.
 
-## Layers and precedence
+### Wildcards
 
-Kirsch applies four layers in this order. Each layer changes only the keys it sets:
+A word that holds `*`, `?` or `[` is a pattern, read the way Go's `path.Match` reads it. `*` matches any run of characters, `?` one character, `[a-z]` one character from the class. The rules:
 
-1. **Built-in defaults.**
-2. **Global file.** Your personal settings. It may set any key.
-3. **Project file.** It lives in the repository, so Kirsch treats it as untrusted input. It may set only the keys listed below, and every other key in it is ignored with a warning that names the key.
-4. **Command-line flag.** Only `--budget-usd`, which overrides `session.max_cost_usd` for one run.
+- **One argument.** A pattern word matches exactly one argument of the command. It never covers two. `cat *.md` matches `cat README.md` and not `cat a.md b.md`. An argument that itself holds a space, such as a file called `my notes.md`, is still one argument, so `*` covers the space inside it.
+- **Never a `/`.** `cat *.md` matches `cat README.md` and not `cat docs/a.md`. The word as a whole is matched, so `go test ./internal/*` matches `go test ./internal/config` and not `go test ./internal/config/sub`.
+- **A trailing `*` still means any further arguments.**
+- **A backslash** in a word after the first escapes the next character, with no warning: `grep a\.b` matches the argument `a.b`.
 
-A project file may set:
+### The first word
 
-- `context.project_files`;
-- `[policy]` `allow` (applies only after trust), `deny` (applies at once), the two `require_approval_*` keys (taken only when `true`), `allow_session_scoped_grants` (taken only when `false`), and the four patch keys (lower at once, raise only after trust);
-- the tunable limits of `[agent]`, `[compaction]`, `[tools]` and `[provider]`.
+The first word is the command name, and it must be plain. An entry is refused, with a warning, and the other entries still apply, when:
 
-Everything else is global only, among it `[models]`, `[session]`, `[ui]`, `policy.env_passthrough` and `policy.default_command_timeout_seconds`.
+- it is empty, or a bare `*`;
+- its first word holds a wildcard (`*  build`);
+- its first word is a shell or runner (`sh *`, `env *`);
+- a word holds a malformed pattern, such as an unclosed `[`;
+- it could never match, because it holds `&&`, `||`, `;`, `|`, a newline, `$(`, a backtick or `eval`.
 
-The rule behind the list: a project file may make Kirsch stricter without asking you, and may make it looser only after you have trusted it. A hostile repository could otherwise set anything a project file may set freely.
+The warning goes to the debug log and to `kirsch doctor`. A refused allow entry is not shown at start: the command it would have allowed asks instead.
 
-Warnings about ignored or out-of-range values go to the debug log. Warnings about the tunable limits, and about a deny entry that was refused, are also shown in the transcript when Kirsch starts. To see every warning, turn the log on with `telemetry.debug_log = true`, `KIRSCH_DEBUG=1` or `--debug`; the log is at `~/.local/state/kirsch/debug.log`, or under `$XDG_STATE_HOME`.
+### The path check on wildcard-covered words
 
-## Project trust
+When a pattern word, or a trailing `*`, covers an argument, Kirsch reads that argument as a path against the workspace root. The entry matches only if the path resolves inside the workspace (symbolic links followed), holds no `..` component, and is not on the path denylist (`.env`, `*.pem`, `*.key`, `.git`, `.kirsch`, `.ssh`, SSH private keys). Otherwise the command asks. A word starting with `~`, and an absolute path outside the workspace, never pass. Words you wrote without a wildcard are not checked.
 
-`kirsch trust` records the project's files so that their looser settings can apply:
+So `cat *.md` runs `cat README.md` silently and asks for `cat .env.md`, because `.env.*` is on the denylist. And `make *` no longer runs `make -C ../other` silently.
 
-```bash
-kirsch trust            # lists the files, then asks "trust these files? [y/N]"
-kirsch trust --yes      # records trust without asking
-```
+The check reads a relative path against the workspace root, not the folder the command runs in, and it does not read an option written as `--file=.env`. When it cannot tell, it fails and the command asks.
 
-**What it covers.** One decision covers the project's whole set of files: `.kirsch/config.toml`, the `.md` files in `.kirsch/commands`, and the `.md` files in `.kirsch/agents`.
+## Deny entries
 
-**What it gates.**
+`[policy] deny` lists commands Kirsch refuses outright. A refused command returns `command denied by policy: matches deny entry "git push *"` to the model, with no card.
 
-- the project's `policy.allow` entries;
-- the project's slash commands and agent profiles, which are not loaded until the set is trusted;
-- every project value that loosens something: a limit raised above the layer below, a `compaction.*` or `provider.request_timeout_seconds` change in either direction, a higher `patch_approval`, wider `patch_auto_paths`, a higher `patch_auto_max_lines`.
+- **Same form as allow.** Words, a trailing ` *` for any further arguments, and the same patterns in the later words. `git push *` matches `git push` with nothing after it too. Without the trailing `*` the entry matches only that exact command.
+- **Checked first,** per part of the command, before the allowlist, session grants and the shell rule. It holds when command approval is off and under every agent profile.
+- **The first word** matches by base name, case-folded: `git push *` also matches `/usr/bin/git push` and `GIT push`. It may not hold a wildcard, but a shell or runner is allowed there: `sudo *` works.
+- **No path check.** Deny entries match the words as written.
+- **Project deny entries apply with no trust.** A deny rule can only tighten, so a project file's entries add to the global ones at once.
+- **A refused deny entry is shown at start,** as a notice and in the debug log, because a dropped deny rule leaves a command unblocked.
 
-**What it does not gate.** Anything that only tightens: `policy.deny`, `patch_ask_paths`, a lower limit, a lower patch level. These apply at once, with no trust.
+## Session grants
 
-**When it lapses.** Trust holds only while the files are exactly as you trusted them: the same paths and the same bytes, with none added and none removed. Change one by a byte and the next start shows `project files not trusted: run kirsch trust to use ...`, and the loosening values stop applying until you run `kirsch trust` again. Trust for one workspace does not carry to another.
-
-**What it does not cover.** Trust covers the bytes of the files, not what a trusted entry runs. A trusted `make *` runs whatever the repository's Makefile says. Read a project's files before you trust them.
-
-`/status` shows `project files trusted (N files)` or `project files not trusted`, and `kirsch doctor` has a `trust` line.
-
-## The tunable limits
-
-Fifteen limits are keys you can set. Each default equals the value Kirsch used before the key existed. A value outside its range is ignored with a warning that names the key and the range, and the value from the layer below is kept. Kirsch never clamps a value to the nearest end.
-
-| Key | Default | Range | A project file may |
-|---|---|---|---|
-| `agent.max_tool_rounds` | 25 | 1 to 200 | lower it; raise it after trust |
-| `agent.unknown_tool_retries` | 2 | 0 to 5 | lower it; raise it after trust |
-| `agent.loop_threshold` | 3 | 2 to 10 | lower it; raise it after trust |
-| `compaction.trigger_percent` | 75 | 50 to 90 | change it only after trust |
-| `compaction.keep_recent_turns` | 4 | 2 to 20 | change it only after trust |
-| `compaction.min_turns` | 6 | 4 to 50 | change it only after trust |
-| `tools.command_output_kib` | 200 | 16 to 1024 | lower it; raise it after trust |
-| `tools.max_command_timeout_seconds` | 300 | 10 to 1800 | lower it; raise it after trust |
-| `tools.read_file_default_lines` | 500 | 50 to 5000 | lower it; raise it after trust |
-| `tools.search_max_results` | 50 | 10 to 500 | lower it; raise it after trust |
-| `tools.list_max_entries` | 1000 | 100 to 10000 | lower it; raise it after trust |
-| `provider.retry_attempts` | 3 | 1 to 6 | lower it; raise it after trust |
-| `provider.request_timeout_seconds` | 600 | 30 to 3600 | change it only after trust |
-| `ui.paste_warn_kib` | 8 | 1 to 1024 | not at all (global only) |
-| `ui.preview_lines` | 10 | 3 to 100 | not at all (global only) |
-
-Two pairs are checked after the files merge. `compaction.keep_recent_turns` must be less than `compaction.min_turns`, and `policy.default_command_timeout_seconds` (60 by default) must not be more than `tools.max_command_timeout_seconds`. When a pair breaks, Kirsch drops the keys of that pair from the highest layer that set either one, warns with both key names, and keeps the values from the layer below.
-
-`provider.request_timeout_seconds` is a stall timeout: a request fails when no bytes arrive for that long, and a reply that keeps arriving is never cut. `tools.search_max_results` is the default for `search_code` and also the cap on a `max_results` the model asks for.
+On a command card, `a` approves the command and stops asking about it for the rest of the session. The grant is the literal command prefix on the card, so a `*` in a granted command is an ordinary character. A compound command, or one Kirsch cannot split, offers only `y`. Grants are never offered for file changes. They are off while another Kirsch runs in the same workspace, and `policy.allow_session_scoped_grants = false` turns them off everywhere; a project file may set that to `false`. A deny entry beats a grant. There is no "always" key: a permanent approval is an allow entry you write by hand.
 
 ## Worked examples
 
-Every block below is loaded by a test through the real config loader and gives no warning.
+Every block below is loaded by a test through the real config loader.
 
-### A minimal global file
-
-Switch the default endpoint to Anthropic and turn on the debug log, so that a warning has somewhere to go. Export `ANTHROPIC_API_KEY` in your shell.
+**A global allowlist.** Run the tests and read Markdown files without a card:
 
 ```toml
 # ~/.config/kirsch/config.toml
-[provider]
-default = "anthropic"
-
-[telemetry]
-debug_log = true
-```
-
-### A cautious global setup
-
-Fewer tool rounds, shorter command output, a spending cap, grants off, and a deny list for the commands you never want run. Patches keep asking, which is the default, and is written out here so the file says what you mean.
-
-```toml
-# ~/.config/kirsch/config.toml
-[telemetry]
-debug_log = true
-
-[agent]
-max_tool_rounds = 15
-
-[tools]
-command_output_kib = 100
-
-[session]
-max_cost_usd = 5.00
-
 [policy]
-require_approval_for_commands = true
-allow_session_scoped_grants = false
-deny = ["git push *", "sudo *", "rm -rf *"]
-patch_approval = "ask"
+allow = [
+  "go test ./...",
+  "go test ./internal/*",
+  "cat *.md",
+  "ls *",
+]
 ```
 
-`deny` is a guard against the obvious forms of a command, not a sandbox. Read [Command approvals](Command-approvals) before you rely on it.
+What that does:
 
-### A project file that tightens
+| Command | Result |
+|---|---|
+| `go test ./...` | runs silently (exact entry) |
+| `go test ./internal/config` | runs silently (`*` covers one argument, no `/` in it) |
+| `go test -v ./...` | asks (the entry is exact; it has no trailing `*`) |
+| `cat README.md` | runs silently |
+| `cat docs/a.md` | asks (`*` never matches `/`) |
+| `cat .env.md` | asks (on the denylist, so the path check fails) |
+| `ls -la` | runs silently (`ls *` covers any arguments inside the workspace) |
+| `ls ../other` | asks (outside the workspace) |
 
-A repository can make Kirsch stricter for everyone who works in it, with no trust step. Lower limits, more deny entries, more paths that always ask:
+**A global deny list.** No pushes, no `sudo`, no recursive removal:
+
+```toml
+# ~/.config/kirsch/config.toml
+[policy]
+deny = ["git push *", "git push --force* *", "sudo *", "rm -rf *"]
+```
+
+`git push --force-with-lease origin main` is refused by the second entry as well as the first: the pattern word `--force*` matches one argument, then `*` takes the rest.
+
+**A project file with deny entries.** These apply with no trust:
 
 ```toml
 # <workspace>/.kirsch/config.toml
-[agent]
-max_tool_rounds = 15
-
-[tools]
-command_output_kib = 64
-read_file_default_lines = 200
-
 [policy]
-deny = ["npm publish *", "git push *"]
-patch_ask_paths = ["deploy/**"]
-require_approval_for_commands = true
-allow_session_scoped_grants = false
+deny = ["npm publish *", "terraform apply *"]
 ```
 
-### A project file that loosens, and so needs trust
-
-Allow entries, a higher limit and a higher patch level all loosen the policy, so each applies only after `kirsch trust`:
+**A project file with allow entries.** These apply only after `kirsch trust`:
 
 ```toml
 # <workspace>/.kirsch/config.toml
 # needs trust
-[agent]
-max_tool_rounds = 50
-
 [policy]
-allow = ["go test ./...", "go vet ./...", "cat *.md"]
-patch_approval = "edits"
+allow = ["go test ./...", "cat *.md"]
 ```
 
-Until you trust it, Kirsch ignores the limit and the patch level with a warning that says to run `kirsch trust`, and shows `project files not trusted: run kirsch trust to use 3 allow entries from .kirsch`. After `kirsch trust` all three apply. Edit the file and the prompt returns.
+**Entries Kirsch refuses.** Each of the four entries below gets a warning and is dropped, and the file's other entries still apply. Each is its own block, so that a test checks every one: the first has a wildcard in its first word, the second a shell as its first word, the third is a bare `*`, and the fourth has an unclosed bracket:
 
-Before you trust a project that sets `patch_approval` above `ask`, read the security cost in [Patch approval](Patch-approval#the-security-cost).
+```toml
+# ~/.config/kirsch/config.toml
+# invalid example
+[policy]
+allow = ["*  build"]
+```
 
-## Where to go next
+```toml
+# ~/.config/kirsch/config.toml
+# invalid example
+[policy]
+allow = ["sh *"]
+```
 
-- [Command approvals](Command-approvals): allow entries, wildcards, deny, grants.
-- [Patch approval](Patch-approval): the four levels and the paths that always ask.
-- [Every key, with ranges and scope](https://github.com/djm56/kirsch/blob/main/doc/configuration.md#key-reference).
+```toml
+# ~/.config/kirsch/config.toml
+# invalid example
+[policy]
+allow = ["*"]
+```
+
+```toml
+# ~/.config/kirsch/config.toml
+# invalid example
+[policy]
+allow = ["go test [a"]
+```
+
+## Warnings
+
+**Existing allow entries may now match more.** An entry that holds `*`, `?` or `[` in a word before the end used to treat it as an ordinary character. It is now a pattern, so it matches more than it did. Check your `policy.allow` entries for these characters. An entry with a backslash in a later word now escapes the next character, and an entry ending in ` *` now asks when a word it covers is a path outside the workspace, on the denylist, or starting with `~`. Built-in entries and session grants are unchanged.
+
+**Deny is a guard against obvious forms, not a sandbox.** Kirsch sees the words of the command as written. `git -C . push` and `git -c x=y push` are not caught by `git push *`, because the option words sit where the entry expects `push`. The same holds for `env git push`, for `git push` inside a script, and for any program that runs another. Those commands are not refused: they ask like any other command while command approval is on, and a shell or runner asks even when it is off. With command approval off, `git -C . push` runs without asking. If you need certainty, keep `policy.require_approval_for_commands` on and read each card.
+
+**Trust does not cover what an entry runs.** A trusted project entry such as `make *` runs the repository's Makefile. Combined with a patch level that auto-approves edits, it can run code with no prompt: see [the security cost on the Patch approval page](Patch-approval#the-security-cost).
+
+**Shells and interpreters.** A shell or runner always asks. A renamed copy of a shell, and an interpreter that can run code, such as `python` or `make`, is not caught: it is treated like any other command, so with approval off it runs without asking.
