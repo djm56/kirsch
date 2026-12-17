@@ -431,10 +431,15 @@ or more, so `scripts/**` matches everything below `scripts`. A glob with no `/`
 matches only at the workspace root. A glob that is empty, starts with `/`,
 holds a `.` or `..` segment, an empty segment, a backslash, a control character
 or more than three `**` segments, or is longer than 256 bytes, is refused with a
-warning and dropped. Globs in `patch_ask_paths` are matched after case folding
-and Unicode normalisation, so `café/**` holds back a folder whose name is
-written with a composed `é` or with `e` and a combining accent, and the dotless
-`ı` counts as `i`; they hold back more. Globs in `patch_auto_paths` are matched
+warning and dropped. Globs in `patch_ask_paths` are matched twice, and a path
+asks when either match succeeds: once exactly as written, and once after case
+folding and Unicode normalisation of both the glob and the path. The second
+match makes `café/**` hold back a folder whose name is written with a composed
+`é` or with `e` and a combining accent, and makes the dotless `ı` count as `i`.
+The first keeps every path the glob holds as written, because folding a glob
+can change what `?`, a class or a range means (`[^A-Z]*` folds to `[^a-z]*`,
+and `?` matches `ß` but not the `ss` it folds to). So the folded match only
+adds paths, and a glob never holds back less than it does as written. Globs in `patch_auto_paths` are matched
 exactly, so a path spelled differently from the glob (another case, the other
 normalisation form) is outside it and asks.
 

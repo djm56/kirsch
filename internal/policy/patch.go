@@ -108,8 +108,9 @@ const DefaultPatchAutoMaxLines = 200
 // nested copy is held as well as the root one: a nested Makefile runs through
 // `make -C`, a nested package.json or Cargo.toml through a workspace, a nested
 // conftest.py or scripts/ folder through the test runner or a build step, and a
-// stray nested file asking costs one card at worst. They are matched after
-// pathkey.Key, which folds case and Unicode normalisation (see matchesAskPath).
+// stray nested file asking costs one card at worst. They are matched as written
+// and after pathkey.Key, which folds case and Unicode normalisation; either match
+// asks (see matchesAskPath).
 //
 // The list is a guard against the common files, not a complete one.
 var defaultPatchAskPaths = []string{
@@ -155,8 +156,8 @@ type PatchRules struct {
 }
 
 // patchRules is PatchRules in the form ForPatch reads: the ask list already
-// holds the built-in entries; the ask list is keyed (pathkey.Key) where it is
-// matched and the auto list is matched exactly.
+// holds the built-in entries; the ask list is matched both as written and keyed
+// (pathkey.Key), either match asking, and the auto list is matched exactly.
 type patchRules struct {
 	autoPaths    []string
 	askPaths     []string
@@ -345,19 +346,37 @@ func patchOpName(op PatchOp) string {
 	return "this operation"
 }
 
-// matchesAskPath reports whether name matches any glob of the ask list. Both are
-// put through pathkey.Key first, so Makefile and makefile, or a folder named in
-// NFC in the glob and in NFD in the path, are one name: the filesystems that
-// treat them as one file are common. Key changes no glob character (`*`, `?`,
-// `[`, `]`, `-`, `^` and `/` are ASCII that no case mapping or normalisation
-// touches). A glob that does not parse counts as a match, so the patch asks;
-// that includes a glob Key has grown past maxGlobLen, the one way keying can
-// make a valid glob invalid.
+// matchesAskPath reports whether name matches any glob of the ask list. Each glob
+// is tried twice, and either match is enough:
+//
+//   - raw: the glob as written against name as given, the exact match a reader
+//     of the glob expects;
+//   - keyed: both put through pathkey.Key, so Makefile and makefile, or a folder
+//     named in NFC in the glob and in NFD in the path, are one name, as the
+//     filesystems that treat them as one file (common) see them.
+//
+// The keyed match alone is not enough. Key leaves every glob character as it is,
+// but it rewrites the text around them, and that changes what `?`, a class, a
+// negation or a range means: `?` matches the one character ß but not the ss Key
+// turns it into, so x/?.sh would stop holding x/ß.sh; [^A-Z]* becomes [^a-z]*
+// and stops matching lower-case names; [Z-a] becomes [z-a], which matches
+// nothing. The raw match keeps every name the glob holds as written, so the
+// union is never narrower than either match alone and keying can only add
+// names to the list. Asking for more never approves anything, and
+// patch_auto_paths is matched by matchesAutoPath, exactly and on its own, so
+// this cannot widen it.
+//
+// A glob that does not parse, raw or keyed, counts as a match, so the patch
+// asks. ParsePatchGlobs and the built-in list leave only valid raw globs, so in
+// practice this is a keyed glob Key has grown past maxGlobLen, the one way keying
+// can make a valid glob invalid.
 func matchesAskPath(globs []string, name string) bool {
 	keyed := pathkey.Key(name)
 	for _, g := range globs {
-		ok, valid := matchGlob(pathkey.Key(g), keyed)
-		if ok || !valid {
+		if ok, valid := matchGlob(g, name); ok || !valid {
+			return true
+		}
+		if ok, valid := matchGlob(pathkey.Key(g), keyed); ok || !valid {
 			return true
 		}
 	}

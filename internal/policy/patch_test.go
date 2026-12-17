@@ -89,6 +89,17 @@ func TestForPatchRefinements(t *testing.T) {
 		{"NFC auto glob does not take the NFD path", []string{"café/**"}, nil, 0, one(PatchModify, "café/a.go", 1), false},
 		{"NFC auto glob takes the NFC path (control)", []string{"café/**"}, nil, 0, one(PatchModify, "café/a.go", 1), true},
 		{"protected folder with a dotless i", nil, nil, 0, one(PatchModify, ".gıt/config", 1), false},
+		// m6-d19 polish (step 2f W-A): keying a glob changes what ?, a class, a
+		// negation and a range mean, so the ask list is also matched as written and
+		// either match asks. Each of these asked under raw matching and must still.
+		{"? holds a character Key widens (ß)", nil, []string{"x/?.sh"}, 0, one(PatchModify, "x/ß.sh", 1), false},
+		{"? glob, two-letter name (control)", nil, []string{"x/?.sh"}, 0, one(PatchModify, "x/ab.sh", 1), true},
+		{"negated upper-case class holds a lower-case name", nil, []string{"[^A-Z]*"}, 0, one(PatchModify, "main.go", 1), false},
+		{"range across the case boundary holds _x", nil, []string{"[Z-a]*"}, 0, one(PatchModify, "_x", 1), false},
+		// Control: with no user globs the built-in list holds what it held and
+		// lets through what it let through.
+		{"built-in list unchanged: case variant asks", nil, nil, 0, one(PatchModify, "Sub/MAKEFILE", 1), false},
+		{"built-in list unchanged: source file allowed", nil, nil, 0, one(PatchModify, "src/a.go", 1), true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
