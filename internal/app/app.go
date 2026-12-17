@@ -548,12 +548,12 @@ type App struct {
 	pol      *policy.Policy
 	polFlags agent.PolicyFlags
 	polMu    sync.RWMutex
-	// patchLevel is the session's patch level, a policy.PatchLevel: the configured
+	// patchLevel is the session's patch level: the configured
 	// level at start, and what /patches last set. It is held here and not only in
 	// pol because a switch of agent profile replaces pol; buildPolicy gives the new
 	// one this level. It is never written to the session file, so a resumed
 	// session starts at the configured level (patch_level.go).
-	patchLevel atomic.Uint32
+	patchLevel policy.AtomicPatchLevel
 
 	program *tea.Program
 	// sendFn overrides delivery. Tests set it; production leaves it nil and
@@ -839,7 +839,7 @@ func New(ws *workspace.Workspace, cfg config.Config, log *telemetry.Logger) *App
 		touchedFilesSeen: make(map[string]bool),
 	}
 	a.providerBuilder = a.defaultProviderBuilder
-	a.patchLevel.Store(uint32(a.configuredPatchLevel()))
+	a.patchLevel.Store(a.configuredPatchLevel())
 	a.polFlags = a.configPolicyFlags()
 	a.pol = a.buildPolicy(a.polFlags)
 	a.modelInfo = func(id string) model.ModelInfo { return a.catalog.Lookup(id) }
@@ -1176,7 +1176,7 @@ func (a *App) AcquireLock() error {
 		a.lockHeld.Store(true)
 		// The status bar was built at ask, the level in force before the lock was
 		// held; tell it the level now in force. At ask nothing changes.
-		if policy.PatchLevel(a.patchLevel.Load()) != policy.PatchAsk {
+		if a.patchLevel.Load() != policy.PatchAsk {
 			a.sendPatchLevelChanged()
 		}
 		return nil

@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 
 	"golang.org/x/text/cases"
 )
@@ -72,9 +71,9 @@ type Policy struct {
 	// patch holds the lists and the line cap ForPatch reads. Set by
 	// WithPatchRules before the policy is shared; never written after.
 	patch patchRules
-	// patchLevel is the level ForPatch uses, a PatchLevel. It is atomic so
-	// SetPatchLevel can change it while the policy is in use.
-	patchLevel atomic.Uint32
+	// patchLevel is the level ForPatch uses. It is atomic so SetPatchLevel can
+	// change it while the policy is in use.
+	patchLevel AtomicPatchLevel
 	// requireApprovalForCommands controls whether non-allowlist commands ask the user.
 	// Set during New() and never written after; no lock needed for reads.
 	requireApprovalForCommands bool

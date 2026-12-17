@@ -299,6 +299,45 @@ func TestSetPatchLevel(t *testing.T) {
 	}
 }
 
+// TestAtomicPatchLevelFailsClosed: entry points AtomicPatchLevel.Load and
+// AtomicPatchLevel.Store, and WithPatchRules. The zero value reads ask, every
+// level round-trips, Store keeps an out-of-range level as ask, and a raw stored
+// value that is not a level (which Store cannot write, so it is planted directly)
+// reads as ask, never as a higher level. A policy built with an out-of-range
+// level asks for a patch every other level would allow.
+func TestAtomicPatchLevelFailsClosed(t *testing.T) {
+	var a AtomicPatchLevel
+	if got := a.Load(); got != PatchAsk {
+		t.Errorf("zero value = %v, want ask", got)
+	}
+	for _, l := range []PatchLevel{PatchAsk, PatchEdits, PatchFiles, PatchAll} {
+		a.Store(l)
+		if got := a.Load(); got != l {
+			t.Errorf("Store(%v) then Load = %v", l, got)
+		}
+	}
+	for _, l := range []PatchLevel{PatchAll + 1, PatchLevel(77), PatchLevel(255)} {
+		a.Store(PatchAll)
+		a.Store(l)
+		if got := a.Load(); got != PatchAsk {
+			t.Errorf("Store(%d) then Load = %v, want ask", uint8(l), got)
+		}
+	}
+	for _, raw := range []uint32{4, 255, 256, 260, 1 << 31, ^uint32(0)} {
+		a.v.Store(raw)
+		if got := a.Load(); got != PatchAsk {
+			t.Errorf("raw %d: Load = %v, want ask", raw, got)
+		}
+	}
+	p := patchPolicy(PatchLevel(9), nil, nil, 0)
+	if p.PatchLevel() != PatchAsk {
+		t.Errorf("WithPatchRules out-of-range level = %v, want ask", p.PatchLevel())
+	}
+	if got, _ := p.ForPatch(one(PatchModify, "a.go", 1)); got != DecisionAskUser {
+		t.Errorf("out-of-range level must ask: %v", got)
+	}
+}
+
 // TestPatchLevelNames: entry points ParsePatchLevel and PatchLevel.String. Every
 // name round-trips and anything else, including a different case, is refused.
 func TestPatchLevelNames(t *testing.T) {

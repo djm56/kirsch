@@ -95,7 +95,7 @@ func (e *patchEnv) holdLock(t *testing.T) {
 	if e.lock == nil {
 		t.Fatal("setup: AcquireLock left no lock held")
 	}
-	if policy.PatchLevel(e.patchLevel.Load()) != policy.PatchAsk {
+	if e.patchLevel.Load() != policy.PatchAsk {
 		e.waitOutbox()
 		e.mu.Lock()
 		e.msgs = nil

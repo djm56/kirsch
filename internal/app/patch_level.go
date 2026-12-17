@@ -48,7 +48,7 @@ func (a *App) configuredPatchLevel() policy.PatchLevel {
 // and cap from the config.
 func (a *App) patchRules() policy.PatchRules {
 	return policy.PatchRules{
-		Level:        policy.PatchLevel(a.patchLevel.Load()),
+		Level:        a.patchLevel.Load(),
 		AutoPaths:    a.cfg.Policy.PatchAutoPaths,
 		AskPaths:     a.cfg.Policy.PatchAskPaths,
 		AutoMaxLines: a.cfg.Policy.PatchAutoMaxLines,
@@ -63,8 +63,8 @@ func (a *App) patchRules() policy.PatchRules {
 // that tells the TUI sends nothing for the common case of no change.
 func (a *App) resetPatchLevel() bool {
 	l := a.configuredPatchLevel()
-	changed := policy.PatchLevel(a.patchLevel.Load()) != l
-	a.patchLevel.Store(uint32(l))
+	changed := a.patchLevel.Load() != l
+	a.patchLevel.Store(l)
 	a.policy().SetPatchLevel(l)
 	return changed
 }
@@ -87,7 +87,7 @@ type PatchLevelInfo struct {
 
 // PatchLevelInfo returns the facts /patches and the status bar show.
 func (a *App) PatchLevelInfo() PatchLevelInfo {
-	session := policy.PatchLevel(a.patchLevel.Load())
+	session := a.patchLevel.Load()
 	eff, reason := a.effectivePatchLevel()
 	return PatchLevelInfo{
 		Session:    session.String(),
@@ -125,7 +125,7 @@ func (a *App) lockForcesAsk() (string, bool) {
 // it is ask though the session's level is higher. The workspace lock outcome
 // (lockForcesAsk) and a stricter agent profile each force ask.
 func (a *App) effectivePatchLevel() (policy.PatchLevel, string) {
-	session := policy.PatchLevel(a.patchLevel.Load())
+	session := a.patchLevel.Load()
 	if session == policy.PatchAsk {
 		return policy.PatchAsk, ""
 	}
@@ -170,7 +170,7 @@ func (a *App) SetPatchLevel(name string) error {
 	if p, ok := a.activeProfile(); ok && strictPolicy(&p) {
 		return fmt.Errorf("agent %s asks for every patch: %w", p.Name, ErrPatchLevelStrict)
 	}
-	a.patchLevel.Store(uint32(l))
+	a.patchLevel.Store(l)
 	a.policy().SetPatchLevel(l)
 	a.sendAsyncSequenceFenced(a.currentGen(), []tea.Msg{a.patchLevelChangedMsg()})
 	return nil
@@ -325,7 +325,7 @@ func countFileLines(abs string) (int, error) {
 	if info.Size() > maxCountedFileBytes {
 		return 0, fmt.Errorf("%s is larger than %d bytes", abs, maxCountedFileBytes)
 	}
-	data, err := os.ReadFile(abs)
+	data, err := os.ReadFile(abs) // #nosec G304 -- resolved by workspace.Resolve
 	if err != nil {
 		return 0, err
 	}

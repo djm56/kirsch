@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path"
 	"strings"
+	"sync/atomic"
 
 	"github.com/djm56/kirsch/internal/pathkey"
 )
@@ -52,6 +53,43 @@ func ParsePatchLevel(s string) (PatchLevel, bool) {
 		}
 	}
 	return PatchAsk, false
+}
+
+// patchLevels maps a stored value to its level. AtomicPatchLevel.Load indexes it
+// instead of converting the stored integer, so no narrowing conversion exists
+// and a value past the end cannot become a level.
+var patchLevels = [...]PatchLevel{PatchAsk, PatchEdits, PatchFiles, PatchAll}
+
+// AtomicPatchLevel holds a PatchLevel that goroutines may read and set at once.
+//
+// The zero value holds PatchAsk. Store keeps only the four levels, and Load reads
+// any other stored value as PatchAsk, so the type fails closed: no value it holds
+// reads as a level above ask unless that level was stored. Every reader of a
+// shared patch level goes through Load, the one place the stored integer becomes
+// a PatchLevel. Like the sync/atomic types it wraps, it must not be copied after
+// first use (go vet's copylocks check reports a copy).
+type AtomicPatchLevel struct {
+	// v is the stored level as an integer, since sync/atomic has no 8-bit type.
+	// Only Store writes it, and only Load turns it back into a PatchLevel.
+	v atomic.Uint32
+}
+
+// Load returns the level held now, or PatchAsk when the stored value is not one
+// of the four levels.
+func (a *AtomicPatchLevel) Load() PatchLevel {
+	if v := a.v.Load(); v < uint32(len(patchLevels)) {
+		return patchLevels[v]
+	}
+	return PatchAsk
+}
+
+// Store sets the level. A value that is not one of the four levels is stored as
+// PatchAsk.
+func (a *AtomicPatchLevel) Store(l PatchLevel) {
+	if l > PatchAll {
+		l = PatchAsk
+	}
+	a.v.Store(uint32(l))
 }
 
 // PatchOp is the operation a patch performs on one file.
@@ -176,23 +214,22 @@ func (p *Policy) WithPatchRules(r PatchRules) *Policy {
 	rules.autoPaths = append([]string(nil), r.AutoPaths...)
 	rules.askPaths = append(DefaultPatchAskPaths(), r.AskPaths...)
 	p.patch = rules
-	p.patchLevel.Store(uint32(r.Level))
+	p.patchLevel.Store(r.Level)
 	return p
 }
 
-// PatchLevel returns the level ForPatch uses now.
+// PatchLevel returns the level ForPatch uses now: PatchAsk for any value that is
+// not one of the four levels (AtomicPatchLevel.Load).
 func (p *Policy) PatchLevel() PatchLevel {
-	return PatchLevel(p.patchLevel.Load())
+	return p.patchLevel.Load()
 }
 
-// SetPatchLevel sets the level ForPatch uses. It is safe to call while the
-// policy is in use. It changes nothing else: the refinements, the force-ask
-// setting of New and the denylist all apply as before.
+// SetPatchLevel sets the level ForPatch uses; a value that is not one of the four
+// levels sets PatchAsk. It is safe to call while the policy is in use. It changes
+// nothing else: the refinements, the force-ask setting of New and the denylist
+// all apply as before.
 func (p *Policy) SetPatchLevel(l PatchLevel) {
-	if l > PatchAll {
-		l = PatchAsk
-	}
-	p.patchLevel.Store(uint32(l))
+	p.patchLevel.Store(l)
 }
 
 // ForPatch decides whether a patch is applied without asking. It returns
