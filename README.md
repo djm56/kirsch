@@ -1,6 +1,6 @@
 # Kirsch
 
-> **Status: v0.1.0 is the first release. v0.1.5 is the current release (replies rendered as markdown with highlighted code, copying replies and code blocks, a transcript scrollbar, and long lines wrapped in modals; see [`CHANGELOG.md`](CHANGELOG.md)). See the [v0.1.5 release page](https://github.com/djm56/kirsch/releases/tag/v0.1.5). While `plan/` remains, the items carried after the release are in plan/PROGRESS.md.** Kirsch runs real model turns against a repository: it reads, lists, searches and diffs the workspace through its tools, proposes small reviewable patches (by default every patch waits for your approval; you can choose a patch approval level, see [`doc/configuration.md`](doc/configuration.md#patch-approval-levels)), and runs commands under a policy (exact-match allowlist, session-scoped grants, or explicit approval — shells always ask). Every turn is recorded to a durable local JSONL session log, and `kirsch resume` (or auto-resume on launch) restores the transcript and session-scoped grants. A second instance in the same workspace is detected and degraded gracefully (fresh start, status-bar warning, grants disabled). Long conversations are compacted to stay within the context window, and `/compact` does so on demand. The slash commands work on real session state, the status bar shows session token and cost totals, and the system prompt asks the agent to end each task that took actions with a final-task report. The authoritative build spec is [`plan/spec/kirsch-plan.md`](plan/spec/kirsch-plan.md); progress is tracked in [`plan/PROGRESS.md`](plan/PROGRESS.md).
+> **Status: v0.1.0 is the first release. v0.1.5 is the current release (replies rendered as markdown with highlighted code, copying replies and code blocks, a transcript scrollbar, and long lines wrapped in modals; see [`CHANGELOG.md`](CHANGELOG.md)). See the [v0.1.5 release page](https://github.com/djm56/kirsch/releases/tag/v0.1.5). While `plan/` remains, the items carried after the release are in plan/PROGRESS.md.** Kirsch runs real model turns against a repository: it reads, lists, searches and diffs the workspace through its tools, proposes small reviewable patches (every patch waits for your approval in v0.1.5), and runs commands under a policy (built-in allowlist, session-scoped grants, or explicit approval — shells always ask). Every turn is recorded to a durable local JSONL session log, and `kirsch resume` (or auto-resume on launch) restores the transcript and session-scoped grants. A second instance in the same workspace is detected and degraded gracefully (fresh start, status-bar warning, grants disabled). Long conversations are compacted to stay within the context window, and `/compact` does so on demand. The slash commands work on real session state, the status bar shows session token and cost totals, and the system prompt asks the agent to end each task that took actions with a final-task report. The authoritative build spec is [`plan/spec/kirsch-plan.md`](plan/spec/kirsch-plan.md); progress is tracked in [`plan/PROGRESS.md`](plan/PROGRESS.md).
 >
 > Developer path, from a clone of the repository (for a built binary, see [Install](#install)):
 > ```
@@ -133,17 +133,23 @@ go run ./cmd/kirsch
 
 Kirsch opens on a real repository, shows its project name, branch and dirty
 state, and runs real model turns: the agent investigates (read, list, search,
-diff), proposes small unified-diff patches — by default every patch waits for
-your approval, and the patch approval levels in [`doc/configuration.md`](doc/configuration.md#patch-approval-levels)
-let you choose otherwise — and runs verification commands under the policy (a
-built-in allowlist and your `[policy] allow` entries, session grant, or explicit
-approval; shells and runners always ask; `[policy] deny` entries refuse a command
-outright). Worked setups are in the wiki pages under [`doc/wiki/`](doc/wiki/Configuration.md). Every path crosses a
+diff), proposes small unified-diff patches — every patch waits for your
+approval — and runs verification commands under the policy (a built-in
+allowlist, session grant, or explicit approval; shells and runners always
+ask). Every path crosses a
 containment check, and the path denylist (`.env`, `*.pem`, `*.key`, SSH private
 keys, `.git/**`, `.kirsch/**`, `.ssh/**`) is enforced in one place. Every turn is recorded to the local JSONL
 session log; quit mid-task and `kirsch resume` (or auto-resume) restores the
 transcript and grants. Apart from approved commands, the only subprocesses are
 read-only `git` and `rg`.
+
+**After v0.1.5, coming in v0.2.0.** The code on `main` goes further than the
+released build: patch approval levels
+([`doc/configuration.md`](doc/configuration.md#patch-approval-levels)), your own
+`[policy] allow` entries with wildcards, `[policy] deny` entries that refuse a
+command outright, and project trust. Worked setups for them are in the wiki
+pages under [`doc/wiki/`](doc/wiki/Configuration.md), which carry the same
+note. A v0.1.5 build ignores them.
 
 When a conversation outgrows the context budget, Kirsch compacts it: the
 original task and the most recent turns are kept verbatim, and the turns

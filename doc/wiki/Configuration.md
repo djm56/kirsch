@@ -4,7 +4,7 @@ How to set Kirsch up: where the files live, how the layers combine, what project
 
 Two companion pages cover the policy keys in depth: [Command approvals](Command-approvals) and [Patch approval](Patch-approval).
 
-> **Version note.** The project trust rules, the tunable limits, `[policy] deny`, wildcards in allow entries and the patch approval levels described here were added after v0.1.5 (see *Unreleased* in the [changelog](https://github.com/djm56/kirsch/blob/main/CHANGELOG.md)). A v0.1.5 build does not read these keys: it logs an unknown-key warning and ignores them. That matters most for `deny`, which protects nothing on v0.1.5.
+> **Version note.** Project trust and `kirsch trust`, `[policy] allow`, `[policy] deny`, wildcards in allow entries, the tunable limits and the patch approval levels described here are in the code after v0.1.5 and will ship in v0.2.0. A v0.1.5 build ignores these settings. That matters most for `deny`, which protects nothing on v0.1.5. The *Unreleased* section of the [changelog](https://github.com/djm56/kirsch/blob/main/CHANGELOG.md) lists the limits, deny, wildcards and the patch levels; it does not yet list `[policy] allow` or project trust.
 
 Kirsch runs with no configuration file at all. Every key has a default, and a missing file is not an error. Start with nothing and add only what you need.
 

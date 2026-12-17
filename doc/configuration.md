@@ -267,7 +267,7 @@ in force; see [Agent profiles](usage.md#agent-profiles).
 | `policy.patch_approval` | `"ask"` | `"ask"`, `"edits"`, `"files"` or `"all"` | Global; a project file may lower it, and raise it only after trust | Which file changes are applied without asking. `ask`: every change asks. `edits`: a change that only edits existing files applies; a new file, a delete and a rename ask. `files`: edits and new files apply; a delete and a rename ask. `all`: every change applies. At every level, the paths in `policy.patch_ask_paths`, the paths outside `policy.patch_auto_paths`, a mode change and a change over `policy.patch_auto_max_lines` still ask, and a path on the denylist or under `.kirsch/` is refused. Any other value is ignored with a warning. See [Patch approval levels](#patch-approval-levels). |
 | `policy.patch_auto_paths` | `["**"]` (the whole workspace) | A list of globs, relative to the workspace | Global; a project file may narrow it, and widen it only after trust | Where automatic approval applies. A change that touches a path outside these globs asks. The glob syntax is in [Patch approval levels](#patch-approval-levels). An empty list, or one with no usable entry, is ignored with a warning and the whole workspace is kept; to stop automatic approval set `policy.patch_approval = "ask"`. |
 | `policy.patch_ask_paths` | `[]` | A list of globs, relative to the workspace | Global and project; a project file's entries apply without trust | Paths that always ask, at every level. The build and CI files in [Patch approval levels](#patch-approval-levels) are always on this list as well; your entries are added to them. There is no key to remove a built-in entry. |
-| `policy.patch_auto_max_lines` | `200` | A whole number from `1` to `10000` | Global; a project file may lower it, and raise it only after trust | The most lines one change may touch and still apply without asking: lines added and removed together, or, for a delete, every line of the file. The cap is for one change, not a total over several. A change that touches more lines asks. A value outside the range is ignored with a warning, and the value from the layer below is kept. |
+| `policy.patch_auto_max_lines` | `200` | A whole number from `1` to `10000` | Global; a project file may lower it, and raise it only after trust | The most lines one patch may touch and still apply without asking, as a total over all its files: lines added and removed together, or, for a delete, every line of the file. The cap is a total for the whole patch, not a limit per file, and it does not add up across separate patches. A patch that touches more lines asks. A value outside the range is ignored with a warning, and the value from the layer below is kept. |
 | `policy.require_approval_for_commands` | `true` | `true` or `false` | Global; a project file may set `true` | Whether running a command asks for your approval first. Some commands always ask. See below. |
 | `policy.allow_session_scoped_grants` | `true` | `true` or `false` | Global; a project file may set `false` | Whether an approval can be granted for the rest of the session, not only once. Only commands can be granted: a file change and a shell are never granted. Grants are also off while another Kirsch is running in the same workspace. |
 | `policy.env_passthrough` | `[]` | A list of variable names | Global | Extra environment variables passed to commands the agent runs, on top of `PATH`, `HOME`, and `LANG`. Names ending in `_TOKEN`, `_KEY`, or `_SECRET`, and names starting with `AWS_`, are removed even when listed. The match is case-sensitive: only the upper-case forms are matched, so a listed `my_token` reaches the command, and other secret-looking names, such as `GITHUB_PAT`, are not matched either. |
@@ -338,15 +338,17 @@ Whatever the level, these always ask:
 - a path that matches `policy.patch_ask_paths`, or the built-in list below;
 - a path outside `policy.patch_auto_paths`;
 - a change to a file's mode, or a new file made executable;
-- a change that touches more than `policy.patch_auto_max_lines` lines. The cap
-  is for one change, not a total over several. For an edit it counts the lines
+- a patch that touches more than `policy.patch_auto_max_lines` lines. The cap
+  is a total over all the files in the patch, not a limit per file, and it does
+  not add up across separate patches. For an edit it counts the lines
   added and removed (a line you replace counts twice, once removed and once
   added). For a delete it counts every line the file holds now, whatever the
   change says, because a delete removes the whole file. A rename counts its edits
   the same way, plus the lines of a file it replaces. A file that cannot be read,
   is binary or is over 4 MiB makes a delete or a rename onto it ask;
 - a change to several files, unless every file in it would be applied without
-  asking;
+  asking. The line total above is checked as well, so a patch can ask when each
+  file alone would pass but together they go over the cap;
 - a rename, which is checked on both its old path and its new path;
 - a change in which two files resolve to the same file: the same name, a
   different case, the composed and decomposed Unicode forms of a name (NFC and

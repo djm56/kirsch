@@ -2,7 +2,7 @@
 
 How Kirsch decides whether a file change the agent proposes shows a card and waits, applies at once, or is refused. By default every change waits for you, and with no configuration that is still true. This page covers the setting that changes it, the paths and sizes that always ask, what is always refused, and a recommended safe setup. File locations and trust are on [Configuration](Configuration); commands are on [Command approvals](Command-approvals). The exact reference is in [`doc/configuration.md`](https://github.com/djm56/kirsch/blob/main/doc/configuration.md#patch-approval-levels).
 
-> **Version note.** Patch approval levels, `/patches` and the build and CI ask list were added after v0.1.5 (see *Unreleased* in the [changelog](https://github.com/djm56/kirsch/blob/main/CHANGELOG.md)). A v0.1.5 build does not read these keys and asks for every patch.
+> **Version note.** Patch approval levels, `/patches` and the build and CI ask list are in the code after v0.1.5 and will ship in v0.2.0 (see *Unreleased* in the [changelog](https://github.com/djm56/kirsch/blob/main/CHANGELOG.md)). A v0.1.5 build ignores these keys and asks for every patch. Project trust, which some examples below rely on, is also after v0.1.5; the [Configuration](Configuration) page has its note.
 
 ## The four levels
 
@@ -23,7 +23,7 @@ All three apply at every level above `ask`.
 
 - **`policy.patch_auto_paths`.** Where automatic approval applies, as globs relative to the workspace. The default is the whole workspace (`["**"]`). A change that touches a path outside these globs asks. An empty list, or one with no usable entry, is ignored with a warning and the whole workspace is kept. To stop automatic approval, set `patch_approval = "ask"`.
 - **`policy.patch_ask_paths`.** Globs that always ask, at every level. The default is `[]`, but a built-in list of build and CI files is always on it, and your entries are added. There is no key to remove a built-in entry.
-- **`policy.patch_auto_max_lines`.** The most lines one change may touch and still apply without asking, from `1` to `10000`, `200` by default. An edit counts lines added and removed, so a line you replace counts twice. A delete counts every line the file holds. The cap is for one change, not a total over several.
+- **`policy.patch_auto_max_lines`.** The most lines one patch may touch, in total over all its files, and still apply without asking, from `1` to `10000`, `200` by default. An edit counts lines added and removed, so a line you replace counts twice. A delete counts every line the file holds. The cap is a total for the whole patch, not a limit per file: ten files of 30 lines each is 300 and asks. It does not add up across separate patches.
 
 ### The built-in `patch_ask_paths` list
 
@@ -56,8 +56,8 @@ Whatever the level, a change shows a card when:
 - a path matches `policy.patch_ask_paths` or the built-in list;
 - a path is outside `policy.patch_auto_paths`;
 - it changes a file's mode (a patch with `old mode` and `new mode` lines), or creates a file with an execute bit, because an executable bit can make a file run that did not before;
-- it touches more than `policy.patch_auto_max_lines` lines;
-- it changes several files, unless every file in it would be applied without asking;
+- it touches more than `policy.patch_auto_max_lines` lines, counted as a total over all the files in the patch;
+- it changes several files, unless every file in it would be applied without asking. The line total is checked as well, so a patch can ask even when each file alone would pass, because together they go over the cap;
 - it is a rename: both the old and the new path are checked;
 - it deletes, or renames onto, a file that cannot be counted: unreadable, binary, or over 4 MiB;
 - this Kirsch does not hold the workspace lock: a second Kirsch in the same workspace, a lock check that failed, or a Kirsch that has not taken the lock yet. `/patches` and `/status` then say so;

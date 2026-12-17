@@ -175,8 +175,8 @@ Read/search/git-read tools: allowed by default, workspace-confined
 apply_patch:                 approval, unless the patch level approves it (default ask)
 run_command:                 allowlist match → run silently; otherwise approval
 Command allowlist (default):
-  go test*, go vet*, go build*, php -l*, composer test, vendor/bin/phpunit*,
-  npm test, npm run build, git status, git log*
+  go build, go test, git log, ls   (each exact, with nothing after it;
+  internal/policy/policy.go, New)
 Path denylist:
   .env, .env.*, *.pem, *.key, id_rsa, id_dsa, id_ecdsa, id_ed25519,
   .git/**, .kirsch/**, .ssh/**
@@ -188,7 +188,7 @@ The path denylist is matched on the cleaned workspace-relative path: each segmen
 
 ### Command allowlist entries and splitting
 
-The default allowlist above is the built-in set. `[policy] allow` (§5) adds entries to it and never removes one. *Amendment 110.*
+The default allowlist above is the built-in set: exactly `go build`, `go test`, `git log` and `ls`, each matching only itself. `git diff` came off the list in amendment 113 (CHANGELOG, Unreleased, Changed). `[policy] allow` (§5) adds entries to it and never removes one. *Amendment 110.*
 
 - **Entry form.** An entry is an argv prefix written as words separated by spaces, with no quoting. A last word of `*` (a trailing ` *`) makes the entry extendable: it matches any argv that starts with the prefix, including the bare prefix. Without it a segment matches the entry only when the segment is exactly that argv; exactness holds per segment, so an exact entry `ls -a` allows `ls -a && ls -a` and does not allow `ls -a && ls -l`. *Wildcards (amendment 118, which amends amendment 110 (4)):* every other word that holds `*`, `?`, `[` or a backslash is a glob read by Go's `path.Match`, and matches exactly one argv element, never across `/` and never across two elements; a word with none of them matches only itself.
 - **Refused entries.** An entry is refused with a warning naming it, and is not used, when it is empty, is a bare `*`, has a wildcard in its first word, holds a malformed bracket pattern (`path.ErrBadPattern`), has a shell or runner as its first word (the same test that makes a command always ask: it looks the base name up in a named set of shells and of runners that start the command in their arguments, such as `env`, `timeout` or `sudo`, after full Unicode case folding, so `BASH`, `/usr/bin/Zsh` and the non-ASCII spellings APFS was probed to resolve to a listed name (amendment 110 (3)) count; a shell or runner the set does not name, a renamed or symlinked copy, and an interpreter that can run code, such as `python`, do not), or could never match because its prefix holds a separator, an operator or newline inside text, `$(`, a backtick or `eval`.
