@@ -98,7 +98,8 @@ var _ provider.Provider = (*Client)(nil)
 
 // usesOpenCodeSession reports whether requests carry x-opencode-session: the
 // built-in endpoint named "opencode", or any endpoint whose base_url is on an
-// opencode.ai host. The header goes to no other host.
+// opencode.ai host. The endpoint named "opencode" sends it wherever its
+// base_url points; no other endpoint sends it.
 func usesOpenCodeSession(endpoint, baseURL string) bool {
 	return endpoint == "opencode" || config.IsOpenCodeHost(baseURL)
 }

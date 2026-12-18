@@ -91,13 +91,13 @@ the client's own User-Agent and an `x-opencode-session` header holding a stable
 ID per conversation (https://opencode.ai/docs/go/#where-can-i-use-it). Kirsch
 sends `User-Agent: kirsch/<version>` and one random session ID per Kirsch
 session, reused when that session is resumed, so routing and prompt caching
-stay on one conversation. The header is sent to every endpoint named
-`opencode` and to every endpoint whose `base_url` host is `opencode.ai` or a
-subdomain of it, whatever its name, and to no other host. The session ID is not a secret and is never derived
-from the key. Neither the User-Agent nor the session ID is a config key, so no
-config file can set them. Without it the gateway returns
-400 `MissingSessionID`, which Kirsch surfaces as a configuration error rather
-than retrying.
+stay on one conversation. The header is sent to the endpoint named `opencode`,
+wherever its `base_url` points, and to any endpoint whose `base_url` host is
+`opencode.ai` or a subdomain of it, whatever its name. No other endpoint gets
+it. The session ID is not a secret and is never derived from the key. Neither
+the User-Agent nor the session ID is a config key, so no config file can set
+them. Without it the gateway returns 400 `MissingSessionID`, which Kirsch
+surfaces as a configuration error rather than retrying.
 
 **Trust boundary.** The whole `[provider]` section is honoured only from the
 global config file and from command-line flags. That covers
