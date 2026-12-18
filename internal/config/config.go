@@ -1149,6 +1149,22 @@ func (e EndpointConfig) ResolveKey(getenv func(string) string) (key, source stri
 	return "", ""
 }
 
+// IsOpenCodeHost reports whether baseURL points at OpenCode's gateway: its
+// hostname, lower-cased and without the port, is opencode.ai or a subdomain of
+// it. The gateway needs the x-opencode-session header and the ADR 0008
+// data-flow notice applies, whatever the endpoint is named. A URL that does not
+// parse, or has no host, is false. The match is on whole DNS labels, so
+// evilopencode.ai and opencode.ai.evil.com are false, and userinfo cannot
+// change the hostname url.Hostname returns.
+func IsOpenCodeHost(baseURL string) bool {
+	u, err := url.Parse(baseURL)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	return host == "opencode.ai" || strings.HasSuffix(host, ".opencode.ai")
+}
+
 // ValidateBaseURL checks an endpoint base_url. ADR 0008.
 //
 // The URL must parse and carry no userinfo. The scheme must be https or

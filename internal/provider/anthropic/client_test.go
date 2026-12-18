@@ -254,6 +254,91 @@ func TestClientHeadersAnthropicXAPIKey(t *testing.T) {
 	}
 }
 
+// redirectTransport sends every request to the test server whatever its URL
+// names, so a test can give an endpoint a real-looking base_url (opencode.ai)
+// without any network traffic. It records the host each request was meant for.
+type redirectTransport struct {
+	target *httptest.Server
+	hosts  []string
+}
+
+func (rt *redirectTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	rt.hosts = append(rt.hosts, r.URL.Hostname())
+	r2 := r.Clone(r.Context())
+	r2.URL.Scheme = "http"
+	r2.URL.Host = strings.TrimPrefix(rt.target.URL, "http://")
+	return http.DefaultTransport.RoundTrip(r2)
+}
+
+// TestClientSessionHeaderFollowsHost: x-opencode-session goes to an endpoint
+// named "opencode" and to any endpoint on an opencode.ai host, and to no other
+// host. A renamed endpoint on opencode.ai is the case that used to fail with
+// MissingSessionID.
+func TestClientSessionHeaderFollowsHost(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		endpoint string
+		baseURL  string
+		want     bool
+	}{
+		{"named opencode on opencode.ai", "opencode", "https://opencode.ai/zen/go/v1", true},
+		{"renamed endpoint on opencode.ai", "glm", "https://opencode.ai/inference/go/anthropic/v1", true},
+		{"renamed endpoint on a subdomain", "glm", "https://api.opencode.ai/v1", true},
+		{"named opencode on a foreign host", "opencode", "https://example.com/v1", true},
+		{"foreign host", "glm", "https://example.com/v1", false},
+		{"look-alike suffix", "glm", "https://evilopencode.ai/v1", false},
+		{"look-alike prefix", "glm", "https://opencode.ai.evil.com/v1", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &recorder{}
+			srv := serve(t, rec, sse(fixtureSSE(t)))
+			rt := &redirectTransport{target: srv}
+			c := newClient(t, srv, tc.endpoint, &sleeps{}, func(o *Options) {
+				o.BaseURL = tc.baseURL
+				o.HTTPClient = &http.Client{Transport: rt}
+			})
+			if _, err := run(t, c); err != nil {
+				t.Fatal(err)
+			}
+			r, _ := rec.get(0)
+			got := r.Header.Get("X-Opencode-Session")
+			if tc.want && got != "sess-abc" {
+				t.Errorf("x-opencode-session = %q, want sess-abc", got)
+			}
+			if !tc.want && got != "" {
+				t.Errorf("x-opencode-session sent to host %v", rt.hosts)
+			}
+		})
+	}
+}
+
+// TestNewRequiresSessionForOpenCodeHost: an opencode.ai endpoint with no
+// session id is refused whatever its name; a foreign host needs none.
+func TestNewRequiresSessionForOpenCodeHost(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		endpoint string
+		baseURL  string
+		wantErr  bool
+	}{
+		{"renamed on opencode.ai", "glm", "https://opencode.ai/v1", true},
+		{"renamed on a subdomain", "glm", "https://api.opencode.ai/v1", true},
+		{"named opencode", "opencode", "https://opencode.ai/v1", true},
+		{"foreign host", "glm", "https://example.com/v1", false},
+		{"look-alike", "glm", "https://evilopencode.ai/v1", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := New(Options{
+				Endpoint: tc.endpoint, BaseURL: tc.baseURL, Auth: "x-api-key",
+				APIKey: testKey, KeyEnv: "OPENCODE_API_KEY", Version: "1",
+			})
+			if (err != nil) != tc.wantErr {
+				t.Errorf("New err = %v, wantErr %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
 // TestClientSessionHeaderReusedAcrossRequests: the same x-opencode-session
 // value is sent for every request from one Client, and a MissingSessionID
 // response surfaces as a config error.
