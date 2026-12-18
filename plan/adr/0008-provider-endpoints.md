@@ -91,7 +91,9 @@ the client's own User-Agent and an `x-opencode-session` header holding a stable
 ID per conversation (https://opencode.ai/docs/go/#where-can-i-use-it). Kirsch
 sends `User-Agent: kirsch/<version>` and one random session ID per Kirsch
 session, reused when that session is resumed, so routing and prompt caching
-stay on one conversation. The session ID is not a secret and is never derived
+stay on one conversation. The header is sent to every endpoint named
+`opencode` and to every endpoint whose `base_url` host is `opencode.ai` or a
+subdomain of it, whatever its name, and to no other host. The session ID is not a secret and is never derived
 from the key. Neither the User-Agent nor the session ID is a config key, so no
 config file can set them. Without it the gateway returns
 400 `MissingSessionID`, which Kirsch surfaces as a configuration error rather
@@ -216,7 +218,8 @@ the provider and agent packages' exported surfaces.
   tolerate missing optional fields.
 - **Data flow.** Using `opencode` sends prompts and file contents to OpenCode's
   gateway and to whoever hosts the chosen model, not to Anthropic. Onboarding
-  and `/status` must say so.
+  and `/status` must say so. The same holds for any endpoint whose `base_url`
+  host is `opencode.ai` or a subdomain of it, whatever its name.
 - **Usage limits.** The subscription's 5-hour limit is 20% of the monthly
   limit, and the weekly limit is 50%. A 429 caused by an exhausted limit can
   mean a lockout of hours or days. It must be surfaced as such, not retried as

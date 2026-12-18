@@ -60,14 +60,14 @@ func (e *Error) Unwrap() error {
 
 // Options configures a Client. The caller resolves the key (config.ResolveKey).
 type Options struct {
-	Endpoint      string // endpoint name; "opencode" adds x-opencode-session
+	Endpoint      string // endpoint name; x-opencode-session is added for the name "opencode" or a BaseURL on an opencode.ai host
 	BaseURL       string // must pass config.ValidateBaseURL
 	Auth          string // "x-api-key" or "bearer"
 	APIKey        string // never logged, never in an error
 	KeyEnv        string // unprefixed variable name, for the onboarding message
 	PromptCaching bool
 	Version       string                                            // Kirsch version; User-Agent is kirsch/<Version>
-	SessionID     string                                            // required when Endpoint == "opencode"
+	SessionID     string                                            // required for the name "opencode" or an opencode.ai BaseURL
 	HTTPClient    *http.Client                                      // nil: a new client; never mutated; a Transport that follows redirects bypasses the refusal
 	Log           *telemetry.Logger                                 // nil: disabled
 	Sleep         func(ctx context.Context, d time.Duration) error  // nil: a timer that honours ctx; a non-cancellation error from Sleep fails the stream as KindUnavailable
@@ -96,6 +96,13 @@ type Client struct {
 
 var _ provider.Provider = (*Client)(nil)
 
+// usesOpenCodeSession reports whether requests carry x-opencode-session: the
+// built-in endpoint named "opencode", or any endpoint whose base_url is on an
+// opencode.ai host. The header goes to no other host.
+func usesOpenCodeSession(endpoint, baseURL string) bool {
+	return endpoint == "opencode" || config.IsOpenCodeHost(baseURL)
+}
+
 // New constructs a Client or returns an error. No error text may contain the key.
 func New(o Options) (*Client, error) {
 	if err := config.ValidateBaseURL(o.BaseURL); err != nil {
@@ -107,7 +114,7 @@ func New(o Options) (*Client, error) {
 	if o.APIKey == "" {
 		return nil, errors.New("api_key is required")
 	}
-	if o.Endpoint == "opencode" && o.SessionID == "" {
+	if usesOpenCodeSession(o.Endpoint, o.BaseURL) && o.SessionID == "" {
 		return nil, errors.New("session_id is required for opencode endpoint")
 	}
 	if o.Version == "" {
@@ -321,7 +328,7 @@ func (c *Client) doRequest(ctx context.Context, reqBody []byte) (*http.Response,
 	} else {
 		httpReq.Header.Set("Authorization", "Bearer "+c.key)
 	}
-	if c.endpoint == "opencode" {
+	if usesOpenCodeSession(c.endpoint, c.baseURL) {
 		httpReq.Header.Set("x-opencode-session", c.sessionID)
 	}
 	return c.httpClient.Do(httpReq)

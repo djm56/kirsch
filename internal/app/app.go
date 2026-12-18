@@ -2256,7 +2256,7 @@ func (a *App) StatusInfo(getenv func(string) string) tui.StatusInfoMsg {
 		CompactEndpoint:    compactEndpoint,
 		CompactModel:       compactModel,
 		CompactUnusable:    compactUnusable,
-		ShowDataFlowNotice: dataFlowNotice(epName, compactEndpoint, compactUnusable),
+		ShowDataFlowNotice: a.dataFlowNotice(epName, compactEndpoint, compactUnusable),
 		DirtyCount:         dirtyCount,
 		SessionID:          sessionID,
 		TokensIn:           tokensIn,
@@ -2365,7 +2365,7 @@ func (a *App) onboardingFor(epName string, getenv func(string) string) (msg tui.
 		Endpoint:     epName,
 	}
 	compactEndpoint, _, compactUnusable := a.compactRoleFor(getenv, epName, ep.Model)
-	msg.ShowDataFlowNotice = dataFlowNotice(epName, compactEndpoint, compactUnusable)
+	msg.ShowDataFlowNotice = a.dataFlowNotice(epName, compactEndpoint, compactUnusable)
 	say = msg.NoAPIKey || msg.UnknownModel || msg.ShowDataFlowNotice
 	return msg, say, true
 }
@@ -3714,15 +3714,27 @@ func (a *App) compactRoleFor(getenv func(string) string, mainName, mainModel str
 // dataFlowNotice reports whether the ADR 0008 notice shows: when the main
 // endpoint is opencode, or when the compact endpoint is opencode and usable,
 // so the summary request goes there. An unusable compact endpoint is not the
-// one the summary goes to (main is). Every surface that shows the notice,
-// /status and the onboarding screen, decides through this one rule
-// (amendment 109 (8)).
-func dataFlowNotice(mainName, compactName string, compactUnusable bool) bool {
+// one the summary goes to (main is). An endpoint is opencode when it is named
+// "opencode" or its base_url is on an opencode.ai host. Every surface that
+// shows the notice, /status and the onboarding screen, decides through this one
+// rule (amendment 109 (8)).
+func (a *App) dataFlowNotice(mainName, compactName string, compactUnusable bool) bool {
 	serving := compactName
 	if compactUnusable {
 		serving = mainName
 	}
-	return mainName == "opencode" || serving == "opencode"
+	return a.isOpenCodeEndpoint(mainName) || a.isOpenCodeEndpoint(serving)
+}
+
+// isOpenCodeEndpoint reports whether the endpoint called name is named
+// "opencode" or has a base_url on an opencode.ai host. A name missing from the
+// config is opencode by name only.
+func (a *App) isOpenCodeEndpoint(name string) bool {
+	if name == "opencode" {
+		return true
+	}
+	ep, ok := a.cfg.Provider.Endpoints[name]
+	return ok && config.IsOpenCodeHost(ep.BaseURL)
 }
 
 // buildCompactModel builds the model for the separate compact endpoint named

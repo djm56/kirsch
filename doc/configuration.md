@@ -228,7 +228,7 @@ and `prompt_caching` default to off.
 
 | Key | Default for `opencode` / `anthropic` | Valid values | Scope | What it does |
 |---|---|---|---|---|
-| `provider.<name>.base_url` | `https://opencode.ai/inference/go/anthropic/v1` / `https://api.anthropic.com/v1` | Required for a new endpoint. An `https` URL with any host. An `http` URL only on `localhost`, an IPv4 address in the `127.x.x.x` range, written in full, such as `127.0.0.1`, or `[::1]`. No username or password in the URL. | Global | The address Kirsch sends model requests to. |
+| `provider.<name>.base_url` | `https://opencode.ai/inference/go/anthropic/v1` / `https://api.anthropic.com/v1` | Required for a new endpoint. An `https` URL with any host. An `http` URL only on `localhost`, an IPv4 address in the `127.x.x.x` range, written in full, such as `127.0.0.1`, or `[::1]`. No username or password in the URL. | Global | The address Kirsch sends model requests to. When the host is `opencode.ai` or a subdomain of it, Kirsch sends the `x-opencode-session` header and shows the data-flow notice, whatever the endpoint is named. |
 | `provider.<name>.auth` | `x-api-key` / `x-api-key` | Required for a new endpoint. `x-api-key` or `bearer`. | Global | How the API key is sent with each request. |
 | `provider.<name>.api_key_env` | `OPENCODE_API_KEY` / `ANTHROPIC_API_KEY` | Required for a new endpoint. A variable name. | Global | The name of the environment variable that holds the key. Never the key itself. |
 | `provider.<name>.model` | `minimax-m3` / `claude-sonnet-5-5` | Required for a new endpoint. A model name the endpoint accepts. | Global | The model named in each request. |

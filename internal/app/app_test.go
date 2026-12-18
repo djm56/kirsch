@@ -2909,6 +2909,43 @@ func TestStatusInfoDataFlowNoticeOpencodeOnly(t *testing.T) {
 	}
 }
 
+// TestDataFlowNoticeFollowsBaseURLHost: the ADR 0008 notice shows for an
+// endpoint named "opencode" or one whose base_url host is opencode.ai or a
+// subdomain, whatever it is named, and not for a foreign or look-alike host.
+func TestDataFlowNoticeFollowsBaseURLHost(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		epName  string
+		baseURL string
+		want    bool
+	}{
+		{"renamed endpoint on opencode.ai", "glm", "https://opencode.ai/inference/go/anthropic/v1", true},
+		{"renamed endpoint on a subdomain", "glm", "https://api.opencode.ai/v1", true},
+		{"named opencode on a foreign host", "opencode", "https://example.com/v1", true},
+		{"foreign host", "glm", "https://example.com/v1", false},
+		{"look-alike host", "glm", "https://evilopencode.ai/v1", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.Config{
+				Provider: config.ProviderConfig{
+					Default: tc.epName,
+					Endpoints: map[string]config.EndpointConfig{
+						tc.epName: {BaseURL: tc.baseURL, APIKeyEnv: "TEST_API_KEY", Model: "claude-sonnet-5-5"},
+					},
+				},
+			}
+			a := testAppWithConfig(t, cfg, newCollector(0))
+			defer a.Close()
+			if got := a.dataFlowNotice(tc.epName, tc.epName, false); got != tc.want {
+				t.Errorf("dataFlowNotice = %v, want %v", got, tc.want)
+			}
+			if got := a.dataFlowNotice("other", tc.epName, false); got != tc.want {
+				t.Errorf("dataFlowNotice with the endpoint as compact = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 // TestStatusInfoShowsAccumulatedTokens verifies that StatusInfo reports
 // accumulated session token totals correctly. Direct test of the accumulation
 // path: simulating two usage events that accumulate into totals.

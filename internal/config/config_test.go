@@ -477,6 +477,38 @@ func TestValidateBaseURL(t *testing.T) {
 	}
 }
 
+// TestIsOpenCodeHost pins the host rule that decides the x-opencode-session
+// header and the data-flow notice: opencode.ai or a subdomain, on whole labels.
+func TestIsOpenCodeHost(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		url  string
+		want bool
+	}{
+		{"apex", "https://opencode.ai/zen/go/v1", true},
+		{"upper case", "https://OPENCODE.AI/v1", true},
+		{"subdomain", "https://api.opencode.ai/v1", true},
+		{"with port", "https://opencode.ai:8443/v1", true},
+		{"subdomain with port", "https://api.opencode.ai:8443/v1", true},
+		{"look-alike suffix", "https://evilopencode.ai/v1", false},
+		{"look-alike prefix", "https://opencode.ai.evil.com/v1", false},
+		{"userinfo names opencode", "https://opencode.ai@evil.com/v1", false},
+		{"userinfo with opencode host", "https://evil.com@opencode.ai/v1", true},
+		{"path names opencode", "https://evil.com/opencode.ai/v1", false},
+		{"anthropic", "https://api.anthropic.com/v1", false},
+		{"localhost", "http://localhost:8080/v1", false},
+		{"garbage", "not a url", false},
+		{"unparseable", "http://[::1", false},
+		{"empty", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsOpenCodeHost(tc.url); got != tc.want {
+				t.Errorf("IsOpenCodeHost(%q) = %v, want %v", tc.url, got, tc.want)
+			}
+		})
+	}
+}
+
 // TestResolveKey tests the ResolveKey method.
 func TestResolveKey(t *testing.T) {
 	e := EndpointConfig{APIKeyEnv: "OPENCODE_API_KEY"}
