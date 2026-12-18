@@ -16,7 +16,6 @@ The operator paused development on 2026-12-17 and resumes the following week. Wh
 - m6-d20 (docs and wiki pages, Common setups, the example-loading test) is built on branch `task/2026-12-17-kirsch-m6-d20-docs-wiki/main` and delivered as one PR (see `gh pr list --repo djm56/kirsch`). Once that PR is merged, the next action is publishing the wiki pages.
 - m6-d14 and m6-d15 are not started.
 - 2026-12-18: PR #12 merged — `x-opencode-session` header and the ADR 0008 data-flow notice now follow the endpoint's `base_url` host (`opencode.ai` or a subdomain) as well as the name `opencode`, so user-named OpenCode endpoints work with `/model`. Mission 2026-12-18-kirsch-opencode-session-header; outside the milestone plan, raised from the operator's config.
-- 2026-12-18: the M6 hand acceptance tests were run (`plan/milestones/milestone-6.md:63-71`). Two boxes stay unticked: the m6-d19 `require_approval_for_patches` alias (`:70`) and the m6-d20 wiki examples (`:71`).
 
 **The exact next action**
 
