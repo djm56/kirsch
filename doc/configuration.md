@@ -221,6 +221,9 @@ Keys are written with their full dotted name, as they appear in the file.
 | `provider.retry_attempts` | `3` | A whole number from `1` to `6` | Global; a project file may lower it, and raise it only after trust | The number of requests one model call may send, the first included, so `3` is two retries. A value outside the range is ignored with a warning. |
 | `provider.request_timeout_seconds` | `600` | A whole number from `30` to `3600` | Global; a project file may change it only after trust | How long a model request may go with no bytes arriving before it fails with `no data from the provider for N s`. It covers the wait for the reply to begin and each gap between the pieces of the reply. It is a stall timeout, not a cap on the whole reply: a long reply that keeps arriving is never cut by it. A request that stalls before the reply begins is retried, within `provider.retry_attempts`, like other network failures; one that stalls partway through a reply is not retried. A value outside the range is ignored with a warning. |
 
+How endpoints are used, and how the wire format and data flow work, is explained in
+[Providers and models](providers.md).
+
 Each endpoint has the fields below. The built-in endpoints are
 `opencode` and `anthropic`, and the table gives their defaults. You may define
 endpoints under other names. A new endpoint has no defaults for the fields the
@@ -243,7 +246,8 @@ names a different one.
 ### `[models]`
 
 Each `[models]` key names an endpoint from `[provider]`. The value is the
-endpoint's name, not a model name. A key that names no endpoint stops startup
+endpoint's name, not a model name. [Providers and models](providers.md#roles)
+explains how each role is chosen. A key that names no endpoint stops startup
 with an error that gives the key and the value, for example
 `models.compact = "nope"; endpoint does not exist`. `models.main` sends every model
 request, except a compaction's summary request when `models.compact` is set, and
@@ -838,7 +842,9 @@ works as the `[compaction]` rule above does.
 Kirsch carries a built-in table of models: each model's context window, output
 limit and pricing. Your `models.toml` file adds rows to that table, or replaces
 a built-in row with the same `id`. A replacement replaces the whole row, so
-write every field the row needs. Kirsch reads the file when it starts.
+write every field the row needs. Kirsch reads the file when it starts. How the
+catalog is used to size requests is explained in
+[Providers and models](providers.md#the-model-catalog).
 
 Each row is a `[[model]]` table. Rates are USD per million tokens. Kirsch
 checks each key as follows:

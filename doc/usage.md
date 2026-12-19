@@ -90,7 +90,8 @@ limit, its pricing, and the roles that send requests to it. It reads
 `models.toml` in the same folder. That folder is `$XDG_CONFIG_HOME/kirsch`, or
 `~/.config/kirsch` when `XDG_CONFIG_HOME` is unset. It never reads a project
 file, and it does not look for a workspace, so it works outside a Git
-repository. `--workspace` has no effect on it.
+repository. `--workspace` has no effect on it. The endpoints, the catalog and the
+roles these rows show are explained in [Providers and models](providers.md).
 
 This example was captured on 2026-12-15 from a folder outside any repository,
 with no `config.toml` and no `models.toml`, so the built-in table is used:
@@ -501,7 +502,8 @@ off.
 ## When the main endpoint fails
 
 If a request to `main` fails and `[models].fallback` names an endpoint with its
-API key set, Kirsch sends the request once more to that endpoint. Before its reply,
+API key set, Kirsch sends the request once more to that endpoint. The rules for the
+list are in [Providers and models](providers.md#fallback). Before its reply,
 the transcript shows one notice. When the fallback answers, the notice reads, for
 example, `· fake failed (auth); fake2 answered (fake2-model)`, where `fake` is `main`
 and `fake2` is the fallback. When the fallback fails too, it reads
@@ -629,6 +631,8 @@ says what to do when the notice appears.
 ---
 
 ## Switching model mid-session
+
+How endpoints and roles fit together is in [Providers and models](providers.md#switching-model-during-a-session).
 
 `/model` opens a list of the endpoints that have an API key set, one row each,
 shown as `endpoint/model`. The current endpoint is marked `(current)`. Up and
