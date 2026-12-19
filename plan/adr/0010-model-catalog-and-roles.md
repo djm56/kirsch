@@ -47,3 +47,21 @@ Once this ADR is accepted, Kirsch adopts the following.
 - **Fixed role count.** The role set may not fit a future need. The plan allows no fourth role.
 - Re-read against the code before the milestone that builds it. The catalog and role types are reshaped by M6, and the milestones after M6 build on them.
 - The Status lines of ADR 0003 and ADR 0008 now disagree with this ADR's supersession until the operator updates them. *Done 2026-11-25 (mission-20261125-01): both Status lines now name this ADR.*
+
+## Addendum — 2026-12-19 (m6-d14, mission 2026-12-19-kirsch-m6-d14-docs-adr)
+
+This addendum records how the code at m6-d14 differs from the Context and Decision text above. The original text is kept as written; where the two disagree, this addendum governs.
+
+**Where the catalog lives.** Context places the model facts in `internal/provider/models.go`. That file does not exist. The catalog is in `internal/model`: `catalog.go` (the rows, the embedded snapshot, `Load` and `Lookup`), `roles.go` (the roles and `Resolve`) and `models.toml` (the embedded snapshot). The package imports no other internal package.
+
+**The user file.** Decision 2 gives the user file as `~/.config/kirsch/models.toml`. The path comes from `config.ModelsPath` (`internal/config/config.go:1346`), which names `models.toml` in the folder of the global config. That folder is `$XDG_CONFIG_HOME/kirsch` when `XDG_CONFIG_HOME` is set, and `~/.config/kirsch` when it is not. A missing file means the embedded catalog alone. A row in the file replaces the embedded row with the same `id` as a whole row, and a new `id` is added (`model.Load`, `catalog.go:197`).
+
+**Unknown models.** An `id` the catalog does not hold gets the fallback row, as Decision 2 says, with these figures: a context window of at most 128,000 tokens (`ConservativeBudget`, `catalog.go:386`), an output limit of 16,384 (`UnknownModelMaxOutput`, `catalog.go:43`) and unknown pricing.
+
+**Roles and fallback.** Decision 3 holds. `compact` and `quick` return `main` when unset (`Roles.Endpoint`, `internal/model/roles.go:41`), and a role that names an unknown endpoint is refused by `Config.Validate` (`internal/config/config.go:1249`). Decision 4 holds, with two rules it does not state: a `fallback` entry must not repeat an earlier entry, and must not be the main endpoint (`config.go:1262`). `App.resolveFallback` (`internal/app/app.go:3964`) takes the first entry whose endpoint exists, whose key resolves and whose provider builds.
+
+**Precedence.** `[models].main` wins over `[provider].default` (`Config.MainEndpoint`, `config.go:1362`), as the Consequences note on precedence settles. That note also says `kirsch doctor` warns when the two name different endpoints. No such warning is in the code at this commit: `internal/doctor` reads `MainEndpoint()` (`probes.go:215`) and does not compare it with `[provider].default`. The warning is open.
+
+**Figures.** Figures change only by editing `models.toml` or the user file, as the Consequences note on embedded figures says. `kirsch models` lists the catalog and has no refresh subcommand (`cmd/kirsch/models.go`).
+
+**User documentation.** The endpoints, the catalog, the roles, fallback and the data flow of each endpoint are explained for users in [`doc/providers.md`](../../doc/providers.md).
