@@ -125,6 +125,9 @@ func TestWorkspacePathCheck(t *testing.T) {
 		{"sub/../../x", false},
 		{"sub/../README.md", false}, // no symlink, but any ".." component fails
 		{"a/b/..", false},
+		{"a//..", false}, // a doubled slash does not hide the component
+		{"x/../", false}, // a trailing slash does not hide it either
+		{"./..", false},
 		{"..x/y", true}, // not a ".." component
 		{"/etc/passwd", false},
 		{filepath.Dir(root), false},
@@ -146,11 +149,15 @@ func TestWorkspacePathCheck(t *testing.T) {
 		{filepath.Join(root, ".env"), false},
 	}
 	for _, tc := range cases {
-		if got := check(tc.word); got != tc.want {
+		if got := check("", tc.word); got != tc.want {
 			t.Errorf("check(%q) = %v, want %v", tc.word, got, tc.want)
 		}
+		// A "." cwd is the root: the same answer.
+		if got := check(".", tc.word); got != tc.want {
+			t.Errorf("check(\".\", %q) = %v, want %v", tc.word, got, tc.want)
+		}
 	}
-	if workspacePathCheck(nil)("x") {
+	if workspacePathCheck(nil)("", "x") {
 		t.Error("a nil workspace passed a word")
 	}
 }
@@ -181,12 +188,113 @@ func TestWorkspacePathCheckDotDotThroughSymlink(t *testing.T) {
 		filepath.Join(root, "link") + "/../x",
 		filepath.Join(ws.CanonicalRoot, "link") + "/../x",
 	} {
-		if check(word) {
+		if check("", word) {
 			t.Errorf("check(%q) passed, want a refusal", word)
 		}
 	}
-	if !check("plain/x") {
+	if !check("", "plain/x") {
 		t.Error("an ordinary word did not pass")
+	}
+}
+
+// cwdWorkspace builds a workspace whose sub folder holds a symlink foo aimed at
+// a folder outside the workspace, with no foo at the root, plus an ordinary file
+// sub/plain.txt and an ordinary root file root.txt. It returns the workspace.
+func cwdWorkspace(t *testing.T) *workspace.Workspace {
+	t.Helper()
+	root := t.TempDir()
+	outside := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "sub", "foo")); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"root.txt", filepath.Join("sub", "plain.txt")} {
+		if err := os.WriteFile(filepath.Join(root, f), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ws, err := workspace.Detect(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ws
+}
+
+// TestWorkspacePathCheckReadsWordsAgainstCwd: a relative word is checked as
+// Join(cwd, word). Closes m6-d18 W2: root/foo is absent and root/sub/foo is a
+// symlink out of the workspace, so with cwd "sub" the word "foo" must be refused,
+// while the same word with cwd at the root (where it is just a missing name)
+// passes. Ordinary files pass from either place, and a ".." component still fails
+// with a cwd set.
+func TestWorkspacePathCheckReadsWordsAgainstCwd(t *testing.T) {
+	ws := cwdWorkspace(t)
+	check := workspacePathCheck(ws)
+
+	for _, tc := range []struct {
+		name      string
+		cwd, word string
+		want      bool
+	}{
+		{"symlink out through cwd", "sub", "foo", false},
+		{"symlink out, dotted cwd form", "./sub", "foo", false},
+		{"symlink out, with a slash", "sub", "foo/x", false},
+		{"missing name at the root", "", "foo", true},
+		{"missing name, dot cwd", ".", "foo", true},
+		{"root file, cwd root", "", "root.txt", true},
+		{"root file, dot cwd", ".", "root.txt", true},
+		{"ordinary file in cwd subfolder", "sub", "plain.txt", true},
+		{"ordinary file reached from the root", "", "sub/plain.txt", true},
+		{"dot dot with a cwd set", "sub", "../root.txt", false},
+		{"dot dot inside with a cwd set", "sub", "a/../plain.txt", false},
+		{"cwd holding a dot dot", "sub/..", "root.txt", false},
+		{"absolute cwd", ws.Root, "root.txt", false},
+		{"absolute word ignores cwd", "sub", filepath.Join(ws.Root, "root.txt"), true},
+	} {
+		if got := check(tc.cwd, tc.word); got != tc.want {
+			t.Errorf("%s: check(%q, %q) = %v, want %v", tc.name, tc.cwd, tc.word, got, tc.want)
+		}
+	}
+}
+
+// TestCwdSymlinkThroughRunCommand: the m6-d18 W2 case through the App's own
+// policy and the adapter run_command holds. With an allow entry `cat *` and cwd
+// "sub", the word "foo" (a symlink out of the workspace) asks, while "plain.txt"
+// in the same folder is allowed and runs through run_command. (The ask case is
+// asserted on the policy, because an ask through run_command would wait for an
+// approval no test answers; TestRunCommandAsksPolicyWithItsCwd in internal/tool
+// covers that run_command passes the cwd.)
+func TestCwdSymlinkThroughRunCommand(t *testing.T) {
+	a, root := denyApp(t, func(p *config.PolicyConfig) {
+		p.Allow = []string{"cat *"}
+	})
+	if err := os.MkdirAll(filepath.Join(root, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(root, "sub", "foo")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "sub", "plain.txt"), []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	pol := appCommandPolicy{app: a}
+	if got, reason := pol.ForCommandIn("sub", []string{"cat", "foo"}); got != policy.DecisionAskUser {
+		t.Errorf("ForCommandIn(sub, cat foo) = %v (%s), want ask", got, reason)
+	}
+	if got, reason := pol.ForCommandIn("sub", []string{"cat", "plain.txt"}); got != policy.DecisionAllow {
+		t.Errorf("ForCommandIn(sub, cat plain.txt) = %v (%s), want allow", got, reason)
+	}
+	// With no cwd the word is read from the root, where foo does not exist.
+	if got, _ := pol.ForCommand([]string{"cat", "foo"}); got != policy.DecisionAllow {
+		t.Errorf("ForCommand(cat foo) = %v, want allow at the root", got)
+	}
+
+	res := invokeTool(context.Background(), a, "run_command", map[string]any{"argv": []string{"cat", "plain.txt"}, "cwd": "sub"})
+	if !res.OK {
+		t.Errorf("cat plain.txt in sub: %+v, want it to run", res)
 	}
 }
 

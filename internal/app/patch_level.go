@@ -5,10 +5,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
+	"syscall"
 
 	tea "github.com/charmbracelet/bubbletea"
 
@@ -314,8 +316,29 @@ func (a *App) describePatch(changes []patch.FileChange) (policy.PatchDescription
 // It returns an error wrapping fs.ErrNotExist when the file is absent, and an
 // error for a directory or other non-regular file, a file over
 // maxCountedFileBytes, a file holding a NUL byte (binary), and a read failure.
+//
+// abs MUST be a path that Workspace.Resolve returned: the #nosec G304 on the open
+// below rests on that, because countFileLines itself does not check that abs lies
+// inside the workspace or off the path denylist. Both callers, in describePatch,
+// pass the abs that patchPathSpellings took from Workspace.Resolve; a new caller
+// must do the same.
+//
+// The file is opened once and every check reads that open file (f.Stat, then a
+// read capped at maxCountedFileBytes+1), so the file cannot change between the
+// size check and the read. There is no Stat of the path before the open: that
+// would leave a window in which the path could be swapped for a named pipe, and
+// a plain read-only open of a pipe with no writer blocks. Instead the open is
+// O_NONBLOCK, which returns at once for a pipe, and the regular-file check is
+// made on the open file. O_NONBLOCK changes nothing for a regular file. It is
+// available on every target the repo builds (darwin and linux; internal/tool
+// already relies on Unix-only syscalls).
 func countFileLines(abs string) (int, error) {
-	info, err := os.Stat(abs)
+	f, err := os.OpenFile(abs, os.O_RDONLY|syscall.O_NONBLOCK, 0) // #nosec G304 -- abs is a Workspace.Resolve path (see the docblock)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = f.Close() }() // read-only: a close error loses nothing
+	info, err := f.Stat()
 	if err != nil {
 		return 0, err
 	}
@@ -325,9 +348,14 @@ func countFileLines(abs string) (int, error) {
 	if info.Size() > maxCountedFileBytes {
 		return 0, fmt.Errorf("%s is larger than %d bytes", abs, maxCountedFileBytes)
 	}
-	data, err := os.ReadFile(abs) // #nosec G304 -- resolved by workspace.Resolve
+	// One byte past the cap: a file that grew after the Stat is still refused, and
+	// the read is bounded whatever the file does.
+	data, err := io.ReadAll(io.LimitReader(f, maxCountedFileBytes+1))
 	if err != nil {
 		return 0, err
+	}
+	if len(data) > maxCountedFileBytes {
+		return 0, fmt.Errorf("%s is larger than %d bytes", abs, maxCountedFileBytes)
 	}
 	if bytes.IndexByte(data, 0) >= 0 {
 		return 0, fmt.Errorf("%s is binary", abs)

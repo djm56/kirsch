@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The path check on a wildcard-covered word reads a relative word against the folder the command runs in, not only the workspace root, so a symbolic link in a subfolder that points outside the workspace no longer matches the allow entry, and the command asks. When an allow wildcard covers a relative word and command approval is required, a command run in a folder that is absolute or holds `..` also asks. A program that changes folder from its own arguments (`make -C sub`, `git -C sub`) is still not followed.
+
+### Changed
+
+- `kirsch trust` warns about a project `policy.deny` that is not a list of strings, as the loader does.
+
 ## [0.2.0] — 2026-12-17
 
 ### Added

@@ -62,9 +62,17 @@ type AgentChoice struct {
 // agent profile is the one that decides the next command.
 type appCommandPolicy struct{ app *App }
 
-// ForCommand implements tool.CommandPolicy.
+// ForCommand implements tool.CommandPolicy. It decides as if the command ran at
+// the workspace root; run_command calls ForCommandIn.
 func (p appCommandPolicy) ForCommand(argv []string) (policy.Decision, string) {
 	return p.app.policy().ForCommand(argv)
+}
+
+// ForCommandIn implements tool.CommandPolicy: cwd is the folder the command runs
+// in, relative to the workspace root, and the path check reads relative words
+// against it.
+func (p appCommandPolicy) ForCommandIn(cwd string, argv []string) (policy.Decision, string) {
+	return p.app.policy().ForCommandIn(cwd, argv)
 }
 
 var _ tool.CommandPolicy = appCommandPolicy{}
@@ -126,16 +134,21 @@ func (a *App) buildPolicy(f agent.PolicyFlags) *policy.Policy {
 // ".." to where it points. Failing every such word closes that gap without
 // changing how the file tools resolve paths.
 //
-// A relative word is read against the workspace root, not against the cwd a
-// command runs in; a symlink in a subfolder that the cwd makes reachable is not
-// seen (a known limit, see amendment 118). An absolute word passes only when it
-// lies under the root (as given or canonical) and is then checked as the relative
-// path. A word that starts with "~" never passes: the argv is not run by a shell,
-// so nothing here can say what the program will make of it, and a home directory
-// is not the workspace. An empty word has no path to check and passes. A nil
-// workspace passes nothing. Every error is a refusal, so the command asks.
+// A relative word is read against cwd, the folder the command runs in (relative
+// to the root; "" or "." is the root): it is checked as the path
+// filepath.Join(cwd, word). A program normally finds a relative word from where it
+// runs, so a symlink in a subfolder that the cwd makes reachable is seen. Known
+// limit: a program that changes folder from its own arguments (`make -C sub`,
+// `git -C sub`, `tar -C sub` and the like) is not followed; the words after such a
+// flag are still read against cwd. An absolute
+// word passes only when it lies under the root (as given or canonical) and is
+// then checked as the relative path; cwd does not apply to it. A word that starts
+// with "~" never passes: the argv is not run by a shell, so nothing here can say
+// what the program will make of it, and a home directory is not the workspace. An
+// empty word has no path to check and passes. A nil workspace passes nothing.
+// Every error is a refusal, so the command asks.
 func workspacePathCheck(ws *workspace.Workspace) policy.PathCheck {
-	return func(word string) bool {
+	return func(cwd, word string) bool {
 		if ws == nil {
 			return false
 		}
@@ -149,6 +162,15 @@ func workspacePathCheck(ws *workspace.Workspace) policy.PathCheck {
 			return false
 		}
 		rel := word
+		if !filepath.IsAbs(word) && cwd != "" && cwd != "." {
+			// A ".." in cwd would let the join climb out; run_command passes
+			// filepath.Clean of the raw cwd input, which can still start with "..",
+			// so this check does not rely on cwd being safe.
+			if filepath.IsAbs(cwd) || hasDotDotComponent(cwd) {
+				return false
+			}
+			rel = filepath.Join(cwd, word)
+		}
 		if filepath.IsAbs(word) {
 			rel = ""
 			for _, root := range []string{ws.CanonicalRoot, ws.Root} {

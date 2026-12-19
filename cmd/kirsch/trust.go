@@ -384,7 +384,10 @@ func denyListIgnoredNotices(warnings []config.Warning) []string {
 	var notices []string
 	for _, w := range warnings {
 		if w.Kind == config.WarnProjectIgnored && w.Key == "policy.deny" {
-			notices = append(notices, visible(w.String())+": the whole deny list from this file was ignored, so none of its commands are denied")
+			// Load's message ends "; ignored", and the text below says it again, so
+			// the first is dropped and the notice says "ignored" once.
+			msg := strings.TrimSuffix(w.String(), "; ignored")
+			notices = append(notices, visible(msg)+": the whole deny list from this file was ignored, so none of its commands are denied")
 		}
 	}
 	return notices
@@ -434,8 +437,9 @@ var kindHeadings = map[projectfiles.Kind]string{
 // saying there is nothing to trust; when the project config was ignored whole
 // (a symlink or not a regular file) that line names its path and says it was
 // ignored, rather than that there is no project config. Each of these ends with
-// a nil error. Refused entries, an ignored project config (projectIgnoredText)
-// and the loaders' skip warnings are reported on stderr. An error is
+// a nil error. Refused entries, an ignored project config (projectIgnoredText),
+// a project policy.deny dropped whole for its type (denyListIgnoredNotices) and
+// the loaders' skip warnings are reported on stderr. An error is
 // returned when the data root cannot be resolved or checked (the error says the
 // trust record is unavailable), when it is the workspace or inside it (the error
 // names insideWorkspaceRemedy) -- in both cases nothing is listed on stdout,
@@ -456,6 +460,14 @@ func runTrust(stdin io.Reader, stdout, stderr io.Writer, cfg config.Config, warn
 			if err := say(stderr, "warning: %s\n", projectIgnoredText(w)); err != nil {
 				return err
 			}
+		}
+	}
+
+	// A project policy.deny of the wrong type was dropped whole, so none of its
+	// commands are denied; say so here as the start-up notice does.
+	for _, n := range denyListIgnoredNotices(warnings) {
+		if err := say(stderr, "warning: %s\n", n); err != nil {
+			return err
 		}
 	}
 

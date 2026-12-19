@@ -498,23 +498,28 @@ argument `a.b` and no longer matches `a\.b`, and `echo \*` matches a literal
 
 **Path check.** Wildcards are checked so they do not reach files you did not
 mean. When a pattern word, or a trailing `*`, covers an argument, that argument
-is read as a path against the workspace root. It must resolve inside the
-workspace, after following symbolic links, and it must not hold a `..` path
-component anywhere (so `sub/../README.md` asks even though it is safe: the
-program follows a link before it applies `..`, which a text check cannot see),
-and it must not be on the [path denylist](usage.md) (`.env`, `*.pem`, `*.key`, `.git`, `.kirsch`, `.ssh`,
+is read as a path. A relative path is read against the folder the command runs
+in (the `cwd` that `run_command` passes, relative to the workspace root; the
+workspace root when there is none). An absolute path is read against the
+workspace root. It must resolve inside the workspace, after following symbolic
+links, and it must not hold a `..` path component anywhere (so
+`sub/../README.md` asks even though it is safe: the program follows a link
+before it applies `..`, which a text check cannot see), and it must not be on
+the [path denylist](usage.md) (`.env`, `*.pem`, `*.key`, `.git`, `.kirsch`, `.ssh`,
 SSH private keys). Otherwise the entry does not match, and the command asks. A
 word that starts with `~`, and an absolute path outside the workspace, never
-pass. Words you wrote in the entry without a wildcard are not checked. Every
-covered argument is checked against the denylist, even one that does not look
-like a path, such as `id_rsa`. The check does not read an option written as
-`--file=.env`, and it reads a relative path against the workspace root, not the
-folder the command runs in. That has a known limit: when a subfolder holds a
-symbolic link to a place outside the workspace, and the command runs in that
-subfolder, a relative word that is safe from the root (`foo`, with `sub/foo` a
-link to outside) can reach the outside file. The same reading means a bare
-`config.toml` run from `.kirsch` is not caught. When the check cannot tell, it
-fails and the command asks.
+pass. A relative word under a `cwd` that is absolute or holds a `..` component
+fails the check, so the command asks. Words you wrote in the entry without a wildcard are not checked.
+Every covered argument is checked against the denylist, even one that does not
+look like a path, such as `id_rsa`. The check does not read an option written as
+`--file=.env`. When the check cannot tell, it fails and the command asks.
+
+The check does not follow a program that changes folder from its own arguments.
+`make -C sub`, `git -C sub` and `tar -C sub` change folder from their own
+arguments, and the check does not follow that change. The words after the `-C`
+flag are still read against the command's folder, not against `sub`. That is a
+known limit: a symbolic link inside `sub` that points outside the workspace can
+be reached through such a word.
 
 **This changed in this version, and it can widen or narrow what you wrote.**
 

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -64,8 +65,12 @@ func (t *RunCommand) commandLimits() commandLimits {
 // so a policy that changes during a session (an agent profile's) takes effect
 // without rebuilding the tool.
 type CommandPolicy interface {
-	// ForCommand decides whether argv is allowed, needs approval, or is denied.
+	// ForCommand decides whether argv is allowed, needs approval, or is denied,
+	// as if the command ran at the workspace root.
 	ForCommand(argv []string) (policy.Decision, string)
+	// ForCommandIn is ForCommand for a command that runs in cwd, a folder
+	// relative to the workspace root, so relative path words are read from there.
+	ForCommandIn(cwd string, argv []string) (policy.Decision, string)
 }
 
 // RunCommand runs a shell command with policy approval.
@@ -149,8 +154,10 @@ func (t *RunCommand) Invoke(ctx context.Context, raw json.RawMessage) Result {
 		return res
 	}
 
-	// Consult policy.
-	decision, reason := t.Policy.ForCommand(in.Argv)
+	// Consult policy. The cwd goes with the argv because the allow-wildcard path
+	// check reads a relative word from where the command runs. It is cleaned the
+	// way Resolve cleans it, so it names the folder absDir was resolved from.
+	decision, reason := t.Policy.ForCommandIn(filepath.Clean(in.Cwd), in.Argv)
 	if decision == policy.DecisionDeny {
 		return Fail(KindPolicyDenied, "command denied by policy: %s", reason)
 	}

@@ -44,11 +44,11 @@ The warning goes to the debug log and to `kirsch doctor`. A refused allow entry 
 
 ### The path check on wildcard-covered words
 
-When a pattern word, or a trailing `*`, covers an argument, Kirsch reads that argument as a path against the workspace root. The entry matches only if the path resolves inside the workspace (symbolic links followed), holds no `..` component, and is not on the path denylist (`.env`, `*.pem`, `*.key`, `.git`, `.kirsch`, `.ssh`, SSH private keys). Otherwise the command asks. A word starting with `~`, and an absolute path outside the workspace, never pass. Words you wrote without a wildcard are not checked.
+When a pattern word, or a trailing `*`, covers an argument, Kirsch reads that argument as a path. A relative path is read against the folder the command runs in, and an absolute path against the workspace root. The entry matches only if the path resolves inside the workspace (symbolic links followed), holds no `..` component, and is not on the path denylist (`.env`, `*.pem`, `*.key`, `.git`, `.kirsch`, `.ssh`, SSH private keys). Otherwise the command asks. A word starting with `~`, and an absolute path outside the workspace, never pass. A relative word, run in a folder that is absolute or holds `..`, asks. Words you wrote without a wildcard are not checked.
 
 So `cat *.md` runs `cat README.md` silently and asks for `cat .env.md`, because `.env.*` is on the denylist. And `make *` no longer runs `make -C ../other` silently.
 
-The check reads a relative path against the workspace root, not the folder the command runs in, and it does not read an option written as `--file=.env`. When it cannot tell, it fails and the command asks.
+The check reads a relative path against the folder the command runs in, and it does not read an option written as `--file=.env`. It does not follow a program that changes folder from its own arguments: in `make -C sub`, `git -C sub` or `tar -C sub`, the words after the `-C` flag are read against the command's folder, not against `sub`. A symbolic link inside `sub` that points outside the workspace can be reached through such a word. When it cannot tell, it fails and the command asks.
 
 ## Deny entries
 

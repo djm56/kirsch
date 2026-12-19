@@ -165,6 +165,18 @@ func newPolicy(allowlist []allowlistEntry, allowSessionScopedGrants, requireAppr
 // unmatchable command asks, and a matchable one is allowed only when every
 // segment is matched by an allowlist entry or a session grant.
 func (p *Policy) ForCommand(argv []string) (Decision, string) {
+	return p.ForCommandIn("", argv)
+}
+
+// ForCommandIn is ForCommand for a command that runs in cwd, a folder relative
+// to the workspace root ("" or "." is the root). The allow-wildcard path check
+// reads each relative word it covers against cwd (see PathCheck), because a
+// program normally finds a relative word from where it runs, not from the root.
+// Known limit: a program that changes folder from its own arguments (`make -C
+// sub`, `git -C sub`, `tar -C sub` and the like) is not followed; the words after
+// such a flag are still read against cwd, not the folder the program moves to.
+// The deny check, the shell check and the grants do not depend on cwd.
+func (p *Policy) ForCommandIn(cwd string, argv []string) (Decision, string) {
 	if entry, hit := p.denied(argv); hit {
 		return DecisionDeny, fmt.Sprintf("matches deny entry %q", entry.String())
 	}
@@ -187,12 +199,12 @@ func (p *Policy) ForCommand(argv []string) (Decision, string) {
 		return DecisionAllow, "command approval not required"
 	}
 
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-
+	// The allowlist is fixed after New, so matching it needs no lock; the path
+	// check it runs can touch the disk and must not sit inside p.mu. Only the
+	// grants, which Grant and ClearGrants change, are read under the lock.
 	usedGrant := false
 	for _, seg := range segments {
-		if p.matchesAllowlist(seg) {
+		if p.matchesAllowlist(cwd, seg) {
 			continue
 		}
 		if p.matchesGrant(seg) {
@@ -208,10 +220,11 @@ func (p *Policy) ForCommand(argv []string) (Decision, string) {
 }
 
 // matchesAllowlist reports whether one segment matches any allowlist entry, by
-// glob and with the path check (see matchesAllowEntry).
-func (p *Policy) matchesAllowlist(seg []string) bool {
+// glob and with the path check (see matchesAllowEntry). It reads only the
+// allowlist, which never changes after New, so it needs no lock.
+func (p *Policy) matchesAllowlist(cwd string, seg []string) bool {
 	for _, entry := range p.allowlist {
-		if p.matchesAllowEntry(entry, seg) {
+		if p.matchesAllowEntry(cwd, entry, seg) {
 			return true
 		}
 	}
@@ -221,11 +234,14 @@ func (p *Policy) matchesAllowlist(seg []string) bool {
 // matchesGrant reports whether one segment matches a session grant. A grant is
 // a literal argv prefix: it is matched with matchesLiteral, never as a glob, so a
 // `*`, `?` or `[` in a granted command is an ordinary character, and no path
-// check applies. The caller must hold p.mu for reading.
+// check applies. It takes p.mu for reading itself, for the length of the match
+// only; the caller must not hold p.mu.
 func (p *Policy) matchesGrant(seg []string) bool {
 	if !p.allowSessionScopedGrants {
 		return false
 	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
 	for _, grant := range p.grants {
 		if matchesLiteral(grant, true, seg) { // grants always extend
 			return true
