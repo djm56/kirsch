@@ -10,6 +10,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"syscall"
 
 	tea "github.com/charmbracelet/bubbletea"
 
@@ -324,18 +325,15 @@ func (a *App) describePatch(changes []patch.FileChange) (policy.PatchDescription
 //
 // The file is opened once and every check reads that open file (f.Stat, then a
 // read capped at maxCountedFileBytes+1), so the file cannot change between the
-// size check and the read. The Stat before the open only turns away a non-regular
-// file early, so that the open does not wait on a named pipe; the checks that
-// count are the ones on the open file.
+// size check and the read. There is no Stat of the path before the open: that
+// would leave a window in which the path could be swapped for a named pipe, and
+// a plain read-only open of a pipe with no writer blocks. Instead the open is
+// O_NONBLOCK, which returns at once for a pipe, and the regular-file check is
+// made on the open file. O_NONBLOCK changes nothing for a regular file. It is
+// available on every target the repo builds (darwin and linux; internal/tool
+// already relies on Unix-only syscalls).
 func countFileLines(abs string) (int, error) {
-	pre, err := os.Stat(abs)
-	if err != nil {
-		return 0, err
-	}
-	if !pre.Mode().IsRegular() {
-		return 0, fmt.Errorf("%s is not a regular file", abs)
-	}
-	f, err := os.Open(abs) // #nosec G304 -- abs is a Workspace.Resolve path (see the docblock)
+	f, err := os.OpenFile(abs, os.O_RDONLY|syscall.O_NONBLOCK, 0) // #nosec G304 -- abs is a Workspace.Resolve path (see the docblock)
 	if err != nil {
 		return 0, err
 	}

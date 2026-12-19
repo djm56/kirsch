@@ -11,9 +11,39 @@ import (
 	"golang.org/x/text/cases"
 )
 
-// TestMatchesShapeAgreesWithMatchesGlob: the deny path's matcher and the allow
-// path's matcher give the same yes or no, so splitting them changed no result.
-func TestMatchesShapeAgreesWithMatchesGlob(t *testing.T) {
+// refShapeMatch is an independent oracle for "does argv match pattern by shape".
+// It shares no code with matchesShape, matchesGlob or isGlobWord: it names the
+// glob characters itself and decides word by word, with the length rule applied
+// last, in a different order from the code under test. A pattern word that holds
+// any of `*?[\` is matched by path.Match, an error counting as no match; any
+// other word by equality. An extendable pattern takes any further words; a fixed
+// one needs exactly as many. An empty pattern matches nothing.
+func refShapeMatch(pattern []string, extendable bool, argv []string) bool {
+	if len(pattern) == 0 {
+		return false
+	}
+	lengthOK := len(argv) == len(pattern) || (extendable && len(argv) > len(pattern))
+	for i, w := range pattern {
+		if i >= len(argv) {
+			return false
+		}
+		if strings.ContainsAny(w, `*?[\`) {
+			if ok, err := path.Match(w, argv[i]); err != nil || !ok {
+				return false
+			}
+		} else if w != argv[i] {
+			return false
+		}
+	}
+	return lengthOK
+}
+
+// TestMatchesShapeAgreesWithOracle: the deny path's matcher (matchesShape) and
+// the allow path's matcher (matchesGlob) each give the yes or no that an
+// independent oracle (refShapeMatch) gives, so splitting them changed no result.
+// matchesGlob calls matchesShape, so comparing the two with each other would
+// agree by construction; the oracle is what makes the test able to fail.
+func TestMatchesShapeAgreesWithOracle(t *testing.T) {
 	// The rows with a backslash and with an empty word are the edge of path.Match's
 	// escaping and of the shape walk; both matchers must agree on them too.
 	argvs := [][]string{
@@ -39,9 +69,12 @@ func TestMatchesShapeAgreesWithMatchesGlob(t *testing.T) {
 	for _, pattern := range [][]string{{"push", "*"}, {"push", "--force*"}, {"*.md"}, {"a", "?", "c"}, {"x"}, {"["}, {}, {`a\*`}, {`\x`}, {`a\\b`}, {"push", `\*`}} {
 		for _, extendable := range []bool{true, false} {
 			for _, argv := range argvs {
-				want, _ := matchesGlob(pattern, extendable, argv)
+				want := refShapeMatch(pattern, extendable, argv)
 				if got := matchesShape(pattern, extendable, argv); got != want {
-					t.Errorf("matchesShape(%q, %v, %q) = %v, matchesGlob says %v", pattern, extendable, argv, got, want)
+					t.Errorf("matchesShape(%q, %v, %q) = %v, oracle says %v", pattern, extendable, argv, got, want)
+				}
+				if got, _ := matchesGlob(pattern, extendable, argv); got != want {
+					t.Errorf("matchesGlob(%q, %v, %q) = %v, oracle says %v", pattern, extendable, argv, got, want)
 				}
 			}
 		}

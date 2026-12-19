@@ -11,9 +11,12 @@ import (
 // workspace and is not on the path denylist, and false for anything else,
 // including a word it cannot place. cwd is the folder the command runs in,
 // relative to the workspace root; "" or "." means the root. A relative word is
-// read against cwd, because that is where the program the word is handed to will
-// look for it. internal/policy imports no other package of ours, so the app
-// injects the check (see Policy.WithPathCheck).
+// read against cwd, because a program normally looks for a relative word from the
+// folder it runs in. Known limit: a program that changes folder from its own
+// arguments (`make -C sub`, `git -C sub`, `tar -C sub` and the like) is not
+// followed; the words after such a flag are still read against cwd. internal/policy
+// imports no other package of ours, so the app injects the check (see
+// Policy.WithPathCheck).
 //
 // A PathCheck must be safe for concurrent use and must fail closed: when in
 // doubt it returns false, so the command asks.

@@ -170,9 +170,12 @@ func (p *Policy) ForCommand(argv []string) (Decision, string) {
 
 // ForCommandIn is ForCommand for a command that runs in cwd, a folder relative
 // to the workspace root ("" or "." is the root). The allow-wildcard path check
-// reads each relative word it covers against cwd (see PathCheck), because the
-// program finds a relative word from where it runs, not from the root. The deny
-// check, the shell check and the grants do not depend on cwd.
+// reads each relative word it covers against cwd (see PathCheck), because a
+// program normally finds a relative word from where it runs, not from the root.
+// Known limit: a program that changes folder from its own arguments (`make -C
+// sub`, `git -C sub`, `tar -C sub` and the like) is not followed; the words after
+// such a flag are still read against cwd, not the folder the program moves to.
+// The deny check, the shell check and the grants do not depend on cwd.
 func (p *Policy) ForCommandIn(cwd string, argv []string) (Decision, string) {
 	if entry, hit := p.denied(argv); hit {
 		return DecisionDeny, fmt.Sprintf("matches deny entry %q", entry.String())

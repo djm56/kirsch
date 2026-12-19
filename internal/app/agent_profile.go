@@ -136,8 +136,11 @@ func (a *App) buildPolicy(f agent.PolicyFlags) *policy.Policy {
 //
 // A relative word is read against cwd, the folder the command runs in (relative
 // to the root; "" or "." is the root): it is checked as the path
-// filepath.Join(cwd, word). The program finds a relative word from where it runs,
-// so a symlink in a subfolder that the cwd makes reachable is seen. An absolute
+// filepath.Join(cwd, word). A program normally finds a relative word from where it
+// runs, so a symlink in a subfolder that the cwd makes reachable is seen. Known
+// limit: a program that changes folder from its own arguments (`make -C sub`,
+// `git -C sub`, `tar -C sub` and the like) is not followed; the words after such a
+// flag are still read against cwd. An absolute
 // word passes only when it lies under the root (as given or canonical) and is
 // then checked as the relative path; cwd does not apply to it. A word that starts
 // with "~" never passes: the argv is not run by a shell, so nothing here can say
@@ -160,8 +163,9 @@ func workspacePathCheck(ws *workspace.Workspace) policy.PathCheck {
 		}
 		rel := word
 		if !filepath.IsAbs(word) && cwd != "" && cwd != "." {
-			// A ".." in cwd would let the join climb out; run_command passes a
-			// resolved cwd, but this check does not rely on that.
+			// A ".." in cwd would let the join climb out; run_command passes
+			// filepath.Clean of the raw cwd input, which can still start with "..",
+			// so this check does not rely on cwd being safe.
 			if filepath.IsAbs(cwd) || hasDotDotComponent(cwd) {
 				return false
 			}
