@@ -2,18 +2,43 @@ package policy
 
 import (
 	"path"
+	"path/filepath"
 	"reflect"
 	"runtime"
 	"strings"
 	"testing"
+
+	"golang.org/x/text/cases"
 )
 
 // TestMatchesShapeAgreesWithMatchesGlob: the deny path's matcher and the allow
 // path's matcher give the same yes or no, so splitting them changed no result.
 func TestMatchesShapeAgreesWithMatchesGlob(t *testing.T) {
-	for _, pattern := range [][]string{{"push", "*"}, {"push", "--force*"}, {"*.md"}, {"a", "?", "c"}, {"x"}, {"["}, {}} {
+	// The rows with a backslash and with an empty word are the edge of path.Match's
+	// escaping and of the shape walk; both matchers must agree on them too.
+	argvs := [][]string{
+		{},
+		{"push"},
+		{"push", "o", "m"},
+		{"push", "--force-x"},
+		{"R.md"},
+		{"a", "b", "c"},
+		{"a", "b", "c", "d"},
+		{"x"},
+		{""},
+		{"push", ""},
+		{"", "o"},
+		{"a*"},
+		{"a", "*"},
+		{`a\*`},
+		{`\x`},
+		{`a\b`},
+		{"push", `\*`},
+		{"push", "*"},
+	}
+	for _, pattern := range [][]string{{"push", "*"}, {"push", "--force*"}, {"*.md"}, {"a", "?", "c"}, {"x"}, {"["}, {}, {`a\*`}, {`\x`}, {`a\\b`}, {"push", `\*`}} {
 		for _, extendable := range []bool{true, false} {
-			for _, argv := range [][]string{{}, {"push"}, {"push", "o", "m"}, {"push", "--force-x"}, {"R.md"}, {"a", "b", "c"}, {"a", "b", "c", "d"}, {"x"}} {
+			for _, argv := range argvs {
 				want, _ := matchesGlob(pattern, extendable, argv)
 				if got := matchesShape(pattern, extendable, argv); got != want {
 					t.Errorf("matchesShape(%q, %v, %q) = %v, matchesGlob says %v", pattern, extendable, argv, got, want)
@@ -25,22 +50,40 @@ func TestMatchesShapeAgreesWithMatchesGlob(t *testing.T) {
 
 // TestDenyMatchCostDoesNotGrowWithArgv pins that a deny match does not copy the
 // words a trailing "*" covers. The argv is unsplittable (a "$(" word), so denied
-// scans it from every element, and the matching entry sits first or last behind a
-// very long run. Bytes allocated are counted rather than time, so the check is
-// not flaky: copying the tail even once per call would allocate megabytes here.
+// scans it from every element. Two shapes are run:
+//
+//   - "match first": the matching entry sits first, ahead of a very long run, so
+//     one start is tried and a copy of the covered words would show once per call.
+//   - "name matches everywhere, no hit": every word of the run is "git", so every
+//     start passes the command-name test and goes on to the later words, which
+//     fail. This is where a copy of the rest of the run per start would show. A
+//     hit placed last cannot do this: the scan stops at the hit, so only that one
+//     start could ever copy anything.
+//
+// Bytes allocated are counted rather than time, so the check is not flaky:
+// copying the tail even once per call would allocate megabytes here.
 func TestDenyMatchCostDoesNotGrowWithArgv(t *testing.T) {
 	const n = 200000
 	filler := make([]string, n)
 	for i := range filler {
 		filler[i] = "x"
 	}
+	gits := make([]string, n)
+	for i := range gits {
+		gits[i] = "git"
+	}
 	first := append(append([]string{"git", "push"}, filler...), "$(id)")
-	last := append(append(append([]string{}, filler...), "$(id)", "git", "push", "origin"), "main")
+	allNames := append(gits, "$(id)")
 	p := newTestPolicy(t, nil, []string{"git push *", "git push --force*", "rm -rf *", "sudo *", "curl *"})
 
-	for name, argv := range map[string][]string{"match first": first, "match last": last} {
-		if _, hit := p.denied(argv); !hit {
-			t.Fatalf("%s: no deny hit; the test no longer exercises the deny path", name)
+	for _, tc := range []struct {
+		name    string
+		argv    []string
+		wantHit bool
+	}{{"match first", first, true}, {"name matches everywhere, no hit", allNames, false}} {
+		name, argv := tc.name, tc.argv
+		if _, hit := p.denied(argv); hit != tc.wantHit {
+			t.Fatalf("%s: deny hit = %v, want %v; the test no longer exercises the path it was written for", name, hit, tc.wantHit)
 		}
 		const runs = 20
 		var before, after runtime.MemStats
@@ -72,14 +115,15 @@ func TestDenyMatchCostDoesNotGrowWithArgv(t *testing.T) {
 // fakePathCheck stands in for the workspace check the app injects. A word
 // passes when, read as a relative path, it stays inside the root and no segment
 // is a denied name. Absolute words, "~" words and anything that climbs out fail.
-func fakePathCheck(word string) bool {
+// A relative word is read against cwd, as the real check does.
+func fakePathCheck(cwd, word string) bool {
 	if word == "" {
 		return true
 	}
 	if strings.HasPrefix(word, "/") || strings.HasPrefix(word, "~") {
 		return false
 	}
-	clean := path.Clean(word)
+	clean := path.Clean(path.Join(cwd, word))
 	if clean == ".." || strings.HasPrefix(clean, "../") {
 		return false
 	}
@@ -521,11 +565,87 @@ func TestSubstitutionAndEvalStillAsk(t *testing.T) {
 	}
 }
 
+// refDenyMatch is an independent reference for "does a deny entry hit argv". It
+// shares no code with denied, matchesKey or splitArgv, so a bug in them shows as
+// a disagreement. It follows the written rules: argv is cut at whole-element
+// separators; an element that holds operator text, "$(", a backtick or is "eval",
+// or an empty segment, makes the argv unmatchable, and then every non-separator
+// element starts a run that ends at the next separator; otherwise only each
+// segment's first element does. A run hits when its first word has the entry's
+// command name by base name after case folding, and the later words match one
+// to one, by path.Match for a glob word and by equality for the rest, with a
+// trailing "*" taking any further words. The caller passes an entry ParseDeny
+// accepted.
+func refDenyMatch(entry string, argv []string) bool {
+	words := strings.Fields(entry)
+	extend := false
+	if len(words) > 1 && words[len(words)-1] == "*" {
+		extend = true
+		words = words[:len(words)-1]
+	}
+	isSep := func(s string) bool { return s == "&&" || s == "||" || s == ";" || s == "|" || s == "\n" }
+
+	unmatchable := len(argv) == 0 || isSep(argv[0]) || isSep(argv[len(argv)-1])
+	for i, e := range argv {
+		if i > 0 && isSep(e) && isSep(argv[i-1]) {
+			unmatchable = true
+		}
+		if isSep(e) {
+			continue
+		}
+		for _, op := range []string{"&&", "||", ";", "|", "\n", "$(", "`"} {
+			if strings.Contains(e, op) {
+				unmatchable = true
+			}
+		}
+		if e == "eval" {
+			unmatchable = true
+		}
+	}
+
+	name := cases.Fold().String(filepath.Base(words[0]))
+	runHits := func(run []string) bool {
+		if cases.Fold().String(filepath.Base(run[0])) != name {
+			return false
+		}
+		want, got := words[1:], run[1:]
+		if len(got) < len(want) || (!extend && len(got) != len(want)) {
+			return false
+		}
+		for i, w := range want {
+			if strings.ContainsAny(w, "*?[\\") {
+				if ok, err := path.Match(w, got[i]); err != nil || !ok {
+					return false
+				}
+			} else if w != got[i] {
+				return false
+			}
+		}
+		return true
+	}
+	for i := range argv {
+		if isSep(argv[i]) || (!unmatchable && i > 0 && !isSep(argv[i-1])) {
+			continue
+		}
+		end := i
+		for end < len(argv) && !isSep(argv[end]) {
+			end++
+		}
+		if runHits(argv[i:end]) {
+			return true
+		}
+	}
+	return false
+}
+
 // FuzzForCommandDeny fuzzes the matcher with an arbitrary entry and argv. It
 // checks that nothing panics, that a command a deny entry names literally is
-// denied and never allowed, and that an allowed command holds no segment any
-// deny entry matches. The seed corpus is in code on purpose: the fuzzer writes
-// nothing to the repository.
+// denied and never allowed, and that ForCommand denies exactly when the
+// independent reference (refDenyMatch) says a deny entry hits. The seed corpus
+// is in code on purpose, so the repository holds no corpus files up front. When
+// the fuzzer finds a failure it does write the input to
+// internal/policy/testdata/fuzz/FuzzForCommandDeny/ so the run can be repeated;
+// commit that file with the fix.
 func FuzzForCommandDeny(f *testing.F) {
 	seeds := []struct{ entry, argv string }{
 		{"git push *", "git\x00push\x00origin\x00main"},
@@ -557,12 +677,14 @@ func FuzzForCommandDeny(f *testing.F) {
 
 		for _, pol := range []*Policy{p, off} {
 			got, _ := pol.ForCommand(argv)
-			if got != DecisionDeny {
-				// Allowed or asked: no segment of the argv may be matched by a deny
-				// entry, whether the argv splits or is scanned from every element.
-				if e, hit := pol.denied(argv); hit {
-					t.Fatalf("decision %v for %q but deny entry %q matches", got, argv, e.String())
+			// The reference is built from the entry text, not from denied, so it
+			// can disagree with ForCommand. It applies only when the entry parsed.
+			if len(deny) == 1 {
+				if want := refDenyMatch(entry, argv); want != (got == DecisionDeny) {
+					t.Fatalf("entry %q argv %q: ForCommand = %v, reference says deny=%v", entry, argv, got, want)
 				}
+			} else if got == DecisionDeny {
+				t.Fatalf("no deny entry parsed from %q but ForCommand denied %q", entry, argv)
 			}
 		}
 

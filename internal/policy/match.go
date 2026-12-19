@@ -9,13 +9,15 @@ import (
 // PathCheck decides whether one argv word, read as a path, may be covered by an
 // allow-entry wildcard. It returns true when the path resolves inside the
 // workspace and is not on the path denylist, and false for anything else,
-// including a word it cannot place. A relative word is read against the
-// workspace root. internal/policy imports no other package of ours, so the app
+// including a word it cannot place. cwd is the folder the command runs in,
+// relative to the workspace root; "" or "." means the root. A relative word is
+// read against cwd, because that is where the program the word is handed to will
+// look for it. internal/policy imports no other package of ours, so the app
 // injects the check (see Policy.WithPathCheck).
 //
 // A PathCheck must be safe for concurrent use and must fail closed: when in
 // doubt it returns false, so the command asks.
-type PathCheck func(word string) bool
+type PathCheck func(cwd, word string) bool
 
 // looksLikePath reports whether an argv word reads as a path rather than a
 // plain word: it holds a "/", or starts with "." or "~".
@@ -104,24 +106,25 @@ func matchesShape(pattern []string, extendable bool, argv []string) bool {
 // `id_rsa` is a denied path to a command that opens it, and it holds a
 // path-like word (looksLikePath) to the workspace. With none set, a path-like
 // word fails, because nothing can say where it points, and any other word
-// passes.
-func (p *Policy) pathWordOK(word string) bool {
+// passes. cwd is passed to the check as it is (see PathCheck).
+func (p *Policy) pathWordOK(cwd, word string) bool {
 	if p.pathCheck == nil {
 		return !looksLikePath(word)
 	}
-	return p.pathCheck(word)
+	return p.pathCheck(cwd, word)
 }
 
 // matchesAllowEntry reports whether seg matches one allowlist entry: the
 // structure by glob, then the path check on every word a wildcard covered. A
-// segment whose wildcard words fail the check is not matched by that entry.
-func (p *Policy) matchesAllowEntry(entry allowlistEntry, seg []string) bool {
+// segment whose wildcard words fail the check is not matched by that entry. cwd
+// is the folder the command runs in (see PathCheck).
+func (p *Policy) matchesAllowEntry(cwd string, entry allowlistEntry, seg []string) bool {
 	matched, wild := matchesGlob(entry.prefix, entry.extendable, seg)
 	if !matched {
 		return false
 	}
 	for _, w := range wild {
-		if !p.pathWordOK(w) {
+		if !p.pathWordOK(cwd, w) {
 			return false
 		}
 	}

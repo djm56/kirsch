@@ -65,7 +65,39 @@ func TestDenyListIgnoredNoticeEndToEnd(t *testing.T) {
 			if !anyContains(notices, "policy.deny must be a list of strings", "whole deny list from this file was ignored") {
 				t.Fatalf("no start-up notice for the ignored deny list: %q", notices)
 			}
+			for _, n := range notices {
+				if strings.Contains(n, "whole deny list") && strings.Count(n, "ignored") != 1 {
+					t.Errorf("notice says \"ignored\" %d times, want once: %q", strings.Count(n, "ignored"), n)
+				}
+			}
 		})
+	}
+}
+
+// TestTrustWarnsOfWrongTypeProjectDeny: `kirsch trust` reports a project
+// policy.deny that Load dropped whole for its type, as the start-up notice does,
+// on stderr and with the word "ignored" once. A control run with a well-formed
+// deny list prints no such warning, so the check is not satisfied by any stderr.
+func TestTrustWarnsOfWrongTypeProjectDeny(t *testing.T) {
+	bad := newTrustEnv(t, "[policy]\ndeny = \"git push *\"\n")
+	_, stderr, err := runTrustCmd(t, bad, "n\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(stderr, "policy.deny must be a list of strings") || !strings.Contains(stderr, "whole deny list from this file was ignored") {
+		t.Errorf("stderr = %q, want the wrong-type deny warning", stderr)
+	}
+	if n := strings.Count(stderr, "ignored"); n != 1 {
+		t.Errorf("stderr says \"ignored\" %d times, want once: %q", n, stderr)
+	}
+
+	good := newTrustEnv(t, "[policy]\ndeny = [\"git push *\"]\n")
+	_, stderr, err = runTrustCmd(t, good, "n\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(stderr, "policy.deny") {
+		t.Errorf("a well-formed deny list gave a warning: %q", stderr)
 	}
 }
 
@@ -84,23 +116,38 @@ func TestDenyListIgnoredNoticeEscapesControlCharacters(t *testing.T) {
 // TestGlobalDenyWrongTypeFailsLoud: a global policy.deny of the wrong type is not
 // dropped quietly. It is a decode error, so loadStartConfig fails and the program
 // does not start; it needs no start notice. A project file of the same shape is
-// the case that does (TestDenyListIgnoredNoticeEndToEnd).
+// the case that does (TestDenyListIgnoredNoticeEndToEnd). A control run with a
+// well-formed global deny list loads, and the error of each wrong-type run must
+// name policy.deny, so an unrelated load error does not pass for this one.
 func TestGlobalDenyWrongTypeFailsLoud(t *testing.T) {
+	load := func(t *testing.T, deny string) error {
+		t.Helper()
+		e := newTrustEnv(t, "")
+		global := filepath.Join(e.cfgHome, "kirsch", "config.toml")
+		body := fmt.Sprintf("[session]\nstorage_dir = %q\n[policy]\ndeny = %s\n", filepath.Join(e.dataRoot, "sessions"), deny)
+		if err := os.WriteFile(global, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ws, err := workspace.Detect(e.dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		home, _ := os.UserHomeDir()
+		_, _, err = loadStartConfig(ws, home)
+		return err
+	}
+
+	if err := load(t, `["git push *"]`); err != nil {
+		t.Fatalf("control: a well-formed global policy.deny failed to load: %v", err)
+	}
 	for name, deny := range map[string]string{"a string": `"git push *"`, "a list with an integer": `["git push *", 5]`} {
 		t.Run(name, func(t *testing.T) {
-			e := newTrustEnv(t, "")
-			global := filepath.Join(e.cfgHome, "kirsch", "config.toml")
-			body := fmt.Sprintf("[session]\nstorage_dir = %q\n[policy]\ndeny = %s\n", filepath.Join(e.dataRoot, "sessions"), deny)
-			if err := os.WriteFile(global, []byte(body), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			ws, err := workspace.Detect(e.dir)
-			if err != nil {
-				t.Fatal(err)
-			}
-			home, _ := os.UserHomeDir()
-			if _, _, err := loadStartConfig(ws, home); err == nil {
+			err := load(t, deny)
+			if err == nil {
 				t.Fatal("loadStartConfig succeeded; a wrong-type global policy.deny must be a load error")
+			}
+			if !strings.Contains(err.Error(), "deny") {
+				t.Errorf("load error %q does not name the deny key", err)
 			}
 		})
 	}

@@ -40,7 +40,9 @@ func TestApprovalCardHasNoAlwaysKey(t *testing.T) {
 // printable ASCII key other than y, a and n leaves the approval unresolved and
 // never calls the resolve callback, so a key added to keyApproval that approves
 // anything (an "always" key, say) fails here whether or not the help table lists
-// it. y, a and n resolve it as Approved, ApprovedSession and Rejected.
+// it. The special keys (Enter, arrows, Tab and the rest) resolve nothing either,
+// and Esc and Ctrl+C never approve. y, a and n resolve it as Approved,
+// ApprovedSession and Rejected.
 func TestApprovalCardKeysResolveOnlyYAN(t *testing.T) {
 	type resolved struct {
 		id      int64
@@ -76,6 +78,36 @@ func TestApprovalCardKeysResolveOnlyYAN(t *testing.T) {
 		press(m, r)
 		if len(*calls) != 0 {
 			t.Errorf("key %q resolved the approval: %+v", r, *calls)
+		}
+	}
+
+	// Enter and the other special keys carry no rune, so the loop above never sent
+	// them. None of them approves: Enter, Space, Tab, Backspace, Delete and the
+	// arrows and paging keys resolve nothing, and Esc and Ctrl+C cancel the turn
+	// (Cancelled), which is not an approval.
+	pressType := func(m Model, kt tea.KeyType) Model {
+		updated, _ := m.Update(tea.KeyMsg{Type: kt})
+		return updated.(Model)
+	}
+	for _, kt := range []tea.KeyType{
+		tea.KeyEnter, tea.KeySpace, tea.KeyTab, tea.KeyShiftTab, tea.KeyBackspace, tea.KeyDelete,
+		tea.KeyUp, tea.KeyDown, tea.KeyLeft, tea.KeyRight, tea.KeyShiftUp, tea.KeyShiftDown,
+		tea.KeyPgUp, tea.KeyPgDown, tea.KeyHome, tea.KeyEnd, tea.KeyInsert,
+		tea.KeyCtrlA, tea.KeyCtrlD, tea.KeyCtrlJ, tea.KeyCtrlM, tea.KeyCtrlY, tea.KeyF1,
+	} {
+		m, calls := armed()
+		pressType(m, kt)
+		if len(*calls) != 0 {
+			t.Errorf("key %v resolved the approval: %+v", kt, *calls)
+		}
+	}
+	for _, kt := range []tea.KeyType{tea.KeyEsc, tea.KeyCtrlC} {
+		m, calls := armed()
+		pressType(m, kt)
+		for _, c := range *calls {
+			if c.outcome == Approved || c.outcome == ApprovedSession {
+				t.Errorf("key %v approved the approval: %+v", kt, c)
+			}
 		}
 	}
 
