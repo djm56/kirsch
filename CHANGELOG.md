@@ -7,8 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Docs: providers and models.** [`doc/providers.md`](doc/providers.md) explains the built-in and user endpoints, the model catalog and `models.toml`, the roles, fallback and the data flow of each endpoint.
+- **Docs: how Kirsch works.** [`doc/how-it-works.md`](doc/how-it-works.md) explains the parts of Kirsch, the app loop, the tools and the workspace boundary, patch-only editing, approvals, untrusted tool output and the session log.
+
 ### Fixed
 
+- The README names v0.2.0 as the current release, and no longer lists multiple providers as out of scope for v0.1: the spec excludes multiple wire formats, not multiple endpoints.
+- The trust-notice tables in `doc/troubleshooting.md` gain rows for a folder that is not a directory, a file over 32768 bytes, a file that is not valid UTF-8, and a folder or file that cannot be read, in both the commands and the agents tables. The agents table also gains rows for a linked folder, a file that is not a regular file, and more than 64 files.
 - The path check on a wildcard-covered word reads a relative word against the folder the command runs in, not only the workspace root, so a symbolic link in a subfolder that points outside the workspace no longer matches the allow entry, and the command asks. When an allow wildcard covers a relative word and command approval is required, a command run in a folder that is absolute or holds `..` also asks. A program that changes folder from its own arguments (`make -C sub`, `git -C sub`) is still not followed.
 
 ### Changed

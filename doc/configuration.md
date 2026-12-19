@@ -70,8 +70,9 @@ A project file may set these keys and no others:
 - `policy.deny`. A deny rule can only tighten, so its entries apply without
   trust, in addition to the global ones. See
   [Deny entries](#deny-entries).
-- `policy.require_approval_for_patches` and `policy.require_approval_for_commands`,
-  taken only when they are `true`. For patches, `true` is the level `ask`.
+- `policy.require_approval_for_patches` and
+  `policy.require_approval_for_commands`, taken only when they are `true`. For
+  patches, `true` is the level `ask`.
 - `policy.allow_session_scoped_grants`, taken only when it is `false`.
 - The four patch keys, `policy.patch_approval`, `policy.patch_auto_paths`,
   `policy.patch_ask_paths` and `policy.patch_auto_max_lines`. Each only
@@ -220,6 +221,9 @@ Keys are written with their full dotted name, as they appear in the file.
 | `provider.retry_attempts` | `3` | A whole number from `1` to `6` | Global; a project file may lower it, and raise it only after trust | The number of requests one model call may send, the first included, so `3` is two retries. A value outside the range is ignored with a warning. |
 | `provider.request_timeout_seconds` | `600` | A whole number from `30` to `3600` | Global; a project file may change it only after trust | How long a model request may go with no bytes arriving before it fails with `no data from the provider for N s`. It covers the wait for the reply to begin and each gap between the pieces of the reply. It is a stall timeout, not a cap on the whole reply: a long reply that keeps arriving is never cut by it. A request that stalls before the reply begins is retried, within `provider.retry_attempts`, like other network failures; one that stalls partway through a reply is not retried. A value outside the range is ignored with a warning. |
 
+How endpoints are used, and how the wire format and data flow work, is explained in
+[Providers and models](providers.md).
+
 Each endpoint has the fields below. The built-in endpoints are
 `opencode` and `anthropic`, and the table gives their defaults. You may define
 endpoints under other names. A new endpoint has no defaults for the fields the
@@ -242,7 +246,8 @@ names a different one.
 ### `[models]`
 
 Each `[models]` key names an endpoint from `[provider]`. The value is the
-endpoint's name, not a model name. A key that names no endpoint stops startup
+endpoint's name, not a model name. [Providers and models](providers.md#roles)
+explains how each role is chosen. A key that names no endpoint stops startup
 with an error that gives the key and the value, for example
 `models.compact = "nope"; endpoint does not exist`. `models.main` sends every model
 request, except a compaction's summary request when `models.compact` is set, and
@@ -263,7 +268,7 @@ in force; see [Agent profiles](usage.md#agent-profiles).
 | Key | Default | Valid values | Scope | What it does |
 |---|---|---|---|---|
 | `policy.default_command_timeout_seconds` | `60` | A whole number of `1` or more, and not more than `tools.max_command_timeout_seconds` (`300` by default) | Global | The timeout for a command the agent runs, when the agent names no timeout of its own. When this value is above `tools.max_command_timeout_seconds`, Kirsch ignores the keys of the pair set in the highest layer that set either one, with a notice naming both keys, and the next lower layer's values stand. If the global file alone breaks the rule, both its keys are dropped and the built-in `60` and `300` apply. If a project file lowers the maximum below the global default, the project value is ignored. |
-| `policy.require_approval_for_patches` | `true` | `true` or `false` | Global; a project file may set `true` | The old patch switch, kept as an alias of `policy.patch_approval`. `true` means `patch_approval = "ask"`. `false` also means `ask`, with a warning that names `policy.patch_approval`: this key has never turned patch approval off, and still does not. When `policy.patch_approval` is set as well, it wins. See [Patch approval levels](#patch-approval-levels). |
+| `policy.require_approval_for_patches` | `true` | `true` or `false` | Global; a project file may set `true` | The old patch switch, kept as an alias of `policy.patch_approval`. `true` means `patch_approval = "ask"`. In the global file, `false` also means `ask`, with a warning that names `policy.patch_approval`. In a project file, `false` is ignored, with the generic warning `would loosen the global policy; ignored`, and the level the global file set stands, which may be `edits`, `files` or `all`. This key has never turned patch approval off, and still does not. When `policy.patch_approval` is set as well, it wins. See [Patch approval levels](#patch-approval-levels). |
 | `policy.patch_approval` | `"ask"` | `"ask"`, `"edits"`, `"files"` or `"all"` | Global; a project file may lower it, and raise it only after trust | Which file changes are applied without asking. `ask`: every change asks. `edits`: a change that only edits existing files applies; a new file, a delete and a rename ask. `files`: edits and new files apply; a delete and a rename ask. `all`: every change applies. At every level, the paths in `policy.patch_ask_paths`, the paths outside `policy.patch_auto_paths`, a mode change and a change over `policy.patch_auto_max_lines` still ask, and a path on the denylist or under `.kirsch/` is refused. Any other value is ignored with a warning. See [Patch approval levels](#patch-approval-levels). |
 | `policy.patch_auto_paths` | `["**"]` (the whole workspace) | A list of globs, relative to the workspace | Global; a project file may narrow it, and widen it only after trust | Where automatic approval applies. A change that touches a path outside these globs asks. The glob syntax is in [Patch approval levels](#patch-approval-levels). An empty list, or one with no usable entry, is ignored with a warning and the whole workspace is kept; to stop automatic approval set `policy.patch_approval = "ask"`. |
 | `policy.patch_ask_paths` | `[]` | A list of globs, relative to the workspace | Global and project; a project file's entries apply without trust | Paths that always ask, at every level. The build and CI files in [Patch approval levels](#patch-approval-levels) are always on this list as well; your entries are added to them. There is no key to remove a built-in entry. |
@@ -441,9 +446,9 @@ match makes `café/**` hold back a folder whose name is written with a composed
 The first keeps every path the glob holds as written, because folding a glob
 can change what `?`, a class or a range means (`[^A-Z]*` folds to `[^a-z]*`,
 and `?` matches `ß` but not the `ss` it folds to). So the folded match only
-adds paths, and a glob never holds back less than it does as written. Globs in `patch_auto_paths` are matched
-exactly, so a path spelled differently from the glob (another case, the other
-normalisation form) is outside it and asks.
+adds paths, and a glob never holds back less than it does as written. Globs in
+`patch_auto_paths` are matched exactly, so a path spelled differently from the
+glob (another case, the other normalisation form) is outside it and asks.
 
 ```toml
 # ~/.config/kirsch/config.toml
@@ -505,14 +510,18 @@ workspace root. It must resolve inside the workspace, after following symbolic
 links, and it must not hold a `..` path component anywhere (so
 `sub/../README.md` asks even though it is safe: the program follows a link
 before it applies `..`, which a text check cannot see), and it must not be on
-the [path denylist](usage.md) (`.env`, `*.pem`, `*.key`, `.git`, `.kirsch`, `.ssh`,
-SSH private keys). Otherwise the entry does not match, and the command asks. A
-word that starts with `~`, and an absolute path outside the workspace, never
-pass. A relative word under a `cwd` that is absolute or holds a `..` component
-fails the check, so the command asks. Words you wrote in the entry without a wildcard are not checked.
+the [path denylist](usage.md) (`.env`, `.env.*`, `*.pem`, `*.key`, `.git`,
+`.kirsch`, `.ssh`, SSH private keys). Otherwise the entry does not match, and
+the command asks. A word that starts with `~`, and an absolute path outside the
+workspace, never pass. A relative word under a `cwd` that is absolute or holds a
+`..` component fails the check, so the command asks. Words you wrote in the
+entry without a wildcard are not checked.
 Every covered argument is checked against the denylist, even one that does not
 look like a path, such as `id_rsa`. The check does not read an option written as
 `--file=.env`. When the check cannot tell, it fails and the command asks.
+Known limit: the check follows symbolic links but not hard links. A hard link
+inside the workspace to a file outside it is not detected, so its word passes
+and the program opens the outside file.
 
 The check does not follow a program that changes folder from its own arguments.
 `make -C sub`, `git -C sub` and `tar -C sub` change folder from their own
@@ -548,7 +557,7 @@ other entries still apply. An entry is refused when:
 - it is empty, or it is a bare `*`;
 - its first word is a shell or runner, such as `sh` or `env`. Such a command
   always asks, so no entry can allow it;
-- its first word holds a wildcard (`*  build` is refused);
+- its first word holds a wildcard or a backslash (`*  build` is refused);
 - a word holds a malformed pattern, such as an unclosed `[`;
 - it could never match: it holds `&&`, `||`, `;`, `|` or a newline inside a
   word, or `$(`, a backtick or `eval`.
@@ -833,7 +842,9 @@ works as the `[compaction]` rule above does.
 Kirsch carries a built-in table of models: each model's context window, output
 limit and pricing. Your `models.toml` file adds rows to that table, or replaces
 a built-in row with the same `id`. A replacement replaces the whole row, so
-write every field the row needs. Kirsch reads the file when it starts.
+write every field the row needs. Kirsch reads the file when it starts. How the
+catalog is used to size requests is explained in
+[Providers and models](providers.md#the-model-catalog).
 
 Each row is a `[[model]]` table. Rates are USD per million tokens. Kirsch
 checks each key as follows:
@@ -993,7 +1004,7 @@ a byte, add a command or a profile, and Kirsch asks you to run `kirsch trust`
 again. A project file that only tightens needs no trust; see
 [Allow entries and project trust](#allow-entries-and-project-trust).
 
-### Tunable limits
+### Limit examples
 
 A global file that sets limits on all five tables. Each value is inside its range;
 a value outside it is ignored with a warning, never clamped:
@@ -1047,7 +1058,7 @@ max_tool_rounds = 60
 trigger_percent = 65
 ```
 
-### Deny entries
+### Deny examples
 
 A global deny list for commands the agent should never run, even if you approve a
 card by mistake or an allow entry is broad:

@@ -143,7 +143,7 @@ go install github.com/djm56/kirsch/cmd/kirsch@latest
 Or install one release, by tag:
 
 ```bash
-go install github.com/djm56/kirsch/cmd/kirsch@v0.1.5
+go install github.com/djm56/kirsch/cmd/kirsch@v0.2.0
 ```
 
 The binary goes to `$(go env GOBIN)` when `GOBIN` is set. Otherwise it goes to

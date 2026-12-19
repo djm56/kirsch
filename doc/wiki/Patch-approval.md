@@ -2,7 +2,7 @@
 
 How Kirsch decides whether a file change the agent proposes shows a card and waits, applies at once, or is refused. By default every change waits for you, and with no configuration that is still true. This page covers the setting that changes it, the paths and sizes that always ask, what is always refused, and a recommended safe setup. File locations and trust are on [Configuration](Configuration); commands are on [Command approvals](Command-approvals). The exact reference is in [`doc/configuration.md`](https://github.com/djm56/kirsch/blob/main/doc/configuration.md#patch-approval-levels).
 
-> **Version note.** Patch approval levels, `/patches` and the build and CI ask list are in the code after v0.1.5 and will ship in v0.2.0 (see *Unreleased* in the [changelog](https://github.com/djm56/kirsch/blob/main/CHANGELOG.md)). A v0.1.5 build ignores these keys and asks for every patch. Project trust, which some examples below rely on, is also after v0.1.5; the [Configuration](Configuration) page has its note.
+> **Version note.** Patch approval levels, `/patches`, the build and CI ask list, the SSH entries on the path denylist (`.ssh/`, `id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`), matching of denylisted names with the dotless `ı`, and the refusal of a patch in which two changes touch one path shipped in v0.2.0 (released 2026-12-17; see the [changelog](https://github.com/djm56/kirsch/blob/main/CHANGELOG.md)). A v0.1.5 build ignores the keys and asks for every patch, and it has none of the denylist additions or the shared-path refusal. Project trust, which some examples below rely on, also shipped in v0.2.0; the [Configuration](Configuration) page has its note.
 
 ## The four levels
 
