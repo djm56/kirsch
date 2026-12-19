@@ -71,19 +71,21 @@ The model can call seven tools:
 | `list_files` | Lists files in the workspace |
 | `search_code` | Searches the workspace |
 | `git_status` | Shows the working tree status |
-| `git_diff` | Shows the unstaged diff |
+| `git_diff` | Shows the unstaged diff, or the staged diff, or the diff of one path |
 | `apply_patch` | Applies a unified diff, after approval |
 | `run_command` | Runs a command, after approval unless the policy allows it |
 
-The model has no tool to commit, push, or write a whole file. Git write operations
-are not exposed at all ([ADR 0005](../plan/adr/0005-patch-only-editing.md)).
+The model has no tool to commit, push, or write a whole file. No tool writes to git
+([ADR 0005](../plan/adr/0005-patch-only-editing.md)). A command the model runs with
+`run_command` can still do so, such as `git commit` or `git push`: it runs after you
+approve it, or with no prompt when command approval is turned off.
 
 The workspace is the enclosing Git repository, or the folder you name with
 `--workspace`. Every path a tool touches passes through one check in
 `internal/workspace`. A path that leaves the workspace, including through a symbolic
 link, is refused. So is a path on the denylist, such as `.env` files, key files and
-the `.git`, `.kirsch` and `.ssh` folders. Listing and search also skip the ignore
-rules in `.gitignore` ([ADR 0004](../plan/adr/0004-workspace-confinement.md)).
+the `.git`, `.kirsch` and `.ssh` folders. Listing and search also obey `.gitignore`
+and leave out the files it lists ([ADR 0004](../plan/adr/0004-workspace-confinement.md)).
 
 Usage: [Starting it](usage.md#starting-it) and the
 [denylist](configuration.md#patch-approval-levels).
@@ -95,9 +97,10 @@ Usage: [Starting it](usage.md#starting-it) and the
 Kirsch changes files in one way: `apply_patch`, with a unified diff
 ([ADR 0005](../plan/adr/0005-patch-only-editing.md)). The diff is checked before you
 are asked. A patch that would not apply is refused, so you are never asked to approve
-a change that cannot be written. If the file changed since the model last read it,
-the patch fails with `patch_conflict`. The model receives that as a result and can
-read the file again.
+a change that cannot be written. Kirsch does not track what the model has read. If
+a hunk's old lines no longer match the file within 10 lines of where the patch says
+they are, the patch fails with `patch_conflict`. The model receives that as a result
+and can read the file again.
 
 Each patch shows on an approval card, and `d` opens the diff. You can set a patch
 approval level for some kinds of change, such as edits to existing files. The
@@ -116,9 +119,12 @@ three decisions: allow, ask, or deny ([`internal/policy`](../internal/policy/pol
 - **Deny** comes first. A command that matches a deny entry is refused, and nothing
   asks you.
 - **Allow** applies to commands on the built-in allowlist, and to the entries you add.
+  When you turn command approval off, it applies to every command that no deny entry
+  blocks, except one that starts a shell, which still asks.
 - **Ask** is the rest. The approval card offers `y` (once), `n`, and `d` (show the
-  detail). For a command, it also offers `a`, which approves the command for the rest
-  of the session. A patch never offers `a` ([ADR 0006](../plan/adr/0006-session-scoped-approvals.md)).
+  detail). For a command, it may also offer `a`, which approves the command for the
+  rest of the session. It shows only when the command has a grant scope. A patch never
+  offers `a` ([ADR 0006](../plan/adr/0006-session-scoped-approvals.md)).
 
 Session grants live only in the session. They are never written to the config file.
 
