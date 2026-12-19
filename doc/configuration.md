@@ -70,8 +70,9 @@ A project file may set these keys and no others:
 - `policy.deny`. A deny rule can only tighten, so its entries apply without
   trust, in addition to the global ones. See
   [Deny entries](#deny-entries).
-- `policy.require_approval_for_patches` and `policy.require_approval_for_commands`,
-  taken only when they are `true`. For patches, `true` is the level `ask`.
+- `policy.require_approval_for_patches` and
+  `policy.require_approval_for_commands`, taken only when they are `true`. For
+  patches, `true` is the level `ask`.
 - `policy.allow_session_scoped_grants`, taken only when it is `false`.
 - The four patch keys, `policy.patch_approval`, `policy.patch_auto_paths`,
   `policy.patch_ask_paths` and `policy.patch_auto_max_lines`. Each only
@@ -441,9 +442,9 @@ match makes `café/**` hold back a folder whose name is written with a composed
 The first keeps every path the glob holds as written, because folding a glob
 can change what `?`, a class or a range means (`[^A-Z]*` folds to `[^a-z]*`,
 and `?` matches `ß` but not the `ss` it folds to). So the folded match only
-adds paths, and a glob never holds back less than it does as written. Globs in `patch_auto_paths` are matched
-exactly, so a path spelled differently from the glob (another case, the other
-normalisation form) is outside it and asks.
+adds paths, and a glob never holds back less than it does as written. Globs in
+`patch_auto_paths` are matched exactly, so a path spelled differently from the
+glob (another case, the other normalisation form) is outside it and asks.
 
 ```toml
 # ~/.config/kirsch/config.toml
@@ -509,10 +510,14 @@ the [path denylist](usage.md) (`.env`, `*.pem`, `*.key`, `.git`, `.kirsch`, `.ss
 SSH private keys). Otherwise the entry does not match, and the command asks. A
 word that starts with `~`, and an absolute path outside the workspace, never
 pass. A relative word under a `cwd` that is absolute or holds a `..` component
-fails the check, so the command asks. Words you wrote in the entry without a wildcard are not checked.
+fails the check, so the command asks. Words you wrote in the entry without a
+wildcard are not checked.
 Every covered argument is checked against the denylist, even one that does not
 look like a path, such as `id_rsa`. The check does not read an option written as
 `--file=.env`. When the check cannot tell, it fails and the command asks.
+Known limit: the check follows symbolic links but not hard links. A hard link
+inside the workspace to a file outside it is not detected, so its word passes
+and the program opens the outside file.
 
 The check does not follow a program that changes folder from its own arguments.
 `make -C sub`, `git -C sub` and `tar -C sub` change folder from their own
@@ -548,7 +553,7 @@ other entries still apply. An entry is refused when:
 - it is empty, or it is a bare `*`;
 - its first word is a shell or runner, such as `sh` or `env`. Such a command
   always asks, so no entry can allow it;
-- its first word holds a wildcard (`*  build` is refused);
+- its first word holds a wildcard or a backslash (`*  build` is refused);
 - a word holds a malformed pattern, such as an unclosed `[`;
 - it could never match: it holds `&&`, `||`, `;`, `|` or a newline inside a
   word, or `$(`, a backtick or `eval`.
@@ -993,7 +998,7 @@ a byte, add a command or a profile, and Kirsch asks you to run `kirsch trust`
 again. A project file that only tightens needs no trust; see
 [Allow entries and project trust](#allow-entries-and-project-trust).
 
-### Tunable limits
+### Limit examples
 
 A global file that sets limits on all five tables. Each value is inside its range;
 a value outside it is ignored with a warning, never clamped:
@@ -1047,7 +1052,7 @@ max_tool_rounds = 60
 trigger_percent = 65
 ```
 
-### Deny entries
+### Deny examples
 
 A global deny list for commands the agent should never run, even if you approve a
 card by mistake or an allow entry is broad:

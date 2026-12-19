@@ -2,7 +2,7 @@
 
 Kirsch is an open-source, **terminal-native coding agent written in Go**. It works inside a Git repository, investigates your code, proposes small reviewable patches, and runs commands under a policy you control. By default every patch waits for your approval and nothing is written without it; you can choose a patch approval level to change that, and the default stays `ask`.
 
-**Current release:** v0.1.5 (24 November 2026) — replies rendered as markdown with highlighted code, copying replies and code blocks, a transcript scrollbar, and long lines wrapped in modals. See the [changelog](https://github.com/djm56/kirsch/blob/main/CHANGELOG.md) and the [v0.1.5 release page](https://github.com/djm56/kirsch/releases/tag/v0.1.5).
+**Current release:** v0.2.0 (17 December 2026) — more than one model (a model catalog, roles for each job, and `/model`), retries with a fallback endpoint, patch approval levels, command deny rules and wildcards, and project trust. See the [changelog](https://github.com/djm56/kirsch/blob/main/CHANGELOG.md) and the [v0.2.0 release page](https://github.com/djm56/kirsch/releases/tag/v0.2.0).
 
 ## Links
 
@@ -41,4 +41,4 @@ Or download a release archive from the [releases page](https://github.com/djm56/
 | [Contributing](Contributing) | How to contribute, PR process, code standards |
 | [Release process](Release-process) | How to tag and publish a release |
 
-The three configuration pages describe the code after v0.1.5, which is not released yet. Each carries a version note saying what a v0.1.5 build does with the newer keys.
+The three configuration pages describe the v0.2.0 release. Each carries a version note saying what a v0.1.5 build does with the newer keys.

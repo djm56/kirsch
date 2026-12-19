@@ -4,7 +4,7 @@ How to set Kirsch up: where the files live, how the layers combine, what project
 
 Two companion pages cover the policy keys in depth: [Command approvals](Command-approvals) and [Patch approval](Patch-approval).
 
-> **Version note.** Project trust and `kirsch trust`, `[policy] allow`, `[policy] deny`, wildcards in allow entries, the tunable limits and the patch approval levels described here are in the code after v0.1.5 and will ship in v0.2.0. A v0.1.5 build ignores these settings. That matters most for `deny`, which protects nothing on v0.1.5. The *Unreleased* section of the [changelog](https://github.com/djm56/kirsch/blob/main/CHANGELOG.md) lists the limits, deny, wildcards and the patch levels; it does not yet list `[policy] allow` or project trust.
+> **Version note.** Project trust and `kirsch trust`, `[policy] allow`, `[policy] deny`, wildcards in allow entries, the tunable limits and the patch approval levels described here shipped in v0.2.0 (released 2026-12-17; see the [changelog](https://github.com/djm56/kirsch/blob/main/CHANGELOG.md)). A v0.1.5 build ignores these settings. That matters most for `deny`, which protects nothing on v0.1.5.
 
 Kirsch runs with no configuration file at all. Every key has a default, and a missing file is not an error. Start with nothing and add only what you need.
 
@@ -39,7 +39,9 @@ Everything else is global only, among it `[models]`, `[session]`, `[ui]`, `polic
 
 The rule behind the list: a project file may make Kirsch stricter without asking you, and may make it looser only after you have trusted it. A hostile repository could otherwise set anything a project file may set freely.
 
-Warnings about ignored or out-of-range values go to the debug log. Warnings about the tunable limits, and about a deny entry that was refused, are also shown in the transcript when Kirsch starts. To see every warning, turn the log on with `telemetry.debug_log = true`, `KIRSCH_DEBUG=1` or `--debug`; the log is at `~/.local/state/kirsch/debug.log`, or under `$XDG_STATE_HOME`.
+Warnings about ignored or out-of-range values go to the debug log. Warnings about the tunable limits, about the patch approval keys, and about a deny entry that was refused, are also shown in the transcript when Kirsch starts. To see every warning, turn the log on with `telemetry.debug_log = true`, `KIRSCH_DEBUG=1` or `--debug`; the log is at `~/.local/state/kirsch/debug.log`, or under `$XDG_STATE_HOME`.
+
+A glob in the patch keys that is empty, starts with `/`, holds a `.` or `..` segment, an empty segment, a backslash, a control character or more than three `**` segments, or is longer than 256 bytes, is refused with a warning and dropped. An empty `patch_auto_paths` list, or one with no usable entry, is ignored with a warning and the whole workspace is kept.
 
 ## Project trust
 
@@ -94,7 +96,7 @@ Two pairs are checked after the files merge. `compaction.keep_recent_turns` must
 
 ## Worked examples
 
-Every block below is loaded by a test through the real config loader and gives no warning.
+Every block below is loaded by a test through the real config loader. Each gives no warning, except the project file in [A project file that loosens, and so needs trust](#a-project-file-that-loosens-and-so-needs-trust), which warns until you run `kirsch trust`.
 
 ### A minimal global file
 

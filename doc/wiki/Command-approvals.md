@@ -2,7 +2,7 @@
 
 How Kirsch decides whether a command the agent wants to run runs silently, asks you, or is refused. Setup for the files themselves is on [Configuration](Configuration); the same decision for file changes is on [Patch approval](Patch-approval). The exact reference is in [`doc/configuration.md`](https://github.com/djm56/kirsch/blob/main/doc/configuration.md#policy).
 
-> **Version note.** `[policy] allow`, `[policy] deny`, wildcards in allow entries, the path check on wildcard-covered words and project trust are in the code after v0.1.5 and will ship in v0.2.0. A v0.1.5 build ignores them: it has no `allow` or `deny` setting, so `deny` refuses nothing and only the built-in list runs silently. The *Unreleased* section of the [changelog](https://github.com/djm56/kirsch/blob/main/CHANGELOG.md) lists deny, wildcards and the path check; it does not yet list `[policy] allow` or project trust.
+> **Version note.** `[policy] allow`, `[policy] deny`, wildcards in allow entries, the path check on wildcard-covered words, command splitting and project trust shipped in v0.2.0 (released 2026-12-17; see the [changelog](https://github.com/djm56/kirsch/blob/main/CHANGELOG.md)). A v0.1.5 build ignores them: it has no `allow` or `deny` setting, so `deny` refuses nothing and only the built-in list runs silently.
 
 ## How a command is decided
 
@@ -44,7 +44,7 @@ The warning goes to the debug log and to `kirsch doctor`. A refused allow entry 
 
 ### The path check on wildcard-covered words
 
-When a pattern word, or a trailing `*`, covers an argument, Kirsch reads that argument as a path. A relative path is read against the folder the command runs in, and an absolute path against the workspace root. The entry matches only if the path resolves inside the workspace (symbolic links followed), holds no `..` component, and is not on the path denylist (`.env`, `*.pem`, `*.key`, `.git`, `.kirsch`, `.ssh`, SSH private keys). Otherwise the command asks. A word starting with `~`, and an absolute path outside the workspace, never pass. A relative word, run in a folder that is absolute or holds `..`, asks. Words you wrote without a wildcard are not checked.
+When a pattern word, or a trailing `*`, covers an argument, Kirsch reads that argument as a path. A relative path is read against the folder the command runs in, and an absolute path against the workspace root. The entry matches only if the path resolves inside the workspace (symbolic links followed), holds no `..` component, and is not on the path denylist (`.env`, `.env.*`, `*.pem`, `*.key`, `.git`, `.kirsch`, `.ssh`, SSH private keys). Otherwise the command asks. A word starting with `~`, and an absolute path outside the workspace, never pass. A relative word, run in a folder that is absolute or holds `..`, asks. Words you wrote without a wildcard are not checked.
 
 So `cat *.md` runs `cat README.md` silently and asks for `cat .env.md`, because `.env.*` is on the denylist. And `make *` no longer runs `make -C ../other` silently.
 

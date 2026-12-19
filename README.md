@@ -137,8 +137,8 @@ diff), proposes small unified-diff patches — every patch waits for your
 approval — and runs verification commands under the policy (a built-in
 allowlist, session grant, or explicit approval; shells and runners always
 ask). Every path crosses a
-containment check, and the path denylist (`.env`, `*.pem`, `*.key`, SSH private
-keys, `.git/**`, `.kirsch/**`, `.ssh/**`) is enforced in one place. Every turn is recorded to the local JSONL
+containment check, and the path denylist (`.env`, `.env.*`, `*.pem`, `*.key`,
+`.git/**`, `.kirsch/**`) is enforced in one place. Every turn is recorded to the local JSONL
 session log; quit mid-task and `kirsch resume` (or auto-resume) restores the
 transcript and grants. Apart from approved commands, the only subprocesses are
 read-only `git` and `rg`.
@@ -147,7 +147,9 @@ read-only `git` and `rg`.
 released build: patch approval levels
 ([`doc/configuration.md`](doc/configuration.md#patch-approval-levels)), your own
 `[policy] allow` entries with wildcards, `[policy] deny` entries that refuse a
-command outright, and project trust. Worked setups for them are in the wiki
+command outright, and project trust. The path denylist also covers SSH material:
+`.ssh/**` and the private-key files `id_rsa`, `id_dsa`, `id_ecdsa` and
+`id_ed25519`. Worked setups for them are in the wiki
 pages under [`doc/wiki/`](doc/wiki/Configuration.md), which carry the same
 note. A v0.1.5 build ignores them.
 
