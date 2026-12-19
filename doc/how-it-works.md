@@ -75,10 +75,17 @@ The model can call seven tools:
 | `apply_patch` | Applies a unified diff, after approval |
 | `run_command` | Runs a command, after approval unless the policy allows it |
 
-The model has no tool to commit, push, or write a whole file. No tool writes to git
-([ADR 0005](../plan/adr/0005-patch-only-editing.md)). A command the model runs with
-`run_command` can still do so, such as `git commit` or `git push`: it runs after you
-approve it, or with no prompt when command approval is turned off.
+The model has no tool to commit, push, or write a whole file. There is no dedicated
+git-write tool ([ADR 0005](../plan/adr/0005-patch-only-editing.md)). But `run_command`
+can run a git write, such as `git commit` or `git push`. It runs in one of four
+cases:
+
+- you approve it at the prompt;
+- an allow entry you added covers it;
+- a session grant (`a`) covers it, such as a `git commit` scope you granted earlier;
+- command approval is turned off.
+
+Outside those four cases it does not run.
 
 The workspace is the enclosing Git repository, or the folder you name with
 `--workspace`. Every path a tool touches passes through one check in
@@ -120,7 +127,12 @@ three decisions: allow, ask, or deny ([`internal/policy`](../internal/policy/pol
   asks you.
 - **Allow** applies to commands on the built-in allowlist, and to the entries you add.
   When you turn command approval off, it applies to every command that no deny entry
-  blocks, except one that starts a shell, which still asks.
+  blocks, except the always-ask group below.
+- **Shells and command runners** always ask. This group holds shells such as `sh`,
+  `bash` and `zsh`, and programs that run another command from their arguments, such
+  as `env`, `xargs`, `timeout`, `sudo` and `ssh`. It asks even when command approval
+  is off, and even when an allow entry matches, so `timeout 10 go test` asks either
+  way. See [Command approvals](configuration.md#policy).
 - **Ask** is the rest. The approval card offers `y` (once), `n`, and `d` (show the
   detail). For a command, it may also offer `a`, which approves the command for the
   rest of the session. It shows only when the command has a grant scope. A patch never
