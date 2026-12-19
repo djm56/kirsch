@@ -1,6 +1,6 @@
 # Milestone 6 — More than one model (v0.2.0)
 
-> **Status: Executable — written 2026-10-30 (mission-20261030-05) from `plan/build-plan-v0.2-v0.6.md`.** Live status lives in `plan/PROGRESS.md`; this page carries none.
+> **Status: Executable — written 2026-10-30 (mission-20261030-05) from `plan/build-plan-v0.2-v0.6.md`.** Live status lives in `plan/PROGRESS.md`; this page carries no status except the acceptance-test ticks in *Acceptance (operator)*.
 
 ## Ground rules
 
@@ -10,7 +10,7 @@
 - Every code step goes to `@hicks`, and `@apone` reviews it as the very next step. `@vasquez` arrives only by escalation.
 - Operator decisions (O-numbers) are recorded in `plan/PROGRESS.md` before the deliverable that names them. The build plan's default applies if the operator has not answered when the mission starts.
 - Layout: ADR 0009 item 4 says a milestone page holds only its goal, scope and deliverables table. This page was filed from the build plan as written and carries more than that. Trimming it, and settling the per-deliverable and checklist paths, is open (see `plan/PROGRESS.md`, *Carried from the build plan filing*).
-- Acceptance boxes here are unticked seed text. Ticks live in the checklists.
+- Acceptance boxes here are seed text until the operator runs them by hand. The operator's acceptance-test ticks live on this page; they are the only status a milestone page carries (decision (b), 2026-12-19).
 
 ## Goal
 
@@ -47,7 +47,7 @@ A session holds several configured endpoints, picks the model per role, switches
 | m6-d19 | Patch approval levels and `/patches` | m6-d17, m6-d18 | `internal/policy`, `internal/app` (the missing reader), `internal/config` (`policy.patch_approval` and refinements, the alias), `internal/tui` (`/patches`, status bar, `/status`) + goldens; `doc/configuration.md`, `doc/usage.md` | 5a | `ask` behaves as today; `edits`, `files` and `all` auto-approve exactly what amendment 115 (6) says; denylisted paths and `.kirsch/` never auto-approve; `patch_ask_paths`, `patch_auto_paths` and `patch_auto_max_lines` hold; a project file lowers the level freely and raising it needs trust; `require_approval_for_patches` works as an alias: `true` maps to `ask` with no warning, and `false` maps to `ask` with a warning naming `policy.patch_approval` (the operator's decision of 2026-12-16, amendment 119 (1)); `doc/configuration.md` and `doc/usage.md` warn that at `edits` or above an auto-approved patch plus an allowlisted command (a `_test.go` edit then `go test*`, a Makefile, a package script, a CI file) runs code with no prompt, and recommend `patch_ask_paths` for build and CI files; `/patches <level>` changes the session only, shows in the status bar and `/status`, and cannot pass the deny rules or the denylist; `apply_patch` never offers `a`, at any level; a second instance (the lock held elsewhere) runs at `ask` and every patch is approved individually whatever the configured level or `/patches` (an interpretation the operator may overturn, amendment 115 (6); the test applies to the reading in force) |
 | m6-d20 | Docs and wiki pages with examples | m6-d17, m6-d18, m6-d19 | `doc/configuration.md`, `doc/wiki/Configuration.md`, `doc/wiki/Command-approvals.md`, `doc/wiki/Patch-approval.md` | 5a | `doc/configuration.md` has a section for each new key group with a TOML example; each wiki page has worked examples that the config loader accepts (a test loads them); the pages warn about the patch-level security cost (an auto-approved patch plus an allowlisted command runs code with no prompt) and the recommended `patch_ask_paths`, about deny being a guard against obvious forms and not a sandbox (the `git -C . push` limit), and about existing entries holding `*`, `?` or `[` now being globs; S36 passes; the operator publishes the wiki pages (agents cannot push to the wiki's master branch) |
 | m6-d14 | Docs and ADR | all | `doc/configuration.md`, `doc/usage.md`, `doc/providers.md` (new), `plan/adr/0010-*.md`, `README.md`, `CHANGELOG.md`, `doc/how-it-works.md` (new), and the slash-command coverage test | 5 | S36 passes; new slash-command coverage test passes; one CHANGELOG line per user-visible change |
-| m6-d15 | Acceptance and tag | all | repository | gate | Checklist all-green; live smoke on two endpoints; CI green; tag `v0.2.0` |
+| m6-d15 | Acceptance and tag | all | repository | gate | Checklist all-green; live smoke on two endpoints; CI green; tag `v0.3.0` (decision (d), 2026-12-19: `v0.2.0` already exists) |
 
 Order: m6-d16 to m6-d20, in that order; then a path-check working-folder mission (decided 2026-12-16); then m6-d14; then m6-d15. m6-d16 to m6-d20 (wave 5a) record the operator's 2026-12-15 decisions D-trust-single and D-config-* / D-policy-* / D-patch-* (`plan/PROGRESS.md`, amendment 115 in `plan/spec/kirsch-plan.md` §11). They are built in two missions: m6-d16 and m6-d17, then m6-d18 to m6-d20. Each build deliverable adds its own keys to `doc/configuration.md`, because `internal/config/key_coverage_test.go` fails otherwise; m6-d20 adds the worked examples and the wiki pages.
 
@@ -63,6 +63,7 @@ Order: m6-d16 to m6-d20, in that order; then a path-check working-folder mission
 - [x] m6-d16: a project with a `.kirsch/config.toml`, a command and a profile starts untrusted and says so; `kirsch trust` once, and all three load; edit any one of them and the prompt returns.
 - [x] m6-d17: set `agent.max_tool_rounds = 2` in the global file and a task stops after two rounds; a project file that sets it to 100 is ignored until trusted, and one that sets it to 1 applies at once; `agent.max_tool_rounds = 500` is ignored with a warning naming the key and the range 1–200.
 - [x] m6-d17: with `provider.request_timeout_seconds = 30`, a fake provider that stalls for 40 s fails the request, and one that streams for 90 s with bytes arriving does not.
+  Note (decision (e), 2026-12-19): the operator ticked this box. The method of the hand run is not recorded. The behaviour is covered by `internal/app/limits_test.go` and `internal/config/limits_test.go`.
 - [x] m6-d18: `deny = ["git push *"]` in a project file refuses `git push origin main` without asking, untrusted, even when `allow` holds `git push *`; `allow = ["cat *.md"]` runs `cat README.md` silently and asks for `cat .env.md`, which is on the denylist.
 - [x] m6-d18: an allow entry `*  build` is refused with a warning, and the approval card has no "always" key.
 - [x] m6-d19: `patch_approval = "edits"` applies a patch to an existing file without asking and asks for a new file, a delete and a rename; a patch to `.kirsch/` or a denylisted path is refused at `all`; `/patches all` shows in the status bar and `/status` and is gone after restart.
