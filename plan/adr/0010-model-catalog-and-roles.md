@@ -50,7 +50,7 @@ Once this ADR is accepted, Kirsch adopts the following.
 
 ## Addendum — 2026-12-19 (m6-d14, mission 2026-12-19-kirsch-m6-d14-docs-adr)
 
-This addendum records how the code at m6-d14 differs from the Context and Decision text above. The original text is kept as written; where the two disagree, this addendum governs.
+This addendum records how the code at m6-d14 differs from the Context and Decision text above. The original text is kept as written; where the two disagree, this addendum governs. There is no change record: no plan §11 amendment covers this addendum. The amendment log ends at amendment 119, and amendment 115 names m6-d14 only for its place in the Milestone 6 order (its items (1) and (10)).
 
 **Where the catalog lives.** Context places the model facts in `internal/provider/models.go`. That file does not exist. The catalog is in `internal/model`: `catalog.go` (the rows, the embedded snapshot, `Load` and `Lookup`), `roles.go` (the roles and `Resolve`) and `models.toml` (the embedded snapshot). The package imports no other internal package.
 
@@ -60,7 +60,7 @@ This addendum records how the code at m6-d14 differs from the Context and Decisi
 
 **Roles and fallback.** Decision 3 holds. `compact` and `quick` return `main` when unset (`Roles.Endpoint`, `internal/model/roles.go:41`), and a role that names an unknown endpoint is refused by `Config.Validate` (`internal/config/config.go:1249`). Decision 4 holds, with two rules it does not state: a `fallback` entry must not repeat an earlier entry, and must not be the main endpoint (`config.go:1262`). `App.resolveFallback` (`internal/app/app.go:3964`) takes the first entry whose endpoint exists, whose key resolves and whose provider builds.
 
-**Precedence.** `[models].main` wins over `[provider].default` (`Config.MainEndpoint`, `config.go:1362`), as the Consequences note on precedence settles. That note also says `kirsch doctor` warns when the two name different endpoints. No such warning is in the code at this commit: `internal/doctor` reads `MainEndpoint()` (`probes.go:215`) and does not compare it with `[provider].default`. The warning is open.
+**Precedence.** `[models].main` wins over `[provider].default` (`Config.MainEndpoint`, `config.go:1362`), as the Consequences note on precedence settles. That note holds as written, including its doctor warning. `config.Load` raises `WarnModelsMainOverridesDefault` (`internal/config/config.go:519`) when `[models].main` is set, `[provider].default` was set by the global file or a flag rather than left at its built-in value, and the two name different endpoints. Its message is `[models].main = "…" and [provider].default = "…" name different endpoints; [models].main is used`. `kirsch doctor` turns each `config.Load` warning into a warn line (`loadConfig`, `internal/doctor/probes.go:400`).
 
 **Figures.** Figures change only by editing `models.toml` or the user file, as the Consequences note on embedded figures says. `kirsch models` lists the catalog and has no refresh subcommand (`cmd/kirsch/models.go`).
 
