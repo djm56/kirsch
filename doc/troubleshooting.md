@@ -1267,9 +1267,10 @@ trusted: run kirsch trust to use ...`, run `kirsch trust`, then restart Kirsch.
 After you fix a project file, run `kirsch trust` again and restart: `/reload`
 re-reads only your global folders, not the project's.
 
-The notices for a linked folder, a bad file name or too many files show at every
-start, whether or not the project is trusted, and even when it holds no other
-covered file. `kirsch doctor` reports them on its `trust` line as a warning. Trust
+The notices for a linked folder, a file that is not a regular file, a bad file
+name, too many files, a file over 32768 bytes, a file that is not valid UTF-8 and
+a folder or file that cannot be read show at every start, whether or not the
+project is trusted, and even when it holds no other covered file. `kirsch doctor` reports them on its `trust` line as a warning. Trust
 does not fix these; the table says what does.
 
 Find the notice's words in the table:
@@ -1280,6 +1281,9 @@ Find the notice's words in the table:
 | `has a carriage return (U+000D), which Windows (CRLF) line endings put at the end of every line` | The file was saved with Windows line endings | Save it with Unix (LF) line endings. Your editor's line-ending setting does this |
 | `is a symlink` | The `.kirsch` or `commands` folder, or a folder on the way to it, is a symlink | Replace the link with the real folder |
 | `not a regular file` | The `.md` file is a symlink, or some other kind of entry | Replace the link with a real copy of the file |
+| `larger than 32768 bytes` | The `.md` file is bigger than `MaxFileBytes` (32768 bytes) | Shorten the file, or move it to your global commands folder |
+| `not valid UTF-8` | The `.md` file holds bytes that are not valid UTF-8 text | Save the file as UTF-8 |
+| `cannot be read: ...` or `not read: ...` | The folder or the file could not be opened or listed, so the system's error follows | Fix the permission or the error the notice names |
 | `has more than 64 .md files; the rest were not read` | More than `MaxCommandFiles` `.md` files are in the folder, and the rest are not read | Move the files you do not use out of the folder. A command you use often can go in the global folder |
 | `the name must be ASCII letters, digits and hyphens` | The file name, before `.md`, has a space, an underscore, a dot, or a non-ASCII letter, or starts with a digit or hyphen, or is longer than `MaxNameLen` characters | Rename the file. A name is letters, digits and hyphens, starting with a letter, at most 32 characters |
 
@@ -1323,6 +1327,12 @@ Find the notice's words in the table:
 | `line 2 (key "tools"): the tools list names "…", which is not a tool` | A name in `tools` is not a tool Kirsch has | Correct the name, or remove the entry. A list with an empty name, or a name written twice, is refused too |
 | `agent review is already taken by built-in agent review` | Another file uses a name an earlier source holds. The built-in `review` cannot be replaced | Rename your file |
 | `the name "none" stands for no profile and is reserved` | The file is called `none.md` | Rename the file |
+| `is a symlink` | The `.kirsch` or `agents` folder, or a folder on the way to it, is a symlink | Replace the link with the real folder |
+| `not a regular file` | The `.md` file is a symlink, or some other kind of entry | Replace the link with a real copy of the file |
+| `has more than 64 .md files; the rest were not read` | More than `MaxCommandFiles` `.md` files are in the folder, and the rest are not read | Move the files you do not use out of the folder |
+| `larger than 32768 bytes` | The `.md` file is bigger than `MaxFileBytes` (32768 bytes) | Shorten the file, or move it to your global agents folder |
+| `not valid UTF-8` | The `.md` file holds bytes that are not valid UTF-8 text | Save the file as UTF-8 |
+| `cannot be read: ...` or `not read: ...` | The folder or the file could not be opened or listed, so the system's error follows | Fix the permission or the error the notice names |
 | `the name must be ASCII letters, digits and hyphens` | The name, before `.md`, breaks the name rule | Rename the file. A name is letters, digits and hyphens, starting with a letter, at most 32 characters |
 
 A global profile is held to the Unicode rule for global commands instead, and its

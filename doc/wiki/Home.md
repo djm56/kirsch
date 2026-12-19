@@ -41,4 +41,4 @@ Or download a release archive from the [releases page](https://github.com/djm56/
 | [Contributing](Contributing) | How to contribute, PR process, code standards |
 | [Release process](Release-process) | How to tag and publish a release |
 
-The three configuration pages describe the v0.2.0 release. Each carries a version note saying what a v0.1.5 build does with the newer keys.
+The three configuration pages describe v0.2.0 plus the changes made since, which are not yet released; each such change is marked "after v0.2.0 (unreleased)". Each page carries a version note saying what a v0.1.5 build does with the newer keys.

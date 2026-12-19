@@ -264,7 +264,7 @@ in force; see [Agent profiles](usage.md#agent-profiles).
 | Key | Default | Valid values | Scope | What it does |
 |---|---|---|---|---|
 | `policy.default_command_timeout_seconds` | `60` | A whole number of `1` or more, and not more than `tools.max_command_timeout_seconds` (`300` by default) | Global | The timeout for a command the agent runs, when the agent names no timeout of its own. When this value is above `tools.max_command_timeout_seconds`, Kirsch ignores the keys of the pair set in the highest layer that set either one, with a notice naming both keys, and the next lower layer's values stand. If the global file alone breaks the rule, both its keys are dropped and the built-in `60` and `300` apply. If a project file lowers the maximum below the global default, the project value is ignored. |
-| `policy.require_approval_for_patches` | `true` | `true` or `false` | Global; a project file may set `true` | The old patch switch, kept as an alias of `policy.patch_approval`. `true` means `patch_approval = "ask"`. `false` also means `ask`, with a warning that names `policy.patch_approval`: this key has never turned patch approval off, and still does not. When `policy.patch_approval` is set as well, it wins. See [Patch approval levels](#patch-approval-levels). |
+| `policy.require_approval_for_patches` | `true` | `true` or `false` | Global; a project file may set `true` | The old patch switch, kept as an alias of `policy.patch_approval`. `true` means `patch_approval = "ask"`. `false` also means `ask`, with a warning: in the global file the warning names `policy.patch_approval`, and in a project file it is the generic `would loosen the global policy; ignored`. This key has never turned patch approval off, and still does not. When `policy.patch_approval` is set as well, it wins. See [Patch approval levels](#patch-approval-levels). |
 | `policy.patch_approval` | `"ask"` | `"ask"`, `"edits"`, `"files"` or `"all"` | Global; a project file may lower it, and raise it only after trust | Which file changes are applied without asking. `ask`: every change asks. `edits`: a change that only edits existing files applies; a new file, a delete and a rename ask. `files`: edits and new files apply; a delete and a rename ask. `all`: every change applies. At every level, the paths in `policy.patch_ask_paths`, the paths outside `policy.patch_auto_paths`, a mode change and a change over `policy.patch_auto_max_lines` still ask, and a path on the denylist or under `.kirsch/` is refused. Any other value is ignored with a warning. See [Patch approval levels](#patch-approval-levels). |
 | `policy.patch_auto_paths` | `["**"]` (the whole workspace) | A list of globs, relative to the workspace | Global; a project file may narrow it, and widen it only after trust | Where automatic approval applies. A change that touches a path outside these globs asks. The glob syntax is in [Patch approval levels](#patch-approval-levels). An empty list, or one with no usable entry, is ignored with a warning and the whole workspace is kept; to stop automatic approval set `policy.patch_approval = "ask"`. |
 | `policy.patch_ask_paths` | `[]` | A list of globs, relative to the workspace | Global and project; a project file's entries apply without trust | Paths that always ask, at every level. The build and CI files in [Patch approval levels](#patch-approval-levels) are always on this list as well; your entries are added to them. There is no key to remove a built-in entry. |
@@ -506,12 +506,12 @@ workspace root. It must resolve inside the workspace, after following symbolic
 links, and it must not hold a `..` path component anywhere (so
 `sub/../README.md` asks even though it is safe: the program follows a link
 before it applies `..`, which a text check cannot see), and it must not be on
-the [path denylist](usage.md) (`.env`, `*.pem`, `*.key`, `.git`, `.kirsch`, `.ssh`,
-SSH private keys). Otherwise the entry does not match, and the command asks. A
-word that starts with `~`, and an absolute path outside the workspace, never
-pass. A relative word under a `cwd` that is absolute or holds a `..` component
-fails the check, so the command asks. Words you wrote in the entry without a
-wildcard are not checked.
+the [path denylist](usage.md) (`.env`, `.env.*`, `*.pem`, `*.key`, `.git`,
+`.kirsch`, `.ssh`, SSH private keys). Otherwise the entry does not match, and
+the command asks. A word that starts with `~`, and an absolute path outside the
+workspace, never pass. A relative word under a `cwd` that is absolute or holds a
+`..` component fails the check, so the command asks. Words you wrote in the
+entry without a wildcard are not checked.
 Every covered argument is checked against the denylist, even one that does not
 look like a path, such as `id_rsa`. The check does not read an option written as
 `--file=.env`. When the check cannot tell, it fails and the command asks.
