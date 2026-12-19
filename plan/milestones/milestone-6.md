@@ -60,13 +60,13 @@ Order: m6-d16 to m6-d20, in that order; then a path-check working-folder mission
 - [ ] Project policy allowlisting `go test ./...` runs silently; `go test ./... && rm -rf /tmp/x` prompts.
 - [ ] `/test` from `.kirsch/commands/test.md` sends the expanded template.
 - [ ] `kirsch --agent review` cannot propose a patch and says why.
-- [ ] m6-d16: a project with a `.kirsch/config.toml`, a command and a profile starts untrusted and says so; `kirsch trust` once, and all three load; edit any one of them and the prompt returns.
-- [ ] m6-d17: set `agent.max_tool_rounds = 2` in the global file and a task stops after two rounds; a project file that sets it to 100 is ignored until trusted, and one that sets it to 1 applies at once; `agent.max_tool_rounds = 500` is ignored with a warning naming the key and the range 1–200.
-- [ ] m6-d17: with `provider.request_timeout_seconds = 30`, a fake provider that stalls for 40 s fails the request, and one that streams for 90 s with bytes arriving does not.
-- [ ] m6-d18: `deny = ["git push *"]` in a project file refuses `git push origin main` without asking, untrusted, even when `allow` holds `git push *`; `allow = ["cat *.md"]` runs `cat README.md` silently and asks for `cat .env.md`, which is on the denylist.
-- [ ] m6-d18: an allow entry `*  build` is refused with a warning, and the approval card has no "always" key.
-- [ ] m6-d19: `patch_approval = "edits"` applies a patch to an existing file without asking and asks for a new file, a delete and a rename; a patch to `.kirsch/` or a denylisted path is refused at `all`; `/patches all` shows in the status bar and `/status` and is gone after restart.
-- [ ] m6-d19: a global file with `patch_approval = "all"` applies at start. A project file with `patch_approval = "all"` is ignored until trusted, with a warning naming the key; with `"ask"` it applies at once.
+- [x] m6-d16: a project with a `.kirsch/config.toml`, a command and a profile starts untrusted and says so; `kirsch trust` once, and all three load; edit any one of them and the prompt returns.
+- [x] m6-d17: set `agent.max_tool_rounds = 2` in the global file and a task stops after two rounds; a project file that sets it to 100 is ignored until trusted, and one that sets it to 1 applies at once; `agent.max_tool_rounds = 500` is ignored with a warning naming the key and the range 1–200.
+- [x] m6-d17: with `provider.request_timeout_seconds = 30`, a fake provider that stalls for 40 s fails the request, and one that streams for 90 s with bytes arriving does not.
+- [x] m6-d18: `deny = ["git push *"]` in a project file refuses `git push origin main` without asking, untrusted, even when `allow` holds `git push *`; `allow = ["cat *.md"]` runs `cat README.md` silently and asks for `cat .env.md`, which is on the denylist.
+- [x] m6-d18: an allow entry `*  build` is refused with a warning, and the approval card has no "always" key.
+- [x] m6-d19: `patch_approval = "edits"` applies a patch to an existing file without asking and asks for a new file, a delete and a rename; a patch to `.kirsch/` or a denylisted path is refused at `all`; `/patches all` shows in the status bar and `/status` and is gone after restart.
+- [x] m6-d19: a global file with `patch_approval = "all"` applies at start. A project file with `patch_approval = "all"` is ignored until trusted, with a warning naming the key; with `"ask"` it applies at once.
 - [ ] m6-d19: `require_approval_for_patches = true` maps to `ask` with no warning; `false` maps to `ask` with a warning naming `policy.patch_approval` (the operator's decision of 2026-12-16, amendment 119 (1)).
 - [ ] m6-d20: each page under `doc/wiki/` has examples that load without warnings; the operator publishes them to the wiki.
 
