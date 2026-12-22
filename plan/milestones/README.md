@@ -23,7 +23,7 @@ Live status for each milestone lives in [`../PROGRESS.md`](../PROGRESS.md).
 
 ## How Confidence Levels Work
 
-**Executed** (M0–M5) — These milestones have shipped. The instructions reflect what was actually built. Future reference purposes only.
+**Executed** (M0–M6) — These milestones have shipped. The instructions reflect what was actually built. Future reference purposes only.
 
 **Executable** — Written once before building, with amendment expected as the builder's constraints meet the plan's shape. Unlike Executed, these instructions describe the planned approach before implementation reshapes the design. M2 and M3 were at this level before they shipped.
 
@@ -33,9 +33,9 @@ Live status for each milestone lives in [`../PROGRESS.md`](../PROGRESS.md).
 
 The instruction set is written (mission-20261023-06). [`completed/milestone-5.md`](completed/milestone-5.md) carries the deliverables, the decisions table and the waves. Each deliverable is a seed for one mission, and the file's Deliverables table names them. Live status is in [`../PROGRESS.md`](../PROGRESS.md). Start with [`completed/milestone-5-start-here.md`](completed/milestone-5-start-here.md) — the plain-language front door: where Milestone 5 is, what to do next, the prompt to paste, and which piece can start.
 
-## Milestone 6 (active)
+## Milestone 6 (complete)
 
-The instruction set is written (mission-20261030-05). [`milestone-6.md`](milestone-6.md) carries the goal, the scope, the operator decisions table, and the deliverables. Live status is in [`../PROGRESS.md`](../PROGRESS.md). Begin with [`milestone-6-start-here.md`](milestone-6-start-here.md) — the front door: the Sprint 0 record, what starts first, and the deliverables table. The Sprint 0 decisions were recorded on 2026-11-25 (mission-20261125-01): O30–O32 (see the milestone document), ADR 0010 accepted, and A1–A5 and A7 recorded as amendments 91–95 and 97 in `plan/spec/kirsch-plan.md` §11. m6-d1 to m6-d13 are done and were operator-tested on 2026-12-02 (Sprints 1–5, all steps passed). The catalog-and-secrets mission is done on its branch and awaits the operator's merge (PR #1); then `m6-d16` to `m6-d20` (the project-trust and config missions), then `m6-d14`, then `m6-d15`.
+The instruction set is written (mission-20261030-05). [`milestone-6.md`](milestone-6.md) carries the goal, the scope, the operator decisions table, and the deliverables. Live status is in [`../PROGRESS.md`](../PROGRESS.md). [`milestone-6-start-here.md`](milestone-6-start-here.md) is the front door: the Sprint 0 record and the deliverables table. The Sprint 0 decisions were recorded on 2026-11-25 (mission-20261125-01): O30–O32 (see the milestone document), ADR 0010 accepted, and A1–A5 and A7 recorded as amendments 91–95 and 97 in `plan/spec/kirsch-plan.md` §11. m6-d1 to m6-d13 were operator-tested on 2026-12-02 (Sprints 1–5, all steps passed). The catalog-and-secrets mission was merged as PR #1, and m6-d16 to m6-d20 and m6-d14 followed. m6-d15 closed the milestone: v0.2.0 was released on 2026-12-17 and v0.2.1 on 2026-12-22, and operator acceptance is complete (2026-12-22).
 
 ## Deliverables
 

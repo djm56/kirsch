@@ -1,6 +1,6 @@
 # Milestone 6 — More than one model (v0.2.0)
 
-> **Status: Executable — written 2026-10-30 (mission-20261030-05) from `plan/build-plan-v0.2-v0.6.md`.** Live status lives in `plan/PROGRESS.md`; this page carries no status except the acceptance-test ticks in *Acceptance (operator)*.
+> **Status: Executed — written 2026-10-30 (mission-20261030-05) from `plan/build-plan-v0.2-v0.6.md`.** Live status lives in `plan/PROGRESS.md`; this page carries no status except the acceptance-test ticks in *Acceptance (operator)*.
 
 ## Ground rules
 
@@ -70,8 +70,6 @@ Order: m6-d16 to m6-d20, in that order; then a path-check working-folder mission
 - [x] m6-d19: a global file with `patch_approval = "all"` applies at start. A project file with `patch_approval = "all"` is ignored until trusted, with a warning naming the key; with `"ask"` it applies at once.
 - [x] m6-d19: `require_approval_for_patches = true` maps to `ask` with no warning; `false` maps to `ask` with a warning naming `policy.patch_approval` (the operator's decision of 2026-12-16, amendment 119 (1)).
 - [x] m6-d20: each page under `doc/wiki/` has examples that load without warnings; the operator publishes them to the wiki.
-
-Note (2026-12-22): an agent ticked `:56-62`, `:71` and `:72` on the operator's report of 2026-12-22 that the rebuild and endpoint test, both hand tests and the wiki publish passed. The operator authorised this one-time exception to `plan/testing/README.md:89` in mission 2026-12-22-kirsch-m6-d15-close.
 
 ## Not in this milestone
 
