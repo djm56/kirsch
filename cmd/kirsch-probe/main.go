@@ -32,11 +32,17 @@
 //   - The key travels in exactly one auth header, chosen by -auth: x-api-key
 //     (the default) or Authorization: Bearer. It is applied to every request.
 //   - Only fixed literal prompts are sent; nothing is read from disk.
-//   - Chat mode differs in three ways: -auth defaults to bearer; no base URL
-//     default applies, and https or a literal loopback host is still required;
-//     and a key is needed only for a non-loopback host. On loopback with no key
-//     set, no auth header is sent. Chat mode stops on 3xx, 401, 403, 429 and a
-//     gateway policy 400, but not on C4's expected 4xx.
+//   - Chat mode differs in four ways. -auth defaults to bearer, and only chooses
+//     the header form. No base URL default applies; https or a literal loopback
+//     host is still required. The key is bound to where it was issued: on a
+//     literal loopback host no auth header is sent, even with a key in the
+//     environment, unless -send-key is given; on the host opencode.ai the key is
+//     sent and required; on any other https host the probe refuses to run
+//     unless -send-key is given, and then sends the key. Model names may hold
+//     characters such as ':' and '/' (qwen3:8b, publisher/model); the exact
+//     name goes in the request and a sanitised form names the output directory.
+//     Chat mode stops on 3xx, 401, 403, 429 and a gateway policy 400, but not
+//     on C4's expected 4xx.
 package main
 
 import (
@@ -69,6 +75,13 @@ type options struct {
 	outDir  string
 	auth    string // authXAPIKey or authBearer; empty means the mode's default
 	key     string
+	// sendKey is the -send-key flag (chat mode only): the operator's opt-in to
+	// send the key to a host that is not opencode.ai.
+	sendKey bool
+	// keySent is set by runChat: whether requests carry the key. It is false
+	// whenever the key is bound elsewhere, so a key in the environment alone
+	// never reaches a loopback or unknown host.
+	keySent bool
 	pause   time.Duration
 	getenv  func(string) string // for testing
 }
@@ -165,6 +178,7 @@ func parseFlags() options {
 		auth       = flag.String("auth", authXAPIKey, "auth header for the key: x-api-key or bearer (default bearer with -api openai-chat)")
 		api        = flag.String("api", apiMessages, "wire format to probe: anthropic-messages or openai-chat")
 		name       = flag.String("name", "", "target name for -api openai-chat, e.g. lmstudio (names the output directory)")
+		sendKey    = flag.Bool("send-key", false, "chat mode: send the API key to a loopback host, or to a host other than opencode.ai (never sent there otherwise)")
 	)
 	flag.Parse()
 
@@ -176,6 +190,7 @@ func parseFlags() options {
 		models:  splitModels(*modelsFlag),
 		outDir:  *outDir,
 		auth:    *auth,
+		sendKey: *sendKey,
 		pause:   1 * time.Second,
 		getenv:  os.Getenv,
 	}

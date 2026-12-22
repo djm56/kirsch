@@ -97,7 +97,9 @@ var chatReasoningStreams = map[string]string{
 	"reasoning":         chatSSE(chatDelta("reasoning", "Work it out."), chatDelta("content", "391"), chatFinish("stop"), chatUsageChunk),
 	// The opening tag is split across two chunks on purpose.
 	"think-tags": chatSSE(chatDelta("content", "<thi"), chatDelta("content", "nk>Work it out.</think>"), chatDelta("content", "391"), chatFinish("stop"), chatUsageChunk),
-	"none":       chatSSE(chatDelta("content", "391"), chatFinish("stop"), chatUsageChunk),
+	// Only the closing tag: the opening one was in the prompt template.
+	"think-close-tag": chatSSE(chatDelta("content", "Work it out.</think>"), chatDelta("content", "391"), chatFinish("stop"), chatUsageChunk),
+	"none":            chatSSE(chatDelta("content", "391"), chatFinish("stop"), chatUsageChunk),
 }
 
 // chatSeen is one request a fake server received.
@@ -251,24 +253,50 @@ func TestChatDryRun(t *testing.T) {
 	}
 }
 
-// TestChatDryRunAuthLabel checks the plan header shows "none" without a key and
-// the mode with one, defaulting to bearer.
+// TestChatDryRunAuthLabel checks the plan header shows "none" whenever no key
+// will be sent (no key, or a key with no -send-key on loopback) and the header
+// mode when one will be, defaulting to bearer.
 func TestChatDryRunAuthLabel(t *testing.T) {
-	cases := []struct{ key, auth, want string }{
-		{"", "", "auth: none"},
-		{"SENTINEL-label-31", "", "auth: bearer"},
-		{"SENTINEL-label-31", authXAPIKey, "auth: x-api-key"},
+	cases := []struct {
+		key, auth string
+		sendKey   bool
+		want      string
+	}{
+		{"", "", false, "auth: none"},
+		{"SENTINEL-label-31", "", false, "auth: none"},
+		{"SENTINEL-label-31", authXAPIKey, false, "auth: none"},
+		{"", "", true, "auth: none"}, // asked to send, but there is no key to send
+		{"SENTINEL-label-31", "", true, "auth: bearer"},
+		{"SENTINEL-label-31", authXAPIKey, true, "auth: x-api-key"},
 	}
 	for _, tc := range cases {
 		opts := chatOpts("http://127.0.0.1:1234/v1", "", "m")
-		opts.run, opts.key, opts.auth = false, tc.key, tc.auth
+		opts.run, opts.key, opts.auth, opts.sendKey = false, tc.key, tc.auth, tc.sendKey
 		var out bytes.Buffer
 		if err := run(context.Background(), opts, &out); err != nil {
 			t.Fatal(err)
 		}
 		if !strings.Contains(out.String(), tc.want) {
-			t.Errorf("key=%q auth=%q: want %q in %q", tc.key, tc.auth, tc.want, out.String())
+			t.Errorf("key=%q auth=%q sendKey=%v: want %q in %q", tc.key, tc.auth, tc.sendKey, tc.want, out.String())
 		}
+		if strings.Contains(out.String(), "SENTINEL-label-31") {
+			t.Errorf("the key was printed: %q", out.String())
+		}
+	}
+}
+
+// TestChatDryRunRefusesUnboundHost checks a dry run against a host that may not
+// have the key is refused like a live run, with no request made.
+func TestChatDryRunRefusesUnboundHost(t *testing.T) {
+	opts := chatOpts("https://api.example.invalid/v1", "", "m")
+	opts.run, opts.key = false, "SENTINEL-dry-bound-77"
+	var out bytes.Buffer
+	err := run(context.Background(), opts, &out)
+	if err == nil || !strings.Contains(err.Error(), "api.example.invalid") || !strings.Contains(err.Error(), "-send-key") {
+		t.Fatalf("expected a refusal naming the host and -send-key, got: %v", err)
+	}
+	if out.Len() != 0 {
+		t.Errorf("a refused dry run printed a plan: %q", out.String())
 	}
 }
 
@@ -350,6 +378,13 @@ func TestChatParseFlags(t *testing.T) {
 	o = parse("-api", "openai-chat", "-base-url", "http://127.0.0.1:1234/v1", "-models", "m1,m2", "-name", "lmstudio", "-auth", "x-api-key")
 	if o.baseURL != "http://127.0.0.1:1234/v1" || len(o.models) != 2 || o.name != "lmstudio" || o.auth != authXAPIKey {
 		t.Errorf("chat mode dropped an explicit flag: %+v", o)
+	}
+	if o.sendKey {
+		t.Errorf("-send-key must default to off: %+v", o)
+	}
+	o = parse("-api", "openai-chat", "-send-key")
+	if !o.sendKey {
+		t.Errorf("-send-key was not read: %+v", o)
 	}
 }
 
@@ -504,7 +539,7 @@ func TestChatReasoningForms(t *testing.T) {
 			if c3["reasoning"] != form {
 				t.Errorf("reasoning = %v, want %q", c3["reasoning"], form)
 			}
-			if form != "none" && form != "think-tags" && c3["reasoning_len"].(float64) == 0 {
+			if form != "none" && form != "think-tags" && form != "think-close-tag" && c3["reasoning_len"].(float64) == 0 {
 				t.Errorf("reasoning_len should count the reasoning text: %v", c3)
 			}
 		})
@@ -585,8 +620,160 @@ func TestChatKeylessLoopbackSendsNoAuth(t *testing.T) {
 	}
 }
 
+// TestChatLoopbackKeyNotSentByDefault checks a key in the environment is not
+// sent to a loopback server unless -send-key is given: no auth header of either
+// kind reaches it, on any request, and the record says auth "none". The
+// -auth mode makes no difference.
+func TestChatLoopbackKeyNotSentByDefault(t *testing.T) {
+	const key = "SENTINEL-loopback-held-6c20"
+	for _, mode := range []string{"", authBearer, authXAPIKey} {
+		t.Run("auth="+mode, func(t *testing.T) {
+			fake := newChatFake(t, "", nil)
+			dir, out, err := runChatOnce(t, fake.URL, func(o *options) { o.key, o.auth = key, mode }, "m")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(fake.requests()) == 0 {
+				t.Fatal("no requests were made")
+			}
+			for _, r := range fake.requests() {
+				for _, h := range []string{"Authorization", "x-api-key"} {
+					if _, ok := r.Header[http.CanonicalHeaderKey(h)]; ok {
+						t.Errorf("%s sent %s though -send-key was not given", r.Scenario, h)
+					}
+				}
+				if strings.Contains(fmt.Sprint(r.Header), key) {
+					t.Errorf("%s carried the key in some header: %v", r.Scenario, r.Header)
+				}
+			}
+			if got := readJSONMap(t, filepath.Join(dir, "summary.json"))["auth"]; got != "none" {
+				t.Errorf("summary auth = %v, want none", got)
+			}
+			if !strings.Contains(out, "auth: none") {
+				t.Errorf("the printed summary should say auth: none, got:\n%s", out)
+			}
+		})
+	}
+}
+
+// TestChatLoopbackSendKeyOptIn checks -send-key sends the key to a loopback
+// server, in the chosen header form, and records that form.
+func TestChatLoopbackSendKeyOptIn(t *testing.T) {
+	const key = "SENTINEL-loopback-optin-91d4"
+	fake := newChatFake(t, "", nil)
+	dir, _, err := runChatOnce(t, fake.URL, func(o *options) { o.key, o.sendKey = key, true }, "m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fake.requests()) == 0 {
+		t.Fatal("no requests were made")
+	}
+	for _, r := range fake.requests() {
+		if got := r.Header.Get("Authorization"); got != "Bearer "+key {
+			t.Errorf("%s: Authorization = %q, want the bearer key", r.Scenario, got)
+		}
+	}
+	if got := readJSONMap(t, filepath.Join(dir, "summary.json"))["auth"]; got != authBearer {
+		t.Errorf("summary auth = %v, want bearer", got)
+	}
+	assertNoFileContains(t, dir, key)
+}
+
+// TestChatSendKeyWithoutKeyRefused checks a live run told to send the key, with
+// none set, is refused before any request.
+func TestChatSendKeyWithoutKeyRefused(t *testing.T) {
+	fake := newChatFake(t, "", nil)
+	_, _, err := runChatOnce(t, fake.URL, func(o *options) { o.sendKey = true }, "m")
+	if err == nil || !strings.Contains(err.Error(), "no API key set") {
+		t.Fatalf("expected a missing-key refusal, got: %v", err)
+	}
+	if n := len(fake.requests()); n != 0 {
+		t.Errorf("made %d requests, want 0", n)
+	}
+}
+
+// TestChatKeyUse is the decision table: where the key may go, from the host
+// alone. Only opencode.ai gets it unasked; a loopback host gets it only on
+// -send-key; any other host is refused unless -send-key is given.
+func TestChatKeyUse(t *testing.T) {
+	cases := []struct {
+		host    string
+		sendKey bool
+		use     bool
+		refused bool
+	}{
+		{"opencode.ai", false, true, false},
+		{"opencode.ai", true, true, false},
+		{"OpenCode.AI", false, true, false},
+		{"127.0.0.1", false, false, false},
+		{"127.0.0.1", true, true, false},
+		{"localhost", false, false, false},
+		{"localhost", true, true, false},
+		{"::1", false, false, false}, // u.Hostname() of http://[::1]:1234
+		{"::1", true, true, false},
+		{"api.example.com", false, false, true},
+		{"api.example.com", true, true, false},
+		{"opencode.ai.example.com", false, false, true},
+		{"notopencode.ai", false, false, true},
+		{"gateway.opencode.ai", false, false, true},
+	}
+	for _, tc := range cases {
+		use, err := chatKeyUse(tc.host, tc.sendKey)
+		if (err != nil) != tc.refused || use != tc.use {
+			t.Errorf("chatKeyUse(%q, %v) = %v, %v; want use=%v refused=%v", tc.host, tc.sendKey, use, err, tc.use, tc.refused)
+		}
+		if err != nil && (!strings.Contains(err.Error(), tc.host) || !strings.Contains(err.Error(), "-send-key")) {
+			t.Errorf("chatKeyUse(%q): the refusal should name the host and the flag: %v", tc.host, err)
+		}
+	}
+}
+
+// TestChatUnboundHostRefusedBeforeRequest checks a live run with a key held and
+// an https host that is not opencode.ai is refused without -send-key, before
+// any request and before the output directory exists. The .invalid host never
+// resolves, so a request that slipped through would fail rather than reach anything.
+func TestChatUnboundHostRefusedBeforeRequest(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "run")
+	opts := chatOpts("https://api.example.invalid/v1", out, "m")
+	opts.key = "SENTINEL-unbound-host-3a8f"
+	err := run(context.Background(), opts, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "api.example.invalid") || !strings.Contains(err.Error(), "-send-key") {
+		t.Fatalf("expected a refusal naming the host and -send-key, got: %v", err)
+	}
+	if strings.Contains(err.Error(), opts.key) {
+		t.Errorf("the key is in the error: %v", err)
+	}
+	if _, statErr := os.Stat(out); statErr == nil {
+		t.Error("the output directory was created on a refused run")
+	}
+}
+
+// TestChatOpenCodeHostNeedsKey checks opencode.ai needs no flag but does need a
+// key, and is refused before any request without one.
+func TestChatOpenCodeHostNeedsKey(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "run")
+	opts := chatOpts("https://opencode.ai/inference/go/v1", out, "m")
+	err := run(context.Background(), opts, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "no API key set") {
+		t.Fatalf("expected a missing-key refusal, got: %v", err)
+	}
+	if _, statErr := os.Stat(out); statErr == nil {
+		t.Error("the output directory was created on a refused run")
+	}
+	// A dry run with a key held plans the run and shows the header form.
+	opts.run, opts.key = false, "SENTINEL-opencode-dry-12"
+	var buf bytes.Buffer
+	if err := run(context.Background(), opts, &buf); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "auth: bearer") {
+		t.Errorf("dry run should show auth: bearer, got:\n%s", buf.String())
+	}
+}
+
 // TestChatAuthHeader checks the key goes in exactly one header, bearer by
-// default and x-api-key on request, on every request including /models.
+// default and x-api-key on request, on every request including /models. The
+// key is sent to loopback here only because -send-key is given.
 func TestChatAuthHeader(t *testing.T) {
 	const key = "SENTINEL-chat-auth-5d1e"
 	cases := []struct{ name, mode, present, absent, value, label string }{
@@ -597,7 +784,7 @@ func TestChatAuthHeader(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			fake := newChatFake(t, "", nil)
-			dir, _, err := runChatOnce(t, fake.URL, func(o *options) { o.key, o.auth = key, tc.mode }, "m")
+			dir, _, err := runChatOnce(t, fake.URL, func(o *options) { o.key, o.auth, o.sendKey = key, tc.mode, true }, "m")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -629,13 +816,15 @@ func TestChatInvalidAuthRefused(t *testing.T) {
 	}
 }
 
-// TestChatNonLoopbackNoKeyRefused checks a non-loopback base URL with no key is
-// refused before any request and before the output directory is created.
+// TestChatNonLoopbackNoKeyRefused checks a non-loopback base URL that is to
+// get the key (-send-key) but has none is refused before any request and before
+// the output directory is created.
 func TestChatNonLoopbackNoKeyRefused(t *testing.T) {
 	// .invalid never resolves, so a request that slipped through would fail
 	// loudly rather than reach anything.
 	out := filepath.Join(t.TempDir(), "run")
 	opts := chatOpts("https://chat.example.invalid/v1", out, "m")
+	opts.sendKey = true
 	err := run(context.Background(), opts, io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "no API key set") {
 		t.Fatalf("expected a missing-key refusal, got: %v", err)
@@ -868,6 +1057,19 @@ func TestParseChatStream(t *testing.T) {
 			t.Errorf("Reasoning = %q", p.Reasoning)
 		}
 	})
+	t.Run("closing think tag alone is recorded, apart from think-tags", func(t *testing.T) {
+		body := chatSSE(chatDelta("content", "Work it out.</thi"), chatDelta("content", "nk>391"), chatFinish("stop"))
+		p := parseChatStream([]byte(body), "")
+		if p.Reasoning != "think-close-tag" {
+			t.Errorf("Reasoning = %q, want think-close-tag", p.Reasoning)
+		}
+	})
+	t.Run("opening think tag alone is think-tags", func(t *testing.T) {
+		p := parseChatStream([]byte(chatSSE(chatDelta("content", "<think>unfinished"))), "")
+		if p.Reasoning != "think-tags" {
+			t.Errorf("Reasoning = %q, want think-tags", p.Reasoning)
+		}
+	})
 	t.Run("null and empty reasoning fields are not reasoning", func(t *testing.T) {
 		body := chatSSE(`{"choices":[{"delta":{"content":"x","reasoning_content":null,"reasoning":""}}]}`)
 		if p := parseChatStream([]byte(body), ""); p.Reasoning != "none" {
@@ -934,6 +1136,222 @@ func TestChatStreamProblemsMarked(t *testing.T) {
 	md := string(mustReadFile(t, filepath.Join(dir, "SUMMARY.md")))
 	if !strings.Contains(md, "200*") {
 		t.Errorf("SUMMARY.md should mark 200*, got:\n%s", md)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Size limits and transport failures.
+// ---------------------------------------------------------------------------
+
+// TestChatStoppingBodyCutTo4KB checks the body of a response that stops the run
+// is saved cut to 4KB, whatever the status.
+func TestChatStoppingBodyCutTo4KB(t *testing.T) {
+	big := `{"error":{"message":"` + strings.Repeat("x", 20000) + `","type":"rate_limit"}}`
+	for _, status := range []int{429, 401, 403} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			fake := newChatFake(t, "", func(scenario string, w http.ResponseWriter, r *http.Request) bool {
+				if scenario != scenarioC1 {
+					return false
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(status)
+				_, _ = io.WriteString(w, big)
+				return true
+			})
+			dir, _, err := runChatOnce(t, fake.URL, nil, "m")
+			if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("probe stopped: received %d", status)) {
+				t.Fatalf("expected the run to stop on %d, got: %v", status, err)
+			}
+			saved := mustReadFile(t, filepath.Join(dir, "m", scenarioC1+".sse"))
+			if len(saved) != 4096 {
+				t.Errorf("saved stopping body is %d bytes, want 4096", len(saved))
+			}
+			if string(saved) != big[:4096] {
+				t.Error("saved stopping body is not the first 4096 bytes of the response")
+			}
+		})
+	}
+}
+
+// TestChatBodyReadLimit checks a response over 8MB is read only up to 8MB: the
+// saved body is exactly the limit, and the run goes on (the stream simply never
+// reached [DONE]). The handler streams its body in a loop rather than holding it.
+func TestChatBodyReadLimit(t *testing.T) {
+	const limit = 8 * 1024 * 1024
+	line := ": " + strings.Repeat("a", 1024*1024-3) + "\n" // 1 MiB per write; SSE comment lines
+	fake := newChatFake(t, "", func(scenario string, w http.ResponseWriter, r *http.Request) bool {
+		if scenario != scenarioC1 {
+			return false
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		for i := 0; i < 10; i++ { // 10 MiB offered, 2 MiB over the limit
+			if _, err := io.WriteString(w, line); err != nil {
+				return true // the client stopped reading, as it should
+			}
+		}
+		return true
+	})
+	dir, _, err := runChatOnce(t, fake.URL, nil, "m")
+	if err != nil {
+		t.Fatalf("an over-long body should not stop the run: %v", err)
+	}
+	info, statErr := os.Stat(filepath.Join(dir, "m", scenarioC1+".sse"))
+	if statErr != nil {
+		t.Fatal(statErr)
+	}
+	if info.Size() != limit {
+		t.Errorf("saved body is %d bytes, want exactly %d", info.Size(), limit)
+	}
+	if e := fmt.Sprint(scenarioSummary(t, dir, "m", scenarioC1)["error"]); !strings.Contains(e, "without [DONE]") {
+		t.Errorf("the cut stream should be recorded as ending without [DONE], got error %q", e)
+	}
+}
+
+// TestChatUnparseableLocationIsTransportError checks a 3xx whose Location
+// cannot be parsed, which the HTTP client turns into a transport error, stops
+// the run with a message that names no part of the Location, and that the
+// failure is saved.
+func TestChatUnparseableLocationIsTransportError(t *testing.T) {
+	const bad = "http://secret-host.example/%zz?token=abc"
+	fake := newChatFake(t, "", func(scenario string, w http.ResponseWriter, r *http.Request) bool {
+		if scenario != scenarioC1 {
+			return false
+		}
+		w.Header().Set("Location", bad)
+		w.WriteHeader(http.StatusFound)
+		return true
+	})
+	dir, out, err := runChatOnce(t, fake.URL, nil, "m")
+	if err == nil || !strings.Contains(err.Error(), "request failed for "+scenarioC1) || !strings.Contains(err.Error(), locationUnparseable) {
+		t.Fatalf("expected a transport error naming <unparseable>, got: %v", err)
+	}
+	summary, _ := json.Marshal(scenarioSummary(t, dir, "m", scenarioC1))
+	for name, shown := range map[string]string{"error": err.Error(), "output": out, "summary": string(summary)} {
+		if strings.Contains(shown, "secret-host") || strings.Contains(shown, "token=abc") {
+			t.Errorf("the Location leaked into the %s: %q", name, shown)
+		}
+	}
+	if e := fmt.Sprint(scenarioSummary(t, dir, "m", scenarioC1)["error"]); !strings.Contains(e, locationUnparseable) {
+		t.Errorf("the saved failure should say the Location was unparseable, got %q", e)
+	}
+	if n := len(fake.requests()); n != 2 {
+		t.Errorf("made %d requests, want 2 (C0, C1)", n)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Model names.
+// ---------------------------------------------------------------------------
+
+// TestChatModelDirs covers the name-to-directory mapping and what it refuses.
+func TestChatModelDirs(t *testing.T) {
+	ok := []struct{ model, dir string }{
+		{"qwen3:8b", "qwen3_8b"},
+		{"lmstudio-community/qwen3-8b", "lmstudio-community_qwen3-8b"},
+		{"Plain.name-1_x", "Plain.name-1_x"},
+		{"a:b/c", "a_b_c"},
+		{"é", "_"},
+		{"...", "..."},
+	}
+	for _, tc := range ok {
+		dirs, err := chatModelDirs([]string{tc.model})
+		if err != nil || dirs[tc.model] != tc.dir {
+			t.Errorf("chatModelDirs(%q) = %v, %v; want dir %q", tc.model, dirs, err, tc.dir)
+		}
+	}
+	refused := []struct {
+		name   string
+		models []string
+		want   string
+	}{
+		{"empty", []string{""}, "empty model name"},
+		{"dot dot", []string{".."}, `".."`},
+		{"dot", []string{"."}, `"."`},
+		{"global", []string{"_global"}, "_global"},
+		{"global any case", []string{"_GLOBAL"}, "_global"},
+		{"maps to global", []string{"/global"}, "_global"},
+		{"collision after mapping", []string{"qwen3:8b", "qwen3_8b"}, "same output directory"},
+		{"collision by case", []string{"Qwen3:8B", "qwen3/8b"}, "same output directory"},
+		{"duplicate", []string{"m", "m"}, "same output directory"},
+		{"space", []string{"my model"}, "whitespace"},
+		{"tab", []string{"a\tb"}, "whitespace"},
+		{"newline", []string{"a\nb"}, "whitespace"},
+		{"nul", []string{"a\x00b"}, "control"},
+		{"escape", []string{"a\x1bb"}, "control"},
+		{"unicode space", []string{"a b"}, "whitespace"},
+	}
+	for _, tc := range refused {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := chatModelDirs(tc.models); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("chatModelDirs(%q): want an error containing %q, got: %v", tc.models, tc.want, err)
+			}
+		})
+	}
+}
+
+// TestChatRealModelNames runs with the names real servers report. The request
+// carries the exact name; the results go in a sanitised directory; summary.json
+// keeps the exact name beside the directory name.
+func TestChatRealModelNames(t *testing.T) {
+	models := []string{"qwen3:8b", "lmstudio-community/qwen3-8b"}
+	wantDirs := map[string]string{"qwen3:8b": "qwen3_8b", "lmstudio-community/qwen3-8b": "lmstudio-community_qwen3-8b"}
+	fake := newChatFake(t, "", nil)
+	dir, _, err := runChatOnce(t, fake.URL, nil, models...)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sent := map[string]bool{}
+	for _, r := range fake.requests() {
+		var req struct {
+			Model string `json:"model"`
+		}
+		_ = json.Unmarshal(r.Body, &req)
+		sent[req.Model] = true
+	}
+	for _, m := range models {
+		if !sent[m] {
+			t.Errorf("no request carried the exact model name %q (saw %v)", m, sent)
+		}
+	}
+
+	summary := readJSONMap(t, filepath.Join(dir, "summary.json"))
+	listed, _ := summary["model_dirs"].([]interface{})
+	if len(listed) != len(models) {
+		t.Fatalf("model_dirs = %v, want %d entries", summary["model_dirs"], len(models))
+	}
+	for i, m := range models {
+		entry, _ := listed[i].(map[string]interface{})
+		if entry["model"] != m || entry["dir"] != wantDirs[m] {
+			t.Errorf("model_dirs[%d] = %v, want model %q dir %q", i, entry, m, wantDirs[m])
+		}
+		// The files are under the directory name, and results are keyed by the exact name.
+		mustReadFile(t, filepath.Join(dir, wantDirs[m], scenarioC1+".sse"))
+		if results, _ := summary["results"].(map[string]interface{}); results[m] == nil {
+			t.Errorf("summary results lack the exact model name %q", m)
+		}
+	}
+}
+
+// TestChatBadModelNamesRefusedBeforeRequest checks a name that cannot be mapped
+// safely is refused, live or dry, with no request and no output directory.
+func TestChatBadModelNamesRefusedBeforeRequest(t *testing.T) {
+	fake := newChatFake(t, "", nil)
+	for _, models := range [][]string{{".."}, {"qwen3:8b", "qwen3_8b"}, {"a b"}, {"_global"}} {
+		for _, live := range []bool{true, false} {
+			out := filepath.Join(t.TempDir(), "run")
+			opts := chatOpts(fake.URL, out, models...)
+			opts.run = live
+			if err := run(context.Background(), opts, io.Discard); err == nil {
+				t.Errorf("models %q run=%v: expected a refusal", models, live)
+			}
+			if _, statErr := os.Stat(out); statErr == nil {
+				t.Errorf("models %q: the output directory was created", models)
+			}
+		}
+	}
+	if n := len(fake.requests()); n != 0 {
+		t.Errorf("made %d requests, want 0", n)
 	}
 }
 

@@ -146,7 +146,7 @@ The probe has two modes (`-api`). The lists below say where they differ.
 **What the probe sends to the network:**
 
 - `User-Agent: kirsch-probe/0.1` and a random `x-opencode-session` ID (see Identity headers), in both modes.
-- Your API key in one auth header. Messages mode: `x-api-key` by default, or `Authorization: Bearer` with `-auth bearer`. Chat mode: `Authorization: Bearer` by default, or `x-api-key` with `-auth x-api-key`; and no auth header at all when no key is set and the base URL is a literal loopback host.
+- Your API key in one auth header. Messages mode: `x-api-key` by default, or `Authorization: Bearer` with `-auth bearer`. Chat mode: the key goes only where it was issued (see "The key" below). It is sent to `opencode.ai`, and to any other host only with `-send-key`. On a loopback host no auth header is sent at all unless you give `-send-key`, even with a key in your environment. When it is sent it is `Authorization: Bearer` by default, or `x-api-key` with `-auth x-api-key`.
 - Fixed literal prompts defined in the probe code (no repository data, no user input).
 - Query model names from the `-models` flag.
 
@@ -170,15 +170,22 @@ Probes an OpenAI Chat Completions endpoint and records what it sends back, so th
 
 - `-api openai-chat` — Selects this mode. Any value other than `anthropic-messages` and `openai-chat` is refused before any request is made.
 - `-base-url <URL>` — Required. `https://`, or a literal loopback host (`localhost`, `127.0.0.0/8`, `::1`). The probe appends `/chat/completions` and `/models`, so give the `/v1` root.
-- `-models <list>` — Required. Comma-separated; the same name rules as the Messages mode.
-- `-name <target>` — Required. A short label for the target, such as `lmstudio` or `opencode-chat`. It follows the model-name rules (letters, digits, `.`, `-`, `_`; `_global` is reserved), because it becomes a directory name.
+- `-models <list>` — Required. Comma-separated. Give the names the server reports, such as `qwen3:8b` or `lmstudio-community/qwen3-8b`: the exact name goes in each request. The results go in a directory named from it, with every character other than letters, digits, `.`, `-` and `_` replaced by `_` (`qwen3_8b`, `lmstudio-community_qwen3-8b`). Refused before any request: an empty name, any whitespace or control character, a name that maps to `_global` (reserved for C0), `.` or `..`, and two names that map to the same directory (compared case-insensitively). `summary.json` lists each exact name with its directory in `model_dirs`.
+- `-name <target>` — Required. A short label for the target, such as `lmstudio` or `opencode-chat`. It keeps the strict rules (letters, digits, `.`, `-`, `_` only; `_global` is reserved), because it becomes a directory name as it is.
 - `-out <dir>` — Overrides the output directory. The default is `testdata/probe/<name>/<YYYY-MM-DDTHHMMZ>` (UTC), a new directory per run; a live run refuses one that exists and is not empty.
-- `-auth <mode>` — `bearer` (the default here; sends `Authorization: Bearer <key>`) or `x-api-key`. With no key, no auth header is sent whatever the mode.
+- `-auth <mode>` — `bearer` (the default here; sends `Authorization: Bearer <key>`) or `x-api-key`. It chooses only the header form; whether the key is sent at all is decided as in "The key".
+- `-send-key` — Opt in to sending the key to a host that would not get it otherwise: a loopback host, or any host other than `opencode.ai`. Off by default. A live run with `-send-key` and no key set is refused.
 - `-run` — Execute the requests. Without it the probe prints the plan and the request count and makes no network call.
 
 ### The key
 
-The key comes from the environment exactly as in the Messages mode: `KIRSCH_OPENCODE_API_KEY`, then `OPENCODE_API_KEY`. It is required unless the base URL's host is a literal loopback host; a live run against any other host with no key is refused before any request. On loopback with no key set, no auth header is sent. If a key *is* set when you probe a loopback server, it is sent to that server, so unset it first if you do not want that.
+The key comes from the environment exactly as in the Messages mode: `KIRSCH_OPENCODE_API_KEY`, then `OPENCODE_API_KEY`. The key is bound to where it was issued. The base URL's hostname decides:
+
+- **`opencode.ai`** (exactly that host): the key is sent, and a live run with no key is refused before any request.
+- **A literal loopback host** (`localhost`, `127.0.0.0/8`, `::1`): no auth header is sent, even with a key in your environment. Add `-send-key` to send it.
+- **Any other `https://` host**: the probe refuses to run, in a dry run too, with an error naming the host and `-send-key`. With `-send-key` the key is sent there, and a live run with no key is refused.
+
+There is no other variable or flag for this. The dry-run header and `summary.json` show `auth: none` whenever no key will be sent.
 
 ### Scenarios
 
@@ -188,7 +195,7 @@ Per run, one `GET <base>/models` (`C0-models`, saved under `_global/`), then fou
 | --- | --- | --- |
 | `C1-text` | A fixed short prompt. | The text, `finish_reason`, whether `usage` arrives. |
 | `C2-tool-call` | One `read_file` function tool in OpenAI `tools` format (the same tool as the Messages S2) and a prompt that asks for it. | Tool calls, with their arguments joined from the deltas by `index`, and whether the joined arguments are valid JSON. |
-| `C3-reasoning` | A short arithmetic question. | The reasoning form: `reasoning_content`, `reasoning`, `think-tags` (`<think>` in the content), several joined with `+`, or `none`. |
+| `C3-reasoning` | A short arithmetic question. | The reasoning form: `reasoning_content`, `reasoning`, `think-tags` (`<think>` in the content), `think-close-tag` (only `</think>` in the content, as when the template opened the block in the prompt), several joined with `+`, or `none`. |
 | `C4-error` | C1's request, with the model `kirsch-probe-no-such-model`. | The error response. A 4xx here is expected and does not stop the run. |
 
 **Total: 1 + 4 × models requests.** For each streaming scenario the probe also records the status, the number of bytes of text, whether `[DONE]` ended the stream, whether the final chunk before `[DONE]` carried `usage` (checked on C1 to C3), and any `error` object in the stream or the body. `max_tokens` is sent (256 for C1 and C4, 512 for C2, 1024 for C3) because some servers have no limit by default; a server that rejects it will show up as a 4xx on C1.
@@ -199,13 +206,13 @@ The same as the Messages mode: a 3xx (never followed), 401, 403 or 429 stops the
 
 ### Output
 
-Each run writes the same files per scenario as the Messages mode (`.request.json`, `.sse`, `.headers.json`, `.status`, `.session`), plus `summary.json` and `SUMMARY.md`. `summary.json` records `"api": "openai-chat"`, the `name`, the base URL host (`base_host`), and the auth mode, or `"none"` when no key was sent; never the key. Its per-scenario entries carry `finish_reason`, `text_len`, `tool_calls` (name, argument length, `arguments_valid_json`), `reasoning`, `usage_at_end` and `error`. A status shown as `200*` in `SUMMARY.md` is a 200 whose stream carried an error, ended without `[DONE]`, or was not a stream.
+Each run writes the same files per scenario as the Messages mode (`.request.json`, `.sse`, `.headers.json`, `.status`, `.session`), plus `summary.json` and `SUMMARY.md`. `summary.json` records `"api": "openai-chat"`, the `name`, the base URL host (`base_host`), the auth mode, or `"none"` when no key was sent, and `model_dirs` (each exact model name with its directory name); never the key. Its per-scenario entries carry `finish_reason`, `text_len`, `tool_calls` (name, argument length, `arguments_valid_json`), `reasoning`, `usage_at_end` and `error`. A status shown as `200*` in `SUMMARY.md` is a 200 whose stream carried an error, ended without `[DONE]`, or was not a stream.
 
 ### Re-recording each target
 
 Dry-run first to see the plan; add `-run` to record. Look through `SUMMARY.md` and the files for anything that should not be committed before you commit them.
 
-**LM Studio.** Load a model in LM Studio and start its server (default `http://127.0.0.1:1234`). No key is needed, so the probe sends no auth header. `<model>` is the model's identifier as LM Studio shows it.
+**LM Studio.** Load a model in LM Studio and start its server (default `http://127.0.0.1:1234`). No key is needed, and the probe sends no auth header to a loopback host even if `OPENCODE_API_KEY` is set in your shell (it would send one only with `-send-key`). `<model>` is the model's identifier as LM Studio shows it, such as `publisher/model-name`.
 
 ```bash
 npm run probe -- -run -api openai-chat -name lmstudio -base-url http://127.0.0.1:1234/v1 -models <model loaded in LM Studio>

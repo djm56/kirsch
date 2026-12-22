@@ -21,6 +21,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // API formats accepted by -api.
@@ -157,7 +158,9 @@ type chatParsed struct {
 	TextLen      int    // bytes of delta.content, think text included
 	ToolCalls    []chatToolCall
 	// Reasoning is the reasoning form seen: reasoning_content, reasoning,
-	// think-tags (joined with "+" if several), or "none".
+	// think-tags (<think> in the content, with or without </think>),
+	// think-close-tag (only </think> in the content), joined with "+" if
+	// several, or "none".
 	Reasoning    string
 	ReasoningLen int                    // bytes of reasoning_content and reasoning text
 	UsageAtEnd   bool                   // the last chunk before [DONE] carries usage
@@ -294,7 +297,10 @@ func parseChatStream(body []byte, key string) *chatParsed {
 	text := content.String()
 	res.TextLen = len(text)
 	// Think tags can straddle chunks, so they are looked for in the joined text.
-	seenThink := seenContent && strings.Contains(text, "<think>")
+	// Some servers open the think block in the prompt template, so the stream
+	// carries only </think>: that is recorded apart, as think-close-tag.
+	hasOpen := seenContent && strings.Contains(text, "<think>")
+	hasClose := seenContent && strings.Contains(text, "</think>")
 	var forms []string
 	if seenReasoningContent {
 		forms = append(forms, "reasoning_content")
@@ -302,8 +308,11 @@ func parseChatStream(body []byte, key string) *chatParsed {
 	if seenReasoning {
 		forms = append(forms, "reasoning")
 	}
-	if seenThink {
+	switch {
+	case hasOpen:
 		forms = append(forms, "think-tags")
+	case hasClose:
+		forms = append(forms, "think-close-tag")
 	}
 	res.Reasoning = "none"
 	if len(forms) > 0 {
@@ -411,7 +420,8 @@ func (c *chatRun) exchange(ctx context.Context, sc *Scenario, session string, bo
 }
 
 // newRequest builds the HTTP request for a chat scenario: identity headers,
-// and the key in the chosen auth header unless there is no key.
+// and the key in the chosen auth header only when opts.keySent is set. With it
+// unset no auth header is sent, whatever key is held in opts.key.
 func newRequest(ctx context.Context, sc *Scenario, opts options, session string, body []byte) (*http.Request, error) {
 	req, err := http.NewRequestWithContext(ctx, sc.Method, opts.baseURL+sc.Path, bytes.NewReader(body))
 	if err != nil {
@@ -420,7 +430,11 @@ func newRequest(ctx context.Context, sc *Scenario, opts options, session string,
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", userAgent)
 	req.Header.Set(sessionHeader, session)
-	setAuth(req, opts.auth, opts.key)
+	key := ""
+	if opts.keySent {
+		key = opts.key
+	}
+	setAuth(req, opts.auth, key) // an empty key sends no auth header
 	return req, nil
 }
 
@@ -539,12 +553,79 @@ func (c *chatRun) stopRule(sc *Scenario, respObj *Response) error {
 }
 
 // chatAuthLabel is what summary.json and the plan header record as the auth
-// mode: "none" when no key is sent, otherwise the header mode. Never the key.
+// mode: "none" when no key will be sent, otherwise the header mode. Never the key.
 func chatAuthLabel(opts options) string {
-	if opts.key == "" {
+	if !opts.keySent {
 		return "none"
 	}
 	return opts.auth
+}
+
+// chatOpenCodeHost is the one host that receives the key without -send-key.
+const chatOpenCodeHost = "opencode.ai"
+
+// chatKeyUse decides, from the base URL's hostname alone, whether the key
+// belongs in this run's requests. The key is bound to where it was issued:
+//   - a literal loopback host: only when sendKey is set;
+//   - the host opencode.ai exactly (compared case-insensitively, as DNS is):
+//     always, and a key is then required;
+//   - any other host: an error unless sendKey is set, then yes.
+//
+// use reports that the key is to be sent (so one must be set). The error names
+// the host and the flag. No other variable or flag changes the outcome.
+func chatKeyUse(host string, sendKey bool) (use bool, err error) {
+	switch {
+	case isLoopbackHost(host):
+		return sendKey, nil
+	case strings.EqualFold(host, chatOpenCodeHost):
+		return true, nil
+	case sendKey:
+		return true, nil
+	}
+	return false, fmt.Errorf("refusing to send the API key to host %s: it is not %s or a loopback host; pass -send-key to send it there anyway", host, chatOpenCodeHost)
+}
+
+// chatModelDirs maps each model name to the directory that holds its results,
+// and refuses a list that cannot be mapped safely. The exact name is what the
+// request carries (servers use names such as qwen3:8b and publisher/model); on
+// disk, every character other than ASCII letters, digits, '.', '-' and '_'
+// becomes '_'. Refused: an empty name; a control character or whitespace; a
+// directory named _global (reserved for C0) or . or ..; and two names that
+// map to the same directory, compared case-insensitively because macOS and
+// Windows filesystems are. The map is keyed by the exact name.
+func chatModelDirs(models []string) (map[string]string, error) {
+	dirs := make(map[string]string, len(models))
+	owner := make(map[string]string) // folded directory name -> the model that took it
+	for _, model := range models {
+		if model == "" {
+			return nil, fmt.Errorf("empty model name")
+		}
+		var b strings.Builder
+		for _, ch := range model {
+			switch {
+			case unicode.IsControl(ch) || unicode.IsSpace(ch):
+				return nil, fmt.Errorf("invalid model name: %q (contains a control or whitespace character)", model)
+			case (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '-' || ch == '_':
+				b.WriteRune(ch)
+			default:
+				b.WriteByte('_')
+			}
+		}
+		dir := b.String()
+		if strings.EqualFold(dir, "_global") {
+			return nil, fmt.Errorf("invalid model name: %q (maps to _global, reserved for the C0 output directory)", model)
+		}
+		if dir == "." || dir == ".." {
+			return nil, fmt.Errorf("invalid model name: %q (maps to the directory name %q)", model, dir)
+		}
+		folded := strings.ToLower(dir)
+		if prev, ok := owner[folded]; ok {
+			return nil, fmt.Errorf("models %q and %q map to the same output directory %q (compared case-insensitively)", prev, model, dir)
+		}
+		owner[folded] = model
+		dirs[model] = dir
+	}
+	return dirs, nil
 }
 
 // runChat is the -api openai-chat mode of runProbe. It validates everything
@@ -574,19 +655,29 @@ func runChat(ctx context.Context, opts options, stdout io.Writer) error {
 	if err := validateModelName(opts.name); err != nil {
 		return fmt.Errorf("invalid -name: %w", err)
 	}
-	if err := validateModelList(opts.models); err != nil {
+	// Chat mode accepts the names real servers use (qwen3:8b, publisher/model);
+	// dirs maps each to the directory its results go in.
+	dirs, err := chatModelDirs(opts.models)
+	if err != nil {
 		return err
 	}
 
-	// A key is required unless the endpoint is a literal loopback host, where
-	// a local server needs none and no auth header is sent without one.
+	// The key is bound to where it was issued (see chatKeyUse). A host that may
+	// not have it is refused here, in a dry run too, before any request. When
+	// the key is to be sent a live run needs one; a loopback host otherwise
+	// gets no auth header even if a key is in the environment.
 	u, err := url.Parse(opts.baseURL)
 	if err != nil {
 		return fmt.Errorf("invalid base_url: %v", err)
 	}
-	if opts.run && opts.key == "" && !isLoopbackHost(u.Hostname()) {
-		return fmt.Errorf("no API key set; set one of: KIRSCH_OPENCODE_API_KEY, OPENCODE_API_KEY (a key is optional only for a literal loopback host)")
+	useKey, err := chatKeyUse(u.Hostname(), opts.sendKey)
+	if err != nil {
+		return err
 	}
+	if opts.run && useKey && opts.key == "" {
+		return fmt.Errorf("no API key set; set one of: KIRSCH_OPENCODE_API_KEY, OPENCODE_API_KEY (the key is sent to %s)", u.Hostname())
+	}
+	opts.keySent = useKey && opts.key != ""
 
 	if opts.outDir == "" {
 		opts.outDir = defaultChatOutDir(opts.name, time.Now())
@@ -619,7 +710,7 @@ func runChat(ctx context.Context, opts options, stdout io.Writer) error {
 	}
 
 	runErr := c.runScenarios(ctx, stdout)
-	if writeErr := writeChatResults(opts, label, u.Host, c.scenarios, c.Results(), c.parsed); writeErr != nil {
+	if writeErr := writeChatResults(opts, label, u.Host, dirs, c.scenarios, c.Results(), c.parsed); writeErr != nil {
 		return errors.Join(runErr, fmt.Errorf("writing results: %w", writeErr))
 	}
 	if _, err := fmt.Fprint(stdout, generateChatSummaryMarkdown(opts.name, label, opts.models, c.Results(), c.parsed)); err != nil {
@@ -670,16 +761,21 @@ func chatScenarioSummary(resp *Response, parsed *chatParsed) map[string]interfac
 // under _global/, and summary.json and SUMMARY.md at the top. Every file goes
 // through writeFile, which refuses one that holds the key. summary.json records
 // the api, the target name, the base URL host and the auth label; never the key.
-func writeChatResults(opts options, authLabel, host string, scenarios []Scenario, results map[string]map[string]*Response, parsed map[string]*chatParsed) error {
+// dirs maps each model name to its directory under the output directory
+// (chatModelDirs); summary.json's model_dirs lists each name with its directory,
+// and its results stay keyed by the exact model name.
+func writeChatResults(opts options, authLabel, host string, dirs map[string]string, scenarios []Scenario, results map[string]map[string]*Response, parsed map[string]*chatParsed) error {
 	if err := writeChatDir(filepath.Join(opts.outDir, "_global"), results["_global"], opts.key); err != nil {
 		return err
 	}
 	modelSummaries := make(map[string]map[string]interface{})
+	modelDirs := []map[string]string{}
 	for _, model := range opts.models {
+		modelDirs = append(modelDirs, map[string]string{"model": model, "dir": dirs[model]})
 		if len(results[model]) == 0 {
 			continue
 		}
-		if err := writeChatDir(filepath.Join(opts.outDir, model), results[model], opts.key); err != nil {
+		if err := writeChatDir(filepath.Join(opts.outDir, dirs[model]), results[model], opts.key); err != nil {
 			return err
 		}
 		modelSummaries[model] = make(map[string]interface{})
@@ -689,14 +785,15 @@ func writeChatResults(opts options, authLabel, host string, scenarios []Scenario
 	}
 
 	summary := map[string]interface{}{
-		"api":       apiChat,
-		"name":      opts.name,
-		"base_host": host,
-		"auth":      authLabel,
-		"timestamp": time.Now().UTC().Format(time.RFC3339),
-		"models":    len(opts.models),
-		"scenarios": len(scenarios),
-		"results":   modelSummaries,
+		"api":        apiChat,
+		"name":       opts.name,
+		"base_host":  host,
+		"auth":       authLabel,
+		"timestamp":  time.Now().UTC().Format(time.RFC3339),
+		"models":     len(opts.models),
+		"model_dirs": modelDirs,
+		"scenarios":  len(scenarios),
+		"results":    modelSummaries,
 	}
 	summaryJSON, err := json.MarshalIndent(summary, "", "  ")
 	if err != nil {
