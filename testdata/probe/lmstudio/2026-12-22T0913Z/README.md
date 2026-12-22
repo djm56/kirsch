@@ -27,4 +27,4 @@ All four scenarios returned 200, and every stream ended with `data: [DONE]`. Fig
 
 `C4-error.request.json` asks for the model `kirsch-probe-no-such-model`. The server did not refuse it. `C4-error.status` is `200`, and `C4-error.sse` is a normal stream: every chunk names the loaded model `qwen/qwen3.5-9b`, not the requested one, and the string `no-such-model` appears nowhere in the response. The stream is all reasoning (`reasoning_content`, 1064 characters, 256 reasoning tokens) with no text, because it hit the request's `max_tokens` of 256. It ends with `finish_reason` `length`, a usage chunk, and `data: [DONE]`.
 
-So LM Studio returns 200 and answers from the loaded model for an unknown model id. This recording has no error stream. The only recorded error stream in this milestone is OpenCode Go's, in `testdata/probe/opencode-chat/`.
+So LM Studio returns 200 and answers from the loaded model for an unknown model id. This recording has no error response. The only recorded error response in this milestone (HTTP 400, JSON body, before any stream) is OpenCode Go's, in `testdata/probe/opencode-chat/`.

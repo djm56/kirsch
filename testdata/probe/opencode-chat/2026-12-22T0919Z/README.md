@@ -33,4 +33,4 @@ Figures are from `summary.json`. C1 to C3 returned 200 and ended with `data: [DO
 
 So the error is an `error` object holding a `type` and a `message`. The `type` is `server_error` even though the status is 400, so `type` should not be read as a status class. The response `Content-Type` is `application/json`, not `text/event-stream` (`C4-error.headers.json`). `summary.json` records `done` false and no usage.
 
-This is the only recorded error stream of Milestone 7. LM Studio gives no error for an unknown model (see `testdata/probe/lmstudio/`).
+This is the only recorded error response of Milestone 7 (HTTP 400, JSON body, before any stream). No recording in m7-d1 shows a mid-stream SSE error event. LM Studio gives no error for an unknown model (see `testdata/probe/lmstudio/`).
