@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **Development builds report `0.2.2-dev`.** A build with no release stamp now reports `0.2.2-dev`, the version after v0.2.1. A build from a release tag is unchanged.
+- **Thinking blocks in a session carry an `origin` field.** A thinking block from an `openai-chat` endpoint is saved with `origin` set to its api; a block from a Messages endpoint is saved as before. The session format version stays 1. An older Kirsch build that reads a session saved by this version ignores `origin`, so after a downgrade, thinking from an `openai-chat` endpoint can be sent to an `anthropic-messages` endpoint.
 
 ## [0.2.1] — 2026-12-22
 
