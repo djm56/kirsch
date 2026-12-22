@@ -348,6 +348,11 @@ const (
 	// a project value that needs trust, or the old require_approval_for_patches =
 	// false, which maps to "ask". Key names the key and Msg says why.
 	WarnPatchIgnored
+	// WarnEndpointKeyIgnored: an endpoint with api = "openai-chat" sets thinking
+	// to something other than "off", or prompt_caching = true. The chat adapter
+	// sends neither, so the key has no effect. Key names the key, as
+	// "provider.<endpoint>.<key>", and Msg says so.
+	WarnEndpointKeyIgnored
 )
 
 // Warning is a non-fatal configuration problem. Unknown keys produce these;
@@ -368,6 +373,13 @@ func (w Warning) String() string {
 		}
 		return fmt.Sprintf("%s: key %q ignored (a project config may set only [context].project_files, policy.allow and tightening [policy] values, and the tunable limits other than [ui])", w.File, w.Key)
 	case WarnModelsMainOverridesDefault, WarnAllowRefused, WarnProjectFileIgnored, WarnLimitIgnored, WarnPatchIgnored:
+		return fmt.Sprintf("%s: %s", w.File, w.Msg)
+	case WarnEndpointKeyIgnored:
+		// The check runs on the merged config, so there may be no single file to
+		// name; leave the prefix off rather than print a bare ": ".
+		if w.File == "" {
+			return w.Msg
+		}
 		return fmt.Sprintf("%s: %s", w.File, w.Msg)
 	case WarnUnknownKey:
 		if w.Key != "" {
@@ -546,10 +558,41 @@ func Load(o Options) (Config, []Warning, error) {
 				cfg.Models.Main, cfg.Provider.Default),
 		})
 	}
+	warns = append(warns, noteChatEndpointKeys(&cfg, o.GlobalPath)...)
 	if o.HomeDir != "" {
 		cfg.Session.StorageDir = ExpandHome(cfg.Session.StorageDir, o.HomeDir)
 	}
 	return cfg, warns, nil
+}
+
+// noteChatEndpointKeys returns one WarnEndpointKeyIgnored warning for each
+// thinking or prompt_caching setting on an endpoint with api = "openai-chat".
+// The chat adapter sends neither (it has no thinking level to request and no
+// cache markers to place), so a value there changes nothing. "off", the empty
+// string and prompt_caching = false are the no-op values and give no warning.
+// The result is in endpoint-name order, thinking before prompt_caching. file is
+// the path put in each warning's File; it may be empty.
+func noteChatEndpointKeys(cfg *Config, file string) []Warning {
+	var warns []Warning
+	for _, name := range slices.Sorted(maps.Keys(cfg.Provider.Endpoints)) {
+		ep := cfg.Provider.Endpoints[name]
+		if ep.APIName() != provider.APIOpenAIChat {
+			continue
+		}
+		if t := strings.ToLower(ep.Thinking); t != "" && t != "off" {
+			warns = append(warns, Warning{
+				File: file, Key: "provider." + name + ".thinking", Kind: WarnEndpointKeyIgnored,
+				Msg: fmt.Sprintf("endpoint %q: thinking = %q has no effect for api = %q", name, ep.Thinking, ep.APIName()),
+			})
+		}
+		if ep.PromptCaching {
+			warns = append(warns, Warning{
+				File: file, Key: "provider." + name + ".prompt_caching", Kind: WarnEndpointKeyIgnored,
+				Msg: fmt.Sprintf("endpoint %q: prompt_caching = true has no effect for api = %q", name, ep.APIName()),
+			})
+		}
+	}
+	return warns
 }
 
 // mergeFile decodes one file over cfg.

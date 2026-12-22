@@ -24,6 +24,11 @@ type providerModel struct {
 	// endpoint is the name of the endpoint p talks to. It fills
 	// FallbackInfo.From.
 	endpoint string
+	// api is the wire format of the endpoint (provider.APIAnthropicMessages or
+	// provider.APIOpenAIChat). Only provider.APIAnthropicMessages changes what
+	// Stream sends: see withoutUnsignedThinking. Empty, as in a hand-built value,
+	// sends the conversation as it is.
+	api string
 	// catalog resolves Info. Nil means the embedded catalog.
 	catalog       *model.Catalog
 	model         string
@@ -161,7 +166,13 @@ func forwardEvents(onEvent func(agent.Event)) func(provider.StreamEvent) {
 // model.
 func (pm *providerModel) Stream(ctx context.Context, req agent.Request, onEvent func(agent.Event)) error {
 	pm.setAnswered(pm.model)
-	preq := buildRequest(req, pm.model, pm.promptCaching, pm.thinking)
+	// Filter a copy: req.Messages is the stored conversation and stays as it is.
+	// streamFallback is given the unfiltered req, and drops all thinking itself.
+	sendReq := req
+	if pm.api == provider.APIAnthropicMessages {
+		sendReq.Messages = withoutUnsignedThinking(req.Messages)
+	}
+	preq := buildRequest(sendReq, pm.model, pm.promptCaching, pm.thinking)
 	if pm.fallback == nil {
 		return pm.p.Stream(ctx, preq, forwardEvents(onEvent))
 	}
@@ -323,13 +334,36 @@ func (pm *providerModel) streamFallback(ctx context.Context, req agent.Request, 
 // other, and they are not merged. The slices are new; msgs and its blocks are
 // not modified.
 func withoutThinking(msgs []agent.Message) []agent.Message {
+	return filterThinking(msgs, func(*agent.Thinking) bool { return true })
+}
+
+// withoutUnsignedThinking returns a copy of msgs without the thinking blocks a
+// Messages endpoint cannot accept: those with an empty Signature that are not
+// Redacted. The openai-chat adapter makes such blocks from reasoning_content
+// and <think> text (O33 says they are never echoed back), and after /model or a
+// resume they sit in a conversation now sent to a Messages endpoint, which has
+// no signature to check them against. Signed and redacted blocks are kept. A
+// message left with no block is dropped, as withoutThinking does. msgs and its
+// blocks are not modified.
+func withoutUnsignedThinking(msgs []agent.Message) []agent.Message {
+	return filterThinking(msgs, func(t *agent.Thinking) bool {
+		return t.Signature == "" && !t.Redacted
+	})
+}
+
+// filterThinking returns a copy of msgs without the thinking blocks for which
+// drop returns true. A thinking block with no payload (nil Thinking) is always
+// dropped without calling drop, since it carries nothing to send. A message left
+// with no block is dropped. msgs and its blocks are not modified.
+func filterThinking(msgs []agent.Message, drop func(*agent.Thinking) bool) []agent.Message {
 	out := make([]agent.Message, 0, len(msgs))
 	for _, m := range msgs {
 		blocks := make([]agent.Block, 0, len(m.Content))
 		for _, b := range m.Content {
-			if b.Kind != agent.BlockThinking {
-				blocks = append(blocks, b)
+			if b.Kind == agent.BlockThinking && (b.Thinking == nil || drop(b.Thinking)) {
+				continue
 			}
+			blocks = append(blocks, b)
 		}
 		if len(blocks) == 0 {
 			continue

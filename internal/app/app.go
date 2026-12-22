@@ -3996,6 +3996,7 @@ func (a *App) newProviderModel(epName string, prov provider.Provider, ep config.
 	return &providerModel{
 		p:             prov,
 		endpoint:      epName,
+		api:           ep.APIName(),
 		catalog:       a.catalog,
 		model:         ep.Model,
 		promptCaching: ep.PromptCaching,

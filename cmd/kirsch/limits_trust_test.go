@@ -55,6 +55,35 @@ func TestLimitIgnoredNoticesTakeOnlyLimitWarnings(t *testing.T) {
 	}
 }
 
+// TestStartupShowsIgnoredChatEndpointKeys: thinking and prompt_caching on an
+// openai-chat endpoint have no effect, and the start-up notices say so for each
+// key, naming the endpoint.
+func TestStartupShowsIgnoredChatEndpointKeys(t *testing.T) {
+	e := newTrustEnv(t, "")
+	global := filepath.Join(e.cfgHome, "kirsch", "config.toml")
+	body := fmt.Sprintf("[session]\nstorage_dir = %q\n", filepath.Join(e.dataRoot, "sessions")) + `
+[provider.chat]
+api = "openai-chat"
+base_url = "https://chat.example/v1"
+auth = "bearer"
+api_key_env = "CHAT_KEY"
+model = "chat-model"
+thinking = "high"
+prompt_caching = true
+`
+	if err := os.WriteFile(global, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	_, notices, _ := startup(t, e)
+	if !anyContains(notices, `"chat"`, "thinking", "no effect") {
+		t.Errorf("no start-up notice for thinking on the chat endpoint: %q", notices)
+	}
+	if !anyContains(notices, `"chat"`, "prompt_caching", "no effect") {
+		t.Errorf("no start-up notice for prompt_caching on the chat endpoint: %q", notices)
+	}
+}
+
 // TestStartupGivesAppTheResolvedLimits: ResolveLimits runs before app.New copies
 // the config, so the App's tools see the resolved value. A project file lowers
 // tools.max_command_timeout_seconds, which applies untrusted; the run_command
