@@ -549,8 +549,8 @@ off.
 
 ## When the main endpoint fails
 
-If a request to `main` fails and `[models].fallback` names an endpoint with its
-API key set, Kirsch sends the request once more to that endpoint. The rules for the
+If a request to `main` fails and `[models].fallback` names an endpoint that is
+usable (it has its API key, or needs none), Kirsch sends the request once more to that endpoint. The rules for the
 list are in [Providers and models](providers.md#fallback). Before its reply,
 the transcript shows one notice. When the fallback answers, the notice reads, for
 example, `· fake failed (auth); fake2 answered (fake2-model)`, where `fake` is `main`
@@ -750,13 +750,13 @@ in use, a discovered one included. A line for a discovered model also holds
 `--model` never write the config file. To change the default, edit `[models].main`.
 
 **On resume.** `kirsch resume` restores the last recorded choice when that
-endpoint still exists and has an API key. A recorded model id is restored as the
+endpoint still exists and has an API key (or needs none). A recorded model id is restored as the
 session's model only when its line says `"discovered":true` and the endpoint
 still has `discover = true`; in every other case the endpoint runs its configured
 `model` as it is in your config now. So if you edit an endpoint's `model` after
 a session, resuming that session uses the new one. A session file written by an
 earlier Kirsch has no `discovered` key, so it resumes on the configured model.
-Otherwise (the endpoint is gone or has no key) Kirsch keeps `[models].main`
+Otherwise (the endpoint is gone, or it needs a key and has none) Kirsch keeps `[models].main`
 and shows a notice in the transcript, for example:
 
 ```text
@@ -797,7 +797,7 @@ not complete either, because `/agent` and `/approvals` share it.
 | `/files` | A notice listing the files changed by approved patches this session. A resumed session starts this list empty and does not rebuild it from the earlier transcript |
 | `/approvals` | Lists active session grants, and offers to clear them |
 | `/new` | Start a new session — confirms first if a turn is running |
-| `/model` | Open the model picker. It lists the endpoints that have an API key set, as `endpoint/model`, and adds the models an endpoint with `discover = true` serves, marked `(discovered)`, when the server answers. Up and Down (or `k` and `j`) choose, Enter switches, Esc or Ctrl+C cancels. While a turn or a compaction is running the composer is disabled, so `/model` cannot be typed. See [Switching model mid-session](#switching-model-mid-session) |
+| `/model` | Open the model picker. It lists the endpoints that have an API key set or need none (`auth = "none"`), as `endpoint/model`, and adds the models an endpoint with `discover = true` serves, marked `(discovered)`, when the server answers. Up and Down (or `k` and `j`) choose, Enter switches, Esc or Ctrl+C cancels. While a turn or a compaction is running the composer is disabled, so `/model` cannot be typed. See [Switching model mid-session](#switching-model-mid-session) |
 | `/agent` | Open the agent picker. Its first row is `none`; the others are the agent profiles Kirsch has loaded, each with its source and description. The profile in use is marked `(current)`. Up and Down (or `k` and `j`) choose, Enter switches, Esc or Ctrl+C cancels. While a turn or a compaction is running the composer is disabled, so `/agent` cannot be typed. See [Agent profiles](#agent-profiles) |
 | `/compact` | Compact the conversation history. The summary goes to the `compact` endpoint; see [Compaction](#compaction) |
 | `/quit` | Quit |
@@ -1087,7 +1087,7 @@ with the profile's name and the folder it came from. A session that holds only c
 lines counts as empty, as for model switches.
 
 On `kirsch resume`, the last recorded profile is restored when it still loads from the
-same folder and, for a `quick` profile, its endpoint has an API key. Otherwise the
+same folder and, for a `quick` profile, its endpoint has an API key or needs none. Otherwise the
 session runs with no profile and shows a notice:
 
 ```text
@@ -1124,7 +1124,7 @@ global profile is not read, so the built-in or global one is used.
 |---|---|
 | `project agent file "PATH" skipped: …` | The file was refused. The text after the colon names the line and the reason |
 | `agent NAME no longer loads; using none` | A reload dropped the profile in use |
-| `agent NAME can no longer be used (REASON); using none` | A reload found the profile now loads from another folder, or its endpoint has no key |
+| `agent NAME can no longer be used (REASON); using none` | A reload found the profile now loads from another folder, or its endpoint needs a key and has none |
 | `this session last used agent "NAME", which is unavailable (REASON); using none` | A resume could not restore the recorded profile |
 
 [My agent profile is skipped](troubleshooting.md#my-agent-profile-is-skipped) and

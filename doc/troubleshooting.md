@@ -796,7 +796,7 @@ the retries, run `grep 'provider retry'` on that file.
 
 **What happens.** A request to the main endpoint can fail after Kirsch has
 retried it, as in the section above, or at once, as with a refused key. When
-`[models].fallback` names an endpoint whose API key is set, Kirsch then sends the
+`[models].fallback` names an endpoint whose API key is set (or that needs none), Kirsch then sends the
 same request once to the first such endpoint. It does not try a second one. This
 happens only when the failure comes before any reply text or tool call has arrived,
 and never after you cancel. See [Models](configuration.md#models).
@@ -1160,8 +1160,9 @@ the config wins over the recorded line, and no notice is shown.
 - For the empty list, every endpoint needs a key and none has one set: an
   endpoint with `auth = "none"` needs no key and is always listed. Set the
   endpoint's key variable in the shell you start Kirsch from, then start Kirsch
-  again. [No API key](#no-api-key) has the variable names. `kirsch doctor` shows a
-  `key` line for each endpoint, and it says `no key found` where a key is missing.
+  again. [No API key](#no-api-key) has the variable names. `kirsch doctor` checks the
+  main endpoint's key: it shows a `key` line for that endpoint, and it says
+  `no key found` where a key is missing.
 - For the resume notice with `no API key`, set the key in that shell, then run
   `kirsch resume` again. Nothing is written when the notice shows, so the recorded
   choice still stands and the resume restores it.
