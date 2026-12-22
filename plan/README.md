@@ -30,7 +30,7 @@ Using → `doc/`.
 
 Kirsch is built in five milestones. Live status lives in [`PROGRESS.md`](PROGRESS.md). The milestone instruction sets, their confidence levels, and the links to each milestone's document live in [`milestones/README.md`](milestones/README.md).
 
-The milestones after Milestone 5 are planned in [`build-plan-v0.2-v0.6.md`](build-plan-v0.2-v0.6.md), filed 2026-10-30 together with its amendments and ADRs, and drafted ahead at the operator's request, as earlier milestones were under amendment 50. Milestone 6 is now active (Milestone 5 closed with `v0.1.0` tagged 2026-11-17; v0.1.5 released 2026-11-24).
+The milestones after Milestone 5 are planned in [`build-plan-v0.2-v0.6.md`](build-plan-v0.2-v0.6.md), filed 2026-10-30 together with its amendments and ADRs, and drafted ahead at the operator's request, as earlier milestones were under amendment 50. Milestone 6 is complete (v0.2.0 released 2026-12-17; v0.2.1 released 2026-12-22), and Milestone 7 started on 2026-12-22 (Milestone 5 closed with `v0.1.0` tagged 2026-11-17; v0.1.5 released 2026-11-24). Live status is in [`PROGRESS.md`](PROGRESS.md).
 
 Milestone instruction sets are normally written **one at a time**, each authored
 after the previous milestone lands, because detail written three milestones
