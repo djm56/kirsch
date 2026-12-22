@@ -1,4 +1,4 @@
 : CONSTRUCTED from Ollama's published documentation, not recorded from a server. See ../README.md.
 : The docs show no reasoning field for this endpoint, so this stream carries none. The form is unverified.
-data: {"object":"chat.completion.chunk","model":"qwen3:8b","choices":[{"index":0,"delta":{"role":"assistant","content":"The answer is 4."}}]}
+data: {"object":"chat.completion.chunk","model":"qwen3:8b","choices":[{"index":0,"delta":{"role":"assistant","content":"PLACEHOLDER"}}]}
 

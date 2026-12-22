@@ -29,10 +29,10 @@ All read on 2026-12-22.
 
 - All files: `/v1/chat/completions` supports streaming, tools and `stream_options.include_usage`; the endpoint is described as OpenAI-compatible. The chunk envelope (`object`, `model`, `choices[].delta`) is the OpenAI Chat Completions shape. Ollama's docs do not show a chunk, so this is assumed from that compatibility claim.
 - `C1-text.sse`: text arrives as `content` in each chunk (streaming page: "Each chunk includes the `content`").
-- `C2-tool-call.sse`: the tool call arrives complete in one chunk, with its name and all its arguments (streaming tool-calling blog: the arguments "come as one complete object in that same chunk"). The name `get_current_weather` and the arguments `{"format":"celsius","location":"Toronto"}` are that blog's example. The docs show the arguments as a JSON object on Ollama's native API; here they are a JSON-encoded string, as the OpenAI shape requires and as the parser reads. That conversion is assumed.
+- `C2-tool-call.sse`: the tool call arrives complete in one chunk, with its name and all its arguments (basis, a paraphrase: the streaming tool-calling blog's example output shows one native `/api/chat` chunk carrying the full call). The name `get_current_weather` and the arguments `{"format":"celsius","location":"Toronto"}` are that blog's example. The docs show the arguments as a JSON object on Ollama's native API; here they are a JSON-encoded string, as the OpenAI shape requires and as the parser reads. That conversion is assumed.
 - `C3-reasoning.sse`: nothing about reasoning on this endpoint. The docs name only `reasoning_effort` and `reasoning.effort` as request controls, and, on the native API, a `thinking` field. See Unverified.
-- `C4-error.status`: the errors page lists 404 as a documented status code. That it is the code for an unknown model is assumed.
-- `C4-error.sse`: the errors page says OpenAI-compatible endpoints "generally return structured objects with `error.message` and `error.type`". The body has that shape. Its values are marked `PLACEHOLDER`.
+- `C4-error.status`: the errors page lists `404: Not Found (model doesn't exist, etc.)`. The page shows this for Ollama's native API. Whether `/v1/chat/completions` returns 404 for an unknown model is unverified.
+- `C4-error.sse`: the errors page says OpenAI-compatible endpoints "generally return structured error objects with fields such as `error.message` and `error.type`". The body has that shape. Its values are marked `PLACEHOLDER`. The same page also shows string-form bodies on the native API, such as `{"error":"the model failed to generate a response"}`.
 
 ## Unverified
 
@@ -43,10 +43,10 @@ None of these is shown by the docs, so each is left out or marked:
 - The `finish_reason` of any chunk, including `stop` and `tool_calls`. No file has one.
 - Whether usage arrives in a final chunk when `stream_options.include_usage` is set, and its shape. No file has usage.
 - How reasoning arrives on `/v1/chat/completions`: as `reasoning`, as `reasoning_content`, as `<think>` in the content, or not at all. `C3-reasoning.sse` therefore carries none; it shows only that a stream without a reasoning field parses as `none`.
-- How tool-call arguments are split across chunks on this endpoint, and whether a tool call carries an `id` (none is given) or a `role` or empty `content` beside it.
-- The exact error body for an unknown model: its status, whether `error` is a string or an object, and its `message` and `type` text.
-- Mid-stream errors on this endpoint. The errors page says only that these streams "use their own error event formats".
-- The text of the model's answers. The words in `C1-text.sse` and `C3-reasoning.sse` are placeholders.
+- How tool-call arguments are split across chunks on this endpoint, and whether a tool call carries an `id` (none is given), a `type` of `function` or a `role` or empty `content` beside it. `C2-tool-call.sse` has none of these; the blog's native-API example output does show `role` and an empty `content`, so they may appear on `/v1` too, but that is assumed.
+- The exact error body for an unknown model on `/v1/chat/completions`: its status, and its `message` and `type` text. The errors page shows both a string-form body and an object-form description, but its string-form examples appear to be native-API ones, so which form `/v1` uses is unknown.
+- Mid-stream errors on this endpoint. The errors page says: "Handle errors in those streams using the corresponding API's event format." It shows a native mid-stream example, `{"error":"an error was encountered while running the model"}`; the `/v1` form is not shown.
+- The text of the model's answers. The words in `C1-text.sse` and `C3-reasoning.sse` are `PLACEHOLDER`.
 
 ## Replacing them with a real recording
 
@@ -56,4 +56,4 @@ Start Ollama (it listens on loopback, port 11434) and pull the model. No key is 
 npm run probe -- -run -api openai-chat -name ollama -base-url http://127.0.0.1:11434/v1 -models <model>
 ```
 
-The run writes the same files under its output directory, in a directory named for the model. Replace the files here with the recorded ones, delete the "constructed" wording, update the test `TestOllamaConstructedFixtures` in `cmd/kirsch-probe/chat_test.go` to what was recorded, and look through the files before committing them.
+The run writes the same files under its output directory, in a directory named for the model. Move the recorded files out of `constructed/` (or replace this directory), so a real recording is not labelled constructed, and delete the "constructed" wording. Update the path in `TestOllamaConstructedFixtures` in `cmd/kirsch-probe/chat_test.go` (it joins `constructed` into the fixture directory) and its assertions to what was recorded, and look through the files before committing them.
