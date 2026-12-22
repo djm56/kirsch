@@ -7,8 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **A `[model.compat]` table in the model catalog.** A `models.toml` row may set `between_tools`, `no_parallel_tools` and `strict_tools` (booleans) and `max_tokens_field` (`"max_tokens"` or `"max_completion_tokens"`). Kirsch checks each key and value when it reads the file, and an unknown key or a bad value stops startup.
+
 ### Changed
 
+- **The thinking-off model list moved into the catalog.** The Anthropic models that get `thinking.type = "between_tools"` at thinking off are now the rows with `between_tools = true`. A `models.toml` row that replaces `claude-sonnet-5-5`, `claude-opus-5-5` or `claude-fable-5-1` replaces the whole built-in row, so it must now repeat `between_tools = true` under `[model.compat]`, or thinking off sends no thinking field for that model.
 - **Development builds report `0.2.2-dev`.** A build with no release stamp now reports `0.2.2-dev`, the version after v0.2.1. A build from a release tag is unchanged.
 - **Thinking blocks in a session carry an `origin` field.** A thinking block from an `openai-chat` endpoint is saved with `origin` set to its api; a block from a Messages endpoint is saved as before. The session format version stays 1. An older Kirsch build that reads a session saved by this version ignores `origin`, so after a downgrade, thinking from an `openai-chat` endpoint can be sent to an `anthropic-messages` endpoint.
 

@@ -843,8 +843,8 @@ works as the `[compaction]` rule above does.
 
 Kirsch carries a built-in table of models: each model's context window, output
 limit and pricing. Your `models.toml` file adds rows to that table, or replaces
-a built-in row with the same `id`. A replacement replaces the whole row, so
-write every field the row needs. Kirsch reads the file when it starts. How the
+a built-in row with the same `id`. A replacement replaces the whole row, the
+`[model.compat]` table included, so write every field the row needs. Kirsch reads the file when it starts. How the
 catalog is used to size requests is explained in
 [Providers and models](providers.md#the-model-catalog).
 
@@ -863,7 +863,7 @@ checks each key as follows:
 | `cache_write_per_mtok` | number | Yes, for `per_token` | 0 or above. Absent or 0 for `flat` and `unknown`. |
 | `unverified` | boolean | No, default `false` | `true` marks the figures as not yet confirmed against a published source. |
 | `source` | string | No | Where the figures came from. Kirsch accepts it and does not use it. |
-| `compat` | table | No | Reserved. The file may hold it, but no flag is defined or read yet. |
+| `compat` | table | No | Per-model compatibility flags, written as `[model.compat]`. See [Compat flags](#compat-flags). |
 
 Every rate you set must be a finite number of no more than `1000000`, whatever
 the pricing. A larger rate stops startup. The error gives the file path and the
@@ -922,6 +922,38 @@ source = "https://opencode.ai/data/minimax/minimax-m3.md (read 2026-12-15)"
 
 The `unverified` line is added, because the window is a figure you have not
 checked. Leaving it out marks the row as verified.
+
+### Compat flags
+
+A row may hold a `[model.compat]` table of flags for a model's quirks. Each key
+has a type, and Kirsch checks it when it reads the file:
+
+| Key | Type | Valid values | What it does today |
+|---|---|---|---|
+| `between_tools` | boolean | `true` or `false` | On an `anthropic-messages` endpoint with thinking set to off, sends `thinking.type = "between_tools"` with effort high. Without it, no thinking field is sent at off. |
+| `no_parallel_tools` | boolean | `true` or `false` | Accepted and checked, but not yet acted on. |
+| `strict_tools` | boolean | `true` or `false` | Accepted and checked, but not yet acted on. |
+| `max_tokens_field` | string | `"max_tokens"` or `"max_completion_tokens"` | Accepted and checked, but not yet acted on. |
+
+An unknown compat key, or a value of the wrong type or outside the valid values,
+stops startup with an error that names the file.
+
+The built-in rows for `claude-sonnet-5-5`, `claude-opus-5-5` and
+`claude-fable-5-1` set `between_tools = true`. Because a replacement row replaces
+the whole built-in row, a row of yours for one of those ids must repeat the flag
+under `[model.compat]`. Without it, thinking off sends no thinking field for that
+model. For example:
+
+```toml
+[[model]]
+id = "claude-sonnet-5-5"
+context_window = 200000
+max_output = 64000
+pricing = "unknown"
+
+[model.compat]
+between_tools = true
+```
 
 ## Environment variables
 

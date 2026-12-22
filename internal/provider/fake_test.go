@@ -3,9 +3,66 @@ package provider
 import (
 	"context"
 	"errors"
+	"reflect"
 	"testing"
 	"time"
 )
+
+// fillNonZero sets v, and everything reachable from it, to a non-zero value:
+// strings, numbers and bools get a fixed value, and slices, pointers and maps
+// get one element. Only exported fields are set, as the copy is made from them.
+func fillNonZero(v reflect.Value) {
+	switch v.Kind() {
+	case reflect.String:
+		v.SetString("x")
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		v.SetInt(1)
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		v.SetUint(1)
+	case reflect.Float32, reflect.Float64:
+		v.SetFloat(1)
+	case reflect.Bool:
+		v.SetBool(true)
+	case reflect.Slice:
+		s := reflect.MakeSlice(v.Type(), 1, 1)
+		fillNonZero(s.Index(0))
+		v.Set(s)
+	case reflect.Pointer:
+		p := reflect.New(v.Type().Elem())
+		fillNonZero(p.Elem())
+		v.Set(p)
+	case reflect.Map:
+		m := reflect.MakeMap(v.Type())
+		k := reflect.New(v.Type().Key()).Elem()
+		e := reflect.New(v.Type().Elem()).Elem()
+		fillNonZero(k)
+		fillNonZero(e)
+		m.SetMapIndex(k, e)
+		v.Set(m)
+	case reflect.Struct:
+		for i := 0; i < v.NumField(); i++ {
+			if v.Type().Field(i).IsExported() {
+				fillNonZero(v.Field(i))
+			}
+		}
+	default:
+		// Kinds Request holds none of (channels, funcs, interfaces, arrays) are
+		// left zero; add a case above if Request ever gains one.
+	}
+}
+
+// TestDeepCopyRequestCoversEveryField fails when a field is added to Request,
+// or to a type it holds, and deepCopyRequest does not copy it: the Fake would
+// then record a request that differs from the one it was given.
+func TestDeepCopyRequestCoversEveryField(t *testing.T) {
+	var req Request
+	fillNonZero(reflect.ValueOf(&req).Elem())
+
+	got := deepCopyRequest(req)
+	if !reflect.DeepEqual(got, req) {
+		t.Errorf("deepCopyRequest dropped or changed a field:\n got  %+v\n want %+v", got, req)
+	}
+}
 
 // TestFakeEmitsEveryEventType proves the Fake can emit every StreamEvent type
 // defined by the Provider interface, and that a blocking turn holds open until

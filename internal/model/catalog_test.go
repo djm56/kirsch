@@ -730,8 +730,8 @@ pricing = "unknown"
 	}{
 		{"bogus max_tokens_field", `max_tokens_field = "bogus"`, `"bogus"`},
 		{"max_tokens_field wrong case", `max_tokens_field = "Max_Tokens"`, `"Max_Tokens"`},
-		{"flag given a string", `between_tools = "yes"`, ""},
-		{"max_tokens_field given a bool", `max_tokens_field = true`, ""},
+		{"flag given a string", `between_tools = "yes"`, "model.compat.between_tools"},
+		{"max_tokens_field given a bool", `max_tokens_field = true`, "model.compat.max_tokens_field"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

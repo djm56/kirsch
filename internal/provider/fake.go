@@ -298,6 +298,7 @@ func deepCopyRequest(req Request) Request {
 		Model:     req.Model,
 		MaxTokens: req.MaxTokens,
 		Thinking:  req.Thinking,
+		Compat:    req.Compat,
 	}
 
 	// Copy system blocks.
