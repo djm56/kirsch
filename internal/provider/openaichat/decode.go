@@ -49,10 +49,6 @@ var maxEventBytes = 16 << 20
 // thinking text, tool call ids, names and arguments, and the lead buffer.
 var maxRetainedBytes = 64 << 20
 
-// maxLeadBytes caps the lead buffer (see settleLead). Past it, undecided lead
-// content is released as ordinary text.
-var maxLeadBytes = 16 << 10
-
 // clip returns s if len(s) <= n, otherwise backs up to preserve UTF-8 validity
 // and returns s[:k] + "…" where k <= n.
 func clip(s string, n int) string {
@@ -82,9 +78,12 @@ type wireChoice struct {
 
 // wireDelta is the delta of a choice.
 type wireDelta struct {
-	Content          string         `json:"content"`
-	ReasoningContent string         `json:"reasoning_content"`
-	ToolCalls        []wireToolCall `json:"tool_calls"`
+	Content          string `json:"content"`
+	ReasoningContent string `json:"reasoning_content"`
+	// Reasoning is the field vLLM documents for reasoning text. No recording in
+	// testdata shows it; it is read from that documentation alone.
+	Reasoning string         `json:"reasoning"`
+	ToolCalls []wireToolCall `json:"tool_calls"`
 }
 
 // wireToolCall is one tool call fragment. A nil Index means the server sent none.
@@ -124,9 +123,9 @@ type decoder struct {
 	onEvent func(provider.StreamEvent)
 
 	// Reasoning written into the text. leading is true until the start of the
-	// content is settled (see settleLead); lead holds the undecided content.
-	// inTag is true inside a <think> block, and held is the tail of the content
-	// that might be the start of </think>.
+	// content is settled (see settleLead); lead holds only leading whitespace and
+	// a possible start of <think>. inTag is true inside a <think> block, and held
+	// is the tail of the content that might be the start of </think>.
 	leading bool
 	lead    strings.Builder
 	inTag   bool
@@ -165,18 +164,20 @@ type decoder struct {
 //   - Only choices[0] is read. A chunk with an empty choices list is ignored,
 //     apart from its usage. After a finish_reason, only usage is read.
 //
-// Text: delta.content is a TextDelta. Reasoning: delta.reasoning_content, and
-// the content of a <think>...</think> block written into delta.content, are
-// ThinkingDeltas. ThinkingDone, carrying the whole text and no Signature or
-// Data, is emitted when the thinking ends: at the first text, tool call,
-// finish_reason or end of stream that follows it. The tag text is never emitted.
+// Text: delta.content is a TextDelta. Reasoning: delta.reasoning_content (or
+// delta.reasoning, vLLM's documented field; reasoning_content wins when a delta
+// carries both), and the content of a <think>...</think> block written into
+// delta.content, are ThinkingDeltas. ThinkingDone, carrying the whole text and
+// no Signature or Data, is emitted when the thinking ends: at the first text,
+// tool call, finish_reason or end of stream that follows it. The tag text is
+// never emitted.
 //
-// Think tags are recognised only at the lead of the message (see settleLead):
-// a <think> that opens the content, or a </think> with no opening tag, in which
-// case everything before it is thinking. Any other <think> or </think> is plain
-// text. Content is held back, to find a tag split across chunks or the implicit
-// </think>, only until the question is settled; see settleLead for the delay
-// this costs a server that sends no reasoning_content.
+// A think tag is recognised only at the start of the content: a <think> after
+// optional whitespace opens a block, closed by </think>. Any other <think> or
+// </think>, including a </think> with no opening tag, is plain text. Content is
+// held back only while it could still turn out to be the start of <think> split
+// across chunks (leading whitespace plus at most len("<think>") bytes), and is
+// released the moment it cannot; see settleLead.
 //
 // Tool calls: fragments accumulate per index. ToolCallStart (ID and Name) is
 // emitted when both are known, which is normally the first fragment, followed by
@@ -184,8 +185,12 @@ type decoder struct {
 // fragment, as the anthropic adapter does. The arguments are parsed only at
 // finish_reason, or at the end of the stream when none came: the call then
 // closes with a ToolCallEnd whose Input is a valid JSON object, "{}" if there
-// were no arguments. Arguments that are not a JSON object, a call that never
-// had an id or a name, and an index outside [0, 1023] fail the stream.
+// were no arguments. Arguments that are not a JSON object fail the stream,
+// except at a finish_reason that maps to StopMaxTokens: a call cut off by the
+// output limit is closed with Input "{}" and the stream finishes normally, as in
+// the anthropic adapter (the agent never runs the calls of a StopMaxTokens
+// message). A call that never had an id or a name, and an index outside
+// [0, 1023], fail the stream whatever the finish_reason.
 //
 // Usage: the last non-null usage object seen. InputTokens is prompt_tokens less
 // prompt_tokens_details.cached_tokens, as in the anthropic adapter, where
@@ -338,14 +343,19 @@ func (d *decoder) dispatch(wc *wireChunk) error {
 // applyDelta handles the reasoning, content and tool call parts of a delta, in
 // that order.
 func (d *decoder) applyDelta(dl *wireDelta) error {
-	if dl.ReasoningContent != "" {
+	// reasoning_content wins when both are present, so the text is not doubled.
+	reasoning := dl.ReasoningContent
+	if reasoning == "" {
+		reasoning = dl.Reasoning
+	}
+	if reasoning != "" {
 		// The server separates reasoning itself, so the lead needs no watching.
 		if d.leading {
-			if err := d.settleLead(true); err != nil {
+			if err := d.releaseLead(); err != nil {
 				return err
 			}
 		}
-		if err := d.thinking(dl.ReasoningContent); err != nil {
+		if err := d.thinking(reasoning); err != nil {
 			return err
 		}
 	}
@@ -391,54 +401,48 @@ func (d *decoder) content(s string) error {
 			return err
 		}
 		d.lead.WriteString(s)
-		return d.settleLead(false)
+		return d.settleLead()
 	case d.inTag:
 		return d.tagContent(s)
 	}
 	return d.text(s)
 }
 
-// settleLead decides what the start of the content is. Tags are recognised only
+// settleLead decides what the start of the content is. A tag is recognised only
 // here, so text that merely mentions a tag later in a message stays text.
 //
 //   - After optional leading whitespace the content starts with "<think>": a
 //     think block opens, and the tag and the whitespace before it are dropped.
-//   - The content so far holds "</think>" with no opening tag (some Qwen
-//     templates put the opening tag in the prompt): everything before it is
-//     thinking.
-//   - Otherwise nothing is known yet, and the content is held. It is released as
-//     text when final is true (a tool call, finish_reason, reasoning_content or
-//     end of stream came first) or when it passes maxLeadBytes.
+//   - The content is only whitespace, or whitespace and a proper prefix of
+//     "<think>" (the tag may be split across chunks): it is held, which is at
+//     most the whitespace plus len("<think>")-1 bytes.
+//   - Anything else cannot become the tag: it is released as text at once. This
+//     includes a "</think>" with no opening tag.
 //
-// Cost: a server that sends neither reasoning_content nor tags has its first
-// maxLeadBytes of text delayed until the message ends, because that cannot be
-// told apart from reasoning that has not yet reached its </think>. Text like
-// "close it with </think>" at the lead of a message is read as that implicit
-// close.
-func (d *decoder) settleLead(final bool) error {
+// Each call is O(held bytes), and the held bytes are bounded as above, so the
+// scan is linear over the stream.
+func (d *decoder) settleLead() error {
 	buf := d.lead.String()
-	if rest, ok := strings.CutPrefix(strings.TrimLeft(buf, " \t\r\n"), openTag); ok {
+	trimmed := strings.TrimLeft(buf, " \t\r\n")
+	if rest, ok := strings.CutPrefix(trimmed, openTag); ok {
 		d.leading, d.inTag = false, true
 		d.lead.Reset()
 		return d.tagContent(rest)
 	}
-	if i := strings.Index(buf, closeTag); i >= 0 {
-		d.leading = false
-		d.lead.Reset()
-		if err := d.thinking(buf[:i]); err != nil {
-			return err
-		}
-		if err := d.endThinking(); err != nil {
-			return err
-		}
-		return d.text(buf[i+len(closeTag):])
+	if trimmed == "" || strings.HasPrefix(openTag, trimmed) {
+		return nil
 	}
-	if final || len(buf) > maxLeadBytes {
-		d.leading = false
-		d.lead.Reset()
-		return d.text(buf)
-	}
-	return nil
+	return d.releaseLead()
+}
+
+// releaseLead ends the lead phase and emits whatever was held as text. It runs
+// when the held content cannot become <think>, and when something other than
+// content (reasoning, a tool call, the end of the message) arrives first.
+func (d *decoder) releaseLead() error {
+	d.leading = false
+	buf := d.lead.String()
+	d.lead.Reset()
+	return d.text(buf)
 }
 
 // tagContent handles content inside a <think> block. It looks for </think> in
@@ -521,7 +525,7 @@ func (d *decoder) endThinking() error {
 // tail as thinking, and ends the thinking.
 func (d *decoder) endContent() error {
 	if d.leading {
-		if err := d.settleLead(true); err != nil {
+		if err := d.releaseLead(); err != nil {
 			return err
 		}
 	}
@@ -620,9 +624,12 @@ func (d *decoder) closeMessage() error {
 
 // closeTool parses one call's accumulated arguments and emits ToolCallEnd. Empty
 // arguments become "{}". Arguments must be a valid JSON object; anything else
-// fails the stream, so a half call is never delivered. A call that never got an
-// id or a name fails it too: it cannot be run, and its result could not be
-// correlated.
+// fails the stream, so a half call is never delivered. The one exception is a
+// message that finished at the output limit (finish_reason mapping to
+// StopMaxTokens): its calls were cut off, so bad arguments close the call with
+// "{}" and the stream goes on. The agent never runs the calls of such a message.
+// A call that never got an id or a name fails the stream in every case: it
+// cannot be run, and its result could not be correlated.
 func (d *decoder) closeTool(ts *toolState) error {
 	if !ts.started {
 		var missing string
@@ -640,11 +647,18 @@ func (d *decoder) closeTool(ts *toolState) error {
 	if args == "" {
 		args = "{}"
 	}
-	if !json.Valid([]byte(args)) {
-		return fmt.Errorf("tool call %q arguments are not valid JSON", clip(ts.id, 64))
-	}
-	if args[0] != '{' {
-		return fmt.Errorf("tool call %q arguments are not a JSON object", clip(ts.id, 64))
+	cut := mapStopReason(d.finishReason) == provider.StopMaxTokens
+	switch {
+	case !json.Valid([]byte(args)):
+		if !cut {
+			return fmt.Errorf("tool call %q arguments are not valid JSON", clip(ts.id, 64))
+		}
+		args = "{}"
+	case args[0] != '{':
+		if !cut {
+			return fmt.Errorf("tool call %q arguments are not a JSON object", clip(ts.id, 64))
+		}
+		args = "{}"
 	}
 	return d.emit(provider.StreamEvent{
 		Type:     provider.EventToolCallEnd,

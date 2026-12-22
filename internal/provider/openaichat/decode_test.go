@@ -268,8 +268,10 @@ func TestDecodeRecordedToolIDs(t *testing.T) {
 
 // TestDecodeOllamaConstructed: the constructed Ollama streams have no [DONE], no
 // finish_reason and no usage, and are only partly trusted (D-m7-d1-ollama-partial).
-// They must decode without a panic and give their text. Nothing is asserted about
-// how they end, beyond that the decoder reports exactly one outcome.
+// They must decode without a panic and give C1's text. Nothing is asserted about
+// how they end, beyond that the decoder reports exactly one outcome. The missing
+// id and the early end are covered on synthetic streams (TestToolMissingIDOrName,
+// TestEOFBeforeFinish).
 func TestDecodeOllamaConstructed(t *testing.T) {
 	for _, name := range []string{"C1-text.sse", "C2-tool-call.sse", "C3-reasoning.sse"} {
 		evs, err := decodeFile(t, filepath.Join(ollama, name))
@@ -281,33 +283,6 @@ func TestDecodeOllamaConstructed(t *testing.T) {
 				t.Errorf("%s: text = %q", name, got)
 			}
 		}
-	}
-}
-
-// TestDecodeOllamaToolCallHasNoID: the constructed Ollama tool call carries no
-// id. The call is not delivered: it fails the stream, naming the missing id,
-// after the arguments are seen and before any ToolCallStart.
-func TestDecodeOllamaToolCallHasNoID(t *testing.T) {
-	evs, err := decodeFile(t, filepath.Join(ollama, "C2-tool-call.sse"))
-	mustFail(t, evs, err)
-	if !strings.Contains(err.Error(), "no id") {
-		t.Errorf("error = %v", err)
-	}
-	if count(evs, provider.EventToolCallStart)+count(evs, provider.EventToolCallEnd) != 0 {
-		t.Errorf("a call was delivered without an id: %s", types(evs))
-	}
-}
-
-// TestDecodeOllamaEndsEarly: a stream with text and nothing after it is cut off.
-func TestDecodeOllamaEndsEarly(t *testing.T) {
-	evs, err := decodeFile(t, filepath.Join(ollama, "C1-text.sse"))
-	mustFail(t, evs, err)
-	if err.Error() != "stream ended early" {
-		t.Errorf("error = %v", err)
-	}
-	// The two chunks are one TextDelta: the lead is held until the end of the stream.
-	if types(evs) != "EventTextDelta,EventError" {
-		t.Errorf("events = %s", types(evs))
 	}
 }
 
@@ -379,59 +354,62 @@ func TestThinkUnterminated(t *testing.T) {
 	}
 }
 
-// TestThinkCloseOnly: a </think> with no opening tag makes everything before it
-// thinking. Nothing is emitted before the tag arrives.
-func TestThinkCloseOnly(t *testing.T) {
-	evs, err := decodeString(t, txt("Let me ")+txt("think. 2+2")+txt("=4.</th")+txt("ink>\n\nThe answer is 4.")+fin("stop")+done)
-	mustSucceed(t, evs, err)
-	if got := join(evs, provider.EventThinkingDelta); got != "Let me think. 2+2=4." {
-		t.Errorf("thinking = %q", got)
-	}
-	if got := join(evs, provider.EventTextDelta); got != "\n\nThe answer is 4." {
-		t.Errorf("text = %q", got)
-	}
-	if got := ofType(evs, provider.EventThinkingDone); len(got) != 1 || got[0].Thinking.Text != "Let me think. 2+2=4." {
-		t.Errorf("ThinkingDone %+v", got)
-	}
-
-	// Held back: while the lead is unsettled, nothing is emitted.
-	var seen []provider.EventType
-	pr := txt("no tag yet ") + txt("still none")
-	if err := Decode(context.Background(), strings.NewReader(pr), func(e provider.StreamEvent) { seen = append(seen, e.Type) }); err == nil {
-		t.Fatal("want stream ended early")
-	}
-	if len(seen) != 2 || seen[0] != provider.EventTextDelta { // all the text released at EOF, then the error
-		t.Errorf("events = %v", seen)
-	}
-}
-
-// TestThinkCloseOnlyAcrossChunks: every cut of the implicit close tag works.
-func TestThinkCloseOnlyAcrossChunks(t *testing.T) {
-	const content = "reasoning</think>done"
+// TestBareCloseTagIsText: a </think> with no opening <think> is plain text, in
+// every chunking, and nothing becomes thinking.
+func TestBareCloseTagIsText(t *testing.T) {
+	const content = "Let me think.</think>\n\nThe answer is 4."
 	for i := 0; i <= len(content); i++ {
 		evs, err := decodeString(t, txt(content[:i])+txt(content[i:])+fin("stop")+done)
 		mustSucceed(t, evs, err)
-		if join(evs, provider.EventThinkingDelta) != "reasoning" || join(evs, provider.EventTextDelta) != "done" {
-			t.Fatalf("cut %d: thinking %q text %q", i, join(evs, provider.EventThinkingDelta), join(evs, provider.EventTextDelta))
+		if got := join(evs, provider.EventTextDelta); got != content || count(evs, provider.EventThinkingDelta)+count(evs, provider.EventThinkingDone) != 0 {
+			t.Fatalf("cut %d: text %q events %s", i, got, types(evs))
 		}
 	}
 }
 
-// TestLeadReleasedAtCap: lead text with no tag is released as text once it passes
-// the cap, and later tag-like text stays text.
-func TestLeadReleasedAtCap(t *testing.T) {
-	old := maxLeadBytes
-	maxLeadBytes = 8
-	defer func() { maxLeadBytes = old }()
-	evs, err := decodeString(t, txt("0123456789")+txt("</think>x")+fin("stop")+done)
-	mustSucceed(t, evs, err)
-	if count(evs, provider.EventThinkingDelta) != 0 || join(evs, provider.EventTextDelta) != "0123456789</think>x" {
-		t.Errorf("events %s text %q", types(evs), join(evs, provider.EventTextDelta))
+// TestTextIsNotHeldBack: ordinary text is emitted as it arrives, chunk for chunk,
+// not at the end of the message. Only whitespace or a possible start of <think>
+// is held, and it is released the moment it cannot be the tag.
+func TestTextIsNotHeldBack(t *testing.T) {
+	for name, tc := range map[string]struct {
+		sse  string
+		want string
+	}{
+		"plain chunks":        {txt("Hello ") + txt("world") + fin("stop") + done, "EventTextDelta,EventTextDelta,EventMessageDone"},
+		"tag-like then plain": {txt("<thi") + txt("s is text") + txt(" more") + fin("stop") + done, "EventTextDelta,EventTextDelta,EventMessageDone"},
+		"whitespace held":     {txt("  ") + txt("hi") + txt("!") + fin("stop") + done, "EventTextDelta,EventTextDelta,EventMessageDone"},
+	} {
+		evs, err := decodeString(t, tc.sse)
+		mustSucceed(t, evs, err)
+		if got := types(evs); got != tc.want {
+			t.Errorf("%s: events = %s, want %s", name, got, tc.want)
+		}
+	}
+	// A mid-stream view: the first chunk is out before the second is read.
+	var seen int
+	pr := txt("Hello ") + txt("world")
+	_ = Decode(context.Background(), strings.NewReader(pr), func(e provider.StreamEvent) {
+		if e.Type == provider.EventTextDelta {
+			seen++
+		}
+	})
+	if seen != 2 {
+		t.Errorf("text deltas before the end of the stream = %d, want 2", seen)
 	}
 }
 
-// TestLeadReleasedBeforeToolCall: undecided lead text is text, and comes out
-// before the call.
+// TestThinkTagMustOpenTheContent: a <think> that does not open the content is
+// text, and so is everything after it, even a matching </think>.
+func TestThinkTagMustOpenTheContent(t *testing.T) {
+	const content = "ab <think>x</think>y"
+	evs, err := decodeString(t, txt(content[:3])+txt(content[3:])+fin("stop")+done)
+	mustSucceed(t, evs, err)
+	if got := join(evs, provider.EventTextDelta); got != content || count(evs, provider.EventThinkingDelta) != 0 {
+		t.Errorf("text %q events %s", got, types(evs))
+	}
+}
+
+// TestLeadReleasedBeforeToolCall: lead text is text, and comes out before the call.
 func TestLeadReleasedBeforeToolCall(t *testing.T) {
 	evs, err := decodeString(t, txt("I'll read it.")+call(0, "c1", "read_file", `{}`)+fin("tool_calls")+done)
 	mustSucceed(t, evs, err)
@@ -493,6 +471,31 @@ func TestReasoningContent(t *testing.T) {
 	dones := ofType(evs, provider.EventThinkingDone)
 	if dones[0].Thinking.Text != "ab" || dones[1].Thinking.Text != "c" {
 		t.Errorf("blocks %q %q", dones[0].Thinking.Text, dones[1].Thinking.Text)
+	}
+}
+
+// TestReasoningField: delta.reasoning (vLLM's documented field; no recording
+// shows it, so these streams are synthetic) is thinking. When a delta carries
+// both fields, reasoning_content is used and reasoning is ignored, so the text is
+// not doubled.
+func TestReasoningField(t *testing.T) {
+	both := dc(`{"reasoning_content":"ab","reasoning":"ab"}`)
+	for name, tc := range map[string]struct {
+		sse, think, text string
+	}{
+		"reasoning only":         {dc(`{"reasoning":"a"}`) + dc(`{"reasoning":"b"}`) + fin("stop") + done, "ab", ""},
+		"both in one delta":      {both + both + fin("stop") + done, "abab", ""},
+		"reasoning then content": {dc(`{"reasoning":"hm"}`) + txt("hi") + fin("stop") + done, "hm", "hi"},
+	} {
+		evs, err := decodeString(t, tc.sse)
+		mustSucceed(t, evs, err)
+		if join(evs, provider.EventThinkingDelta) != tc.think || join(evs, provider.EventTextDelta) != tc.text {
+			t.Errorf("%s: thinking %q text %q, want %q %q", name, join(evs, provider.EventThinkingDelta), join(evs, provider.EventTextDelta), tc.think, tc.text)
+		}
+		dones := ofType(evs, provider.EventThinkingDone)
+		if len(dones) != 1 || dones[0].Thinking.Text != tc.think {
+			t.Errorf("%s: ThinkingDone %+v", name, dones)
+		}
 	}
 }
 
@@ -572,11 +575,11 @@ func TestParallelToolCalls(t *testing.T) {
 }
 
 // TestToolInvalidJSONAtFinish: arguments that are not a JSON object fail the
-// stream and deliver no call, including a call cut off by the length limit.
+// stream and deliver no call, at any finish_reason other than the output limit.
 func TestToolInvalidJSONAtFinish(t *testing.T) {
 	for _, tc := range []struct{ args, finish string }{
 		{`{"path":"RE`, "tool_calls"},
-		{`{"path":"RE`, "length"},
+		{`{"path":"RE`, "stop"},
 		{`not json`, "tool_calls"},
 		{`[1,2]`, "tool_calls"},
 		{`null`, "tool_calls"},
@@ -586,6 +589,48 @@ func TestToolInvalidJSONAtFinish(t *testing.T) {
 		mustFail(t, evs, err)
 		if count(evs, provider.EventToolCallEnd) != 0 || !strings.Contains(err.Error(), `"c1"`) {
 			t.Errorf("%q/%s: events %s error %v", tc.args, tc.finish, types(evs), err)
+		}
+	}
+}
+
+// TestToolCutByLengthIsSalvaged: a call cut off at finish_reason "length" closes
+// with Input {} and the stream finishes with StopMaxTokens and its usage. A
+// complete call in the same message keeps its input.
+func TestToolCutByLengthIsSalvaged(t *testing.T) {
+	for _, args := range []string{`{"path":"RE`, `not json`, `[1,2]`} {
+		sse := call(0, "c0", "ok", `{"a":1}`) + call(1, "c1", "f", args) + fin("length") + use(10, 5, 0) + done
+		evs, err := decodeString(t, sse)
+		md := mustSucceed(t, evs, err)
+		if md.StopReason != provider.StopMaxTokens || *md.Usage != (provider.Usage{InputTokens: 10, OutputTokens: 5}) {
+			t.Errorf("%q: done = %v %+v", args, md.StopReason, md.Usage)
+		}
+		ends := ofType(evs, provider.EventToolCallEnd)
+		if len(ends) != 2 || string(ends[0].ToolCall.Input) != `{"a":1}` || ends[1].ToolCall.ID != "c1" || string(ends[1].ToolCall.Input) != "{}" {
+			t.Errorf("%q: ends %+v", args, ends)
+		}
+	}
+	// One call, as the agent sees it: one ToolCallEnd with {}, then StopMaxTokens.
+	evs, err := decodeString(t, call(0, "c1", "f", `{"path":"RE`)+fin("length")+done)
+	mustSucceed(t, evs, err)
+	if got := types(evs); got != "EventToolCallStart,EventToolCallDelta,EventToolCallEnd,EventMessageDone" {
+		t.Errorf("events = %s", got)
+	}
+	// A call with no id is not salvaged: it still fails.
+	evs, err = decodeString(t, call(0, "", "f", `{"path":"RE`)+fin("length")+done)
+	mustFail(t, evs, err)
+}
+
+// TestToolBadArgumentsWithoutFinishFail: with no finish_reason, bad arguments fail
+// at [DONE] and at EOF, as they do at finish_reason "stop".
+func TestToolBadArgumentsWithoutFinishFail(t *testing.T) {
+	for name, sse := range map[string]string{
+		"[DONE]": call(0, "c1", "f", `{"path":"RE`) + done,
+		"EOF":    call(0, "c1", "f", `{"path":"RE`),
+	} {
+		evs, err := decodeString(t, sse)
+		mustFail(t, evs, err)
+		if count(evs, provider.EventToolCallEnd) != 0 || !strings.Contains(err.Error(), "not valid JSON") {
+			t.Errorf("%s: events %s error %v", name, types(evs), err)
 		}
 	}
 }
