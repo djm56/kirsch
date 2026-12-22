@@ -631,7 +631,7 @@ var knownUnfenced = map[string]string{
 var fencedCallers = map[string][]string{
 	"App.Submit":                {"gen", "currentGen()"},
 	"App.ClearGrants":           {"currentGen()"},
-	"App.SetMainEndpoint":       {"currentGen()"},
+	"App.setMain":               {"currentGen()"}, // the body of SetMainEndpoint and SetMainModel
 	"App.sendAgentChange":       {"currentGen()"},
 	"App.SetPatchLevel":         {"currentGen()"},
 	"App.NewSession":            {"currentGen()"},

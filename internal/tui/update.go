@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -429,6 +430,14 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case ModelDiscoveredMsg:
+		// Ignore the answer to an earlier /model, or to one before /new.
+		if msg.Seq == m.pendingModelSeq {
+			m.applyModelDiscovery(msg.Result)
+			m.relayout(m.layout())
+		}
+		return m, nil
+
 	case CopyResultMsg:
 		m.applyCopyResult(msg)
 		return m, nil
@@ -516,8 +525,10 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case ModelChangedMsg:
 		m.status.Endpoint = msg.Endpoint
-		m.status.Model = msg.Model
-		m.status.Family = deriveFamily(msg.Model)
+		// The model can be a discovered id, which is server text: it is neutralised
+		// here, at the point it enters the status bar and /status.
+		m.status.Model = SanitizeSingleLine(msg.Model)
+		m.status.Family = deriveFamily(m.status.Model)
 		m.status.ContextWindow = msg.ContextWindow
 		m.status.EstimatedTokens = 0
 		m.relayout(m.layout())
@@ -1410,6 +1421,7 @@ func (m *Model) resetForNewSession() {
 	m.compacting = false
 	m.scroll.repin() // re-pin: a new session starts at the bottom
 	m.pendingDiffSeq++
+	m.pendingModelSeq++
 	m.sess.Compacted = false
 	m.status.Tokens = 0
 	m.status.SessionTokensIn = 0
@@ -1844,7 +1856,7 @@ func (m Model) runSlash(cmd, args string, lay Layout) (tea.Model, tea.Cmd) {
 		}
 		m.notice(text)
 	case "model":
-		m.modelCommand()
+		later = m.modelCommand() // the picker opens now; discovery answers later
 	case "agent":
 		m.agentCommand()
 	case "patches":
@@ -1983,10 +1995,19 @@ const (
 // noModelChoicesNotice. Otherwise it opens the picker with the current
 // endpoint's row selected, or the first row when none is marked current. One
 // choice still opens the picker.
-func (m *Model) modelCommand() {
+//
+// The picker opens at once with the configured choices. When DiscoverModels is
+// wired, modelCommand also returns a Cmd that runs it, off the Update goroutine
+// because it makes network requests; its answer comes back as a ModelDiscoveredMsg
+// and applyModelDiscovery adds the discovered rows to the picker if it is still
+// open. The picker shows no "asking" state while it waits: the TUI does not know
+// which endpoints discover, and rows that appear a moment later need no notice.
+// Each /model takes a new sequence number, so an answer to an earlier one is
+// ignored.
+func (m *Model) modelCommand() tea.Cmd {
 	if m.busy.Active {
 		m.notice(modelBusyNotice)
-		return
+		return nil
 	}
 	var picks []ModelChoice
 	if m.ModelChoices != nil {
@@ -1994,17 +2015,86 @@ func (m *Model) modelCommand() {
 	}
 	if len(picks) == 0 {
 		m.notice(noModelChoicesNotice)
-		return
+		return nil
 	}
-	lines := make([]string, len(picks))
-	sel := 0
+	lines, sel := modelPickerLines(picks)
+	m.openModal(ModalState{Kind: ModalPicker, Title: "model", Lines: lines, Picks: picks, Sel: sel})
+	m.keepSelectionInView(m.layout())
+	if m.DiscoverModels == nil {
+		return nil
+	}
+	m.pendingModelSeq++
+	seq, discover := m.pendingModelSeq, m.DiscoverModels
+	return func() tea.Msg { return ModelDiscoveredMsg{Seq: seq, Result: discover()} }
+}
+
+// discoveredMarker follows a discovered row's label in the /model picker.
+const discoveredMarker = " (discovered)"
+
+// modelPickerLines returns the picker's label for each pick, in order, and the
+// index of the pick marked current (0 when none is). A label is the endpoint and
+// model after SanitizeSingleLine, since a discovered model id is server text, and
+// carries discoveredMarker on a discovered row.
+func modelPickerLines(picks []ModelChoice) (lines []string, sel int) {
+	lines = make([]string, len(picks))
 	for i, p := range picks {
 		lines[i] = SanitizeSingleLine(p.Endpoint + "/" + p.Model)
+		if p.Discovered {
+			lines[i] += discoveredMarker
+		}
 		if p.Current {
 			sel = i
 		}
 	}
-	m.openModal(ModalState{Kind: ModalPicker, Title: "model", Lines: lines, Picks: picks, Sel: sel})
+	return lines, sel
+}
+
+// applyModelDiscovery shows a finished discovery: one notice per endpoint that
+// failed, naming it and the reason (both through SanitizeSingleLine, since the
+// reason can hold server text), and, when the /model picker is still open, the
+// discovered rows added to it. A row goes straight after the last row of its
+// endpoint, or at the end when the picker has no row of that endpoint, and a row
+// the picker already holds (the model in use, which ModelChoices lists) is not
+// added twice. The selection stays on the row it was on. A picker that was closed,
+// or replaced by another view, gets no rows.
+func (m *Model) applyModelDiscovery(r ModelDiscovery) {
+	for _, f := range r.Failures {
+		m.notice("model discovery failed for " + SanitizeSingleLine(f.Endpoint) + ": " + SanitizeSingleLine(f.Reason))
+	}
+	md := m.modal
+	if md == nil || md.Kind != ModalPicker || len(md.Picks) == 0 || len(md.Agents) > 0 || len(r.Choices) == 0 {
+		return
+	}
+	held := make(map[[2]string]bool, len(md.Picks))
+	for _, p := range md.Picks {
+		held[[2]string{p.Endpoint, p.Model}] = true
+	}
+	merged := slices.Clone(md.Picks)
+	selected := merged[md.Sel]
+	for _, c := range r.Choices {
+		key := [2]string{c.Endpoint, c.Model}
+		if held[key] {
+			continue
+		}
+		held[key] = true
+		at := len(merged)
+		for i := len(merged) - 1; i >= 0; i-- {
+			if merged[i].Endpoint == c.Endpoint {
+				at = i + 1
+				break
+			}
+		}
+		merged = slices.Insert(merged, at, c)
+	}
+	lines, _ := modelPickerLines(merged)
+	sel := md.Sel
+	for i, p := range merged {
+		if p.Endpoint == selected.Endpoint && p.Model == selected.Model {
+			sel = i
+			break
+		}
+	}
+	md.Picks, md.Lines, md.Sel = merged, lines, sel
 	m.keepSelectionInView(m.layout())
 }
 
@@ -2141,7 +2231,8 @@ func (m *Model) keepSelectionInView(lay Layout) {
 // other key.
 //
 // Enter closes the picker and calls SetMainEndpoint with the selected endpoint,
-// or SetAgent with the selected agent's name. An error from it, ErrModelSwitchBusy
+// SetMainModel with the endpoint and model id of a selected discovered row, or
+// SetAgent with the selected agent's name. An error from it, ErrModelSwitchBusy
 // or ErrAgentSwitchBusy included, is shown as a notice with the error's own text;
 // on success nothing is shown here, because the App's ModelChangedMsg or
 // AgentChangedMsg updates the status bar.
@@ -2163,10 +2254,12 @@ func (m Model) keyPicker(k tea.KeyMsg, lay Layout) (tea.Model, tea.Cmd) {
 	case tea.KeyEnter:
 		agentPick := len(md.Agents) > 0
 		var name string
+		var pick ModelChoice
 		if agentPick {
 			name = md.Agents[md.Sel].Name
 		} else {
-			name = md.Picks[md.Sel].Endpoint
+			pick = md.Picks[md.Sel]
+			name = pick.Endpoint
 		}
 		m.closeModal()
 		switch {
@@ -2174,6 +2267,13 @@ func (m Model) keyPicker(k tea.KeyMsg, lay Layout) (tea.Model, tea.Cmd) {
 			m.notice(noAgentSwitchNotice)
 		case agentPick:
 			if err := m.SetAgent(name); err != nil {
+				m.notice(err.Error())
+			}
+		case pick.Discovered && m.SetMainModel == nil:
+			m.notice(noModelSwitchNotice)
+		case pick.Discovered:
+			// The id is passed as the server sent it: only its display is cleaned.
+			if err := m.SetMainModel(pick.Endpoint, pick.Model); err != nil {
 				m.notice(err.Error())
 			}
 		case m.SetMainEndpoint == nil:

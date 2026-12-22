@@ -106,7 +106,9 @@ row. If the catalog has the id, the row uses the catalog's figures. If it does n
 the row has the fallback figures above and its pricing is `flat` for a server on
 your own machine (a loopback `base_url`, such as LM Studio on `127.0.0.1`) and
 `unknown` for a remote one. If the server cannot be reached, Kirsch prints one
-line to stderr and still lists your configured rows.
+line to stderr and still lists your configured rows. The `/model` picker lists the
+same discovered ids and switches the main role to the one you choose; see
+[Switching model mid-session](usage.md#switching-model-mid-session).
 
 ---
 

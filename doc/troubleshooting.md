@@ -901,9 +901,16 @@ for that endpoint and still exits 0:
   is set. Set one, or use `auth = "none"` for a server that needs no key.
 
 The line never holds the key. With no line, the server answered and listed no
-model other than the configured one. Discovery runs only in `kirsch models`, and
-only for an `openai-chat` endpoint; see
+model other than the configured one. Discovery runs in `kirsch models` and in the
+`/model` picker, and only for an `openai-chat` endpoint; see
 [Listing your models](usage.md#listing-your-models).
+
+In `/model` the same failures show as one transcript notice, `model discovery failed
+for <endpoint>: <reason>`, with the same reasons, and the configured rows stay in the
+list. An endpoint that needs a key and has none is left out of `/model` entirely, so
+it gives no notice. A failure is not remembered: open `/model` again once the server
+is up. A server that is slow to answer adds its rows up to 2 seconds after the list
+opens; the list is usable meanwhile.
 
 ### Missing ripgrep
 

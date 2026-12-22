@@ -131,7 +131,10 @@ model id the server returns that is not the endpoint's configured `model`, right
 after that endpoint's own row. The request waits at most 2 seconds, follows no
 redirect, reads at most 1 MiB of reply and accepts only HTTP 200. It sends
 `Authorization: Bearer <key>` when the endpoint has a key, and no header when
-`auth = "none"`. Kirsch asks once per run; nothing is stored between runs.
+`auth = "none"`. Kirsch asks once per run; nothing is stored between runs. The
+`/model` picker asks the same endpoints in the same way, and lists what they
+return as models you can switch to; see
+[Switching model mid-session](#switching-model-mid-session).
 
 A discovered row has `(discovered)` in the ROLES column, because it has no role.
 Its figures come from the model table when the table knows the id, and are the
@@ -680,16 +683,54 @@ key set, `/model` shows a notice instead of a list:
 no model to switch to: no endpoint has an API key set
 ```
 
+**Discovered models.** The list opens at once with one row for each endpoint's
+configured model. For each endpoint with `discover = true` whose key is set (or that
+needs none), Kirsch also asks the server which models it serves, the same request
+`kirsch models` makes (`GET <base_url>/models`, 2 second limit, no redirect), and
+adds a row marked `(discovered)` for each id other than the configured `model`,
+straight after that endpoint's row. The rows appear when the answers arrive, up to
+2 seconds after the list opens; the list stays open and responds to keys meanwhile,
+and the selection stays on the row it was on. Kirsch asks each endpoint once per run
+when it answers; an endpoint that failed is asked again the next time you open
+`/model`.
+
+If an endpoint cannot be asked, `/model` adds one notice to the transcript and keeps
+every configured row:
+
+```text
+model discovery failed for <endpoint>: <reason>
+```
+
+The reason is the one `kirsch models` prints (an HTTP status, a timeout, a reply that
+is not a model list, and so on). Model ids and reasons come from the server, so
+control characters in them are removed before they are shown.
+
+Enter on a discovered row runs the main role on that endpoint with that model id
+for the rest of the run. The id goes into requests as the server listed it. Its
+context window and price come from the model table when the table knows the id; for
+any other id they are the fallback figures, with pricing `flat` on a loopback
+`base_url` and `unknown` on any other host. The row is marked `(current)` the next time you open
+`/model`. Enter on a configured row
+goes back to that endpoint's configured `model`, including the endpoint already in
+use. The `compact` role follows the main endpoint, so when it is not set to another
+endpoint a compaction summary uses the discovered model too. Fallback and the other
+roles keep their own endpoints and configured models. Kirsch does not check that
+the server still serves the id: one that has gone fails on the first request, as any
+wrong model id does.
+
 The status bar shows the endpoint and model in use after a switch. The switch
 stays in effect for the rest of the run, including after `/new`. A start with
 `--new` uses `[models].main` again.
 
 **What is recorded.** Each switch, and each `--model` choice, is written to the
-session file as a `model_changed` line. `/model` and `--model` never write the
+session file as a `model_changed` line, which holds the endpoint and the model id
+in use, a discovered one included. `/model` and `--model` never write the
 config file. To change the default, edit `[models].main`.
 
 **On resume.** `kirsch resume` restores the last recorded choice when that
-endpoint still exists and has an API key. Otherwise Kirsch keeps `[models].main`
+endpoint still exists and has an API key. A recorded model id that is not the
+endpoint's configured `model` is restored only for an endpoint with
+`discover = true`; for any other endpoint the configured `model` is used. Otherwise Kirsch keeps `[models].main`
 and shows a notice in the transcript, for example:
 
 ```text
@@ -730,7 +771,7 @@ not complete either, because `/agent` and `/approvals` share it.
 | `/files` | A notice listing the files changed by approved patches this session. A resumed session starts this list empty and does not rebuild it from the earlier transcript |
 | `/approvals` | Lists active session grants, and offers to clear them |
 | `/new` | Start a new session — confirms first if a turn is running |
-| `/model` | Open the model picker. It lists the endpoints that have an API key set, as `endpoint/model`. Up and Down (or `k` and `j`) choose, Enter switches, Esc or Ctrl+C cancels. While a turn or a compaction is running the composer is disabled, so `/model` cannot be typed. See [Switching model mid-session](#switching-model-mid-session) |
+| `/model` | Open the model picker. It lists the endpoints that have an API key set, as `endpoint/model`, and adds the models an endpoint with `discover = true` serves, marked `(discovered)`, when the server answers. Up and Down (or `k` and `j`) choose, Enter switches, Esc or Ctrl+C cancels. While a turn or a compaction is running the composer is disabled, so `/model` cannot be typed. See [Switching model mid-session](#switching-model-mid-session) |
 | `/agent` | Open the agent picker. Its first row is `none`; the others are the agent profiles Kirsch has loaded, each with its source and description. The profile in use is marked `(current)`. Up and Down (or `k` and `j`) choose, Enter switches, Esc or Ctrl+C cancels. While a turn or a compaction is running the composer is disabled, so `/agent` cannot be typed. See [Agent profiles](#agent-profiles) |
 | `/compact` | Compact the conversation history. The summary goes to the `compact` endpoint; see [Compaction](#compaction) |
 | `/quit` | Quit |
