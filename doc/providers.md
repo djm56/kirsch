@@ -12,8 +12,8 @@ you switch models during a session.
 Kirsch speaks one wire format: the **Anthropic Messages** format. Every endpoint
 Kirsch can use today must accept requests in that format. Other formats, such as
 OpenAI Chat Completions, are planned for a later milestone (see
-[ADR 0011](../plan/adr/0011-wire-format-adapters.md), which is proposed and not yet
-accepted). They are not available.
+[ADR 0011](../plan/adr/0011-wire-format-adapters.md), which is accepted). The Chat-format
+adapter is not built yet and arrives in Milestone 7 (v0.3.0). They are not available.
 
 ---
 

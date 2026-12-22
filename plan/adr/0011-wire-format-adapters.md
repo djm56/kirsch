@@ -1,8 +1,8 @@
 # ADR 0011 — Wire-format adapters
 
-- **Status:** Proposed
+- **Status:** Accepted (2026-12-22)
 - **Date:** 2026-10-30
-- **Deciders:** Project owner (the operator), via the build plan (filed 2026-10-30); acceptance pending
+- **Deciders:** Project owner (the operator), via the build plan (filed 2026-10-30); accepted by the operator on 2026-12-22 (mission 2026-12-22-kirsch-m7-sprint-0)
 
 ## Context
 
@@ -36,7 +36,7 @@ Once this ADR is accepted, Kirsch adopts the following.
 
 **Negative / risks**
 
-- **Needed by M7, not M6.** Milestone 6 uses only the existing Messages adapter. Milestone 7 waits on this ADR being accepted.
+- **Needed by M7, not M6.** Milestone 6 uses only the existing Messages adapter. Milestone 7 builds on this ADR, accepted on 2026-12-22.
 - **Fixtures decide the detail.** The Chat-format behaviour is unverified until m7-d1 records real streams from the servers it names. Until then, the decode rules are what the plan says, not what a server does.
 - **Compat flag set may grow.** The plan names these flags "at least", so the set may grow. Any further flag is a catalog change, and its test needs a fixture.
 - Re-read against the code before the milestone that builds it. M7 builds on the catalog and role types that M6 reshapes.
