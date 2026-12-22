@@ -1453,11 +1453,12 @@ func TestHighlightDeadlineGivesUpOnABlockedLexer(t *testing.T) {
 	}
 }
 
-// TestHighlightFirstUseCompileIsOutsideTheDeadline pins the cause of the flaky
-// capture of s07-fence-languages: chroma compiles a lexer's rules on its first
-// Tokenise, and that cost, on a loaded CI runner under the race detector, once
-// exceeded hlLexDeadline, so the first line of a language was drawn plain and
-// the breaker kept the language plain. Entry point: hlRuns with a real chroma
+// TestHighlightFirstUseCompileIsOutsideTheDeadline pins the inferred cause of
+// the flaky capture of s07-fence-languages (the CI failure log was not
+// available): chroma compiles a lexer's rules on its first Tokenise, and that
+// cost, on a loaded CI runner under the race detector, probably exceeded
+// hlLexDeadline, so the first line of a language was drawn plain and the
+// breaker kept the language plain. Entry point: hlRuns with a real chroma
 // regex lexer whose rules take three deadlines to build, which chroma does on
 // first use. The first line must be lexed (keyword role) and the breaker must
 // not hold the lexer. Control: the real SQL lexer from the postgresql alias is a
