@@ -153,7 +153,8 @@ startup and names the key that is wrong, for example `models.compact = "nope"`.
 `models.fallback` is an ordered list of endpoint names. It is not a role. Kirsch
 uses it only when a request to the main endpoint fails before any reply text or
 tool call has arrived. It sends the request once more to the first listed endpoint
-whose key is set. It never picks a fallback by its own choice.
+whose key is set, or that needs none (`auth = "none"`). It never picks a fallback
+by its own choice.
 
 The rules for the entries are in the
 [`[models]` key reference](configuration.md#models). The behaviour is described in
@@ -163,13 +164,15 @@ The rules for the entries are in the
 
 ## Switching model during a session
 
-`/model` opens a list of the endpoints whose key is set, one row each, as
-`endpoint/model`. Choose a row and press Enter. The switch lasts for the rest of the
+`/model` opens a list of the endpoints whose key is set, and of those that need
+none (`auth = "none"`), one row each, as `endpoint/model`. An endpoint with
+`discover = true` also gets one `(discovered)` row for each other model its server
+lists. Choose a row and press Enter. The switch lasts for the rest of the
 run, including after `/new`. The change is written to the session file as a
 `model_changed` line. It is not written to the config file.
 
 On `kirsch resume`, Kirsch restores the last choice when that endpoint still exists
-and has its key set. The full behaviour is in
+and has its key set (or needs none). The full behaviour is in
 [Switching model mid-session](usage.md#switching-model-mid-session).
 
 `--model` does the same at start-up. It takes an endpoint name, or `endpoint/model`

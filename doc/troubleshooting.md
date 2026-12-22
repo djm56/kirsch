@@ -722,6 +722,20 @@ front of that message. For the default endpoint the card reads:
 agent: model stream: provider_error: auth: provider "opencode" rejected the API key (HTTP 401); set KIRSCH_OPENCODE_API_KEY or OPENCODE_API_KEY
 ```
 
+**An endpoint with `auth = "none"`.** Such an endpoint sends no key and no auth
+header, so Kirsch has no key to blame. For a 401 or a 403 from it, the text is
+different:
+
+```text
+provider "<endpoint>" refused an unauthenticated request (HTTP <status>); the endpoint needs auth and api_key_env set
+```
+
+The server wants a key that Kirsch did not send. Set the endpoint's `auth` to
+`bearer` (or `x-api-key` on an `anthropic-messages` endpoint) and set its
+`api_key_env` to the variable that holds the key, then set that variable in the
+shell you start Kirsch from. If the server should need no key, check the
+`base_url` and that you are talking to the server you meant.
+
 **Why it can mislead.** The same message appears for a 401 and for a 403, whatever
 the cause. The key is not always the problem. The endpoint may be
 wrong, or the account may not have permission to use the model. The message
@@ -1143,10 +1157,11 @@ the config wins over the recorded line, and no notice is shown.
 
 **What to do.**
 
-- For the empty list, set the endpoint's key variable in the shell you start
-  Kirsch from, then start Kirsch again. [No API key](#no-api-key) has the variable
-  names. `kirsch doctor` shows a `key` line for each endpoint, and it says
-  `no key found` where a key is missing.
+- For the empty list, every endpoint needs a key and none has one set: an
+  endpoint with `auth = "none"` needs no key and is always listed. Set the
+  endpoint's key variable in the shell you start Kirsch from, then start Kirsch
+  again. [No API key](#no-api-key) has the variable names. `kirsch doctor` shows a
+  `key` line for each endpoint, and it says `no key found` where a key is missing.
 - For the resume notice with `no API key`, set the key in that shell, then run
   `kirsch resume` again. Nothing is written when the notice shows, so the recorded
   choice still stands and the resume restores it.

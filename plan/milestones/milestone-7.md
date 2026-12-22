@@ -31,7 +31,7 @@ A second adapter speaks OpenAI Chat Completions, a local server is a first-class
 | m7-d1 | Chat-format probe fixtures | — | `cmd/kirsch-probe` (`--api openai-chat`), `testdata/*.sse` for LM Studio, Ollama, one gateway | 1 | Recorded streams for text, tool call, reasoning content, usage-at-end, error; README says how to re-record |
 | m7-d2 | `openai-chat` encode/decode | m7-d1 | `internal/provider/openaichat/{client,encode,decode}.go` + tests | 1 | Neutral `Request` ↔ chat request; partial tool-argument JSON salvaged only at `finish_reason`; usage from the final chunk; `reasoning_content` and `<think>` both decode to `BlockThinking` and are never echoed (O33) |
 | m7-d3 | Adapter registry | m7-d2 | `internal/provider/registry.go` + tests; `api` config key | 1 | `api` selects the adapter; unknown value fails at load; built-ins keep `anthropic-messages` |
-| m7-d4 | Local endpoint and discovery | m7-d3 | `internal/model/discover.go` + tests; `discover = true` | 2 | `kirsch models` and `/model` query `GET /v1/models` on demand, 2s timeout, cached per session; discovered rows are `Known: false`, pricing per O34 |
+| m7-d4 | Local endpoint and discovery | m7-d3 | `internal/model/discover.go` + tests; `discover = true` | 2 | `kirsch models` and `/model` query `GET /v1/models` on demand, 2s timeout, cached per session (amended 2026-12-22: cached for the run of kirsch, so `/new` reuses it; D-m7-d4-cache-per-run); discovered rows are `Known: false`, pricing per O34 (amended 2026-12-22: a discovered id the catalog knows uses the catalog row, Known true, with its own pricing, and only ids the catalog lacks are `Known: false`; D-m7-d4-catalog-wins) |
 | m7-d5 | Compat flags | m7-d2, m6-d1 | `models.toml` `compat` table; both encoders | 2 | At least `no_between_tools`, `no_parallel_tools`, `max_tokens_field`, `strict_tools`; the Haiku `between_tools` 400 becomes a compat row, not a branch |
 | m7-d6 | Offline mode | m7-d3 | `internal/app/offline.go` + tests; `--offline`; `[provider] offline`; doctor line; status-bar lock glyph | 2 | Non-loopback endpoints refused at load and at switch; `doctor` lists what is reachable; ASCII fallback per ui-spec |
 | m7-d7 | Cache hygiene | — | `internal/agent/prompt/prompt.go` + test | 3 | Static block holds nothing per-day or per-repo; a test proves its bytes are identical across two repos |
@@ -42,7 +42,7 @@ A second adapter speaks OpenAI Chat Completions, a local server is a first-class
 
 ## Acceptance (operator)
 
-- [ ] LM Studio on the Mac Mini; `[provider.endpoints.local] api = "openai-chat" base_url = "http://127.0.0.1:1234/v1" discover = true`; `kirsch models` lists the served model.
+- [ ] LM Studio on the Mac Mini; `[provider.local] api = "openai-chat" base_url = "http://127.0.0.1:1234/v1" discover = true`; `kirsch models` lists the served model.
 - [ ] `kirsch --offline` with Wi-Fi off: read, patch, approve, `go test`, compact, resume; no message mentions the network.
 - [ ] `kirsch --offline` with `main = anthropic`: refused at start with the reason.
 - [ ] On `anthropic`, `/status` shows cache waste after three turns; an unchanged fourth turn does not grow it.

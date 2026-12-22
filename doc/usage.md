@@ -682,11 +682,12 @@ says what to do when the notice appears.
 
 How endpoints and roles fit together is in [Providers and models](providers.md#switching-model-during-a-session).
 
-`/model` opens a list of the endpoints that have an API key set, one row each,
-shown as `endpoint/model`. The current endpoint is marked `(current)`. Up and
+`/model` opens a list of the endpoints that have an API key set, and of those that
+need none (`auth = "none"`), one row each, shown as `endpoint/model`. An endpoint
+with `discover = true` also gets `(discovered)` rows, described below. The current endpoint is marked `(current)`. Up and
 Down move the selection, and so do `k` and `j`. Enter switches to the selected
-endpoint. Esc and Ctrl+C close the list with no change. When no endpoint has its
-key set, `/model` shows a notice instead of a list:
+endpoint. Esc and Ctrl+C close the list with no change. When no endpoint is
+usable, `/model` shows a notice instead of a list:
 
 ```text
 no model to switch to: no endpoint has an API key set
