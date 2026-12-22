@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -410,6 +411,148 @@ func TestModelsDiscoverFailureKeepsConfiguredRows(t *testing.T) {
 	}
 	if !strings.Contains(stdout, "qwen/qwen3.5-9b") || strings.Contains(stdout, "(discovered)") {
 		t.Errorf("stdout = %q, want the configured rows only", stdout)
+	}
+}
+
+// hostileIDs are model ids a hostile server could send: an OSC 52 clipboard
+// write, a newline that would fake a table row, and a tab that would shift
+// columns.
+var hostileIDs = []string{
+	"evil\x1b]52;c;QUFB\x07",
+	"row\nFAKE\t1\t2\tflat\t(discovered)",
+	"tab\tid",
+}
+
+// hostileServer answers /v1/models with hostileIDs, encoded as valid JSON.
+func hostileServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	type entry struct {
+		ID string `json:"id"`
+	}
+	var data []entry
+	for _, id := range hostileIDs {
+		data = append(data, entry{ID: id})
+	}
+	body, err := json.Marshal(map[string]any{"data": data})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(body)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// TestModelsHostileIDsQuotedInTable: discovered ids holding ESC, a newline or a
+// tab reach the table quoted, so no raw control byte is printed and the output
+// keeps one line per row (header, three configured rows, three discovered rows).
+func TestModelsHostileIDsQuotedInTable(t *testing.T) {
+	cfgHome := isolatedEnv(t)
+	srv := hostileServer(t)
+	writeUserConfig(t, cfgHome, discoverConfig(srv.URL+"/v1", "none"))
+	stdout, _, err := modelsRun(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.ContainsRune(stdout, '\x1b') || strings.ContainsRune(stdout, '\x07') || strings.ContainsRune(stdout, '\t') {
+		t.Errorf("stdout holds a raw control character: %q", stdout)
+	}
+	for _, id := range hostileIDs {
+		if !strings.Contains(stdout, strconv.Quote(id)) {
+			t.Errorf("stdout lacks the quoted id %s: %q", strconv.Quote(id), stdout)
+		}
+	}
+	if n := strings.Count(stdout, "\n"); n != 7 {
+		t.Errorf("stdout has %d lines, want 7: %q", n, stdout)
+	}
+}
+
+// TestModelsHostileIDsJSONStaysValid: with --json the same ids come out as valid
+// JSON, escaped by encoding/json, and decode back to the original text.
+func TestModelsHostileIDsJSONStaysValid(t *testing.T) {
+	cfgHome := isolatedEnv(t)
+	srv := hostileServer(t)
+	writeUserConfig(t, cfgHome, discoverConfig(srv.URL+"/v1", "none"))
+	stdout, _, err := modelsRun(t, "--json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !json.Valid([]byte(stdout)) {
+		t.Fatalf("stdout is not valid JSON: %q", stdout)
+	}
+	if strings.ContainsRune(stdout, '\x1b') || !strings.Contains(stdout, "\\u001b") {
+		t.Errorf("ESC is not encoded as an escape in the JSON: %q", stdout)
+	}
+	var rows []modelRow
+	if err := json.Unmarshal([]byte(stdout), &rows); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, r := range rows {
+		if r.Discovered {
+			got = append(got, r.Model)
+		}
+	}
+	if !reflect.DeepEqual(got, hostileIDs) {
+		t.Errorf("discovered ids = %q, want %q", got, hostileIDs)
+	}
+}
+
+// TestDiscoveryFailedLineQuotesControlCharacters: error text with an escape
+// sequence reaches the stderr line quoted; plain text is left as it is.
+func TestDiscoveryFailedLineQuotesControlCharacters(t *testing.T) {
+	got := discoveryFailedLine("lm", errors.New("bad\x1b[2Jtext\n"))
+	if strings.ContainsRune(got, '\x1b') || strings.Count(got, "\n") != 1 || !strings.HasSuffix(got, "\n") {
+		t.Errorf("line holds a raw control character: %q", got)
+	}
+	want := "kirsch: models: endpoint \"lm\": discovery failed: " + strconv.Quote("bad\x1b[2Jtext\n") + "\n"
+	if got != want {
+		t.Errorf("line = %q, want %q", got, want)
+	}
+	if got := discoveryFailedLine("lm", errors.New("HTTP 500")); got != "kirsch: models: endpoint \"lm\": discovery failed: HTTP 500\n" {
+		t.Errorf("plain line = %q", got)
+	}
+}
+
+// TestModelRowsDiscoveredPricingByBaseURL: modelRows prices a discovered id the
+// catalog lacks as unknown on a remote https base_url and flat on loopback (O34),
+// and returns the catalog row (Known, its own pricing) for a discovered id the
+// catalog holds, on either. The configured model is not repeated.
+func TestModelRowsDiscoveredPricingByBaseURL(t *testing.T) {
+	found := map[string][]string{"opencode": {"minimax-m3", "claude-sonnet-5-5", "mystery-model"}}
+	for _, tc := range []struct {
+		name, baseURL, wantPricing string
+	}{
+		{"remote", "https://example.invalid/v1", "unknown"},
+		{"loopback", "http://127.0.0.1:1/v1", "flat"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.Defaults()
+			ep := cfg.Provider.Endpoints["opencode"]
+			ep.BaseURL = tc.baseURL
+			cfg.Provider.Endpoints["opencode"] = ep
+			rows, err := modelRows(cfg, model.Embedded(), found)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var disc []modelRow
+			for _, r := range rows {
+				if r.Discovered {
+					disc = append(disc, r)
+				}
+			}
+			if len(disc) != 2 {
+				t.Fatalf("discovered rows = %+v, want 2", disc)
+			}
+			known, mystery := disc[0], disc[1]
+			if known.Model != "claude-sonnet-5-5" || !known.Known || known.Pricing != "per_token" || known.ContextWindow != 1000000 {
+				t.Errorf("catalog-known discovered row = %+v", known)
+			}
+			if mystery.Model != "mystery-model" || mystery.Known || mystery.Pricing != tc.wantPricing {
+				t.Errorf("unknown discovered row = %+v, want pricing %q", mystery, tc.wantPricing)
+			}
+		})
 	}
 }
 

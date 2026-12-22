@@ -259,24 +259,31 @@ func TestDiscoveryCacheOneRequestPerName(t *testing.T) {
 	}
 }
 
-// TestDiscoveryCacheStoresError: a failure is stored and returned without a
-// retry; a returned slice is a copy.
-func TestDiscoveryCacheStoresError(t *testing.T) {
+// TestDiscoveryCacheErrorNotStored: a failure is returned to its caller and not
+// stored, so the next call retries and a success is then stored (no third
+// request); a returned slice is a copy.
+func TestDiscoveryCacheErrorNotStored(t *testing.T) {
 	var calls atomic.Int32
 	boom := errors.New("boom")
 	c := NewDiscoveryCache(func(ctx context.Context, baseURL, key string) ([]string, error) {
-		if calls.Add(1) == 1 {
+		if calls.Add(1) <= 2 {
 			return nil, boom
 		}
 		return []string{"late"}, nil
 	})
-	for i := 0; i < 3; i++ {
+	for i := 0; i < 2; i++ {
 		if _, err := c.Models(context.Background(), "lm", "u", ""); !errors.Is(err, boom) {
-			t.Fatalf("call %d error = %v, want the stored one", i, err)
+			t.Fatalf("call %d error = %v, want boom", i, err)
 		}
 	}
-	if calls.Load() != 1 {
-		t.Errorf("requests = %d, want 1", calls.Load())
+	for i := 0; i < 2; i++ {
+		ids, err := c.Models(context.Background(), "lm", "u", "")
+		if err != nil || !reflect.DeepEqual(ids, []string{"late"}) {
+			t.Fatalf("call %d = %q, %v, want the late success", i+2, ids, err)
+		}
+	}
+	if calls.Load() != 3 {
+		t.Errorf("requests = %d, want 3 (two failures, one success, then stored)", calls.Load())
 	}
 
 	ok := NewDiscoveryCache(func(ctx context.Context, baseURL, key string) ([]string, error) {
@@ -286,6 +293,112 @@ func TestDiscoveryCacheStoresError(t *testing.T) {
 	first[0] = "changed"
 	if again, _ := ok.Models(context.Background(), "n", "u", ""); again[0] != "a" {
 		t.Errorf("cache returned its own slice: %q", again)
+	}
+}
+
+// TestDiscoveryCacheCallerCancelDoesNotPoison: the first caller's ctx ending
+// returns that caller its own ctx.Err() at once, but the shared request runs on a
+// detached context (its ctx is not cancelled), finishes, and is stored, so the
+// next call gets the ids with no second request.
+func TestDiscoveryCacheCallerCancelDoesNotPoison(t *testing.T) {
+	var calls atomic.Int32
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var fetchCtxErr atomic.Value
+	c := NewDiscoveryCache(func(ctx context.Context, baseURL, key string) ([]string, error) {
+		calls.Add(1)
+		close(started)
+		<-release
+		if err := ctx.Err(); err != nil {
+			fetchCtxErr.Store(err)
+			return nil, err
+		}
+		return []string{"m1"}, nil
+	})
+	ctxA, cancel := context.WithCancel(context.Background())
+	errA := make(chan error, 1)
+	go func() {
+		_, err := c.Models(ctxA, "lm", "u", "")
+		errA <- err
+	}()
+	<-started
+	cancel()
+	if err := <-errA; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled caller error = %v, want context.Canceled", err)
+	}
+	close(release)
+	ids, err := c.Models(context.Background(), "lm", "u", "")
+	if err != nil || !reflect.DeepEqual(ids, []string{"m1"}) {
+		t.Fatalf("next call = %q, %v, want the ids", ids, err)
+	}
+	if got := fetchCtxErr.Load(); got != nil {
+		t.Errorf("the shared request saw its ctx cancelled: %v", got)
+	}
+	if calls.Load() != 1 {
+		t.Errorf("requests = %d, want 1", calls.Load())
+	}
+}
+
+// TestDiscoveryCacheWaiterLeavesEarly: with a request in flight, a second
+// caller whose ctx ends returns ctx.Err() without waiting for it, a caller that
+// stays gets the ids, and the request uses the baseURL and key of the call that
+// started it.
+func TestDiscoveryCacheWaiterLeavesEarly(t *testing.T) {
+	var calls atomic.Int32
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var seen atomic.Value
+	c := NewDiscoveryCache(func(ctx context.Context, baseURL, key string) ([]string, error) {
+		calls.Add(1)
+		seen.Store(baseURL + "|" + key)
+		close(started)
+		<-release
+		return []string{"m1"}, nil
+	})
+	stay := make(chan []string, 1)
+	go func() {
+		ids, _ := c.Models(context.Background(), "lm", "http://first/v1", "k1")
+		stay <- ids
+	}()
+	<-started
+
+	ctxB, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := c.Models(ctxB, "lm", "http://second/v1", "k2"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("waiter with an ended ctx: error = %v, want context.Canceled", err)
+	}
+	close(release)
+	if ids := <-stay; !reflect.DeepEqual(ids, []string{"m1"}) {
+		t.Errorf("staying caller got %q", ids)
+	}
+	if calls.Load() != 1 {
+		t.Errorf("requests = %d, want 1", calls.Load())
+	}
+	if got := seen.Load(); got != "http://first/v1|k1" {
+		t.Errorf("request used %q, want the first call's baseURL and key", got)
+	}
+}
+
+// TestDiscoveryCachePanicBecomesError: a fetch that panics gives its caller an
+// error (never nil, nil), is not stored, and the next call retries.
+func TestDiscoveryCachePanicBecomesError(t *testing.T) {
+	var calls atomic.Int32
+	c := NewDiscoveryCache(func(ctx context.Context, baseURL, key string) ([]string, error) {
+		if calls.Add(1) == 1 {
+			panic("kaboom")
+		}
+		return []string{"ok"}, nil
+	})
+	ids, err := c.Models(context.Background(), "lm", "u", "")
+	if err == nil || ids != nil || !strings.Contains(err.Error(), "kaboom") {
+		t.Fatalf("panicking fetch: ids = %q, err = %v, want an error naming the panic", ids, err)
+	}
+	ids, err = c.Models(context.Background(), "lm", "u", "")
+	if err != nil || !reflect.DeepEqual(ids, []string{"ok"}) {
+		t.Fatalf("retry = %q, %v, want the ids", ids, err)
+	}
+	if calls.Load() != 2 {
+		t.Errorf("requests = %d, want 2", calls.Load())
 	}
 }
 

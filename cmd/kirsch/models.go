@@ -136,12 +136,19 @@ func discoverEndpoints(ctx context.Context, stderr io.Writer, cfg config.Config,
 		}
 		ids, err := model.Discover(ctx, ep.BaseURL, key)
 		if err != nil {
-			_, _ = fmt.Fprintf(stderr, "kirsch: models: endpoint %q: discovery failed: %v\n", name, err)
+			_, _ = fmt.Fprint(stderr, discoveryFailedLine(name, err))
 			continue
 		}
 		found[name] = ids
 	}
 	return found
+}
+
+// discoveryFailedLine is the stderr line, newline included, for a discovery
+// request that failed. The error text can carry text from the server, so it goes
+// through visible and cannot rewrite the terminal.
+func discoveryFailedLine(name string, err error) string {
+	return fmt.Sprintf("kirsch: models: endpoint %q: discovery failed: %s\n", name, visible(err.Error()))
 }
 
 // pricingText is the PRICING column: the pricing kind, "(unverified)" appended
@@ -207,8 +214,11 @@ func runModels(stdout, stderr io.Writer, asJSON bool, xdgConfigHome, home string
 		if r.Discovered {
 			roles = discoveredRolesText
 		}
+		// A discovered id is text from the server: visible quotes one holding a
+		// control character, so it cannot move the cursor, fake a row or shift a
+		// column. JSON output needs no such step; encoding/json escapes it.
 		_, _ = fmt.Fprintf(tw, "%s\t%s\t%d\t%d\t%s\t%s\n",
-			r.Endpoint, r.Model, r.ContextWindow, r.MaxOutput, pricingText(r), roles)
+			r.Endpoint, visible(r.Model), r.ContextWindow, r.MaxOutput, pricingText(r), roles)
 	}
 	return tw.Flush()
 }

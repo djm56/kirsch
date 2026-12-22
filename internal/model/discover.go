@@ -129,24 +129,33 @@ func redact(err error, key string) error {
 // the production value; tests pass a counting fake.
 type DiscoveryFetch func(ctx context.Context, baseURL, key string) ([]string, error)
 
-// DiscoveryCache holds, for one session, the result of the first discovery
-// request per endpoint name: the ids, or the error. A later call for the same
-// name returns what was stored and makes no request, so a failed endpoint is not
-// retried within the session. It is safe for concurrent use; callers that race
-// on one name share a single request.
+// DiscoveryCache holds, for one session, the ids discovered per endpoint name.
+// Only a success is stored: a later call for that name returns the stored ids and
+// makes no request. An error is returned to the callers of that request and is
+// not stored, so the next call retries (a server started after Kirsch, or a
+// request cut short, is found on a later call).
 //
-// The first caller's ctx governs the stored request, so cancelling it stores a
-// context error for the name. The zero value is not usable; use NewDiscoveryCache.
+// It is safe for concurrent use. Callers that race on one name share one
+// in-flight request. That request runs on a context detached from every caller's
+// cancellation (context.WithoutCancel, values kept) and is bounded by the fetch's
+// own timeout (Discover: DiscoverTimeout), so one caller giving up does not fail
+// the others. Each waiting caller still returns early with its own ctx.Err()
+// when its ctx ends; the shared request carries on and may be stored.
+//
+// The cache is keyed by endpoint name only: baseURL and key are taken from the
+// call that starts a request, and a call that joins a request or hits the store
+// ignores its own. The zero value is not usable; use NewDiscoveryCache.
 type DiscoveryCache struct {
-	fetch   DiscoveryFetch
-	mu      sync.Mutex
-	entries map[string]*discoveryEntry
+	fetch    DiscoveryFetch
+	mu       sync.Mutex
+	stored   map[string][]string
+	inflight map[string]*discoveryFlight
 }
 
-// discoveryEntry is one name's stored result. once guards the single request;
-// ids and err are written inside it and read after it, so they need no lock.
-type discoveryEntry struct {
-	once sync.Once
+// discoveryFlight is one in-flight request. ids and err are written before done
+// is closed and read only after, so they need no lock.
+type discoveryFlight struct {
+	done chan struct{}
 	ids  []string
 	err  error
 }
@@ -157,33 +166,68 @@ func NewDiscoveryCache(fetch DiscoveryFetch) *DiscoveryCache {
 	if fetch == nil {
 		fetch = Discover
 	}
-	return &DiscoveryCache{fetch: fetch, entries: make(map[string]*discoveryEntry)}
+	return &DiscoveryCache{
+		fetch:    fetch,
+		stored:   make(map[string][]string),
+		inflight: make(map[string]*discoveryFlight),
+	}
 }
 
-// Models returns the ids discovered for the endpoint called name, requesting
-// them from baseURL with key on the first call for that name only. Later calls
-// ignore baseURL and key and return the stored ids (a copy the caller may
-// change) or the stored error.
+// Models returns the ids discovered for the endpoint called name: the stored ids
+// when an earlier request succeeded, otherwise the result of one shared request
+// to baseURL with key (see DiscoveryCache for the semantics). The ids are a copy
+// the caller may change. It returns the request's error (not stored), or
+// ctx.Err() when ctx ends before the request does. A fetch that panics is
+// returned to its waiters as an error.
 func (c *DiscoveryCache) Models(ctx context.Context, name, baseURL, key string) ([]string, error) {
 	c.mu.Lock()
-	e, ok := c.entries[name]
+	if ids, ok := c.stored[name]; ok {
+		c.mu.Unlock()
+		return slices.Clone(ids), nil
+	}
+	f, ok := c.inflight[name]
 	if !ok {
-		e = &discoveryEntry{}
-		c.entries[name] = e
+		f = &discoveryFlight{done: make(chan struct{})}
+		c.inflight[name] = f
+		go c.run(context.WithoutCancel(ctx), name, baseURL, key, f)
 	}
 	c.mu.Unlock()
 
-	e.once.Do(func() { e.ids, e.err = c.fetch(ctx, baseURL, key) })
-	if e.err != nil {
-		return nil, e.err
+	select {
+	case <-f.done:
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
-	return slices.Clone(e.ids), nil
+	if f.err != nil {
+		return nil, f.err
+	}
+	return slices.Clone(f.ids), nil
+}
+
+// run makes the request for f, stores a success, clears the in-flight entry and
+// releases the waiters. A panic in the fetch is recovered into f.err, which is
+// never stored.
+func (c *DiscoveryCache) run(ctx context.Context, name, baseURL, key string, f *discoveryFlight) {
+	defer func() {
+		if r := recover(); r != nil {
+			f.ids, f.err = nil, fmt.Errorf("discovery panicked: %v", r)
+		}
+		c.mu.Lock()
+		if f.err == nil {
+			c.stored[name] = f.ids
+		}
+		delete(c.inflight, name)
+		c.mu.Unlock()
+		close(f.done)
+	}()
+	f.ids, f.err = c.fetch(ctx, baseURL, key)
 }
 
 // DiscoveredInfo returns the ModelInfo for a model id that discovery found.
 //
-// Assumption (operator to confirm): the catalog wins when it knows the id. A
-// catalog row is returned as Lookup returns it, with Known true, its own limits
+// Operator decision (2026-12-22, mission m7-d4): the catalog row wins when the
+// catalog knows the id. A catalog row is returned as Lookup returns it, with
+// Known true, its own limits
 // and its own pricing, whatever the endpoint. An id the catalog does not hold
 // gets Lookup's fallback figures with Known false, and pricing per O34: Flat
 // when loopback is true (a local server, so no per-token money), Unknown when it
