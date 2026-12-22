@@ -1,0 +1,111 @@
+{
+  "api": "openai-chat",
+  "auth": "none",
+  "base_host": "127.0.0.1:1234",
+  "model_dirs": [
+    {
+      "dir": "qwen_qwen3.5-9b",
+      "model": "qwen/qwen3.5-9b"
+    }
+  ],
+  "models": 1,
+  "name": "lmstudio",
+  "results": {
+    "qwen/qwen3.5-9b": {
+      "C1-text": {
+        "done": true,
+        "finish_reason": "stop",
+        "reasoning": "reasoning_content",
+        "reasoning_len": 581,
+        "session": "658cf05a5e4f10f47e3bd2e88d4bdf92",
+        "status": 200,
+        "text_len": 6,
+        "tool_calls": [],
+        "total_ms": 15344,
+        "ttfb_ms": 39,
+        "usage": {
+          "completion_tokens": 149,
+          "completion_tokens_details": {
+            "reasoning_tokens": 145
+          },
+          "prompt_tokens": 17,
+          "total_tokens": 166
+        },
+        "usage_at_end": true
+      },
+      "C2-tool-call": {
+        "done": true,
+        "finish_reason": "tool_calls",
+        "reasoning": "reasoning_content",
+        "reasoning_len": 158,
+        "session": "744bc03547e7ab8893890578af9b1123",
+        "status": 200,
+        "text_len": 2,
+        "tool_calls": [
+          {
+            "arguments_len": 20,
+            "arguments_valid_json": true,
+            "id": "806930231",
+            "index": 0,
+            "name": "read_file"
+          }
+        ],
+        "total_ms": 6532,
+        "ttfb_ms": 4,
+        "usage": {
+          "completion_tokens": 66,
+          "completion_tokens_details": {
+            "reasoning_tokens": 38
+          },
+          "prompt_tokens": 286,
+          "total_tokens": 352
+        },
+        "usage_at_end": true
+      },
+      "C3-reasoning": {
+        "done": true,
+        "finish_reason": "stop",
+        "reasoning": "reasoning_content",
+        "reasoning_len": 1029,
+        "session": "5c9eb6f721579cbd174d4f062a00f181",
+        "status": 200,
+        "text_len": 5,
+        "tool_calls": [],
+        "total_ms": 24478,
+        "ttfb_ms": 4,
+        "usage": {
+          "completion_tokens": 440,
+          "completion_tokens_details": {
+            "reasoning_tokens": 434
+          },
+          "prompt_tokens": 23,
+          "total_tokens": 463
+        },
+        "usage_at_end": true
+      },
+      "C4-error": {
+        "done": true,
+        "finish_reason": "length",
+        "reasoning": "reasoning_content",
+        "reasoning_len": 1064,
+        "session": "2ec792f11e540aff9c6b287d032c156a",
+        "status": 200,
+        "text_len": 0,
+        "tool_calls": [],
+        "total_ms": 16617,
+        "ttfb_ms": 24,
+        "usage": {
+          "completion_tokens": 256,
+          "completion_tokens_details": {
+            "reasoning_tokens": 256
+          },
+          "prompt_tokens": 17,
+          "total_tokens": 273
+        },
+        "usage_at_end": true
+      }
+    }
+  },
+  "scenarios": 5,
+  "timestamp": "2026-12-22T09:14:46Z"
+}

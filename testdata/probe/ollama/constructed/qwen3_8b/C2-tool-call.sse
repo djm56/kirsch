@@ -1,0 +1,3 @@
+: CONSTRUCTED from Ollama's published documentation, not recorded from a server. See ../README.md.
+data: {"object":"chat.completion.chunk","model":"qwen3:8b","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"get_current_weather","arguments":"{\"format\":\"celsius\",\"location\":\"Toronto\"}"}}]}}]}
+

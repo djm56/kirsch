@@ -1,0 +1,14 @@
+data: {"id":"077973931f24a9c792ffec17f874e370","object":"chat.completion.chunk","created":1797931155,"model":"minimax-m3.1-flash","choices":[{"index":0,"delta":{"role":"assistant"}}],"usage":null}
+
+data: {"id":"077973931f24a9c792ffec17f874e370","object":"chat.completion.chunk","created":1797931155,"model":"minimax-m3.1-flash","choices":[{"index":0,"delta":{"role":"assistant","content":"I'll read the README.md file for you."}}],"usage":null}
+
+data: {"id":"077973931f24a9c792ffec17f874e370","object":"chat.completion.chunk","created":1797931155,"model":"minimax-m3.1-flash","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_01a29d0c425b74c98889621e","type":"function","function":{"name":"read_file","arguments":""}}]}}],"usage":null}
+
+data: {"id":"077973931f24a9c792ffec17f874e370","object":"chat.completion.chunk","created":1797931155,"model":"minimax-m3.1-flash","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"function":{"arguments":"{\"path\":\"README.md\"}"}}]}}],"usage":null}
+
+data: {"id":"077973931f24a9c792ffec17f874e370","object":"chat.completion.chunk","created":1797931155,"model":"minimax-m3.1-flash","choices":[{"index":0,"finish_reason":"tool_calls","delta":{"role":"assistant"}}],"usage":null}
+
+data: {"id":"077973931f24a9c792ffec17f874e370","object":"chat.completion.chunk","created":1797931155,"model":"minimax-m3.1-flash","choices":[],"usage":{"prompt_tokens":446,"completion_tokens":38,"total_tokens":484,"prompt_tokens_details":{"cached_tokens":128},"completion_tokens_details":{"reasoning_tokens":0},"cost":0,"opencode":{"billing_source":"go","list_cost":0.00007242,"allowance":0.00021726,"tokens":{"input":318,"output":38,"reasoning":0,"cache_read":128,"cache_write_5m":0,"cache_write_1h":0}}}}
+
+data: [DONE]
+

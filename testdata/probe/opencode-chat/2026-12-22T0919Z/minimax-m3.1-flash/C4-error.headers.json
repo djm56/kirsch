@@ -1,0 +1,26 @@
+{
+  "Cf-Placement": [
+    "remote-IAD"
+  ],
+  "Cf-Ray": [
+    "a6de0b569d08bf11-CPT"
+  ],
+  "Content-Length": [
+    "171"
+  ],
+  "Content-Type": [
+    "application/json"
+  ],
+  "Date": [
+    "Tue, 22 Dec 2026 09:19:20 GMT"
+  ],
+  "Server": [
+    "cloudflare"
+  ],
+  "Server-Timing": [
+    "gateway;dur=5, total;dur=5"
+  ],
+  "X-Opencode-Log-Id": [
+    "01a29d0c-539c-7ae7-8c1a-40c7668b330c"
+  ]
+}

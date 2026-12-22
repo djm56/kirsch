@@ -1,0 +1,1 @@
+{"max_tokens":256,"messages":[{"content":"Reply with exactly the word: pong","role":"user"}],"model":"minimax-m3.1-flash","stream":true,"stream_options":{"include_usage":true}}

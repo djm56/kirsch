@@ -1,0 +1,155 @@
+{
+  "api": "openai-chat",
+  "auth": "bearer",
+  "base_host": "opencode.ai",
+  "model_dirs": [
+    {
+      "dir": "minimax-m3.1-flash",
+      "model": "minimax-m3.1-flash"
+    }
+  ],
+  "models": 1,
+  "name": "opencode-chat",
+  "results": {
+    "minimax-m3.1-flash": {
+      "C1-text": {
+        "done": true,
+        "finish_reason": "stop",
+        "reasoning": "reasoning_content",
+        "reasoning_len": 46,
+        "session": "1a3cf558122b3137f75e86642bb671b3",
+        "status": 200,
+        "text_len": 4,
+        "tool_calls": [],
+        "total_ms": 1207,
+        "ttfb_ms": 1057,
+        "usage": {
+          "completion_tokens": 14,
+          "completion_tokens_details": {
+            "reasoning_tokens": 10
+          },
+          "cost": 0,
+          "opencode": {
+            "allowance": 0.00006741,
+            "billing_source": "go",
+            "list_cost": 0.00002247,
+            "tokens": {
+              "cache_read": 128,
+              "cache_write_1h": 0,
+              "cache_write_5m": 0,
+              "input": 81,
+              "output": 14,
+              "reasoning": 10
+            }
+          },
+          "prompt_tokens": 209,
+          "prompt_tokens_details": {
+            "cached_tokens": 128
+          },
+          "total_tokens": 223
+        },
+        "usage_at_end": true
+      },
+      "C2-tool-call": {
+        "done": true,
+        "finish_reason": "tool_calls",
+        "reasoning": "none",
+        "reasoning_len": 0,
+        "session": "ea0f531643e014aaea25582b836c0b06",
+        "status": 200,
+        "text_len": 37,
+        "tool_calls": [
+          {
+            "arguments_len": 20,
+            "arguments_valid_json": true,
+            "id": "call_01a29d0c425b74c98889621e",
+            "index": 0,
+            "name": "read_file"
+          }
+        ],
+        "total_ms": 1506,
+        "ttfb_ms": 1322,
+        "usage": {
+          "completion_tokens": 38,
+          "completion_tokens_details": {
+            "reasoning_tokens": 0
+          },
+          "cost": 0,
+          "opencode": {
+            "allowance": 0.00021726,
+            "billing_source": "go",
+            "list_cost": 0.00007242,
+            "tokens": {
+              "cache_read": 128,
+              "cache_write_1h": 0,
+              "cache_write_5m": 0,
+              "input": 318,
+              "output": 38,
+              "reasoning": 0
+            }
+          },
+          "prompt_tokens": 446,
+          "prompt_tokens_details": {
+            "cached_tokens": 128
+          },
+          "total_tokens": 484
+        },
+        "usage_at_end": true
+      },
+      "C3-reasoning": {
+        "done": true,
+        "finish_reason": "stop",
+        "reasoning": "reasoning_content",
+        "reasoning_len": 32,
+        "session": "93c7ed2ea18ced2f38c7deb73225de8c",
+        "status": 200,
+        "text_len": 3,
+        "tool_calls": [],
+        "total_ms": 1778,
+        "ttfb_ms": 989,
+        "usage": {
+          "completion_tokens": 16,
+          "completion_tokens_details": {
+            "reasoning_tokens": 14
+          },
+          "cost": 0,
+          "opencode": {
+            "allowance": 0.00007281,
+            "billing_source": "go",
+            "list_cost": 0.00002427,
+            "tokens": {
+              "cache_read": 128,
+              "cache_write_1h": 0,
+              "cache_write_5m": 0,
+              "input": 85,
+              "output": 16,
+              "reasoning": 14
+            }
+          },
+          "prompt_tokens": 213,
+          "prompt_tokens_details": {
+            "cached_tokens": 128
+          },
+          "total_tokens": 229
+        },
+        "usage_at_end": true
+      },
+      "C4-error": {
+        "done": false,
+        "error": "response error (server_error): Model kirsch-probe-no-such-model isn't included in OpenCode Go. See the models it includes at https://opencode.ai/console/go.",
+        "finish_reason": "",
+        "reasoning": "none",
+        "reasoning_len": 0,
+        "session": "6703a25c1ba900598931cac984ac8b91",
+        "status": 400,
+        "text_len": 0,
+        "tool_calls": [],
+        "total_ms": 547,
+        "ttfb_ms": 541,
+        "usage_at_end": false
+      }
+    }
+  },
+  "scenarios": 5,
+  "timestamp": "2026-12-22T09:19:20Z"
+}

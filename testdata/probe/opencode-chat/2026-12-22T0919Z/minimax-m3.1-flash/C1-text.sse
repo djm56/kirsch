@@ -1,0 +1,12 @@
+data: {"id":"0779739068c1db38ba4545a6a33671a2","object":"chat.completion.chunk","created":1797931152,"model":"minimax-m3.1-flash","choices":[{"index":0,"delta":{"role":"assistant"}}],"usage":null}
+
+data: {"id":"0779739068c1db38ba4545a6a33671a2","object":"chat.completion.chunk","created":1797931152,"model":"minimax-m3.1-flash","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"We need answer exactly word pong. Need comply."}}],"usage":null}
+
+data: {"id":"0779739068c1db38ba4545a6a33671a2","object":"chat.completion.chunk","created":1797931152,"model":"minimax-m3.1-flash","choices":[{"index":0,"delta":{"role":"assistant","content":"pong"}}],"usage":null}
+
+data: {"id":"0779739068c1db38ba4545a6a33671a2","object":"chat.completion.chunk","created":1797931152,"model":"minimax-m3.1-flash","choices":[{"index":0,"finish_reason":"stop","delta":{"role":"assistant"}}],"usage":null}
+
+data: {"id":"0779739068c1db38ba4545a6a33671a2","object":"chat.completion.chunk","created":1797931152,"model":"minimax-m3.1-flash","choices":[],"usage":{"prompt_tokens":209,"completion_tokens":14,"total_tokens":223,"prompt_tokens_details":{"cached_tokens":128},"completion_tokens_details":{"reasoning_tokens":10},"cost":0,"opencode":{"billing_source":"go","list_cost":0.00002247,"allowance":0.00006741,"tokens":{"input":81,"output":14,"reasoning":10,"cache_read":128,"cache_write_5m":0,"cache_write_1h":0}}}}
+
+data: [DONE]
+
