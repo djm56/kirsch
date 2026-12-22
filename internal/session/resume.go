@@ -105,6 +105,7 @@ func Resume(path string) (*agent.Conversation, Transcript, error) {
 					Thinking: &agent.Thinking{
 						Text:          e.Content,
 						Signature:     e.Signature,
+						Origin:        e.Origin,
 						DropOnSummary: true,
 					},
 				}},

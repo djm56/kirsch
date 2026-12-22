@@ -15,6 +15,7 @@ import (
 	"github.com/djm56/kirsch/internal/model"
 	"github.com/djm56/kirsch/internal/provider"
 	"github.com/djm56/kirsch/internal/provider/anthropic"
+	"github.com/djm56/kirsch/internal/provider/openaichat"
 )
 
 // providerModel adapts provider.Provider to agent.Model.
@@ -23,6 +24,13 @@ type providerModel struct {
 	// endpoint is the name of the endpoint p talks to. It fills
 	// FallbackInfo.From.
 	endpoint string
+	// api is the wire format of the endpoint (provider.APIAnthropicMessages or
+	// provider.APIOpenAIChat). It labels the thinking the endpoint makes (see
+	// thinkingOrigin) and, on a Messages endpoint, makes Stream leave out
+	// thinking from any other api (see withoutForeignThinking). Empty is
+	// provider.APIAnthropicMessages, as in EndpointConfig.APIName, so a
+	// hand-built value takes the same path as one from newProviderModel.
+	api string
 	// catalog resolves Info. Nil means the embedded catalog.
 	catalog       *model.Catalog
 	model         string
@@ -45,8 +53,11 @@ type providerModel struct {
 
 // fallbackTarget is the one endpoint a failed request is re-sent to.
 type fallbackTarget struct {
-	endpoint      string
-	p             provider.Provider
+	endpoint string
+	p        provider.Provider
+	// api is the fallback endpoint's wire format, as for providerModel.api. It
+	// labels the thinking a reply from the fallback carries.
+	api           string
 	model         string
 	promptCaching bool
 }
@@ -57,7 +68,7 @@ type FallbackInfo struct {
 	From   string // the main endpoint's name
 	To     string // the fallback endpoint's name
 	Model  string // the fallback endpoint's model id
-	Reason string // string(anthropic.ErrorKind) of main's failure, or "error" when it carried none
+	Reason string // the Kind (anthropic.ErrorKind or openaichat.ErrorKind) of main's failure, or "error" when it carried none
 	OK     bool   // true when the fallback's first event was not an error; false when it was an error, or the fallback passed no event
 }
 
@@ -140,13 +151,13 @@ func buildRequest(req agent.Request, modelID string, promptCaching bool, thinkin
 }
 
 // forwardEvents returns a provider callback that maps each event to its agent
-// event and passes it to onEvent.
-func forwardEvents(onEvent func(agent.Event)) func(provider.StreamEvent) {
+// event, labelled with origin (see thinkingOrigin), and passes it to onEvent.
+func forwardEvents(origin string, onEvent func(agent.Event)) func(provider.StreamEvent) {
 	return func(ev provider.StreamEvent) {
 		// An event with no agent counterpart, such as a retry event, is dropped
 		// here. providerModel holds no logger; the Client that sends a retry event
 		// writes its own "provider retry" debug line.
-		if ae, ok := providerEventToAgent(ev); ok {
+		if ae, ok := providerEventToAgent(ev, origin); ok {
 			onEvent(ae)
 		}
 	}
@@ -160,9 +171,15 @@ func forwardEvents(onEvent func(agent.Event)) func(provider.StreamEvent) {
 // model.
 func (pm *providerModel) Stream(ctx context.Context, req agent.Request, onEvent func(agent.Event)) error {
 	pm.setAnswered(pm.model)
-	preq := buildRequest(req, pm.model, pm.promptCaching, pm.thinking)
+	// Filter a copy: req.Messages is the stored conversation and stays as it is.
+	// streamFallback is given the unfiltered req, and drops all thinking itself.
+	sendReq := req
+	if pm.api == "" || pm.api == provider.APIAnthropicMessages {
+		sendReq.Messages = withoutForeignThinking(req.Messages)
+	}
+	preq := buildRequest(sendReq, pm.model, pm.promptCaching, pm.thinking)
 	if pm.fallback == nil {
-		return pm.p.Stream(ctx, preq, forwardEvents(onEvent))
+		return pm.p.Stream(ctx, preq, forwardEvents(thinkingOrigin(pm.api), onEvent))
 	}
 	return pm.streamWithFallback(ctx, req, preq, onEvent)
 }
@@ -200,8 +217,9 @@ func (pm *providerModel) streamWithFallback(ctx context.Context, req agent.Reque
 		live = true
 	}
 
+	origin := thinkingOrigin(pm.api)
 	mainErr := pm.p.Stream(ctx, preq, func(ev provider.StreamEvent) {
-		ae, ok := providerEventToAgent(ev)
+		ae, ok := providerEventToAgent(ev, origin)
 		if !ok {
 			return
 		}
@@ -249,12 +267,21 @@ func wasCancelled(ctx context.Context, errs ...error) bool {
 }
 
 // failureReason labels main's failure for FallbackInfo.Reason: the Kind of the
-// first *anthropic.Error found in errs, or "error" when none carries one.
+// first *anthropic.Error or *openaichat.Error found in errs, or "error" when
+// none carries one.
+//
+// It uses two errors.As calls rather than an interface: both error types expose
+// Kind as a field, so neither can also have a Kind() method, and adding a
+// differently named method to both adapters would widen this step for no gain.
 func failureReason(errs ...error) string {
 	for _, err := range errs {
 		var ae *anthropic.Error
 		if errors.As(err, &ae) {
 			return string(ae.Kind)
+		}
+		var oe *openaichat.Error
+		if errors.As(err, &oe) {
+			return string(oe.Kind)
 		}
 	}
 	return "error"
@@ -295,8 +322,10 @@ func (pm *providerModel) streamFallback(ctx context.Context, req agent.Request, 
 		}
 	}
 
+	// The reply is labelled with the fallback's api, not main's.
+	fbOrigin := thinkingOrigin(fb.api)
 	err := fb.p.Stream(ctx, fpreq, func(ev provider.StreamEvent) {
-		ae, ok := providerEventToAgent(ev)
+		ae, ok := providerEventToAgent(ev, fbOrigin)
 		if !ok {
 			return
 		}
@@ -313,13 +342,53 @@ func (pm *providerModel) streamFallback(ctx context.Context, req agent.Request, 
 // other, and they are not merged. The slices are new; msgs and its blocks are
 // not modified.
 func withoutThinking(msgs []agent.Message) []agent.Message {
+	return filterThinking(msgs, func(*agent.Thinking) bool { return true })
+}
+
+// thinkingOrigin returns the agent.Thinking.Origin label for thinking made by an
+// endpoint of the wire format api: empty for "" and for
+// provider.APIAnthropicMessages, and the api name itself for any other value
+// (provider.APIOpenAIChat today). A Messages endpoint's blocks stay unlabelled,
+// so they are stored and replayed exactly as before the field existed. Labelling
+// every other api fails safe: thinking from an adapter added later is already
+// marked, so withoutForeignThinking drops it without a change here.
+func thinkingOrigin(api string) string {
+	if api == "" || api == provider.APIAnthropicMessages {
+		return ""
+	}
+	return api
+}
+
+// withoutForeignThinking returns a copy of msgs without the thinking blocks
+// that have a non-empty Origin, that is, the ones a non-Messages adapter made.
+// The openai-chat adapter makes them from reasoning_content and <think> text
+// (O33 says they are never echoed back), and after /model, a fallback or a
+// resume they sit in a conversation now sent to a Messages endpoint, which has no
+// signature to check them against. Every block with an empty Origin is kept,
+// signed or not: a Messages endpoint can itself send an empty signature (the
+// opencode qwen stream does), and that block must come back as it went out. A
+// message left with no block is dropped, as withoutThinking does. msgs and its
+// blocks are not modified.
+func withoutForeignThinking(msgs []agent.Message) []agent.Message {
+	return filterThinking(msgs, func(t *agent.Thinking) bool {
+		return t.Origin != ""
+	})
+}
+
+// filterThinking returns a copy of msgs without the thinking blocks for which
+// drop returns true. A thinking block with no payload (nil Thinking) is always
+// dropped, on every path, without calling drop: it carries nothing to send, and
+// agentBlocksToProvider would otherwise send an empty block. A message left with
+// no block is dropped. msgs and its blocks are not modified.
+func filterThinking(msgs []agent.Message, drop func(*agent.Thinking) bool) []agent.Message {
 	out := make([]agent.Message, 0, len(msgs))
 	for _, m := range msgs {
 		blocks := make([]agent.Block, 0, len(m.Content))
 		for _, b := range m.Content {
-			if b.Kind != agent.BlockThinking {
-				blocks = append(blocks, b)
+			if b.Kind == agent.BlockThinking && (b.Thinking == nil || drop(b.Thinking)) {
+				continue
 			}
+			blocks = append(blocks, b)
 		}
 		if len(blocks) == 0 {
 			continue
@@ -380,7 +449,9 @@ func agentBlocksToProvider(in []agent.Block) []provider.Block {
 // provider.EventType is listed by name; a type with no agent counterpart
 // (EventRetrying, and any value added later without a case here) returns false
 // and the caller drops it, rather than converting it to an agent type by number.
-func providerEventToAgent(ev provider.StreamEvent) (agent.Event, bool) {
+// origin, from thinkingOrigin, becomes the Origin of a thinking block the event
+// carries.
+func providerEventToAgent(ev provider.StreamEvent, origin string) (agent.Event, bool) {
 	ae := agent.Event{
 		Text:       ev.Text,
 		StopReason: string(ev.StopReason),
@@ -399,6 +470,7 @@ func providerEventToAgent(ev provider.StreamEvent) (agent.Event, bool) {
 				Signature: ev.Thinking.Signature,
 				Redacted:  ev.Thinking.Redacted,
 				Data:      ev.Thinking.Data,
+				Origin:    origin,
 			}
 		}
 	case provider.EventToolCallStart:

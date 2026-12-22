@@ -1163,7 +1163,7 @@ func emitFixtures() (round []Event, open, bare *Thinking, call *ToolCall, want [
 // copy of a thinking block: fields are preserved, but the pointer is new and
 // mutating the original does not affect the copy.
 func TestCopyBlockDeepCopiesThinking(t *testing.T) {
-	orig := Block{Kind: BlockThinking, Thinking: &Thinking{Text: "plan", Signature: "sig", DropOnSummary: true}}
+	orig := Block{Kind: BlockThinking, Thinking: &Thinking{Text: "plan", Signature: "sig", DropOnSummary: true, Origin: "openai-chat"}}
 	cp := copyBlock(orig)
 
 	if cp.Thinking == nil {
@@ -1172,7 +1172,7 @@ func TestCopyBlockDeepCopiesThinking(t *testing.T) {
 	if cp.Thinking == orig.Thinking {
 		t.Fatal("copyBlock shared the thinking pointer")
 	}
-	if cp.Thinking.Text != orig.Thinking.Text || cp.Thinking.Signature != orig.Thinking.Signature || cp.Thinking.DropOnSummary != orig.Thinking.DropOnSummary {
+	if cp.Thinking.Text != orig.Thinking.Text || cp.Thinking.Signature != orig.Thinking.Signature || cp.Thinking.DropOnSummary != orig.Thinking.DropOnSummary || cp.Thinking.Origin != orig.Thinking.Origin {
 		t.Fatalf("copyBlock did not preserve fields:\n got: %+v\nwant: %+v", cp.Thinking, orig.Thinking)
 	}
 

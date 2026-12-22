@@ -34,7 +34,6 @@ import (
 	"github.com/djm56/kirsch/internal/patch"
 	"github.com/djm56/kirsch/internal/policy"
 	"github.com/djm56/kirsch/internal/provider"
-	"github.com/djm56/kirsch/internal/provider/anthropic"
 	"github.com/djm56/kirsch/internal/session"
 	"github.com/djm56/kirsch/internal/telemetry"
 	"github.com/djm56/kirsch/internal/tool"
@@ -2546,14 +2545,13 @@ func projectTypeName(types []workspace.ProjectType) string {
 	return string(types[0])
 }
 
-// defaultProviderBuilder constructs the real Anthropic/opencode HTTP client. It is
-// a method so the client gets provider.retry_attempts and
-// provider.request_timeout_seconds (an idle timeout) from the App's config.
+// defaultProviderBuilder constructs the real HTTP client for the endpoint's
+// `api` (ep.APIName, through the adapter registry). It is a method so the
+// client gets provider.retry_attempts and provider.request_timeout_seconds (an
+// idle timeout) from the App's config.
 func (a *App) defaultProviderBuilder(endpoint string, ep config.EndpointConfig, key, version, sessionID string, log *telemetry.Logger) (provider.Provider, error) {
 	l := a.limits()
-	return anthropic.New(anthropic.Options{
-		MaxAttempts:   l.ProviderRetryAttempts,
-		IdleTimeout:   time.Duration(l.ProviderRequestTimeoutSeconds) * time.Second,
+	return providerRegistry().Build(ep.APIName(), provider.BuildOptions{
 		Endpoint:      endpoint,
 		BaseURL:       ep.BaseURL,
 		Auth:          ep.Auth,
@@ -2562,7 +2560,9 @@ func (a *App) defaultProviderBuilder(endpoint string, ep config.EndpointConfig, 
 		PromptCaching: ep.PromptCaching,
 		Version:       version,
 		SessionID:     sessionID,
-		Log:           log,
+		MaxAttempts:   l.ProviderRetryAttempts,
+		IdleTimeout:   time.Duration(l.ProviderRequestTimeoutSeconds) * time.Second,
+		Logger:        log,
 	})
 }
 
@@ -3982,7 +3982,7 @@ func (a *App) resolveFallback(getenv func(string) string, mainName string) *fall
 			a.log.Debug("fallback skipped", "endpoint", name, "reason", "provider did not build")
 			continue
 		}
-		return &fallbackTarget{endpoint: name, p: prov, model: ep.Model, promptCaching: ep.PromptCaching}
+		return &fallbackTarget{endpoint: name, p: prov, api: ep.APIName(), model: ep.Model, promptCaching: ep.PromptCaching}
 	}
 	return nil
 }
@@ -3996,6 +3996,7 @@ func (a *App) newProviderModel(epName string, prov provider.Provider, ep config.
 	return &providerModel{
 		p:             prov,
 		endpoint:      epName,
+		api:           ep.APIName(),
 		catalog:       a.catalog,
 		model:         ep.Model,
 		promptCaching: ep.PromptCaching,

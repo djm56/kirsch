@@ -28,6 +28,7 @@ import (
 
 	"github.com/djm56/kirsch/internal/model"
 	"github.com/djm56/kirsch/internal/policy"
+	"github.com/djm56/kirsch/internal/provider"
 )
 
 // Config is the full v0.1 configuration. Blocks that nothing consumes until
@@ -118,16 +119,28 @@ type ModelsConfig struct {
 	Fallback []string `toml:"fallback"`
 }
 
-// EndpointConfig is one configured Messages-format endpoint (ADR 0008).
+// EndpointConfig is one configured endpoint (ADR 0008, ADR 0011).
 // A user-defined endpoint must set base_url, auth, api_key_env and model;
-// thinking defaults to "off" and prompt_caching to false.
+// api defaults to "anthropic-messages", thinking to "off" and prompt_caching
+// to false.
 type EndpointConfig struct {
+	API           string // wire format: "anthropic-messages" (also when empty) or "openai-chat"; read it through APIName
 	BaseURL       string // https, or http on a literal loopback host only
 	Auth          string // "x-api-key" or "bearer"
 	APIKeyEnv     string // the NAME of the variable holding the key, never the key
 	Model         string
 	PromptCaching bool
 	Thinking      string // off | low | medium | high
+}
+
+// APIName returns the endpoint's wire format: API, or "anthropic-messages" when
+// API is empty. It is the one place the default is applied, so a Config built
+// by hand without an API behaves like one loaded from a file without the key.
+func (e EndpointConfig) APIName() string {
+	if e.API == "" {
+		return provider.APIAnthropicMessages
+	}
+	return e.API
 }
 
 // PolicyConfig governs approvals and command execution.
@@ -251,11 +264,13 @@ func Defaults() Config {
 			Default: "opencode",
 			Endpoints: map[string]EndpointConfig{
 				"opencode": {
+					API:     provider.APIAnthropicMessages,
 					BaseURL: "https://opencode.ai/inference/go/anthropic/v1", Auth: "x-api-key",
 					APIKeyEnv: "OPENCODE_API_KEY", // #nosec G101 -- variable name, not a secret
 					Model:     "minimax-m3", PromptCaching: true, Thinking: "off",
 				},
 				"anthropic": {
+					API:     provider.APIAnthropicMessages,
 					BaseURL: "https://api.anthropic.com/v1", Auth: "x-api-key",
 					APIKeyEnv: "ANTHROPIC_API_KEY", // #nosec G101 -- variable name, not a secret
 					Model:     "claude-sonnet-5-5", PromptCaching: true, Thinking: "off",
@@ -333,6 +348,11 @@ const (
 	// a project value that needs trust, or the old require_approval_for_patches =
 	// false, which maps to "ask". Key names the key and Msg says why.
 	WarnPatchIgnored
+	// WarnEndpointKeyIgnored: an endpoint with api = "openai-chat" sets thinking
+	// to something other than "off", or prompt_caching = true. The chat adapter
+	// sends neither, so the key has no effect. Key names the key, as
+	// "provider.<endpoint>.<key>", and Msg says so.
+	WarnEndpointKeyIgnored
 )
 
 // Warning is a non-fatal configuration problem. Unknown keys produce these;
@@ -353,6 +373,13 @@ func (w Warning) String() string {
 		}
 		return fmt.Sprintf("%s: key %q ignored (a project config may set only [context].project_files, policy.allow and tightening [policy] values, and the tunable limits other than [ui])", w.File, w.Key)
 	case WarnModelsMainOverridesDefault, WarnAllowRefused, WarnProjectFileIgnored, WarnLimitIgnored, WarnPatchIgnored:
+		return fmt.Sprintf("%s: %s", w.File, w.Msg)
+	case WarnEndpointKeyIgnored:
+		// The check runs on the merged config, so there may be no single file to
+		// name; leave the prefix off rather than print a bare ": ".
+		if w.File == "" {
+			return w.Msg
+		}
 		return fmt.Sprintf("%s: %s", w.File, w.Msg)
 	case WarnUnknownKey:
 		if w.Key != "" {
@@ -441,6 +468,14 @@ func (p *ProviderConfig) UnmarshalTOML(data any) error {
 				} else {
 					return fmt.Errorf("provider.%s.base_url must be a string", key)
 				}
+			case "api":
+				// Stored as written; whether it names an adapter is checked by
+				// Validate, and APIName supplies the default.
+				if s, ok := fval.(string); ok {
+					endpt.API = s
+				} else {
+					return fmt.Errorf("provider.%s.api must be a string", key)
+				}
 			case "auth":
 				if s, ok := fval.(string); ok {
 					endpt.Auth = s
@@ -523,10 +558,41 @@ func Load(o Options) (Config, []Warning, error) {
 				cfg.Models.Main, cfg.Provider.Default),
 		})
 	}
+	warns = append(warns, noteChatEndpointKeys(&cfg, o.GlobalPath)...)
 	if o.HomeDir != "" {
 		cfg.Session.StorageDir = ExpandHome(cfg.Session.StorageDir, o.HomeDir)
 	}
 	return cfg, warns, nil
+}
+
+// noteChatEndpointKeys returns one WarnEndpointKeyIgnored warning for each
+// thinking or prompt_caching setting on an endpoint with api = "openai-chat".
+// The chat adapter sends neither (it has no thinking level to request and no
+// cache markers to place), so a value there changes nothing. "off", the empty
+// string and prompt_caching = false are the no-op values and give no warning.
+// The result is in endpoint-name order, thinking before prompt_caching. file is
+// the path put in each warning's File; it may be empty.
+func noteChatEndpointKeys(cfg *Config, file string) []Warning {
+	var warns []Warning
+	for _, name := range slices.Sorted(maps.Keys(cfg.Provider.Endpoints)) {
+		ep := cfg.Provider.Endpoints[name]
+		if ep.APIName() != provider.APIOpenAIChat {
+			continue
+		}
+		if t := strings.ToLower(ep.Thinking); t != "" && t != "off" {
+			warns = append(warns, Warning{
+				File: file, Key: "provider." + name + ".thinking", Kind: WarnEndpointKeyIgnored,
+				Msg: fmt.Sprintf("endpoint %q: thinking = %q has no effect for api = %q", name, ep.Thinking, ep.APIName()),
+			})
+		}
+		if ep.PromptCaching {
+			warns = append(warns, Warning{
+				File: file, Key: "provider." + name + ".prompt_caching", Kind: WarnEndpointKeyIgnored,
+				Msg: fmt.Sprintf("endpoint %q: prompt_caching = true has no effect for api = %q", name, ep.APIName()),
+			})
+		}
+	}
+	return warns
 }
 
 // mergeFile decodes one file over cfg.
@@ -1302,6 +1368,21 @@ func (c Config) Validate() error {
 		// Check Auth is valid
 		if e.Auth != "x-api-key" && e.Auth != "bearer" {
 			return fmt.Errorf("provider.%s.auth = %q; want x-api-key or bearer", name, e.Auth)
+		}
+
+		// Check api names an adapter. The names come from the provider package,
+		// the one list the adapter registry also uses (ADR 0011).
+		api := e.APIName()
+		if !provider.ValidAPI(api) {
+			return fmt.Errorf("provider.%s.api = %q; want one of %s",
+				name, e.API, strings.Join(provider.APINames(), ", "))
+		}
+		// Assumption (m7-d3): the Chat Completions adapter only sends
+		// "Authorization: Bearer", so it cannot honour auth = "x-api-key". Failing
+		// at load beats sending the key in a header the server ignores.
+		if api == provider.APIOpenAIChat && e.Auth != "bearer" {
+			return fmt.Errorf("provider.%s.auth = %q; api %q sends the key as a bearer token, so auth must be \"bearer\"",
+				name, e.Auth, api)
 		}
 
 		// Check Thinking is valid

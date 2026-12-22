@@ -374,8 +374,8 @@ Compaction is itself a model call, which has consequences worth pinning down:
 `StreamEvent` includes `ThinkingDelta` and `ThinkingDone` from Milestone 3. Current Claude models think by default, so thinking blocks can arrive at every `thinking` setting, including `off` (ADR 0008, amendment 75). Every thinking block is:
 
 - rendered in the transcript as a collapsed, dimmed card, expandable like a tool card;
-- **preserved verbatim and echoed back**, signature included, in subsequent requests within the same turn — at every setting, from the first tool turn;
-- persisted to JSONL as `assistant.thinking` (with its signature) so resume rebuilds a valid message array;
+- **preserved verbatim and echoed back**, signature included, in subsequent requests within the same turn — at every setting, from the first tool turn. The exception (O33, m7-d3): thinking whose origin is not empty, that is, thinking made by a non-Messages endpoint such as an openai-chat one, is not sent to a Messages endpoint;
+- persisted to JSONL as `assistant.thinking` (with its signature, and its `origin` when not empty) so resume rebuilds a valid message array;
 - excluded from compaction summaries — dropped, not summarised.
 
 `off` maps to `thinking: {type: "between_tools"}` and `output_config: {effort: "high"}` only for a model in `betweenToolsModels` (`internal/provider/anthropic/encode.go`), matched exactly. `claude-sonnet-5-5` is the verified member, and it rejects `"disabled"` and `"enabled"` with `budget_tokens`. Every other model gets neither field at `off` (amendment 87). `low | medium | high` are mapped at Milestone 3 against the documentation and apply to every model. On `minimax-m3` (amendment 80; the `opencode` default again from amendment 90, after amendment 83 replaced it), thinking blocks appear only when a request asks for thinking. Kirsch sends no thinking field at `off`, so none arrive from that setting.
@@ -389,7 +389,7 @@ One event per line, append-only, schema versioned:
 ```json
 {"v":1,"type":"turn.started","turn":3}
 {"v":1,"type":"user.message","content":"..."}
-{"v":1,"type":"assistant.thinking","content":"...","signature":"..."}
+{"v":1,"type":"assistant.thinking","content":"...","signature":"...","origin":"openai-chat"}
 {"v":1,"type":"assistant.message","content":"...","tool_calls":[{"id":"toolu_01...","tool":"read_file","input":{}}],"stop_reason":"tool_use","max_tokens":16384}
 {"v":1,"type":"approval.scope_granted","action":"run_command","pattern":"go test"}
 {"v":1,"type":"approval.scopes_cleared"}
@@ -402,9 +402,11 @@ One event per line, append-only, schema versioned:
 {"v":1,"type":"turn.completed","status":"success"}
 ```
 
-**Omitted when empty.** `signature` (on `assistant.thinking`), `tool_calls`, `stop_reason` and `max_tokens` (on `assistant.message`) and `tool.completed`'s `content` are omitted when empty. `turn.completed.status` is `success`, `cancelled` or `error`: `internal/session/store.go` documents these values, and `internal/app/app.go` sets each of them.
+**Omitted when empty.** `signature` and `origin` (on `assistant.thinking`), `tool_calls`, `stop_reason` and `max_tokens` (on `assistant.message`) and `tool.completed`'s `content` are omitted when empty. `turn.completed.status` is `success`, `cancelled` or `error`: `internal/session/store.go` documents these values, and `internal/app/app.go` sets each of them.
 
 **Stop-reason fields on `assistant.message` (v0.1.2, amendment 100).** `stop_reason` (the provider's stop reason) and `max_tokens` (the output limit sent with that request) are optional. Each is omitted when it has no value: `stop_reason` when the provider reports none, `max_tokens` when no limit was recorded. Whenever `stop_reason` is written, `max_tokens` is written with it, because every request carries an output limit. `stop_reason` takes one of four values, the constants of `StopReason` in `internal/provider/provider.go` (lines 207–218): `end_turn`, `tool_use`, `max_tokens` or `other`. A session written before v0.1.2 has neither field. Resume uses them to decide whether to show the cut-off notice (`stop_reason` of `max_tokens`). If a stored message has `stop_reason` `max_tokens` but no `max_tokens`, the notice is shown without the count, exactly `· reply cut off — output limit reached`. Both fields are optional, so the event version `v` stays 1: older readers ignore them. **Exception:** a reply made only of thinking blocks that is cut off shows the notice live but not on resume, because no `assistant.message` line is written for it. `TestThinkingOnlyReplyCutOffShowsNoticeLiveButNotOnResume` (`internal/app/cutoff_notice_test.go`) pins this.
+
+**Thinking origin (m7-d3, O33).** `origin` on `assistant.thinking` is optional. It names the api of the endpoint that made the block: `openai-chat` for thinking from an openai-chat endpoint, and the api's own name for any other non-Messages api. It is omitted when empty, which is what a block from a Messages endpoint holds, and what every line written before m7-d3 holds. Resume restores it, and a request to a Messages endpoint leaves out every block whose origin is not empty (`withoutForeignThinking`, `internal/app/provider_model.go`). The field is optional, so the event version `v` stays 1: older readers ignore `origin`.
 
 **Fallback attempts (m6-d5, amendment 105).** `fallback_used` is written for every attempt to answer a request from the fallback endpoint after the main endpoint failed, for every request sent through the model adapter, whichever caller sends it. Its fields are `from` (the main endpoint's name), `to` (the fallback endpoint's name), `model` (the fallback endpoint's model id), `reason` (the `Kind` of the `*anthropic.Error` that ended the main request, or `error` when the failure carried none) and `ok`. `ok` is true when the fallback's first event was not an error, and false when that event was an error or the fallback passed no event; it is always written, `false` included. Resume ignores the event, like every type it does not list (`internal/session/resume.go`), so the transcript notice that the live session showed is not rebuilt on resume. The event version `v` stays 1.
 

@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -194,6 +195,52 @@ func TestResumeReconstructsAssistantThinking(t *testing.T) {
 	}
 	if !reflect.DeepEqual(tr.Messages, transcriptFromMessages(want.Messages)) {
 		t.Errorf("transcript mismatch:\n got %+v\nwant %+v", tr.Messages, want.Messages)
+	}
+}
+
+// TestResumeKeepsThinkingOrigin verifies that Origin survives record and resume:
+// a block from openai-chat is written with an "origin" key and read back with it,
+// and a block with an empty Origin is written without the key, as a line written
+// before the field existed is, and resumes with Origin empty.
+func TestResumeKeepsThinkingOrigin(t *testing.T) {
+	dir := t.TempDir()
+
+	chatPath := filepath.Join(dir, "chat.jsonl")
+	chat := agentThinking("local reasoning", "")
+	chat.Content[0].Thinking.Origin = "openai-chat"
+	writeSession(t, chatPath, record{Kind: agent.RecordAppend, Message: chat})
+	raw, err := os.ReadFile(chatPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"origin":"openai-chat"`) {
+		t.Errorf("the session line carries no origin:\n%s", raw)
+	}
+	conv, _, err := Resume(chatPath)
+	if err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	if want := (&agent.Conversation{Messages: []agent.Message{chat}}); !reflect.DeepEqual(conv, want) {
+		t.Errorf("chat conversation mismatch:\n got %+v\nwant %+v", conv, want)
+	}
+
+	// A line as written before the field existed: no "origin" key at all.
+	oldPath := filepath.Join(dir, "old.jsonl")
+	oldLine := mustMarshalLine(t, assistantThinkingEvent{
+		baseEvent: baseEvent{Version: eventVersion, Type: eventTypeAssistantThinking},
+		Content:   "old reasoning",
+		Signature: "sig-old",
+	})
+	if strings.Contains(string(oldLine), "origin") {
+		t.Fatalf("an empty Origin was written:\n%s", oldLine)
+	}
+	appendLines(t, oldPath, oldLine)
+	conv, _, err = Resume(oldPath)
+	if err != nil {
+		t.Fatalf("Resume old: %v", err)
+	}
+	if want := (&agent.Conversation{Messages: []agent.Message{agentThinking("old reasoning", "sig-old")}}); !reflect.DeepEqual(conv, want) {
+		t.Errorf("old conversation mismatch:\n got %+v\nwant %+v", conv, want)
 	}
 }
 

@@ -233,11 +233,12 @@ and `prompt_caching` default to off.
 | Key | Default for `opencode` / `anthropic` | Valid values | Scope | What it does |
 |---|---|---|---|---|
 | `provider.<name>.base_url` | `https://opencode.ai/inference/go/anthropic/v1` / `https://api.anthropic.com/v1` | Required for a new endpoint. An `https` URL with any host. An `http` URL only on `localhost`, an IPv4 address in the `127.x.x.x` range, written in full, such as `127.0.0.1`, or `[::1]`. No username or password in the URL. | Global | The address Kirsch sends model requests to. When the host is `opencode.ai` or a subdomain of it, Kirsch sends the `x-opencode-session` header and shows the data-flow notice, whatever the endpoint is named; the endpoint named `opencode` also sends the header wherever its `base_url` points. |
+| `provider.<name>.api` | `anthropic-messages` / `anthropic-messages` (a new endpoint defaults to `anthropic-messages`) | `anthropic-messages` or `openai-chat`. An unknown value is a config error. `openai-chat` needs `auth = "bearer"`. | Global | The wire format of the endpoint: the Messages format or the Chat Completions format. |
 | `provider.<name>.auth` | `x-api-key` / `x-api-key` | Required for a new endpoint. `x-api-key` or `bearer`. | Global | How the API key is sent with each request. |
 | `provider.<name>.api_key_env` | `OPENCODE_API_KEY` / `ANTHROPIC_API_KEY` | Required for a new endpoint. A variable name. | Global | The name of the environment variable that holds the key. Never the key itself. |
 | `provider.<name>.model` | `minimax-m3` / `claude-sonnet-5-5` | Required for a new endpoint. A model name the endpoint accepts. | Global | The model named in each request. |
-| `provider.<name>.prompt_caching` | `true` / `true` (a new endpoint defaults to `false`) | `true` or `false` | Global | Adds cache markers to the parts of the system prompt that are marked for caching. |
-| `provider.<name>.thinking` | `off` / `off` (a new endpoint defaults to `off`) | `off`, `low`, `medium`, or `high` | Global | The thinking level requested from the model. The exact request fields depend on the model. |
+| `provider.<name>.prompt_caching` | `true` / `true` (a new endpoint defaults to `false`) | `true` or `false` | Global | Adds cache markers to the parts of the system prompt that are marked for caching. No effect when `api = "openai-chat"`; Kirsch warns at start-up if it is `true` there. |
+| `provider.<name>.thinking` | `off` / `off` (a new endpoint defaults to `off`) | `off`, `low`, `medium`, or `high` | Global | The thinking level requested from the model. The exact request fields depend on the model. No effect when `api = "openai-chat"`; Kirsch warns at start-up if it is not `off` there. |
 
 Startup checks every endpoint in the file, not only the one in use. A
 malformed endpoint therefore stops startup even when `provider.default`

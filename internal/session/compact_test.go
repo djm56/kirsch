@@ -1099,7 +1099,7 @@ func thinkingEqual(a, b *agent.Thinking) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	return a.Text == b.Text && a.Signature == b.Signature && a.Redacted == b.Redacted && a.Data == b.Data && a.DropOnSummary == b.DropOnSummary
+	return a.Text == b.Text && a.Signature == b.Signature && a.Redacted == b.Redacted && a.Data == b.Data && a.DropOnSummary == b.DropOnSummary && a.Origin == b.Origin
 }
 
 // toolCallEqual checks if two tool calls are equal.

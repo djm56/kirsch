@@ -347,7 +347,10 @@ func limitIgnoredNotices(warnings []config.Warning) []string {
 		// level that was not taken, an unusable glob and the old
 		// require_approval_for_patches = false all change what the operator thinks
 		// is in force.
-		if w.Kind == config.WarnLimitIgnored || w.Kind == config.WarnPatchIgnored {
+		// An endpoint's thinking or prompt_caching on an openai-chat endpoint
+		// (config.WarnEndpointKeyIgnored) is the same: the operator believes a
+		// setting is in force and it is not.
+		if w.Kind == config.WarnLimitIgnored || w.Kind == config.WarnPatchIgnored || w.Kind == config.WarnEndpointKeyIgnored {
 			notices = append(notices, visible(w.String()))
 		}
 	}
