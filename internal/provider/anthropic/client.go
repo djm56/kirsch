@@ -62,8 +62,8 @@ func (e *Error) Unwrap() error {
 type Options struct {
 	Endpoint      string // endpoint name; x-opencode-session is added for the name "opencode" or a BaseURL on an opencode.ai host
 	BaseURL       string // must pass config.ValidateBaseURL
-	Auth          string // "x-api-key" or "bearer"
-	APIKey        string // never logged, never in an error
+	Auth          string // "x-api-key", "bearer" or "none" (no auth header; APIKey may be empty)
+	APIKey        string // never logged, never in an error; required unless Auth is "none"
 	KeyEnv        string // unprefixed variable name, for the onboarding message
 	PromptCaching bool
 	Version       string                                            // Kirsch version; User-Agent is kirsch/<Version>
@@ -109,10 +109,11 @@ func New(o Options) (*Client, error) {
 	if err := config.ValidateBaseURL(o.BaseURL); err != nil {
 		return nil, err
 	}
-	if o.Auth != "x-api-key" && o.Auth != "bearer" {
-		return nil, fmt.Errorf("auth must be x-api-key or bearer, got %q", o.Auth)
+	if o.Auth != "x-api-key" && o.Auth != "bearer" && o.Auth != config.AuthNone {
+		return nil, fmt.Errorf("auth must be x-api-key, bearer or none, got %q", o.Auth)
 	}
-	if o.APIKey == "" {
+	// auth = "none" sends no key, so an empty one is fine there only.
+	if o.APIKey == "" && o.Auth != config.AuthNone {
 		return nil, errors.New("api_key is required")
 	}
 	if usesOpenCodeSession(o.Endpoint, o.BaseURL) && o.SessionID == "" {
@@ -324,9 +325,12 @@ func (c *Client) doRequest(ctx context.Context, reqBody []byte) (*http.Response,
 	httpReq.Header.Set("Accept", "text/event-stream")
 	httpReq.Header.Set("anthropic-version", "2023-06-01")
 	httpReq.Header.Set("User-Agent", "kirsch/"+c.version)
-	if c.auth == "x-api-key" {
+	switch c.auth {
+	case "x-api-key":
 		httpReq.Header.Set("x-api-key", c.key)
-	} else {
+	case config.AuthNone:
+		// No auth header at all.
+	default:
 		httpReq.Header.Set("Authorization", "Bearer "+c.key)
 	}
 	if usesOpenCodeSession(c.endpoint, c.baseURL) {

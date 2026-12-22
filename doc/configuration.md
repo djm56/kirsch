@@ -228,16 +228,17 @@ Each endpoint has the fields below. The built-in endpoints are
 `opencode` and `anthropic`, and the table gives their defaults. You may define
 endpoints under other names. A new endpoint has no defaults for the fields the
 table marks as required, so those must be set. For a new endpoint, `thinking`
-and `prompt_caching` default to off.
+and `prompt_caching` default to off, and `discover` to `false`.
 
 | Key | Default for `opencode` / `anthropic` | Valid values | Scope | What it does |
 |---|---|---|---|---|
 | `provider.<name>.base_url` | `https://opencode.ai/inference/go/anthropic/v1` / `https://api.anthropic.com/v1` | Required for a new endpoint. An `https` URL with any host. An `http` URL only on `localhost`, an IPv4 address in the `127.x.x.x` range, written in full, such as `127.0.0.1`, or `[::1]`. No username or password in the URL. | Global | The address Kirsch sends model requests to. When the host is `opencode.ai` or a subdomain of it, Kirsch sends the `x-opencode-session` header and shows the data-flow notice, whatever the endpoint is named; the endpoint named `opencode` also sends the header wherever its `base_url` points. |
-| `provider.<name>.api` | `anthropic-messages` / `anthropic-messages` (a new endpoint defaults to `anthropic-messages`) | `anthropic-messages` or `openai-chat`. An unknown value is a config error. `openai-chat` needs `auth = "bearer"`. | Global | The wire format of the endpoint: the Messages format or the Chat Completions format. |
-| `provider.<name>.auth` | `x-api-key` / `x-api-key` | Required for a new endpoint. `x-api-key` or `bearer`. | Global | How the API key is sent with each request. |
-| `provider.<name>.api_key_env` | `OPENCODE_API_KEY` / `ANTHROPIC_API_KEY` | Required for a new endpoint. A variable name. | Global | The name of the environment variable that holds the key. Never the key itself. |
+| `provider.<name>.api` | `anthropic-messages` / `anthropic-messages` (a new endpoint defaults to `anthropic-messages`) | `anthropic-messages` or `openai-chat`. An unknown value is a config error. `openai-chat` needs `auth = "bearer"` or `auth = "none"`; `x-api-key` is refused. | Global | The wire format of the endpoint: the Messages format or the Chat Completions format. |
+| `provider.<name>.auth` | `x-api-key` / `x-api-key` | Required for a new endpoint. `x-api-key`, `bearer` or `none`. | Global | How the API key is sent with each request. `none` is for an endpoint that needs no key, such as a local server: no key is looked up and no auth header is sent. It works with any `base_url` and any `api`. `/status` shows the key source as `none (auth = none)`. |
+| `provider.<name>.api_key_env` | `OPENCODE_API_KEY` / `ANTHROPIC_API_KEY` | Required for a new endpoint, unless `auth = "none"`. A variable name. | Global | The name of the environment variable that holds the key. Never the key itself. With `auth = "none"` it may be set, and is ignored. |
 | `provider.<name>.model` | `minimax-m3` / `claude-sonnet-5-5` | Required for a new endpoint. A model name the endpoint accepts. | Global | The model named in each request. |
 | `provider.<name>.prompt_caching` | `true` / `true` (a new endpoint defaults to `false`) | `true` or `false` | Global | Adds cache markers to the parts of the system prompt that are marked for caching. No effect when `api = "openai-chat"`; Kirsch warns at start-up if it is `true` there. |
+| `provider.<name>.discover` | `false` / `false` | `true` or `false`. `true` is allowed only when `api = "openai-chat"`; any other `api` is a config error. | Global | Asks Kirsch to list the endpoint's models from its `GET /v1/models` route. `model` is still required with it. This release only reads and checks the key; the listing itself arrives in a later change. |
 | `provider.<name>.thinking` | `off` / `off` (a new endpoint defaults to `off`) | `off`, `low`, `medium`, or `high` | Global | The thinking level requested from the model. The exact request fields depend on the model. No effect when `api = "openai-chat"`; Kirsch warns at start-up if it is not `off` there. |
 
 Startup checks every endpoint in the file, not only the one in use. A

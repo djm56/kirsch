@@ -2037,8 +2037,10 @@ func (a *App) ModelChoices() []Choice {
 	var out []Choice
 	for _, name := range names {
 		ep := a.cfg.Provider.Endpoints[name]
-		if key, _ := ep.ResolveKey(getenv); key == "" {
-			continue
+		if ep.NeedsKey() {
+			if key, _ := ep.ResolveKey(getenv); key == "" {
+				continue
+			}
 		}
 		out = append(out, Choice{Endpoint: name, Model: ep.Model, Current: name == current})
 	}
@@ -2073,8 +2075,10 @@ func (a *App) SetMainEndpoint(name string) error {
 	if !ok {
 		return fmt.Errorf("unknown endpoint %q", name)
 	}
-	if key, _ := ep.ResolveKey(a.envLookup()); key == "" {
-		return fmt.Errorf("no API key for endpoint %q (set %s or %s)", name, "KIRSCH_"+ep.APIKeyEnv, ep.APIKeyEnv)
+	if ep.NeedsKey() {
+		if key, _ := ep.ResolveKey(a.envLookup()); key == "" {
+			return fmt.Errorf("no API key for endpoint %q (set %s or %s)", name, "KIRSCH_"+ep.APIKeyEnv, ep.APIKeyEnv)
+		}
 	}
 
 	// Switching to the endpoint already in use changes nothing, so it writes no
@@ -2161,8 +2165,10 @@ func (a *App) restoreMainChoice(path string, store *session.Store) (applied bool
 	if !exists {
 		return false, fmt.Sprintf(resumeModelNotice, choice.Endpoint, "no such endpoint", a.mainEndpoint())
 	}
-	if key, _ := ep.ResolveKey(a.envLookup()); key == "" {
-		return false, fmt.Sprintf(resumeModelNotice, choice.Endpoint, "no API key", a.mainEndpoint())
+	if ep.NeedsKey() {
+		if key, _ := ep.ResolveKey(a.envLookup()); key == "" {
+			return false, fmt.Sprintf(resumeModelNotice, choice.Endpoint, "no API key", a.mainEndpoint())
+		}
 	}
 	a.mu.Lock()
 	a.mainOverride = choice.Endpoint
@@ -2202,6 +2208,10 @@ func (a *App) StatusInfo(getenv func(string) string) tui.StatusInfoMsg {
 	}
 
 	_, keySource := ep.ResolveKey(getenv)
+	if !ep.NeedsKey() {
+		// An empty source would read as a missing key in /status.
+		keySource = "none (auth = none)"
+	}
 
 	// Get the dirty count from the workspace
 	dirtyCount := 0
@@ -2358,7 +2368,7 @@ func (a *App) onboardingFor(epName string, getenv func(string) string) (msg tui.
 	}
 
 	msg = tui.OnboardingStateMsg{
-		NoAPIKey:     key == "",
+		NoAPIKey:     ep.NeedsKey() && key == "",
 		KeyVars:      [2]string{"KIRSCH_" + ep.APIKeyEnv, ep.APIKeyEnv},
 		UnknownModel: !info.Known,
 		Endpoint:     epName,
@@ -2433,7 +2443,7 @@ func (a *App) Submit(userText string, getenv func(string) string) {
 	}
 
 	key, _ := ep.ResolveKey(getenv)
-	if key == "" {
+	if ep.NeedsKey() && key == "" {
 		a.sendAsyncSequenceFenced(gen, []tea.Msg{tui.TurnErrorMsg{
 			Kind:    "auth",
 			Message: fmt.Sprintf("no API key for endpoint %q (set %s or %s)", epName, "KIRSCH_"+ep.APIKeyEnv, ep.APIKeyEnv),
@@ -3753,7 +3763,7 @@ func (a *App) buildCompactModel(getenv func(string) string, name string) (*provi
 		return nil, ep, "unknown endpoint"
 	}
 	key, _ := ep.ResolveKey(getenv)
-	if key == "" {
+	if ep.NeedsKey() && key == "" {
 		return nil, ep, "no API key"
 	}
 	prov, err := a.providerBuilder(name, ep, key, a.version, a.sessionID, a.log)
@@ -3891,7 +3901,7 @@ func (a *App) activeModel(getenv func(string) string, gen uint64) agent.Model {
 	}
 
 	key, _ := ep.ResolveKey(getenv)
-	if key == "" {
+	if ep.NeedsKey() && key == "" {
 		return nil
 	}
 
@@ -3973,7 +3983,7 @@ func (a *App) resolveFallback(getenv func(string) string, mainName string) *fall
 			continue
 		}
 		key, _ := ep.ResolveKey(getenv)
-		if key == "" {
+		if ep.NeedsKey() && key == "" {
 			a.log.Debug("fallback skipped", "endpoint", name, "reason", "no API key")
 			continue
 		}
