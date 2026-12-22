@@ -231,7 +231,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 	// handled above, win when given with models.
 	if subcommand == "models" {
 		home, _ := os.UserHomeDir()
-		return runModels(stdout, *flagJSON, os.Getenv("XDG_CONFIG_HOME"), home)
+		return runModels(stdout, stderr, *flagJSON, os.Getenv("XDG_CONFIG_HOME"), home, os.Getenv)
 	}
 
 	ws, err := workspace.Detect(*flagWorkspace)

@@ -123,6 +123,39 @@ The columns:
   A profile whose role is `quick` runs the main role on that endpoint; see
   [Agent profiles](#agent-profiles).
 
+**Discovered models.** An endpoint with `discover = true` (an `openai-chat`
+endpoint only; see [Configuration](configuration.md#key-reference)) is also asked
+which models it serves. `kirsch models` sends `GET <base_url>/models` to it, for
+example `http://127.0.0.1:1234/v1/models` for LM Studio, and adds one row for each
+model id the server returns that is not the endpoint's configured `model`, right
+after that endpoint's own row. The request waits at most 2 seconds, follows no
+redirect, reads at most 1 MiB of reply and accepts only HTTP 200. It sends
+`Authorization: Bearer <key>` when the endpoint has a key, and no header when
+`auth = "none"`. Kirsch asks once per run; nothing is stored between runs.
+
+A discovered row has `(discovered)` in the ROLES column, because it has no role.
+Its figures come from the model table when the table knows the id, and are the
+fallback figures otherwise (`known` is then `false`). For an id the table does not
+know, PRICING is `flat (not in catalog)` when `base_url` is a loopback address
+(`localhost`, a `127.x.x.x` address or `[::1]`, so the server is on your own
+machine) and `unknown (not in catalog)` for any other host. Your endpoint's own
+row is not changed by discovery. A server may list models that cannot chat, such
+as an embedding model; Kirsch lists whatever ids it returns.
+
+Discovery never makes the command fail. When an endpoint cannot be asked, Kirsch
+prints one line to stderr, keeps every configured row, and exits 0. The key is
+never in the line:
+
+```
+kirsch: models: endpoint "lm": discovery failed: HTTP 500
+kirsch: models: endpoint "lm": discovery skipped: no API key (set KIRSCH_LM_KEY or LM_KEY)
+```
+
+The first form ends with the reason: an HTTP status, `redirect refused`, a
+timeout, a reply that is not a model list, or a reply over 1 MiB. The second is
+for an endpoint with `auth = "bearer"` and no key in either variable; Kirsch does
+not send the request.
+
 `--json` prints the same rows as an indented JSON array. Each object has these
 keys:
 
@@ -136,9 +169,12 @@ keys:
 | `pricing` | string | `per_token`, `flat` or `unknown`, with no suffix |
 | `unverified` | boolean | `true` when the table marks the model's figures as unverified |
 | `roles` | array of strings | The roles on this endpoint, as in the table; `[]` when there are none |
+| `discovered` | boolean | `true` for a row found by discovery, `false` for a configured row; a discovered row has `roles` `[]` |
 
 The JSON `pricing` value has no suffix. The `(unverified)` and `(not in
-catalog)` wording in the table comes from the `unverified` and `known` keys.
+catalog)` wording in the table comes from the `unverified` and `known` keys, and
+the `(discovered)` wording from the `discovered` key. Discovery lines go to
+stderr, so stdout stays valid JSON.
 
 A problem in `config.toml` or `models.toml` stops the command with the same
 message Kirsch prints when it starts, and the exit status is 1. `--json` is

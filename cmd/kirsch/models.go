@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -25,7 +26,13 @@ type modelRow struct {
 	Pricing       string   `json:"pricing"`
 	Unverified    bool     `json:"unverified"`
 	Roles         []string `json:"roles"`
+	// Discovered is true for a row that came from the endpoint's GET /v1/models
+	// listing and not from config; such a row has no roles.
+	Discovered bool `json:"discovered"`
 }
+
+// discoveredRolesText is the ROLES cell of a discovered row, which holds no role.
+const discoveredRolesText = "(discovered)"
 
 // modelRows returns one row per key of cfg.Provider.Endpoints, sorted by
 // endpoint name. Window, output limit and pricing come from cat.Lookup, so a
@@ -36,7 +43,12 @@ type modelRow struct {
 // from 1. An error from Endpoint is returned with no rows; that branch is
 // defensive, because no role in the list passed to Endpoint lacks a case there
 // today, and no test reaches it.
-func modelRows(cfg config.Config, cat *model.Catalog) ([]modelRow, error) {
+//
+// found holds the ids discovered per endpoint name (nil when none). After an
+// endpoint's configured row come one Discovered row per id other than the
+// configured model, in the order given, with figures from cat.DiscoveredInfo
+// (flat pricing on a loopback base_url, unknown elsewhere, O34) and no roles.
+func modelRows(cfg config.Config, cat *model.Catalog, found map[string][]string) ([]modelRow, error) {
 	roles := cfg.Roles()
 	assigned := make(map[string][]string)
 	for _, role := range []model.Role{model.RoleMain, model.RoleCompact, model.RoleQuick} {
@@ -74,8 +86,62 @@ func modelRows(cfg config.Config, cat *model.Catalog) ([]modelRow, error) {
 			Unverified:    info.Unverified,
 			Roles:         r,
 		})
+		if len(found[name]) == 0 {
+			continue
+		}
+		loopback := config.IsLoopbackBaseURL(cfg.Provider.Endpoints[name].BaseURL)
+		for _, did := range found[name] {
+			if did == id {
+				continue
+			}
+			info := cat.DiscoveredInfo(did, loopback)
+			rows = append(rows, modelRow{
+				Endpoint:      name,
+				Model:         did,
+				Known:         info.Known,
+				ContextWindow: info.ContextWindow,
+				MaxOutput:     info.MaxOutput,
+				Pricing:       model.CostState(info.Pricing),
+				Unverified:    info.Unverified,
+				Roles:         []string{},
+				Discovered:    true,
+			})
+		}
 	}
 	return rows, nil
+}
+
+// discoverEndpoints asks each endpoint with Discover set for its model ids and
+// returns them by endpoint name. It never fails: an endpoint that needs a key
+// and has none is skipped, and a failed request is dropped, each with one line
+// to stderr naming the endpoint and the reason, never a key. Endpoints go in
+// name order, so the lines do. The request is model.Discover's: 2 s, no redirect.
+func discoverEndpoints(ctx context.Context, stderr io.Writer, cfg config.Config, getenv func(string) string) map[string][]string {
+	names := make([]string, 0, len(cfg.Provider.Endpoints))
+	for name, ep := range cfg.Provider.Endpoints {
+		if ep.Discover {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+
+	found := make(map[string][]string)
+	for _, name := range names {
+		ep := cfg.Provider.Endpoints[name]
+		key, _ := ep.ResolveKey(getenv)
+		if ep.NeedsKey() && key == "" {
+			_, _ = fmt.Fprintf(stderr, "kirsch: models: endpoint %q: discovery skipped: no API key (set KIRSCH_%s or %s)\n",
+				name, ep.APIKeyEnv, ep.APIKeyEnv)
+			continue
+		}
+		ids, err := model.Discover(ctx, ep.BaseURL, key)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "kirsch: models: endpoint %q: discovery failed: %v\n", name, err)
+			continue
+		}
+		found[name] = ids
+	}
+	return found
 }
 
 // pricingText is the PRICING column: the pricing kind, "(unverified)" appended
@@ -96,7 +162,13 @@ func pricingText(r modelRow) string {
 // when asJSON is set. It never detects a workspace, so it works outside a
 // repository. A load or validation error, or an error from modelRows, is
 // returned unchanged.
-func runModels(stdout io.Writer, asJSON bool, xdgConfigHome, home string) error {
+//
+// For each endpoint with discover = true it also asks the server for its models
+// (discoverEndpoints, key read through getenv) and lists the ids that differ
+// from the configured model as extra rows. A discovery problem never fails the
+// command: it is one line per endpoint on stderr, the configured rows still
+// print and the error is nil.
+func runModels(stdout, stderr io.Writer, asJSON bool, xdgConfigHome, home string, getenv func(string) string) error {
 	cfg, _, err := config.Load(config.Options{
 		GlobalPath: config.GlobalPath(xdgConfigHome, home),
 		HomeDir:    home,
@@ -111,7 +183,7 @@ func runModels(stdout io.Writer, asJSON bool, xdgConfigHome, home string) error 
 	if err != nil {
 		return err
 	}
-	rows, err := modelRows(cfg, cat)
+	rows, err := modelRows(cfg, cat, discoverEndpoints(context.Background(), stderr, cfg, getenv))
 	if err != nil {
 		return err
 	}
@@ -131,6 +203,9 @@ func runModels(stdout io.Writer, asJSON bool, xdgConfigHome, home string) error 
 		roles := "-"
 		if len(r.Roles) > 0 {
 			roles = strings.Join(r.Roles, ", ")
+		}
+		if r.Discovered {
+			roles = discoveredRolesText
 		}
 		_, _ = fmt.Fprintf(tw, "%s\t%s\t%d\t%d\t%s\t%s\n",
 			r.Endpoint, r.Model, r.ContextWindow, r.MaxOutput, pricingText(r), roles)

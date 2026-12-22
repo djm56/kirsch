@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -10,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/djm56/kirsch/internal/config"
@@ -223,7 +226,7 @@ func TestModelsJSON(t *testing.T) {
 	if err := json.Unmarshal([]byte(stdout), &objects); err != nil {
 		t.Fatal(err)
 	}
-	wantKeys := []string{"context_window", "endpoint", "known", "max_output", "model", "pricing", "roles", "unverified"}
+	wantKeys := []string{"context_window", "discovered", "endpoint", "known", "max_output", "model", "pricing", "roles", "unverified"}
 	if len(objects) != len(want) {
 		t.Fatalf("got %d objects, want %d", len(objects), len(want))
 	}
@@ -236,6 +239,177 @@ func TestModelsJSON(t *testing.T) {
 		if !reflect.DeepEqual(keys, wantKeys) {
 			t.Errorf("object %d keys = %q, want %q", i, keys, wantKeys)
 		}
+	}
+}
+
+// discoverConfig is an openai-chat endpoint "lm" with discover = true at baseURL.
+func discoverConfig(baseURL, auth string) string {
+	s := "[provider.lm]\napi = \"openai-chat\"\nbase_url = \"" + baseURL + "\"\nauth = \"" + auth + "\"\n"
+	if auth == "bearer" {
+		s += "api_key_env = \"LM_TEST_KEY\"\n"
+	}
+	return s + "model = \"qwen/qwen3.5-9b\"\ndiscover = true\n"
+}
+
+// lmStudioServer serves the recorded LM Studio /v1/models body and records the
+// Authorization header of the last request ("-" when absent).
+func lmStudioServer(t *testing.T) (*httptest.Server, *atomic.Value) {
+	t.Helper()
+	body, err := os.ReadFile(filepath.Join("..", "..", "testdata", "probe", "lmstudio", "2026-12-22T0913Z", "_global", "C0-models.sse"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var auth atomic.Value
+	auth.Store("")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			http.NotFound(w, r)
+			return
+		}
+		if h := r.Header.Get("Authorization"); h != "" {
+			auth.Store(h)
+		} else {
+			auth.Store("-")
+		}
+		_, _ = w.Write(body)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &auth
+}
+
+// TestModelsDiscoveredRowsTable: an openai-chat discover endpoint on a loopback
+// httptest server lists its configured row and then the other discovered id,
+// marked "(discovered)" in ROLES, flat-priced (loopback, O34) and not in the
+// catalog. The configured row keeps Lookup's figures (unknown pricing), the
+// embedded-catalog rows around it are unchanged, nothing reaches
+// stderr, and no Authorization header is sent for auth = "none".
+func TestModelsDiscoveredRowsTable(t *testing.T) {
+	cfgHome := isolatedEnv(t)
+	srv, auth := lmStudioServer(t)
+	writeUserConfig(t, cfgHome, discoverConfig(srv.URL+"/v1", "none"))
+	stdout, stderr, err := modelsRun(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stderr != "" {
+		t.Errorf("stderr = %q, want empty", stderr)
+	}
+	if got := auth.Load(); got != "-" {
+		t.Errorf("Authorization = %q, want none sent", got)
+	}
+	fb := model.Embedded().Lookup("qwen/qwen3.5-9b")
+	w, o := strconv.Itoa(fb.ContextWindow), strconv.Itoa(fb.MaxOutput)
+	want := [][]string{
+		{"ENDPOINT", "MODEL", "WINDOW", "MAX OUTPUT", "PRICING", "ROLES"},
+		{"anthropic", "claude-sonnet-5-5", "1000000", "128000", "per_token", "-"},
+		{"lm", "qwen/qwen3.5-9b", w, o, "unknown (not in catalog)", "-"},
+		{"lm", "text-embedding-nomic-embed-text-v1.5", w, o, "flat (not in catalog)", "(discovered)"},
+		{"opencode", "minimax-m3", "512000", "131072", "per_token", "main, compact, quick"},
+	}
+	if got := tableCells(stdout); !reflect.DeepEqual(got, want) {
+		t.Errorf("table cells = %q, want %q", got, want)
+	}
+}
+
+// TestModelsDiscoveredRowsJSON: the same setup with --json gives the discovered
+// row with discovered true, empty roles and flat pricing, and the configured row
+// with discovered false.
+func TestModelsDiscoveredRowsJSON(t *testing.T) {
+	cfgHome := isolatedEnv(t)
+	srv, _ := lmStudioServer(t)
+	writeUserConfig(t, cfgHome, discoverConfig(srv.URL+"/v1", "none"))
+	stdout, _, err := modelsRun(t, "--json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []modelRow
+	if err := json.Unmarshal([]byte(stdout), &got); err != nil {
+		t.Fatal(err)
+	}
+	fb := model.Embedded().Lookup("qwen/qwen3.5-9b")
+	want := []modelRow{
+		{Endpoint: "lm", Model: "qwen/qwen3.5-9b", ContextWindow: fb.ContextWindow, MaxOutput: fb.MaxOutput, Pricing: "unknown", Roles: []string{}},
+		{Endpoint: "lm", Model: "text-embedding-nomic-embed-text-v1.5", ContextWindow: fb.ContextWindow, MaxOutput: fb.MaxOutput, Pricing: "flat", Roles: []string{}, Discovered: true},
+	}
+	var lm []modelRow
+	for _, r := range got {
+		if r.Endpoint == "lm" {
+			lm = append(lm, r)
+		}
+	}
+	if !reflect.DeepEqual(lm, want) {
+		t.Errorf("lm rows = %+v, want %+v", lm, want)
+	}
+	if !strings.Contains(stdout, "\"discovered\": true") || !strings.Contains(stdout, "\"discovered\": false") {
+		t.Errorf("stdout lacks the discovered field for both kinds of row: %q", stdout)
+	}
+}
+
+// TestModelsDiscoverBearerKey: with auth = "bearer" and the key variable set,
+// the request carries it, and the key never reaches stdout or stderr.
+func TestModelsDiscoverBearerKey(t *testing.T) {
+	cfgHome := isolatedEnv(t)
+	srv, auth := lmStudioServer(t)
+	writeUserConfig(t, cfgHome, discoverConfig(srv.URL+"/v1", "bearer"))
+	setEnv(t, "LM_TEST_KEY", "sk-lm-secret")
+	stdout, stderr, err := modelsRun(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := auth.Load(); got != "Bearer sk-lm-secret" {
+		t.Errorf("Authorization = %q", got)
+	}
+	if !strings.Contains(stdout, "text-embedding-nomic-embed-text-v1.5") {
+		t.Errorf("no discovered row: %q", stdout)
+	}
+	if strings.Contains(stdout+stderr, "sk-lm-secret") {
+		t.Error("the key reached output")
+	}
+}
+
+// TestModelsDiscoverNoKeySkipped: a bearer endpoint with no key set is not
+// asked: one stderr line names it, the configured row prints, exit 0.
+func TestModelsDiscoverNoKeySkipped(t *testing.T) {
+	cfgHome := isolatedEnv(t)
+	srv, auth := lmStudioServer(t)
+	writeUserConfig(t, cfgHome, discoverConfig(srv.URL+"/v1", "bearer"))
+	setEnv(t, "LM_TEST_KEY", "")
+	setEnv(t, "KIRSCH_LM_TEST_KEY", "")
+	stdout, stderr, err := modelsRun(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := auth.Load(); got != "" {
+		t.Errorf("a request was made: %q", got)
+	}
+	want := "kirsch: models: endpoint \"lm\": discovery skipped: no API key (set KIRSCH_LM_TEST_KEY or LM_TEST_KEY)\n"
+	if stderr != want {
+		t.Errorf("stderr = %q, want %q", stderr, want)
+	}
+	if !strings.Contains(stdout, "qwen/qwen3.5-9b") || strings.Contains(stdout, "(discovered)") {
+		t.Errorf("stdout = %q, want the configured row only", stdout)
+	}
+}
+
+// TestModelsDiscoverFailureKeepsConfiguredRows: a server that answers 500 gives
+// one stderr line naming the endpoint and the status, the configured rows still
+// print, and the command succeeds.
+func TestModelsDiscoverFailureKeepsConfiguredRows(t *testing.T) {
+	cfgHome := isolatedEnv(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "down", http.StatusInternalServerError)
+	}))
+	t.Cleanup(srv.Close)
+	writeUserConfig(t, cfgHome, discoverConfig(srv.URL+"/v1", "none"))
+	stdout, stderr, err := modelsRun(t)
+	if err != nil {
+		t.Fatalf("discovery failure failed the command: %v", err)
+	}
+	if want := "kirsch: models: endpoint \"lm\": discovery failed: HTTP 500\n"; stderr != want {
+		t.Errorf("stderr = %q, want %q", stderr, want)
+	}
+	if !strings.Contains(stdout, "qwen/qwen3.5-9b") || strings.Contains(stdout, "(discovered)") {
+		t.Errorf("stdout = %q, want the configured rows only", stdout)
 	}
 }
 

@@ -99,6 +99,15 @@ The catalog format, its keys and their validation are in
 [Configuration](configuration.md#the-model-catalog). The table of catalog rows
 for `kirsch models` is described in [Usage](usage.md#listing-your-models).
 
+An `openai-chat` endpoint with `discover = true` adds the models its server lists
+to that output. `kirsch models` asks the server (`GET <base_url>/models`, 2 second
+limit) and shows each id other than your configured `model` as a `(discovered)`
+row. If the catalog has the id, the row uses the catalog's figures. If it does not,
+the row has the fallback figures above and its pricing is `flat` for a server on
+your own machine (a loopback `base_url`, such as LM Studio on `127.0.0.1`) and
+`unknown` for a remote one. If the server cannot be reached, Kirsch prints one
+line to stderr and still lists your configured rows.
+
 ---
 
 ## Roles

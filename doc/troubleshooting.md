@@ -882,6 +882,29 @@ its summary call fails, the compaction fails with a `compaction failed:` notice,
 main is not tried, so the summary does not go to main in this case. Check the
 endpoint's key, `base_url` and `model` as in steps 1 and 3 above.
 
+### `kirsch models` shows no discovered rows
+
+**What happens.** An endpoint has `discover = true`, but `kirsch models` lists only
+its configured row. When discovery could not run, Kirsch prints one line to stderr
+for that endpoint and still exits 0:
+
+- `kirsch: models: endpoint "<name>": discovery failed: <reason>`. The reason is
+  one of: `HTTP <status>` (the server answered something other than 200; `401`
+  usually means the key is wrong or missing), `HTTP <status>: redirect refused`
+  (Kirsch follows no redirect, so set `base_url` to the final address), a timeout
+  (the server took longer than 2 seconds; start the server or load a model first),
+  a connection error (nothing is listening at `base_url`),
+  `response is not a model list` (the route is not an OpenAI-style `/models`), or
+  `response is larger than 1048576 bytes`.
+- `kirsch: models: endpoint "<name>": discovery skipped: no API key (set
+  KIRSCH_<VAR> or <VAR>)`. The endpoint has `auth = "bearer"` and neither variable
+  is set. Set one, or use `auth = "none"` for a server that needs no key.
+
+The line never holds the key. With no line, the server answered and listed no
+model other than the configured one. Discovery runs only in `kirsch models`, and
+only for an `openai-chat` endpoint; see
+[Listing your models](usage.md#listing-your-models).
+
 ### Missing ripgrep
 
 **What happens.** Without ripgrep, `search_code` uses Kirsch's own search.

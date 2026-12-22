@@ -1292,35 +1292,47 @@ func ValidateBaseURL(raw string) error {
 	}
 
 	// http is allowed only on loopback
-	// Check localhost (case-insensitive)
-	if strings.EqualFold(host, "localhost") {
+	if isLoopbackHost(host) {
 		return nil
 	}
-
-	// Try to parse as netip address
-	addr, err := netip.ParseAddr(host)
-	if err == nil {
-		// IPv4-mapped (::ffff:127.0.0.1) and zoned (::1%eth0) forms fall through:
-		// a mapped address is not Is4, and neither equals IPv6Loopback.
-		// TestValidateBaseURL and TestValidateBaseURLEdgeCases pin this.
-
-		// Check if loopback
-		if addr.Is4() {
-			// IPv4: must start with 127
-			if addr.AsSlice()[0] == 127 {
-				return nil
-			}
-		} else if addr.Is6() {
-			// IPv6: must be ::1 (IPv6 loopback)
-			if addr == netip.IPv6Loopback() {
-				return nil
-			}
-		}
+	if _, err := netip.ParseAddr(host); err == nil {
 		return fmt.Errorf("http is allowed only on loopback addresses")
 	}
 
 	// Not a valid address and not localhost
 	return fmt.Errorf("http is allowed only on localhost or loopback addresses")
+}
+
+// isLoopbackHost reports whether host, as url.Hostname returns it, is loopback
+// by the rule ValidateBaseURL applies to http: the name localhost (any case, no
+// trailing dot), an IPv4 address in 127.0.0.0/8 written as a full dotted quad,
+// or ::1. IPv4-mapped (::ffff:127.0.0.1) and zoned (::1%eth0) forms are not
+// loopback: a mapped address is not Is4, and neither equals IPv6Loopback.
+// TestValidateBaseURL and TestValidateBaseURLEdgeCases pin this.
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	if addr.Is4() {
+		return addr.AsSlice()[0] == 127
+	}
+	return addr.Is6() && addr == netip.IPv6Loopback()
+}
+
+// IsLoopbackBaseURL reports whether raw is a URL whose host is loopback under
+// exactly the rule ValidateBaseURL applies to http (see isLoopbackHost), whatever
+// the scheme. A URL that does not parse, carries userinfo or has no host is
+// false. It is the loopback fact model discovery uses for O34 pricing.
+func IsLoopbackBaseURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.User != nil {
+		return false
+	}
+	return isLoopbackHost(u.Hostname())
 }
 
 // Validate reports configuration that parses but cannot be honoured.
