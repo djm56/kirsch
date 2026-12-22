@@ -1,11 +1,19 @@
-// Command kirsch-probe probes the OpenCode Go endpoint to gather facts about
-// models, streaming, thinking blocks, caching and error handling.
+// Command kirsch-probe probes a model endpoint to record how it speaks. It has
+// two modes, chosen by -api:
+//   - anthropic-messages (the default) probes the OpenCode Go Messages endpoint:
+//     models, streaming, thinking blocks, caching and error handling.
+//   - openai-chat probes an OpenAI Chat Completions endpoint (LM Studio, Ollama,
+//     a gateway): text, tool calls, reasoning forms, usage in the final chunk
+//     and an error response. It takes no defaults for -base-url and -models, and
+//     needs -name, which names the output directory (chat.go). A key is optional
+//     on a literal loopback host, and then no auth header is sent.
 //
 // The probe is opt-in: the operator runs it in their own shell with their own
 // API key. It never runs without the -run flag, which makes this a dry-run tool
 // by default — showing the plan and request count.
 //
-// SECURITY:
+// SECURITY (the rules below hold in both modes; the chat mode's differences are
+// stated in the list):
 //   - The API key comes from the environment only: KIRSCH_OPENCODE_API_KEY
 //     first, then OPENCODE_API_KEY. Neither variable may be passed as a flag
 //     or read from a file.
@@ -24,6 +32,11 @@
 //   - The key travels in exactly one auth header, chosen by -auth: x-api-key
 //     (the default) or Authorization: Bearer. It is applied to every request.
 //   - Only fixed literal prompts are sent; nothing is read from disk.
+//   - Chat mode differs in three ways: -auth defaults to bearer; no base URL
+//     default applies, and https or a literal loopback host is still required;
+//     and a key is needed only for a non-loopback host. On loopback with no key
+//     set, no auth header is sent. Chat mode stops on 3xx, 401, 403, 429 and a
+//     gateway policy 400, but not on C4's expected 4xx.
 package main
 
 import (
@@ -49,10 +62,12 @@ func main() {
 
 type options struct {
 	run     bool
+	api     string // apiMessages or apiChat; empty means apiMessages
+	name    string // chat mode only: the target's name, the output directory's parent
 	baseURL string
 	models  []string
 	outDir  string
-	auth    string // authXAPIKey or authBearer; empty means authXAPIKey
+	auth    string // authXAPIKey or authBearer; empty means the mode's default
 	key     string
 	pause   time.Duration
 	getenv  func(string) string // for testing
@@ -147,18 +162,39 @@ func parseFlags() options {
 		baseURL    = flag.String("base-url", defaultBaseURL, "base URL for the endpoint")
 		modelsFlag = flag.String("models", defaultModels, "comma-separated list of models to probe")
 		outDir     = flag.String("out", "", "output directory (default: testdata/probe/opencode/<YYYY-MM-DDTHHMMZ> UTC)")
-		auth       = flag.String("auth", authXAPIKey, "auth header for the key: x-api-key or bearer")
+		auth       = flag.String("auth", authXAPIKey, "auth header for the key: x-api-key or bearer (default bearer with -api openai-chat)")
+		api        = flag.String("api", apiMessages, "wire format to probe: anthropic-messages or openai-chat")
+		name       = flag.String("name", "", "target name for -api openai-chat, e.g. lmstudio (names the output directory)")
 	)
 	flag.Parse()
 
 	opts := options{
 		run:     *run,
+		api:     *api,
+		name:    *name,
 		baseURL: *baseURL,
 		models:  splitModels(*modelsFlag),
 		outDir:  *outDir,
 		auth:    *auth,
 		pause:   1 * time.Second,
 		getenv:  os.Getenv,
+	}
+
+	// The defaults above belong to the Messages mode. In chat mode a flag left
+	// unset must stay unset, so that runChat can require it, and -auth falls
+	// back to the chat default (bearer) instead of x-api-key.
+	if *api == apiChat {
+		set := make(map[string]bool)
+		flag.Visit(func(f *flag.Flag) { set[f.Name] = true })
+		if !set["base-url"] {
+			opts.baseURL = ""
+		}
+		if !set["models"] {
+			opts.models = nil
+		}
+		if !set["auth"] {
+			opts.auth = ""
+		}
 	}
 
 	opts.key = lookupKey(opts.getenv)
@@ -231,8 +267,37 @@ func run(ctx context.Context, opts options, stdout io.Writer) error {
 	return redactError(runProbe(ctx, opts, redactWriter{w: stdout, key: opts.key}), opts.key)
 }
 
+// validateModelList validates model names (F11) and refuses duplicates: a
+// repeated model would overwrite its own results and double the request count.
+// Names are compared case-insensitively: output directories collide on
+// case-insensitive filesystems. Both API modes use it.
+func validateModelList(models []string) error {
+	seen := make(map[string]bool)
+	for _, model := range models {
+		if err := validateModelName(model); err != nil {
+			return err
+		}
+		folded := strings.ToLower(model)
+		if seen[folded] {
+			return fmt.Errorf("duplicate model in -models: %s (names are compared case-insensitively)", model)
+		}
+		seen[folded] = true
+	}
+	return nil
+}
+
 // runProbe is run without the redaction backstop.
 func runProbe(ctx context.Context, opts options, stdout io.Writer) error {
+	// Validate the API format first, so a typo costs nothing, then hand the
+	// chat format to its own mode. The Messages path below is unchanged.
+	api, err := resolveAPI(opts.api)
+	if err != nil {
+		return err
+	}
+	if api == apiChat {
+		return runChat(ctx, opts, stdout)
+	}
+
 	// Validate the auth mode before anything else, so a typo costs nothing.
 	auth, err := resolveAuth(opts.auth)
 	if err != nil {
@@ -261,20 +326,8 @@ func runProbe(ctx context.Context, opts options, stdout io.Writer) error {
 		}
 	}
 
-	// Validate model names (F11) and refuse duplicates: a repeated model would
-	// overwrite its own results and double the request count.
-	// Names are compared case-insensitively: output directories collide on
-	// case-insensitive filesystems.
-	seen := make(map[string]bool)
-	for _, model := range opts.models {
-		if err := validateModelName(model); err != nil {
-			return err
-		}
-		folded := strings.ToLower(model)
-		if seen[folded] {
-			return fmt.Errorf("duplicate model in -models: %s (names are compared case-insensitively)", model)
-		}
-		seen[folded] = true
+	if err := validateModelList(opts.models); err != nil {
+		return err
 	}
 
 	// Create prober and plan scenarios.
