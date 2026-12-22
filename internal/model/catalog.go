@@ -83,18 +83,24 @@ type ModelInfo struct {
 // value type with no reference fields, so a ModelInfo copy shares nothing with
 // the catalog row. The zero value means "behave as for an unknown model".
 //
-// Only BetweenTools is acted on so far (by the anthropic-messages encoder).
-// NoParallelTools, StrictTools and MaxTokensField are parsed, validated and
-// carried onto the request, but no encoder reads them yet.
+// Each flag is parsed, validated, and carried onto the request, where the
+// encoder of the model's wire format reads it:
+//   - BetweenTools: anthropic-messages only.
+//   - NoParallelTools, with tools: openai-chat sends parallel_tool_calls false;
+//     anthropic-messages sends tool_choice auto with disable_parallel_tool_use.
+//   - StrictTools, with tools: openai-chat sets function.strict on each tool;
+//     anthropic-messages does not send it (unverified there).
+//   - MaxTokensField: openai-chat only; anthropic-messages needs max_tokens.
 type Compat struct {
 	// BetweenTools opts the model in to interleaved thinking between tool calls
 	// when thinking is off: the anthropic-messages encoder then sends
 	// between_tools with effort high. Absent or false sends neither field.
 	BetweenTools bool `toml:"between_tools"`
 	// NoParallelTools asks the encoder to stop the model calling several tools
-	// in one turn.
+	// in one turn. It has an effect only when the request has tools.
 	NoParallelTools bool `toml:"no_parallel_tools"`
-	// StrictTools asks the encoder to mark tool definitions as strict.
+	// StrictTools asks the encoder to mark tool definitions as strict (openai-chat
+	// only; it has an effect only when the request has tools).
 	StrictTools bool `toml:"strict_tools"`
 	// MaxTokensField names the request field that carries the output limit:
 	// "max_tokens" (also the meaning when empty or absent) or

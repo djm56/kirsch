@@ -47,15 +47,23 @@ type Request struct {
 // across). It names no vendor: each encoder reads the flags that mean something
 // on its wire format, and ignores the others.
 //
-// Only BetweenTools is acted on so far (the anthropic-messages encoder). The
-// other three are parsed and carried, and no encoder reads them yet.
+// What each flag does, per wire format:
+//   - BetweenTools: anthropic-messages only.
+//   - NoParallelTools, with tools only: openai-chat sends parallel_tool_calls
+//     false; anthropic-messages sends tool_choice auto with
+//     disable_parallel_tool_use true.
+//   - StrictTools, with tools only: openai-chat sets function.strict true on
+//     each tool; anthropic-messages does not send it (strict tool use there is
+//     unverified).
+//   - MaxTokensField: openai-chat writes the limit under that name;
+//     anthropic-messages ignores it and always writes max_tokens.
 type Compat struct {
 	// BetweenTools: with thinking off, send between_tools and effort high
 	// (anthropic-messages).
 	BetweenTools bool
 	// NoParallelTools: do not let the model call several tools in one turn.
 	NoParallelTools bool
-	// StrictTools: mark tool definitions as strict.
+	// StrictTools: mark tool definitions as strict (openai-chat).
 	StrictTools bool
 	// MaxTokensField is the request field that carries the output limit:
 	// "max_tokens" (also the meaning when empty) or "max_completion_tokens".

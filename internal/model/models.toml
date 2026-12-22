@@ -20,10 +20,15 @@
 # or a bad value fails at load:
 #   between_tools     = true   anthropic-messages: with thinking off, send
 #                              between_tools and effort "high"
-#   no_parallel_tools = true   carried on the request; not yet acted on
-#   strict_tools      = true   carried on the request; not yet acted on
+#   no_parallel_tools = true   with tools: openai-chat sends parallel_tool_calls
+#                              false; anthropic-messages sends tool_choice auto
+#                              with disable_parallel_tool_use true
+#   strict_tools      = true   with tools: openai-chat sets function.strict true
+#                              on each tool; anthropic-messages ignores it
 #   max_tokens_field  = "max_tokens" or "max_completion_tokens"
-#                              carried on the request; not yet acted on
+#                              openai-chat writes the output limit under that
+#                              name; anthropic-messages ignores it (it needs
+#                              max_tokens)
 # A model with no [model.compat] table, an unknown model included, gets none of
 # them. A user row replaces the whole embedded row, compat included, so a user
 # row for claude-sonnet-5-5, claude-opus-5-5 or claude-fable-5-1 must repeat

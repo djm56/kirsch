@@ -352,8 +352,10 @@ user-defined endpoint must set `api_key_env`:
 ## Addendum — 2026-12-22 (m7-d5, mission 2026-12-22-kirsch-m7-d5-compat-flags)
 
 This addendum records a change made after the decision above. The original text
-is kept as written; where the two disagree, this addendum governs. The record is
-the operator's decision D-m7-d5-between-tools-opt-in, 2026-12-22, in *Milestone 7
+is kept as written; where the two disagree, this addendum governs. There is no
+change record in the form of the earlier addenda: no plan §11 amendment covers
+this addendum, and the amendment log ends at amendment 120. The record is the
+operator's decision D-m7-d5-between-tools-opt-in, 2026-12-22, in *Milestone 7
 — decisions recorded* in `plan/PROGRESS.md`.
 
 **Where the thinking-`off` set lives.** The paragraph "Thinking `off` is decided
@@ -367,3 +369,17 @@ catalog does not know included, still gets no `thinking` field and no
 `output_config` field at `off`. A user `models.toml` row replaces the whole
 built-in row, so a user row for one of the three ids must repeat
 `between_tools = true` (D-m7-d5-user-row-compat).
+
+**The other compat flags, per wire format** (D-m7-d5-per-wire-effects). The
+`anthropic-messages` encoder also reads two of them, and the original text above
+says nothing of either:
+
+- `no_parallel_tools`, only when the request has tools: the body gains
+  `"tool_choice": {"type": "auto", "disable_parallel_tool_use": true}`. Without
+  the flag no `tool_choice` is sent, and the API's default is `auto`, so only
+  parallelism changes.
+- `strict_tools` is not sent on this wire. The Messages API's strict tool use is
+  newer than the verification recorded in this ADR, and which requests it needs
+  has not been confirmed. This is a named assumption, not a fact about the API.
+- `max_tokens_field` is ignored on this wire: the Messages API requires
+  `max_tokens`, so the encoder always writes it.

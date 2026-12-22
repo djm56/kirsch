@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"github.com/djm56/kirsch/internal/model"
 	"github.com/djm56/kirsch/internal/provider"
 	"github.com/djm56/kirsch/internal/provider/anthropic"
+	"github.com/djm56/kirsch/internal/provider/openaichat"
 )
 
 // compatRows is a user catalog with two rows that carry different compat, for
@@ -185,4 +187,63 @@ func TestAppRequestBytesUnchanged(t *testing.T) {
 			t.Errorf("thinking = %q, output_config = %q, want both absent", th, oc)
 		}
 	})
+
+	// A catalog-known row with no compat flag must give the bytes a request built
+	// by hand with zero compat gives, in both encoders, with tools and a system
+	// block, at every thinking level. This is the cross-check that the flags
+	// added in m7-d5 (no_parallel_tools, strict_tools, max_tokens_field) leave
+	// such a row alone.
+	schema := json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"}}}`)
+	withTools := oneTurn()
+	withTools.System = "be brief"
+	withTools.Tools = []agent.ToolSpec{{Name: "read_file", Description: "Read a file", InputSchema: schema}}
+	for _, id := range []string{"claude-haiku-4-5-20251001", "minimax-m3"} {
+		if !model.Embedded().Lookup(id).Known {
+			t.Fatalf("%s is not a catalog row; the subtest needs a known row", id)
+		}
+		if c := model.Embedded().Lookup(id).Compat; c != (model.Compat{}) {
+			t.Fatalf("%s carries compat %+v; the subtest needs a row without any flag", id, c)
+		}
+		for _, lvl := range []provider.ThinkingLevel{provider.ThinkingOff, provider.ThinkingLow, provider.ThinkingMedium, provider.ThinkingHigh} {
+			t.Run(id+"/"+lvl.String()+"/known row without flags", func(t *testing.T) {
+				sp := &scriptProvider{events: []provider.StreamEvent{evDone()}}
+				pm := &providerModel{p: sp, model: id, thinking: lvl}
+				if err := pm.Stream(context.Background(), withTools, func(agent.Event) {}); err != nil {
+					t.Fatalf("Stream: %v", err)
+				}
+				if len(sp.reqs) != 1 {
+					t.Fatalf("provider got %d requests, want 1", len(sp.reqs))
+				}
+				// By hand: no catalog lookup, no Compat.
+				hand := provider.Request{
+					Model: id, MaxTokens: 100, Thinking: lvl,
+					System:   []provider.SystemBlock{{Text: "be brief"}},
+					Tools:    []provider.ToolDef{{Name: "read_file", Description: "Read a file", InputSchema: schema}},
+					Messages: sp.reqs[0].Messages,
+				}
+				gotA, err := anthropic.EncodeRequest(sp.reqs[0], anthropic.EncodeOptions{})
+				if err != nil {
+					t.Fatalf("anthropic EncodeRequest: %v", err)
+				}
+				wantA, err := anthropic.EncodeRequest(hand, anthropic.EncodeOptions{})
+				if err != nil {
+					t.Fatalf("anthropic EncodeRequest (by hand): %v", err)
+				}
+				if !bytes.Equal(gotA, wantA) {
+					t.Errorf("anthropic body differs\n got: %s\nwant: %s", gotA, wantA)
+				}
+				gotC, err := openaichat.EncodeRequest(sp.reqs[0])
+				if err != nil {
+					t.Fatalf("openaichat EncodeRequest: %v", err)
+				}
+				wantC, err := openaichat.EncodeRequest(hand)
+				if err != nil {
+					t.Fatalf("openaichat EncodeRequest (by hand): %v", err)
+				}
+				if !bytes.Equal(gotC, wantC) {
+					t.Errorf("openai-chat body differs\n got: %s\nwant: %s", gotC, wantC)
+				}
+			})
+		}
+	}
 }

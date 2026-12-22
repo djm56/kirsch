@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **A `[model.compat]` table in the model catalog.** A `models.toml` row may set `between_tools`, `no_parallel_tools` and `strict_tools` (booleans) and `max_tokens_field` (`"max_tokens"` or `"max_completion_tokens"`). Kirsch checks each key and value when it reads the file, and an unknown key or a bad value stops startup.
+- **A `[model.compat]` table in the model catalog.** A `models.toml` row may set `between_tools`, `no_parallel_tools` and `strict_tools` (booleans) and `max_tokens_field` (`"max_tokens"` or `"max_completion_tokens"`). Kirsch checks each key and value when it reads the file, and an unknown key or a bad value stops startup. `between_tools` makes an `anthropic-messages` endpoint send `thinking.type = "between_tools"` at thinking off. `no_parallel_tools`, when the request has tools, sends `parallel_tool_calls: false` on `openai-chat` and `tool_choice` `auto` with `disable_parallel_tool_use` on `anthropic-messages`. `strict_tools`, when the request has tools, sets `strict: true` on each tool on `openai-chat`; `anthropic-messages` does not send it. `max_tokens_field = "max_completion_tokens"` sends the output limit under that name on `openai-chat`; `anthropic-messages` ignores it and always sends `max_tokens`. A model with no flags gets the same request as before.
 
 ### Changed
 

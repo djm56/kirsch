@@ -40,3 +40,44 @@ Once this ADR is accepted, Kirsch adopts the following.
 - **Fixtures decide the detail.** The Chat-format behaviour is unverified until m7-d1 records real streams from the servers it names. Until then, the decode rules are what the plan says, not what a server does.
 - **Compat flag set may grow.** The plan names these flags "at least", so the set may grow. Any further flag is a catalog change, and its test needs a fixture.
 - Re-read against the code before the milestone that builds it. M7 builds on the catalog and role types that M6 reshapes.
+
+## Addendum — 2026-12-22 (m7-d5, mission 2026-12-22-kirsch-m7-d5-compat-flags)
+
+This addendum records a change made after the decision above. The original text
+is kept as written; where the two disagree, this addendum governs. There is no
+change record in the form of the earlier addenda: no plan §11 amendment covers
+this addendum, and the amendment log ends at amendment 120. The record is the
+operator's decisions D-m7-d5-between-tools-opt-in and D-m7-d5-typed-compat, and
+the design choice D-m7-d5-per-wire-effects, 2026-12-22, in *Milestone 7 —
+decisions recorded* in `plan/PROGRESS.md`.
+
+**Decision 2, the flag names and the Haiku row.** Decision 2 lists
+`no_between_tools` among the planned flags, and says the Haiku `between_tools`
+rejection "becomes a compat row". Neither holds as written:
+
+- The flag is the opt-in `between_tools`, not the deny-list `no_between_tools`
+  (D-m7-d5-between-tools-opt-in). It is set on the `claude-sonnet-5-5`,
+  `claude-opus-5-5` and `claude-fable-5-1` rows. A model without it, an unknown
+  one included, gets no thinking field at `off`.
+- Haiku gets no row flag. Without `between_tools` it is already sent no thinking
+  field at `off`, so there is nothing to opt out of.
+- Compat is typed (D-m7-d5-typed-compat): `between_tools`, `no_parallel_tools`
+  and `strict_tools` are booleans, and `max_tokens_field` is `"max_tokens"` or
+  `"max_completion_tokens"`. An unknown key or a bad value fails at load.
+
+**Per-wire effects** (D-m7-d5-per-wire-effects). Each encoder reads the flags that
+mean something on its wire and ignores the others. A model with no compat gets
+the request it got before.
+
+| Flag | openai-chat | anthropic-messages |
+|---|---|---|
+| `between_tools` | not read | at thinking `off`, sends `thinking.type = "between_tools"` and effort `high` |
+| `no_parallel_tools` | with tools, `parallel_tool_calls: false` | with tools, `tool_choice: {"type": "auto", "disable_parallel_tool_use": true}` |
+| `strict_tools` | with tools, `strict: true` in each tool's `function` object | no-op: not sent |
+| `max_tokens_field` | writes the limit as `max_tokens` or `max_completion_tokens`, never both | no-op: `max_tokens` is always written |
+
+The two `anthropic-messages` no-ops are deliberate. The Messages API's strict
+tool use is newer than ADR 0008's verification, and which requests it needs has
+not been confirmed, so `strict_tools` is not sent: a named assumption, not a
+fact about the API. The Messages API requires `max_tokens`, so `max_tokens_field`
+has nothing to choose.

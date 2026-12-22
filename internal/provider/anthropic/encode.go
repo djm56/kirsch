@@ -90,6 +90,19 @@ func validateRequest(req provider.Request) error {
 }
 
 // encodeMessages builds the request map and encodes it as JSON.
+//
+// Compat flags (req.Compat) read here, besides BetweenTools (see
+// encodeThinkingFields):
+//   - NoParallelTools: with tools, adds
+//     "tool_choice": {"type":"auto","disable_parallel_tool_use":true}. No
+//     tool_choice is sent otherwise, and the API's default is auto, so only
+//     parallelism changes. With no tools nothing is added.
+//   - StrictTools: a documented no-op. The Messages API's strict tool use is
+//     newer than ADR 0008's verification, and which requests it needs has not
+//     been confirmed (an assumption, not a fact about the API), so the encoder
+//     does not send it.
+//   - MaxTokensField: a documented no-op. The Messages API requires max_tokens,
+//     so the encoder always writes max_tokens.
 func encodeMessages(req provider.Request, opts EncodeOptions) ([]byte, error) {
 	reqMap := map[string]interface{}{
 		"model":      req.Model,
@@ -140,6 +153,14 @@ func encodeMessages(req provider.Request, opts EncodeOptions) ([]byte, error) {
 			}
 		}
 		reqMap["tools"] = tools
+		if req.Compat.NoParallelTools {
+			// "auto" is the API's default when tool_choice is absent, so this
+			// changes only whether several tools may be called in one turn.
+			reqMap["tool_choice"] = map[string]interface{}{
+				"type":                      "auto",
+				"disable_parallel_tool_use": true,
+			}
+		}
 	}
 
 	encodeThinkingFields(reqMap, req.Compat, req.Thinking)

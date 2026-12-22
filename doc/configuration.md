@@ -844,9 +844,9 @@ works as the `[compaction]` rule above does.
 Kirsch carries a built-in table of models: each model's context window, output
 limit and pricing. Your `models.toml` file adds rows to that table, or replaces
 a built-in row with the same `id`. A replacement replaces the whole row, the
-`[model.compat]` table included, so write every field the row needs. Kirsch reads the file when it starts. How the
-catalog is used to size requests is explained in
-[Providers and models](providers.md#the-model-catalog).
+`[model.compat]` table included, so write every field the row needs. Kirsch
+reads the file when it starts. How the catalog is used to size requests is
+explained in [Providers and models](providers.md#the-model-catalog).
 
 Each row is a `[[model]]` table. Rates are USD per million tokens. Kirsch
 checks each key as follows:
@@ -928,15 +928,19 @@ checked. Leaving it out marks the row as verified.
 A row may hold a `[model.compat]` table of flags for a model's quirks. Each key
 has a type, and Kirsch checks it when it reads the file:
 
-| Key | Type | Valid values | What it does today |
+| Key | Type | Valid values | What it does |
 |---|---|---|---|
-| `between_tools` | boolean | `true` or `false` | On an `anthropic-messages` endpoint with thinking set to off, sends `thinking.type = "between_tools"` with effort high. Without it, no thinking field is sent at off. |
-| `no_parallel_tools` | boolean | `true` or `false` | Accepted and checked, but not yet acted on. |
-| `strict_tools` | boolean | `true` or `false` | Accepted and checked, but not yet acted on. |
-| `max_tokens_field` | string | `"max_tokens"` or `"max_completion_tokens"` | Accepted and checked, but not yet acted on. |
+| `between_tools` | boolean | `true` or `false` | On an `anthropic-messages` endpoint with thinking set to off, sends `thinking.type = "between_tools"` with effort high. Without it, no thinking field is sent at off. An `openai-chat` endpoint ignores it. |
+| `no_parallel_tools` | boolean | `true` or `false` | Stops the model calling several tools in one turn. Applies only when the request has tools; with none, the request is unchanged. On `openai-chat`, sends `parallel_tool_calls: false`. On `anthropic-messages`, sends `tool_choice: {"type": "auto", "disable_parallel_tool_use": true}`. Without a flag, Kirsch sends no `tool_choice`, and the API's default is `auto`, so only parallelism changes. |
+| `strict_tools` | boolean | `true` or `false` | Applies only when the request has tools. On `openai-chat`, sets `strict: true` inside the `function` object of each tool. On `anthropic-messages`, it does nothing: Kirsch does not send it. The Messages API's strict tool use is newer than the checks recorded in ADR 0008, and which requests it needs has not been confirmed, so this is an assumption, not a known fact about that API. |
+| `max_tokens_field` | string | `"max_tokens"` or `"max_completion_tokens"` | On `openai-chat`, names the request field that carries the output limit. `"max_completion_tokens"` sends the limit as `max_completion_tokens` and not as `max_tokens`; Kirsch never sends both. `"max_tokens"`, or no key, sends `max_tokens`. The field is written only when the limit is above 0. On `anthropic-messages`, it does nothing: that API requires `max_tokens`, so Kirsch always sends `max_tokens`. |
 
-An unknown compat key, or a value of the wrong type or outside the valid values,
-stops startup with an error that names the file.
+A model with no `[model.compat]` table, or one Kirsch does not know, gets none of
+these changes: its requests are the same as before the flags existed.
+
+An unknown compat key, or a value of the wrong type, stops startup with an error
+that names the file and the key. A `max_tokens_field` outside the valid values
+stops startup with an error that names the file, the key and the value you wrote.
 
 The built-in rows for `claude-sonnet-5-5`, `claude-opus-5-5` and
 `claude-fable-5-1` set `between_tools = true`. Because a replacement row replaces
