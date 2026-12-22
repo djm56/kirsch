@@ -411,6 +411,68 @@ func TestNewDiscoveryCacheNilFetchUsesDiscover(t *testing.T) {
 	}
 }
 
+// TestValidDiscoveredID: entry point ValidDiscoveredID. Ids that real servers
+// send pass, including one at the length limit; an id over the limit, with a
+// space (ASCII or not), a control character, a non-printing format character or
+// invalid UTF-8, and the empty id, are refused. The passing rows are the controls
+// for the refusing ones.
+func TestValidDiscoveredID(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		id   string
+		want bool
+	}{
+		{"plain", "claude-sonnet-5-5", true},
+		{"slash and dot", "qwen/qwen3.5-9b", true},
+		{"colon", "models/gemini:1.5-pro", true},
+		{"non-ASCII letters", "modèle-é", true},
+		{"at the limit", strings.Repeat("a", MaxDiscoveredIDBytes), true},
+		{"over the limit", strings.Repeat("a", MaxDiscoveredIDBytes+1), false},
+		{"empty", "", false},
+		{"space", "foo bar", false},
+		{"fake current marker", "foo                    (current)", false},
+		{"leading space", " foo", false},
+		{"non-breaking space", "foo" + string(rune(0xa0)) + "bar", false},
+		{"tab", "foo\tbar", false},
+		{"newline", "foo\nbar", false},
+		{"escape", "foo\x1b[31m", false},
+		{"DEL", "foo\x7f", false},
+		{"C1 control", "foo\u0085", false},
+		{"bidi override", "foo" + string(rune(0x202e)) + "bar", false},
+		{"zero-width space", "foo" + string(rune(0x200b)) + "bar", false},
+		{"invalid UTF-8", "foo\xffbar", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ValidDiscoveredID(tc.id); got != tc.want {
+				t.Errorf("ValidDiscoveredID(%q) = %v, want %v", tc.id, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestFilterDiscoveredIDs: entry point FilterDiscoveredIDs. Valid ids are kept in
+// order, each refused id is counted, an empty id is dropped without a count, and
+// the input slice is left as it was.
+func TestFilterDiscoveredIDs(t *testing.T) {
+	in := []string{"a", "bad id", "", "b", strings.Repeat("x", MaxDiscoveredIDBytes+1), "c\x1b"}
+	orig := append([]string(nil), in...)
+
+	kept, skipped := FilterDiscoveredIDs(in)
+
+	if want := []string{"a", "b"}; !reflect.DeepEqual(kept, want) {
+		t.Errorf("kept = %q, want %q", kept, want)
+	}
+	if skipped != 3 {
+		t.Errorf("skipped = %d, want 3 (space, too long, escape)", skipped)
+	}
+	if !reflect.DeepEqual(in, orig) {
+		t.Errorf("the input was changed: %q", in)
+	}
+	if kept, skipped := FilterDiscoveredIDs(nil); len(kept) != 0 || skipped != 0 {
+		t.Errorf("FilterDiscoveredIDs(nil) = %q, %d; want nothing", kept, skipped)
+	}
+}
+
 // TestDiscoveredInfo: an id the catalog lacks is Known false with flat pricing
 // on loopback and unknown pricing elsewhere (O34); a catalog id keeps its row.
 func TestDiscoveredInfo(t *testing.T) {

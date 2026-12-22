@@ -18,7 +18,7 @@ func TestRecordModelChangedWritesTheEvent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	s.RecordModelChanged("backup", "minimax-m3")
+	s.RecordModelChanged("backup", "minimax-m3", false)
 	if err := s.Flush(); err != nil {
 		t.Fatalf("Flush: %v", err)
 	}
@@ -32,6 +32,54 @@ func TestRecordModelChangedWritesTheEvent(t *testing.T) {
 	const want = `{"v":1,"type":"model_changed","endpoint":"backup","model":"minimax-m3"}` + "\n"
 	if string(raw) != want {
 		t.Errorf("log = %q, want %q", raw, want)
+	}
+}
+
+// TestModelChangedDiscoveredFlag: entry points Store.RecordModelChanged and
+// LoadModelChoice. A discovered choice writes "discovered":true and loads back
+// with Discovered set; a configured choice writes no such key and loads back
+// with it false; a line from before the flag existed (no key) loads with it
+// false, so it is never restored as an override.
+func TestModelChangedDiscoveredFlag(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "session.jsonl")
+	s, err := New(path, WithCadence(time.Hour))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	s.RecordModelChanged("lan", "qwen-x", true)
+	if err := s.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = `{"v":1,"type":"model_changed","endpoint":"lan","model":"qwen-x","discovered":true}` + "\n"
+	if string(raw) != want {
+		t.Errorf("log = %q, want %q", raw, want)
+	}
+	got, ok, err := LoadModelChoice(path)
+	if err != nil || !ok {
+		t.Fatalf("LoadModelChoice ok=%v err=%v", ok, err)
+	}
+	if w := (ModelChoice{Endpoint: "lan", Model: "qwen-x", Discovered: true}); got != w {
+		t.Errorf("choice = %+v, want %+v", got, w)
+	}
+
+	old := filepath.Join(dir, "old.jsonl")
+	if err := os.WriteFile(old, []byte(`{"v":1,"type":"model_changed","endpoint":"lan","model":"qwen-x"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, ok, err = LoadModelChoice(old)
+	if err != nil || !ok {
+		t.Fatalf("LoadModelChoice(old) ok=%v err=%v", ok, err)
+	}
+	if got.Discovered {
+		t.Errorf("a line with no discovered key loaded Discovered = true")
 	}
 }
 
@@ -51,9 +99,9 @@ func TestLoadModelChoiceReturnsTheLastEvent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	s.RecordModelChanged("first", "m1")
+	s.RecordModelChanged("first", "m1", false)
 	s.Record(agent.RecordAppend, userText("hi"))
-	s.RecordModelChanged("second", "m2")
+	s.RecordModelChanged("second", "m2", false)
 	if err := s.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -78,7 +126,7 @@ func TestResumeIgnoresModelChanged(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	s.RecordModelChanged("backup", "m")
+	s.RecordModelChanged("backup", "m", false)
 	s.Record(agent.RecordAppend, userText("one"))
 	if err := s.Close(); err != nil {
 		t.Fatalf("Close: %v", err)

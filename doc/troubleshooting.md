@@ -899,6 +899,11 @@ for that endpoint and still exits 0:
 - `kirsch: models: endpoint "<name>": discovery skipped: no API key (set
   KIRSCH_<VAR> or <VAR>)`. The endpoint has `auth = "bearer"` and neither variable
   is set. Set one, or use `auth = "none"` for a server that needs no key.
+- `kirsch: models: endpoint "<name>": skipped <N> model ids: too long or containing
+  spaces or control characters`. The server answered, and <N> of its ids were left
+  out because each is over 256 bytes or holds a space or a control character. The
+  other ids are listed. Such an id cannot be used by name here; fix the id on the
+  server if you need it.
 
 The line never holds the key. With no line, the server answered and listed no
 model other than the configured one. Discovery runs in `kirsch models` and in the
@@ -910,7 +915,9 @@ for <endpoint>: <reason>`, with the same reasons, and the configured rows stay i
 list. An endpoint that needs a key and has none is left out of `/model` entirely, so
 it gives no notice. A failure is not remembered: open `/model` again once the server
 is up. A server that is slow to answer adds its rows up to 2 seconds after the list
-opens; the list is usable meanwhile.
+opens; the list is usable meanwhile. Ids left out as above give one notice per
+endpoint, `skipped <N> model ids from <endpoint>: too long or containing spaces or
+control characters`.
 
 ### Missing ripgrep
 
@@ -1126,6 +1133,14 @@ Kirsch then uses `<main>`, which is `[models].main` for the session. The reason 
 `no such endpoint` when the endpoint is no longer in your config, or `no API key`
 when its key variable is not set in the shell you started Kirsch from.
 
+When `kirsch resume` runs a different model on the same endpoint, check two things.
+A model you picked from the discovered rows is restored only while the endpoint
+still has `discover = true`; without it the endpoint runs its configured `model`.
+And a session you started before Kirsch recorded the choice as discovered (an
+earlier version) always resumes on the configured `model`. If you edited the
+endpoint's `model` since the session ran, the resumed session uses the edited one:
+the config wins over the recorded line, and no notice is shown.
+
 **What to do.**
 
 - For the empty list, set the endpoint's key variable in the shell you start
@@ -1137,6 +1152,8 @@ when its key variable is not set in the shell you started Kirsch from.
   choice still stands and the resume restores it.
 - For `no such endpoint`, the name is no longer under `[provider]` in your config.
   Add it back, or pick another endpoint with `/model`.
+- For a resumed session on the wrong model of a `discover = true` endpoint, pick the
+  model again with `/model`, or set the endpoint's `model` in your config.
 - To change the default for every start, edit `[models].main` in your global config
   file. `--model` on the command line picks the endpoint for that start and for the
   session it resumes, and a later `kirsch resume` keeps it.

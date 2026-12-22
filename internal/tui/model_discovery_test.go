@@ -128,10 +128,10 @@ func TestModelDiscoveryAddsRowsToTheOpenPicker(t *testing.T) {
 	want := []string{
 		"anthropic/claude-sonnet-5-5",
 		"local/loc-model",
-		"local/qwen-x" + discoveredMarker,
-		"local/qwen-y" + discoveredMarker,
+		"local/qwen-x",
+		"local/qwen-y",
 		"opencode/minimax-m3",
-		"opencode/other" + discoveredMarker,
+		"opencode/other",
 	}
 	if !reflect.DeepEqual(m.modal.Lines, want) {
 		t.Errorf("picker lines = %q, want %q", m.modal.Lines, want)
@@ -201,6 +201,82 @@ func TestModelDiscoveryNeutralisesServerText(t *testing.T) {
 	m = drive(m, ModelChangedMsg{Endpoint: "local", Model: hostileID, ContextWindow: 8000})
 	if hasControl(m.status.Model) || !strings.Contains(m.status.Model, "evil") {
 		t.Errorf("status model = %q, want the id with no control character", m.status.Model)
+	}
+}
+
+// TestPickerRowCutKeepsTheDiscoveredMarker: entry point /model typed into the
+// composer on a 40-column terminal. A discovered row whose id is too long is cut
+// in the label and keeps " (discovered)" whole, and keeps both markers whole when
+// it is also the current row. The control is a short discovered row, which is not
+// cut and carries its marker. An id cannot push a marker off the row.
+func TestPickerRowCutKeepsTheDiscoveredMarker(t *testing.T) {
+	var applied []string
+	long := strings.Repeat("x", 60)
+	choices := []ModelChoice{
+		{Endpoint: "local", Model: "loc-model"},
+		{Endpoint: "local", Model: "cur" + long, Current: true, Discovered: true},
+		{Endpoint: "local", Model: "oth" + long, Discovered: true},
+		{Endpoint: "local", Model: "short", Discovered: true},
+	}
+	m := pickerModel(choices, &applied, nil, nil)
+	m = drive(m, tea.WindowSizeMsg{Width: 40, Height: 24})
+	m = openedPicker(t, m)
+	view := m.View()
+
+	// The modal is narrower than the terminal, so the label's visible part is
+	// short; the rows are found by their markers, not by their text.
+	if got := headLine(view, discoveredMarker+" (current)"); !strings.Contains(got, m.gly.Trunc+discoveredMarker+" (current)") {
+		t.Errorf("current discovered row = %q, want the label cut and both markers whole after %q\n%s", got, m.gly.Trunc, view)
+	}
+	var marked []string
+	for _, line := range strings.Split(view, "\n") {
+		if strings.Contains(line, discoveredMarker) && !strings.Contains(line, "(current)") {
+			marked = append(marked, line)
+		}
+	}
+	if len(marked) != 2 {
+		t.Fatalf("discovered rows that are not current = %q, want two\n%s", marked, view)
+	}
+	if !strings.Contains(marked[0], m.gly.Trunc+discoveredMarker) {
+		t.Errorf("long discovered row = %q, want the label cut and the marker whole", marked[0])
+	}
+	if !strings.Contains(marked[1], "local/short"+discoveredMarker) || strings.Contains(marked[1], m.gly.Trunc) {
+		t.Errorf("control: short discovered row = %q, want it whole with its marker", marked[1])
+	}
+	if got := headLine(view, "local/loc-model"); got == "" || strings.Contains(got, "(discovered)") {
+		t.Errorf("control: configured row = %q, want it listed with no discovered marker", got)
+	}
+}
+
+// TestModelDiscoverySkipNotice: entry point ModelDiscoveredMsg through Update. An
+// endpoint that had ids skipped gets one notice naming it and the count, with the
+// reason; the endpoint name is cleaned of control characters; an answer with no
+// skip adds none.
+func TestModelDiscoverySkipNotice(t *testing.T) {
+	var applied []string
+	var models [][2]string
+	calls := 0
+	result := ModelDiscovery{Skipped: []ModelDiscoverySkip{{Endpoint: "local", Count: 3}, {Endpoint: "re\x1b[31mmote", Count: 1}}}
+	m := discoveringModel(pickChoices, result, &applied, &models, &calls)
+	m, cmd := submitSlash(t, m, "/model")
+	m = drive(m, runDiscovery(t, cmd))
+
+	got := noticeTexts(m)
+	if len(got) != 2 || got[0] != "skipped 3 model ids from local: too long or containing spaces or control characters" ||
+		!strings.HasPrefix(got[1], "skipped 1 model ids from ") || !strings.HasSuffix(got[1], ": "+skippedIDsReason) {
+		t.Fatalf("notices = %q, want one skip line per endpoint", got)
+	}
+	for _, n := range got {
+		if hasControl(n) {
+			t.Errorf("skip notice %q holds a control character", n)
+		}
+	}
+
+	m2 := discoveringModel(pickChoices, ModelDiscovery{}, &applied, &models, &calls)
+	m2, cmd2 := submitSlash(t, m2, "/model")
+	m2 = drive(m2, runDiscovery(t, cmd2))
+	if got := noticeTexts(m2); len(got) != 0 {
+		t.Errorf("control: an answer with no skip shows notices %q", got)
 	}
 }
 

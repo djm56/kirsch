@@ -726,13 +726,16 @@ func wireCallbacks(m *tui.Model, a *app.App, log *telemetry.Logger) {
 	// GET /v1/models on the endpoints that set discover = true, cached for the
 	// run. It blocks for up to 2 s, which is why the TUI calls it from a tea.Cmd.
 	m.DiscoverModels = func() tui.ModelDiscovery {
-		choices, failures := a.DiscoverChoices()
+		choices, failures, skips := a.DiscoverChoices()
 		var out tui.ModelDiscovery
 		for _, c := range choices {
 			out.Choices = append(out.Choices, tui.ModelChoice{Endpoint: c.Endpoint, Model: c.Model, Current: c.Current, Discovered: c.Discovered})
 		}
 		for _, f := range failures {
 			out.Failures = append(out.Failures, tui.ModelDiscoveryFailure{Endpoint: f.Endpoint, Reason: f.Reason})
+		}
+		for _, s := range skips {
+			out.Skipped = append(out.Skipped, tui.ModelDiscoverySkip{Endpoint: s.Endpoint, Count: s.Count})
 		}
 		return out
 	}

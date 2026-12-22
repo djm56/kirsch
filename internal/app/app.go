@@ -2111,6 +2111,13 @@ type DiscoveryFailure struct {
 	Reason   string
 }
 
+// DiscoverySkip is one endpoint some of whose discovered ids were left out
+// (model.FilterDiscoveredIDs): its name and how many.
+type DiscoverySkip struct {
+	Endpoint string
+	Count    int
+}
+
 // usableOnKeyGrounds reports whether the endpoint ep is one /model may offer and
 // SetMainEndpoint accepts on key grounds: it needs no key (auth none), or its key
 // resolves through getenv.
@@ -2161,8 +2168,12 @@ func (a *App) ModelChoices() []Choice {
 
 // DiscoverChoices asks every endpoint with discover = true that is usable on key
 // grounds (usableOnKeyGrounds, as ModelChoices) for the models it serves, and
-// returns them as Discovered rows, grouped by endpoint in name order, and one
-// failure per endpoint whose request failed. The endpoints are asked at the same
+// returns them as Discovered rows, grouped by endpoint in name order, one
+// failure per endpoint whose request failed, and one skip per endpoint that sent
+// ids it left out. An id is offered only if model.ValidDiscoveredID accepts it
+// (not over model.MaxDiscoveredIDBytes, no space or control character), the same
+// rule `kirsch models` applies, so the two list the same ids; the cache holds the
+// ids as the server sent them and the rule is applied on every call. The endpoints are asked at the same
 // time, so the call takes about as long as the slowest one (model.DiscoverTimeout,
 // 2 s, at most) and never the sum. It blocks, so the caller runs it off the
 // Bubble Tea event loop (the TUI calls it only from a tea.Cmd).
@@ -2173,7 +2184,7 @@ func (a *App) ModelChoices() []Choice {
 // for the model in use (SetMainModel) is marked current. The requests end when the
 // App's root context does. An endpoint that needs a key and has none is not asked
 // and gives no failure, as ModelChoices leaves it out.
-func (a *App) DiscoverChoices() ([]Choice, []DiscoveryFailure) {
+func (a *App) DiscoverChoices() ([]Choice, []DiscoveryFailure, []DiscoverySkip) {
 	getenv := a.envLookup()
 	current := a.mainEndpoint()
 	a.mu.Lock()
@@ -2210,13 +2221,18 @@ func (a *App) DiscoverChoices() ([]Choice, []DiscoveryFailure) {
 
 	var choices []Choice
 	var failures []DiscoveryFailure
+	var skips []DiscoverySkip
 	for i, name := range names {
 		if answers[i].err != nil {
 			failures = append(failures, DiscoveryFailure{Endpoint: name, Reason: answers[i].err.Error()})
 			continue
 		}
 		configured := a.cfg.Provider.Endpoints[name].Model
-		for _, id := range answers[i].ids {
+		ids, skipped := model.FilterDiscoveredIDs(answers[i].ids)
+		if skipped > 0 {
+			skips = append(skips, DiscoverySkip{Endpoint: name, Count: skipped})
+		}
+		for _, id := range ids {
 			if id == "" || id == configured {
 				continue
 			}
@@ -2228,7 +2244,7 @@ func (a *App) DiscoverChoices() ([]Choice, []DiscoveryFailure) {
 			})
 		}
 	}
-	return choices, failures
+	return choices, failures, skips
 }
 
 // SetMainEndpoint makes name the main endpoint for the rest of this run; the
@@ -2338,7 +2354,7 @@ func (a *App) setMain(name, modelID string) error {
 		if modelID != "" {
 			recorded = modelID
 		}
-		store.RecordModelChanged(name, recorded)
+		store.RecordModelChanged(name, recorded, modelID != "")
 	}
 	// opMu is held, so NewSession cannot bump the generation under us: the
 	// message is fenced to the generation read here.
@@ -2360,17 +2376,20 @@ func (a *App) modelChangedMsg(name string) tui.ModelChangedMsg {
 // With no override nothing is written, which keeps an empty session a
 // zero-byte file. A session whose only content is this line is still abandoned
 // (see abandonEmpty). The model written is the one in use: the model override
-// (SetMainModel) when there is one, the endpoint's configured model otherwise. It
-// takes mu, so a caller may hold storeMu.
+// (SetMainModel) when there is one, the endpoint's configured model otherwise. The
+// event carries the discovered flag exactly when the model override is set, so
+// resume can tell a discovered choice from a configured one. It takes mu, so a
+// caller may hold storeMu.
 func (a *App) recordMainChoice(store *session.Store) {
 	a.mu.Lock()
 	name := a.mainOverride
 	ep, _ := a.endpointConfigLocked(name)
+	discovered := a.mainModel != ""
 	a.mu.Unlock()
 	if name == "" {
 		return
 	}
-	store.RecordModelChanged(name, ep.Model)
+	store.RecordModelChanged(name, ep.Model, discovered)
 }
 
 // restoreMainChoice sets the override from the last model_changed event of the
@@ -2387,11 +2406,14 @@ func (a *App) recordMainChoice(store *session.Store) {
 // stays as it was ([models].main when nothing set it), nothing is written and
 // the notice is returned. A log with no event, or one that cannot be read,
 // changes nothing, writes nothing and returns no notice. The event's model is
-// restored as the session's model override (SetMainModel) when the endpoint sets
-// discover = true and the model is not its configured one; otherwise the model
-// override is cleared, so the endpoint runs its configured model. The restored
-// model is not checked against the server: one it no longer serves fails on the
-// first request.
+// restored as the session's model override (SetMainModel) only when the event
+// says it was discovered, the endpoint still sets discover = true and the model
+// is not the endpoint's configured one now; otherwise the model override is
+// cleared, so the endpoint runs its configured model. A log from before the flag
+// existed, and an event for a configured choice, therefore resume on the
+// configured model, so an edit of the endpoint's model in the config always wins.
+// The restored model is not checked against the server: one it no longer serves
+// fails on the first request.
 func (a *App) restoreMainChoice(path string, store *session.Store) (applied bool, notice string) {
 	a.mu.Lock()
 	fromFlag := a.mainFromFlag
@@ -2417,13 +2439,14 @@ func (a *App) restoreMainChoice(path string, store *session.Store) (applied bool
 			return false, fmt.Sprintf(resumeModelNotice, choice.Endpoint, "no API key", a.mainEndpoint())
 		}
 	}
-	// The event's model is a model override only when it can be one: the endpoint
-	// asks discovery (SetMainModel's rule) and the model is not its configured
-	// one. Any other event, such as one an older Kirsch wrote with the model that
-	// was configured then, restores the endpoint with its configured model as
-	// before.
+	// The event's model is a model override only when it was recorded as one
+	// (choice.Discovered) and still can be: the endpoint asks discovery
+	// (SetMainModel's rule) and the model is not its configured one. A configured
+	// choice, or an event an older Kirsch wrote (no flag), restores the endpoint
+	// with its configured model, so a later edit of that model in the config is
+	// never undone by resume.
 	modelID := ""
-	if ep.Discover && choice.Model != ep.Model {
+	if choice.Discovered && ep.Discover && choice.Model != "" && choice.Model != ep.Model {
 		modelID = choice.Model
 	}
 	a.mu.Lock()

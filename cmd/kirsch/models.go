@@ -116,6 +116,8 @@ func modelRows(cfg config.Config, cat *model.Catalog, found map[string][]string)
 // and has none is skipped, and a failed request is dropped, each with one line
 // to stderr naming the endpoint and the reason, never a key. Endpoints go in
 // name order, so the lines do. The request is model.Discover's: 2 s, no redirect.
+// Ids that model.ValidDiscoveredID refuses are left out, with one stderr line per
+// endpoint that sent any (skippedIDsLine), as /model leaves them out.
 func discoverEndpoints(ctx context.Context, stderr io.Writer, cfg config.Config, getenv func(string) string) map[string][]string {
 	names := make([]string, 0, len(cfg.Provider.Endpoints))
 	for name, ep := range cfg.Provider.Endpoints {
@@ -139,9 +141,22 @@ func discoverEndpoints(ctx context.Context, stderr io.Writer, cfg config.Config,
 			_, _ = fmt.Fprint(stderr, discoveryFailedLine(name, err))
 			continue
 		}
-		found[name] = ids
+		// The same rule the /model picker applies, so both list the same ids.
+		kept, skipped := model.FilterDiscoveredIDs(ids)
+		if skipped > 0 {
+			_, _ = fmt.Fprint(stderr, skippedIDsLine(name, skipped))
+		}
+		found[name] = kept
 	}
 	return found
+}
+
+// skippedIDsLine is the stderr line, newline included, for an endpoint some of
+// whose discovered ids were left out (model.FilterDiscoveredIDs). It holds only
+// the endpoint name (config text, quoted by %q as in discoveryFailedLine), a count
+// and a fixed reason, never an id.
+func skippedIDsLine(name string, n int) string {
+	return fmt.Sprintf("kirsch: models: endpoint %q: skipped %d model ids: %s\n", name, n, model.SkippedIDsReason)
 }
 
 // discoveryFailedLine is the stderr line, newline included, for a discovery

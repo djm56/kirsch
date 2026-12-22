@@ -1038,9 +1038,28 @@ BACKGROUND CELLS    every cell not owned by the modal        dim         245  #8
 status+composer     unchanged, still live                    muted       248  #a8a8a8
 ```
 
-- One row per endpoint whose API key resolves, named `endpoint/model`, in endpoint-name
-  order. The main endpoint in use carries `(current)`; the selected row carries `>` in front
-  of it, and the two can be the same row. Opening the picker selects the current row.
+- One configured row per endpoint whose API key resolves (or that needs none), named
+  `endpoint/model`, in endpoint-name order. The picker opens at once with these rows. The main
+  endpoint in use carries `(current)`; the selected row carries `>` in front of it, and the two
+  can be the same row. Opening the picker selects the current row.
+- Discovered rows (m7-d4): for each endpoint with `discover = true` that is usable on key
+  grounds, the App asks the server which models it serves, off the UI loop, and the answer is
+  merged into the open picker when it arrives (up to 2 s after it opens). Each discovered model
+  that is not the endpoint's configured one is a row `endpoint/id` straight after the last row of
+  its endpoint, and carries ` (discovered)`; the row for a discovered model in use is already in
+  the list when it opens and is not added twice. The selection stays on the row it was on, and the
+  list is usable while it waits. An answer to an earlier `/model` is ignored, and a picker that was
+  closed gets no rows. Enter on a discovered row runs the main role on that endpoint with that
+  model id (`SetMainModel`); Enter on a configured row is `SetMainEndpoint` as above and returns
+  to the endpoint's configured model. A discovered id is server text, so it is cleaned as a single
+  line before it is drawn.
+- Notices from discovery, shown in the transcript the same way as any notice, one per endpoint,
+  each endpoint and reason cleaned as single-line text: `model discovery failed for ENDPOINT:
+  REASON` when its request failed (its configured rows stay), and `skipped N model ids from
+  ENDPOINT: too long or containing spaces or control characters` when N of the ids it sent were
+  left out because each is over 256 bytes or holds a space or a control or other non-printing
+  character (`model.ValidDiscoveredID`, the rule `kirsch models` applies too). Skipped ids are
+  not offered.
 - `Up` and `Down` (and `k` and `j`) move the selection and stop at the ends. `Enter` applies
   the selected endpoint and closes the picker; `Esc` closes it with no change. Any error from
   the switch is shown as a notice with the error's own text, and the status bar changes
@@ -1053,7 +1072,10 @@ status+composer     unchanged, still live                    muted       248  #a
 - At the heights where the frame has no body rows, Up, Down, `j`, `k` and Enter do nothing and
   only `Esc` and `Ctrl+C` close the picker, which is all the footer then offers. A resize with
   the picker open scrolls the list to show the selected row. A row too long for the box has its
-  label cut with the truncation glyph, and ` (current)` stays whole after it.
+  label cut with the truncation glyph, and the markers stay whole after it: ` (discovered)` when
+  the row is a discovered one and ` (current)` when it is the current one, in that order, both
+  whole when both apply. The label is the only part that is cut, so a long or hostile id cannot
+  push a marker off the row (`TestPickerRowCutKeepsTheDiscoveredMarker`).
 - The status bar shows `endpoint/model`, because the app always sets the endpoint: the
   screens here read `anthropic/claude-sonnet-5-5`, and screen 12 reads
   `opencode/unknown-model`. At 40 columns screen 10's bar falls to the family because the

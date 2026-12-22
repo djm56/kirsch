@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -23,7 +25,54 @@ const (
 	// and capability detail) is about 30 KiB, so the cap leaves a wide margin
 	// while bounding memory against a server that streams without end.
 	MaxDiscoverBody = 1 << 20
+
+	// MaxDiscoveredIDBytes is the longest discovered model id Kirsch offers: 256
+	// bytes. Real ids are a few dozen bytes; the bound exists because an id is
+	// server text that is written whole into a model_changed line of the session
+	// log when it is picked, and a log line past 64 KiB cannot be read back by
+	// resume. It also keeps a hostile id from filling the picker's label.
+	MaxDiscoveredIDBytes = 256
+
+	// SkippedIDsReason is why ids are skipped, as the notices for them say: one
+	// phrase for the TUI, the `kirsch models` stderr line and the docs.
+	SkippedIDsReason = "too long or containing spaces or control characters"
 )
+
+// ValidDiscoveredID reports whether a discovered model id may be offered: it is
+// non-empty, at most MaxDiscoveredIDBytes bytes, valid UTF-8, and holds no space
+// and no character that does not print (control, format and other non-printing
+// characters, which includes tabs and newlines). The rule is one function so the
+// /model picker and `kirsch models` list the same ids.
+func ValidDiscoveredID(id string) bool {
+	if id == "" || len(id) > MaxDiscoveredIDBytes || !utf8.ValidString(id) {
+		return false
+	}
+	for _, r := range id {
+		// unicode.IsPrint accepts only the ASCII space among the spaces, so the
+		// space is refused by name.
+		if r == ' ' || !unicode.IsPrint(r) {
+			return false
+		}
+	}
+	return true
+}
+
+// FilterDiscoveredIDs returns the ids that pass ValidDiscoveredID, in order, and
+// how many it left out. An empty id is dropped without being counted: it is not a
+// model, and discovery already omits it. The input is not changed.
+func FilterDiscoveredIDs(ids []string) (kept []string, skipped int) {
+	kept = make([]string, 0, len(ids))
+	for _, id := range ids {
+		switch {
+		case id == "":
+		case ValidDiscoveredID(id):
+			kept = append(kept, id)
+		default:
+			skipped++
+		}
+	}
+	return kept, skipped
+}
 
 // Discover lists the model ids an openai-chat endpoint serves, with the default
 // timeout. See DiscoverWithTimeout.

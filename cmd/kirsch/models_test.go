@@ -444,45 +444,63 @@ func hostileServer(t *testing.T) *httptest.Server {
 	return srv
 }
 
-// TestModelsHostileIDsQuotedInTable: discovered ids holding ESC, a newline or a
-// tab reach the table quoted, so no raw control byte is printed and the output
-// keeps one line per row (header, three configured rows, three discovered rows).
-func TestModelsHostileIDsQuotedInTable(t *testing.T) {
+// TestModelsHostileIDsAreSkipped: discovered ids holding ESC, a newline or a tab
+// (hostileIDs) are not listed, so no control byte reaches the table and the
+// output is the header and the three configured rows. The one stderr line says
+// how many were skipped and why, and holds no id.
+func TestModelsHostileIDsAreSkipped(t *testing.T) {
 	cfgHome := isolatedEnv(t)
 	srv := hostileServer(t)
 	writeUserConfig(t, cfgHome, discoverConfig(srv.URL+"/v1", "none"))
-	stdout, _, err := modelsRun(t)
+	stdout, stderr, err := modelsRun(t)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if strings.ContainsRune(stdout, '\x1b') || strings.ContainsRune(stdout, '\x07') || strings.ContainsRune(stdout, '\t') {
 		t.Errorf("stdout holds a raw control character: %q", stdout)
 	}
-	for _, id := range hostileIDs {
-		if !strings.Contains(stdout, strconv.Quote(id)) {
-			t.Errorf("stdout lacks the quoted id %s: %q", strconv.Quote(id), stdout)
-		}
+	if strings.Contains(stdout, "(discovered)") || strings.Contains(stdout, "FAKE") {
+		t.Errorf("stdout lists a hostile id: %q", stdout)
 	}
-	if n := strings.Count(stdout, "\n"); n != 7 {
-		t.Errorf("stdout has %d lines, want 7: %q", n, stdout)
+	if n := strings.Count(stdout, "\n"); n != 4 {
+		t.Errorf("stdout has %d lines, want 4 (header and three configured rows): %q", n, stdout)
+	}
+	want := "kirsch: models: endpoint \"lm\": skipped 3 model ids: " + model.SkippedIDsReason + "\n"
+	if stderr != want {
+		t.Errorf("stderr = %q, want %q", stderr, want)
 	}
 }
 
-// TestModelsHostileIDsJSONStaysValid: with --json the same ids come out as valid
-// JSON, escaped by encoding/json, and decode back to the original text.
-func TestModelsHostileIDsJSONStaysValid(t *testing.T) {
+// TestModelsListsTheIDsThePickerOffers: `kirsch models` and the /model picker
+// apply one rule (model.FilterDiscoveredIDs). A server sending two good ids, one
+// with a space and one over the length limit gets the two good ids listed (the
+// control) and one stderr line counting the two skipped; --json lists the same
+// two and stays valid.
+func TestModelsListsTheIDsThePickerOffers(t *testing.T) {
+	ids := []string{"good-one", "two words", strings.Repeat("z", model.MaxDiscoveredIDBytes+1), "good-two"}
+	body, err := json.Marshal(map[string]any{"data": func() []map[string]string {
+		var d []map[string]string
+		for _, id := range ids {
+			d = append(d, map[string]string{"id": id})
+		}
+		return d
+	}()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(body)
+	}))
+	t.Cleanup(srv.Close)
 	cfgHome := isolatedEnv(t)
-	srv := hostileServer(t)
 	writeUserConfig(t, cfgHome, discoverConfig(srv.URL+"/v1", "none"))
-	stdout, _, err := modelsRun(t, "--json")
+
+	stdout, stderr, err := modelsRun(t, "--json")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !json.Valid([]byte(stdout)) {
 		t.Fatalf("stdout is not valid JSON: %q", stdout)
-	}
-	if strings.ContainsRune(stdout, '\x1b') || !strings.Contains(stdout, "\\u001b") {
-		t.Errorf("ESC is not encoded as an escape in the JSON: %q", stdout)
 	}
 	var rows []modelRow
 	if err := json.Unmarshal([]byte(stdout), &rows); err != nil {
@@ -494,8 +512,24 @@ func TestModelsHostileIDsJSONStaysValid(t *testing.T) {
 			got = append(got, r.Model)
 		}
 	}
-	if !reflect.DeepEqual(got, hostileIDs) {
-		t.Errorf("discovered ids = %q, want %q", got, hostileIDs)
+	if want := []string{"good-one", "good-two"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("discovered ids = %q, want %q", got, want)
+	}
+	want := "kirsch: models: endpoint \"lm\": skipped 2 model ids: " + model.SkippedIDsReason + "\n"
+	if stderr != want {
+		t.Errorf("stderr = %q, want %q", stderr, want)
+	}
+}
+
+// TestSkippedIDsLine: the stderr line for skipped ids names the endpoint (quoted),
+// the count and the fixed reason, on one line.
+func TestSkippedIDsLine(t *testing.T) {
+	want := "kirsch: models: endpoint \"lm\": skipped 2 model ids: too long or containing spaces or control characters\n"
+	if got := skippedIDsLine("lm", 2); got != want {
+		t.Errorf("line = %q, want %q", got, want)
+	}
+	if got := skippedIDsLine("a\x1b[2Jb", 1); strings.ContainsRune(got, '\x1b') || strings.Count(got, "\n") != 1 {
+		t.Errorf("line with a hostile endpoint name = %q, want it quoted on one line", got)
 	}
 }
 

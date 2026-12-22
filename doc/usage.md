@@ -143,7 +143,13 @@ know, PRICING is `flat (not in catalog)` when `base_url` is a loopback address
 (`localhost`, a `127.x.x.x` address or `[::1]`, so the server is on your own
 machine) and `unknown (not in catalog)` for any other host. Your endpoint's own
 row is not changed by discovery. A server may list models that cannot chat, such
-as an embedding model; Kirsch lists whatever ids it returns.
+as an embedding model; Kirsch lists whatever valid ids it returns.
+
+An id is listed only if it is at most 256 bytes long and holds no space and no
+control or other non-printing character. Kirsch leaves out any other id, and `/model`
+applies the same rule, so the two list the same ids. An id like that is server
+text that could mislead you on screen, and a very long one would be written whole
+into the session file when you pick it.
 
 Discovery never makes the command fail. When an endpoint cannot be asked, Kirsch
 prints one line to stderr, keeps every configured row, and exits 0. The key is
@@ -152,12 +158,15 @@ never in the line:
 ```
 kirsch: models: endpoint "lm": discovery failed: HTTP 500
 kirsch: models: endpoint "lm": discovery skipped: no API key (set KIRSCH_LM_KEY or LM_KEY)
+kirsch: models: endpoint "lm": skipped 2 model ids: too long or containing spaces or control characters
 ```
 
 The first form ends with the reason: an HTTP status, `redirect refused`, a
 timeout, a reply that is not a model list, or a reply over 1 MiB. The second is
 for an endpoint with `auth = "bearer"` and no key in either variable; Kirsch does
-not send the request.
+not send the request. The third says how many ids the endpoint sent that were left
+out under the rule above; the ids themselves are not printed. The other rows are
+listed as usual.
 
 `--json` prints the same rows as an indented JSON array. Each object has these
 keys:
@@ -705,6 +714,17 @@ The reason is the one `kirsch models` prints (an HTTP status, a timeout, a reply
 is not a model list, and so on). Model ids and reasons come from the server, so
 control characters in them are removed before they are shown.
 
+Ids longer than 256 bytes, and ids with a space or a control or other non-printing
+character, are not offered (the rule `kirsch models` applies too). An endpoint that
+sent any gets one notice, with the number left out:
+
+```text
+skipped <N> model ids from <endpoint>: too long or containing spaces or control characters
+```
+
+On a narrow terminal a long id is cut, but `(discovered)` and `(current)` are never
+cut: they stay whole at the end of the row.
+
 Enter on a discovered row runs the main role on that endpoint with that model id
 for the rest of the run. The id goes into requests as the server listed it. Its
 context window and price come from the model table when the table knows the id; for
@@ -724,13 +744,18 @@ stays in effect for the rest of the run, including after `/new`. A start with
 
 **What is recorded.** Each switch, and each `--model` choice, is written to the
 session file as a `model_changed` line, which holds the endpoint and the model id
-in use, a discovered one included. `/model` and `--model` never write the
-config file. To change the default, edit `[models].main`.
+in use, a discovered one included. A line for a discovered model also holds
+`"discovered":true`; a line for a configured model does not. `/model` and
+`--model` never write the config file. To change the default, edit `[models].main`.
 
 **On resume.** `kirsch resume` restores the last recorded choice when that
-endpoint still exists and has an API key. A recorded model id that is not the
-endpoint's configured `model` is restored only for an endpoint with
-`discover = true`; for any other endpoint the configured `model` is used. Otherwise Kirsch keeps `[models].main`
+endpoint still exists and has an API key. A recorded model id is restored as the
+session's model only when its line says `"discovered":true` and the endpoint
+still has `discover = true`; in every other case the endpoint runs its configured
+`model` as it is in your config now. So if you edit an endpoint's `model` after
+a session, resuming that session uses the new one. A session file written by an
+earlier Kirsch has no `discovered` key, so it resumes on the configured model.
+Otherwise (the endpoint is gone or has no key) Kirsch keeps `[models].main`
 and shows a notice in the transcript, for example:
 
 ```text

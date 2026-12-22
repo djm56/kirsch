@@ -107,11 +107,21 @@ type ModelDiscoveryFailure struct {
 	Reason   string
 }
 
+// ModelDiscoverySkip is one endpoint some of whose discovered ids were left out
+// because they were too long or held spaces or control characters: its name and
+// how many. The name is shown only after SanitizeSingleLine.
+type ModelDiscoverySkip struct {
+	Endpoint string
+	Count    int
+}
+
 // ModelDiscovery is the answer of Model.DiscoverModels: the discovered rows, in
-// the order to show them (grouped by endpoint), and the endpoints that failed.
+// the order to show them (grouped by endpoint), the endpoints that failed, and
+// the endpoints some of whose ids were skipped.
 type ModelDiscovery struct {
 	Choices  []ModelChoice
 	Failures []ModelDiscoveryFailure
+	Skipped  []ModelDiscoverySkip
 }
 
 // ModelDiscoveredMsg carries a finished discovery to Update. Seq is the request

@@ -1032,23 +1032,38 @@ func (md *ModalState) pickCurrent(idx int) bool {
 	return idx < len(md.Picks) && md.Picks[idx].Current
 }
 
+// pickDiscovered reports whether pick idx is a model row that discovery found
+// (/model's "(discovered)" rows). An agent picker has none.
+func (md *ModalState) pickDiscovered(idx int) bool {
+	if len(md.Agents) > 0 {
+		return false
+	}
+	return idx < len(md.Picks) && md.Picks[idx].Discovered
+}
+
 // pickerRow draws line idx of a picker: a ">" in front of the selected row and
-// blanks of the same width in front of the others, the label, and " (current)"
-// after the pick that is the session's main endpoint, or the active agent. The marker and the word
-// carry both facts without colour. The selected row is drawn whole in the accent
-// colour; any other row, the current one included, in the text colour.
+// blanks of the same width in front of the others, the label, " (discovered)"
+// after a model row discovery found, and " (current)" after the pick that is the
+// session's main endpoint, or the active agent. The markers and the word carry
+// the facts without colour. The selected row is drawn whole in the accent colour;
+// any other row, the current one included, in the text colour.
 //
 // The row is cut to inner cells, so it is one display row. When it is too long
-// the label is cut and " (current)" is kept whole. Where inner leaves the label
-// no cell, the whole row is cut from the end instead.
+// the label is cut and the markers are kept whole, both of them when both apply:
+// the label can be server text, so it is never allowed to push a marker off the
+// row. Where inner leaves the label no cell, the whole row is cut from the end
+// instead.
 func (m Model) pickerRow(md *ModalState, label string, idx, inner int) string {
 	prefix := "  "
 	if idx == md.Sel {
 		prefix = "> "
 	}
 	suffix := ""
+	if md.pickDiscovered(idx) {
+		suffix += discoveredMarker
+	}
 	if md.pickCurrent(idx) {
-		suffix = " (current)"
+		suffix += " (current)"
 	}
 	var text string
 	if room := inner - cellWidth(prefix) - cellWidth(suffix); room >= 1 {

@@ -13,6 +13,11 @@ type ModelChoice struct {
 	// recorded.
 	Endpoint string
 	Model    string
+	// Discovered is true when Model was a session override picked from the
+	// endpoint's served models. It is false for a configured model and for a
+	// line written before the flag existed, so only a line that says so is ever
+	// restored as an override.
+	Discovered bool
 }
 
 // LoadModelChoice reads model_changed events from the JSONL session log at path
@@ -48,7 +53,7 @@ func LoadModelChoice(path string) (choice ModelChoice, ok bool, err error) {
 		if err := json.Unmarshal(line, &ev); err != nil {
 			break
 		}
-		choice, ok = ModelChoice{Endpoint: ev.Endpoint, Model: ev.Model}, true
+		choice, ok = ModelChoice{Endpoint: ev.Endpoint, Model: ev.Model, Discovered: ev.Discovered}, true
 	}
 	if err := scanner.Err(); err != nil {
 		return ModelChoice{}, false, fmt.Errorf("read session log: %w", err)

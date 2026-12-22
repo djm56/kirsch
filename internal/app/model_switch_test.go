@@ -75,6 +75,24 @@ func waitTurnsIdle(t *testing.T, a *App) {
 // workspace's last session.
 func writeModelLog(t *testing.T, a *App, choices ...[2]string) string {
 	t.Helper()
+	entries := make([]modelLogEntry, len(choices))
+	for i, c := range choices {
+		entries[i] = modelLogEntry{endpoint: c[0], model: c[1]}
+	}
+	return writeModelLogEntries(t, a, entries...)
+}
+
+// modelLogEntry is one model_changed event for writeModelLogEntries: discovered
+// is the event's "discovered" flag.
+type modelLogEntry struct {
+	endpoint, model string
+	discovered      bool
+}
+
+// writeModelLogEntries is writeModelLog for events that may carry the discovered
+// flag.
+func writeModelLogEntries(t *testing.T, a *App, entries ...modelLogEntry) string {
+	t.Helper()
 	root, err := a.stateRoot()
 	if err != nil {
 		t.Fatal(err)
@@ -92,8 +110,8 @@ func writeModelLog(t *testing.T, a *App, choices ...[2]string) string {
 		t.Fatal(err)
 	}
 	s.Record(agent.RecordAppend, userTextMessage("hello"))
-	for _, c := range choices {
-		s.RecordModelChanged(c[0], c[1])
+	for _, e := range entries {
+		s.RecordModelChanged(e.endpoint, e.model, e.discovered)
 	}
 	if err := s.Close(); err != nil {
 		t.Fatal(err)

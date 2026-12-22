@@ -729,7 +729,7 @@ func writeAgentLog(t *testing.T, a *App, events ...string) string {
 		case "agent":
 			s.RecordAgentChanged(parts[1], parts[2])
 		case "model":
-			s.RecordModelChanged(parts[1], parts[2])
+			s.RecordModelChanged(parts[1], parts[2], false)
 		}
 	}
 	if err := s.Close(); err != nil {

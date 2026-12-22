@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -2028,20 +2029,19 @@ func (m *Model) modelCommand() tea.Cmd {
 	return func() tea.Msg { return ModelDiscoveredMsg{Seq: seq, Result: discover()} }
 }
 
-// discoveredMarker follows a discovered row's label in the /model picker.
+// discoveredMarker follows a discovered row's label in the /model picker. It is
+// not part of the label: pickerRow draws it after the label is cut, so it stays
+// whole whatever the width or the id.
 const discoveredMarker = " (discovered)"
 
 // modelPickerLines returns the picker's label for each pick, in order, and the
 // index of the pick marked current (0 when none is). A label is the endpoint and
-// model after SanitizeSingleLine, since a discovered model id is server text, and
-// carries discoveredMarker on a discovered row.
+// model after SanitizeSingleLine, since a discovered model id is server text. The
+// markers are not in the label (see pickerRow).
 func modelPickerLines(picks []ModelChoice) (lines []string, sel int) {
 	lines = make([]string, len(picks))
 	for i, p := range picks {
 		lines[i] = SanitizeSingleLine(p.Endpoint + "/" + p.Model)
-		if p.Discovered {
-			lines[i] += discoveredMarker
-		}
 		if p.Current {
 			sel = i
 		}
@@ -2049,9 +2049,14 @@ func modelPickerLines(picks []ModelChoice) (lines []string, sel int) {
 	return lines, sel
 }
 
+// skippedIDsReason is the reason in the notice for ids discovery left out. It
+// matches model.SkippedIDsReason; internal/tui imports no model package.
+const skippedIDsReason = "too long or containing spaces or control characters"
+
 // applyModelDiscovery shows a finished discovery: one notice per endpoint that
 // failed, naming it and the reason (both through SanitizeSingleLine, since the
-// reason can hold server text), and, when the /model picker is still open, the
+// reason can hold server text), one notice per endpoint that had ids skipped,
+// naming it and how many, and, when the /model picker is still open, the
 // discovered rows added to it. A row goes straight after the last row of its
 // endpoint, or at the end when the picker has no row of that endpoint, and a row
 // the picker already holds (the model in use, which ModelChoices lists) is not
@@ -2060,6 +2065,9 @@ func modelPickerLines(picks []ModelChoice) (lines []string, sel int) {
 func (m *Model) applyModelDiscovery(r ModelDiscovery) {
 	for _, f := range r.Failures {
 		m.notice("model discovery failed for " + SanitizeSingleLine(f.Endpoint) + ": " + SanitizeSingleLine(f.Reason))
+	}
+	for _, s := range r.Skipped {
+		m.notice("skipped " + strconv.Itoa(s.Count) + " model ids from " + SanitizeSingleLine(s.Endpoint) + ": " + skippedIDsReason)
 	}
 	md := m.modal
 	if md == nil || md.Kind != ModalPicker || len(md.Picks) == 0 || len(md.Agents) > 0 || len(r.Choices) == 0 {

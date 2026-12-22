@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/djm56/kirsch/internal/config"
 	"github.com/djm56/kirsch/internal/model"
+	"github.com/djm56/kirsch/internal/provider"
+	"github.com/djm56/kirsch/internal/telemetry"
 	"github.com/djm56/kirsch/internal/tui"
 )
 
@@ -68,24 +71,29 @@ func newDiscoveryApp(t *testing.T, f *fakeDiscovery) *switchApp {
 // grouped by endpoint in name order; an endpoint's configured model is not
 // repeated; a failing endpoint gives one failure and no rows while the others
 // still answer; an endpoint that does not discover ("chosen") and one whose key
-// does not resolve ("keyless") are never asked.
+// does not resolve ("keyless") are never asked. Ids that are too long or hold a
+// space or a control character are not offered, and the endpoint that sent them
+// gets one skip with the count.
 func TestDiscoverChoices(t *testing.T) {
 	f := &fakeDiscovery{
 		ids: map[string][]string{
-			localURL: {"loc-model", "qwen-x", "bad\x1b[31m\nid"},
+			localURL: {"loc-model", "qwen-x", "bad\x1b[31m\nid", "two words", strings.Repeat("a", model.MaxDiscoveredIDBytes+1), "qwen-y"},
 		},
 		errs: map[string]error{remoteURL: errors.New("HTTP 502")},
 	}
 	s := newDiscoveryApp(t, f)
 
-	choices, failures := s.DiscoverChoices()
+	choices, failures, skips := s.DiscoverChoices()
 
 	wantChoices := []Choice{
 		{Endpoint: "local", Model: "qwen-x", Discovered: true},
-		{Endpoint: "local", Model: "bad\x1b[31m\nid", Discovered: true},
+		{Endpoint: "local", Model: "qwen-y", Discovered: true},
 	}
 	if !reflect.DeepEqual(choices, wantChoices) {
 		t.Errorf("choices = %+v, want %+v", choices, wantChoices)
+	}
+	if wantSkips := []DiscoverySkip{{Endpoint: "local", Count: 3}}; !reflect.DeepEqual(skips, wantSkips) {
+		t.Errorf("skips = %+v, want %+v", skips, wantSkips)
 	}
 	wantFailures := []DiscoveryFailure{{Endpoint: "remote", Reason: "HTTP 502"}}
 	if !reflect.DeepEqual(failures, wantFailures) {
@@ -114,7 +122,7 @@ func TestDiscoverChoicesIsCached(t *testing.T) {
 	delete(f.errs, remoteURL)
 	f.ids[remoteURL] = []string{"rem-two"}
 	f.mu.Unlock()
-	choices, failures := s.DiscoverChoices()
+	choices, failures, _ := s.DiscoverChoices()
 
 	if len(failures) != 0 {
 		t.Errorf("failures after the server came up = %+v, want none", failures)
@@ -138,7 +146,7 @@ func TestFailedDiscoveryLeavesConfiguredChoices(t *testing.T) {
 	s := newDiscoveryApp(t, f)
 	before := s.ModelChoices()
 
-	choices, failures := s.DiscoverChoices()
+	choices, failures, _ := s.DiscoverChoices()
 
 	if len(choices) != 0 || len(failures) != 2 {
 		t.Fatalf("choices = %+v, failures = %+v, want none and two", choices, failures)
@@ -157,10 +165,11 @@ func TestFailedDiscoveryLeavesConfiguredChoices(t *testing.T) {
 }
 
 // TestSetMainModelDrivesEveryReader: entry points App.SetMainModel, App.Submit,
-// App.GetActiveModel, App.ActiveModelInfo, App.StatusInfo, App.ManualCompact's
-// summary route (resolveCompaction on main), the ModelChangedMsg builder and the
-// onboarding refresh. After choosing local/qwen-x each reads qwen-x, while the
-// endpoint's configured model is still loc-model.
+// App.GetActiveModel, App.ActiveModelInfo, App.StatusInfo, the ModelChangedMsg
+// builder and the onboarding refresh. After choosing local/qwen-x each reads
+// qwen-x, while the endpoint's configured model is still loc-model. The
+// compaction summary route is covered by TestManualCompactUsesDiscoveredModel,
+// and usage pricing by TestDiscoveredModelUsageIsPricedByEndpoint.
 func TestSetMainModelDrivesEveryReader(t *testing.T) {
 	s := newDiscoveryApp(t, &fakeDiscovery{})
 	if err := s.SetMainModel("local", "qwen-x"); err != nil {
@@ -199,16 +208,12 @@ func TestSetMainModelDrivesEveryReader(t *testing.T) {
 			t.Errorf("onboardingFor(local) = %+v, ok %v; want UnknownModel (qwen-x is not in the catalog)", msg, ok)
 		}
 	})
-	t.Run("Submit request and compaction target", func(t *testing.T) {
+	t.Run("Submit request", func(t *testing.T) {
 		s.Submit("hello", switchKeys)
 		waitTurnsIdle(t, s.App)
 		reqs := s.fake.Requests()
 		if len(reqs) != 1 || reqs[0].Model != "qwen-x" {
 			t.Errorf("requests = %+v, want one for qwen-x", reqs)
-		}
-		target := s.resolveCompaction(switchKeys, nil, "qwen-x", s.conv)
-		if target.modelID != "qwen-x" {
-			t.Errorf("compaction on main uses %q, want qwen-x", target.modelID)
 		}
 	})
 	t.Run("config is not written", func(t *testing.T) {
@@ -216,6 +221,96 @@ func TestSetMainModelDrivesEveryReader(t *testing.T) {
 			t.Errorf("configured model = %q, want loc-model", got)
 		}
 	})
+}
+
+// TestManualCompactUsesDiscoveredModel: entry points App.SetMainModel and
+// App.ManualCompact over a seeded history. The summary request carries the
+// discovered id (qwen-x), not the endpoint's configured model, and sizes its
+// max_tokens from the discovered id's figures (the modelInfo seam gives the two
+// ids different MaxOutput values). A ManualCompact that read the configured model
+// would send loc-model with 99 tokens.
+func TestManualCompactUsesDiscoveredModel(t *testing.T) {
+	s := newDiscoveryApp(t, &fakeDiscovery{})
+	rows := map[string]model.ModelInfo{
+		"loc-model": {ID: "loc-model", Known: true, ContextWindow: 30000, MaxOutput: 99},
+		"qwen-x":    {ID: "qwen-x", Known: true, ContextWindow: 30000, MaxOutput: 1234},
+	}
+	s.modelInfo = func(id string) model.ModelInfo {
+		if r, ok := rows[id]; ok {
+			return r
+		}
+		t.Errorf("modelInfo called for unexpected model %q", id)
+		return model.ModelInfo{ID: id}
+	}
+	fake := provider.NewFake(provider.Turn{Text: compactionSummary, Usage: summaryUsage})
+	s.providerBuilder = func(string, config.EndpointConfig, string, string, string, *telemetry.Logger) (provider.Provider, error) {
+		return fake, nil
+	}
+	s.StartSession(getenvKey)
+	if err := s.SetMainModel("local", "qwen-x"); err != nil {
+		t.Fatal(err)
+	}
+	e := &compactionEnv{t: t, a: s.App, c: s.c, fake: fake, model: "qwen-x"}
+	e.seed(6, 15000)
+
+	if msg := s.ManualCompact(getenvKey); msg.Outcome != tui.ManualCompactApplied {
+		t.Fatalf("ManualCompact outcome = %#v, want applied", msg)
+	}
+	reqs := fake.Requests()
+	if len(reqs) != 1 {
+		t.Fatalf("provider received %d requests, want 1 (the summary call)", len(reqs))
+	}
+	if reqs[0].Model != "qwen-x" {
+		t.Errorf("summary request model = %q, want qwen-x", reqs[0].Model)
+	}
+	if reqs[0].MaxTokens != 1234 {
+		t.Errorf("summary request max_tokens = %d, want 1234 (qwen-x's MaxOutput)", reqs[0].MaxTokens)
+	}
+}
+
+// TestDiscoveredModelUsageIsPricedByEndpoint: entry points App.SetMainModel and
+// App.Submit, through the turn's usage event (adaptTurnEvent, recordUsage, with
+// the model id providerModel.AnsweredModel gives). A call answered by a discovered
+// id the catalog lacks reports cost state "flat" on a loopback endpoint and
+// "unknown" on a remote one (O34), and is not a known catalog model on either.
+func TestDiscoveredModelUsageIsPricedByEndpoint(t *testing.T) {
+	for _, tc := range []struct{ name, endpoint, state string }{
+		{"loopback", "local", "flat"},
+		{"remote", "remote", "unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newDiscoveryApp(t, &fakeDiscovery{})
+			fake := provider.NewFake(provider.Turn{Text: "ok", Usage: summaryUsage})
+			s.providerBuilder = func(string, config.EndpointConfig, string, string, string, *telemetry.Logger) (provider.Provider, error) {
+				return fake, nil
+			}
+			if err := s.SetMainModel(tc.endpoint, "qwen-x"); err != nil {
+				t.Fatal(err)
+			}
+			s.Submit("hello", getenvKey)
+			waitTurnsIdle(t, s.App)
+
+			var got *tui.SessionUsageMsg
+			for deadline := time.Now().Add(3 * time.Second); got == nil && time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+				got = findMsg[tui.SessionUsageMsg](s.c.snapshot())
+			}
+			if got == nil {
+				t.Fatal("no SessionUsageMsg after the turn")
+			}
+			if got.CostState != tc.state || got.ModelKnown {
+				t.Errorf("SessionUsageMsg = {state %q known %v}, want {%q false}", got.CostState, got.ModelKnown, tc.state)
+			}
+			if got.TokensIn != summaryUsage.InputTokens {
+				t.Errorf("TokensIn = %d, want %d: the usage event was not recorded", got.TokensIn, summaryUsage.InputTokens)
+			}
+			s.storeMu.Lock()
+			cost := s.sessionCostUSD
+			s.storeMu.Unlock()
+			if cost != 0 {
+				t.Errorf("session cost = %v, want 0 (flat or unpriced)", cost)
+			}
+		})
+	}
 }
 
 // TestSetMainModelPricing: entry point App.SetMainModel, read through
@@ -271,7 +366,7 @@ func TestSetMainModelRecordsAndRestores(t *testing.T) {
 			t.Fatal(err)
 		}
 		got := modelChangedLines(liveLog(t, s.App))
-		want := map[string]any{"v": float64(1), "type": "model_changed", "endpoint": "local", "model": "qwen-x"}
+		want := map[string]any{"v": float64(1), "type": "model_changed", "endpoint": "local", "model": "qwen-x", "discovered": true}
 		if len(got) != 1 || !reflect.DeepEqual(got[0], want) {
 			t.Fatalf("model_changed lines = %v, want [%v]", got, want)
 		}
@@ -279,13 +374,13 @@ func TestSetMainModelRecordsAndRestores(t *testing.T) {
 			t.Fatal(err)
 		}
 		got = modelChangedLines(liveLog(t, s.App))
-		if len(got) != 1 || got[0]["endpoint"] != "local" || got[0]["model"] != "qwen-x" {
-			t.Errorf("the new session's model_changed lines = %v, want one for local/qwen-x", got)
+		if len(got) != 1 || got[0]["endpoint"] != "local" || got[0]["model"] != "qwen-x" || got[0]["discovered"] != true {
+			t.Errorf("the new session's model_changed lines = %v, want one for local/qwen-x flagged discovered", got)
 		}
 	})
 	t.Run("restore a discovered model", func(t *testing.T) {
 		s := newDiscoveryApp(t, &fakeDiscovery{})
-		writeModelLog(t, s.App, [2]string{"local", "qwen-x"})
+		writeModelLogEntries(t, s.App, modelLogEntry{endpoint: "local", model: "qwen-x", discovered: true})
 		if err := s.ResumeLastSession(); err != nil {
 			t.Fatal(err)
 		}
@@ -314,6 +409,77 @@ func TestSetMainModelRecordsAndRestores(t *testing.T) {
 		}
 		if got := s.ActiveModelInfo(); got.Endpoint != "chosen" || got.Model != "claude-sonnet-5-5" {
 			t.Errorf("after resume ActiveModelInfo = %+v, want chosen / its configured model", got)
+		}
+	})
+}
+
+// TestResumeDoesNotUndoAConfigEdit: entry points App.SetMainModel,
+// App.ResumeLastSession (restoreMainChoice). The configured model of a discover
+// endpoint is picked and recorded; the operator then edits that endpoint's model
+// in the config; resume runs the new configured model with no override. Controls:
+// the same log read as a discovered pick (flag set) does restore its override, and
+// a flagless line from an older Kirsch whose model differs from the configured one
+// is not restored.
+func TestResumeDoesNotUndoAConfigEdit(t *testing.T) {
+	t.Run("configured pick, then a config edit", func(t *testing.T) {
+		s := newDiscoveryApp(t, &fakeDiscovery{})
+		if err := s.StartNewSession(); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SetMainModel("local", "qwen-x"); err != nil {
+			t.Fatal(err)
+		}
+		// Back to the configured row: records loc-model with no flag.
+		if err := s.SetMainEndpoint("local"); err != nil {
+			t.Fatal(err)
+		}
+		lines := modelChangedLines(liveLog(t, s.App))
+		last := lines[len(lines)-1]
+		if last["model"] != "loc-model" || last["discovered"] != nil {
+			t.Fatalf("last model_changed = %v, want loc-model with no discovered key", last)
+		}
+
+		// The live log is still open, so the line it holds is replayed into a
+		// second App's last session, whose config then has the model edited.
+		recorded := modelLogEntry{endpoint: last["endpoint"].(string), model: last["model"].(string), discovered: last["discovered"] == true}
+		s2 := newDiscoveryApp(t, &fakeDiscovery{})
+		ep := s2.cfg.Provider.Endpoints["local"]
+		ep.Model = "loc-model-2"
+		s2.cfg.Provider.Endpoints["local"] = ep
+		writeModelLogEntries(t, s2.App, recorded)
+		s = s2
+
+		if err := s.ResumeLastSession(); err != nil {
+			t.Fatal(err)
+		}
+		if got := s.ActiveModelInfo(); got.Endpoint != "local" || got.Model != "loc-model-2" {
+			t.Errorf("after resume ActiveModelInfo = %+v, want local / loc-model-2", got)
+		}
+		if s.mainModel != "" {
+			t.Errorf("mainModel = %q, want no override", s.mainModel)
+		}
+	})
+	t.Run("flagless line from an older version", func(t *testing.T) {
+		s := newDiscoveryApp(t, &fakeDiscovery{})
+		writeModelLog(t, s.App, [2]string{"local", "qwen-x"})
+		if err := s.ResumeLastSession(); err != nil {
+			t.Fatal(err)
+		}
+		if got := s.ActiveModelInfo(); got.Endpoint != "local" || got.Model != "loc-model" || s.mainModel != "" {
+			t.Errorf("after resume ActiveModelInfo = %+v, override %q; want local / loc-model, none", got, s.mainModel)
+		}
+	})
+	t.Run("flagged pick on an endpoint that stopped discovering", func(t *testing.T) {
+		s := newDiscoveryApp(t, &fakeDiscovery{})
+		ep := s.cfg.Provider.Endpoints["local"]
+		ep.Discover = false
+		s.cfg.Provider.Endpoints["local"] = ep
+		writeModelLogEntries(t, s.App, modelLogEntry{endpoint: "local", model: "qwen-x", discovered: true})
+		if err := s.ResumeLastSession(); err != nil {
+			t.Fatal(err)
+		}
+		if got := s.ActiveModelInfo(); got.Model != "loc-model" || s.mainModel != "" {
+			t.Errorf("after resume ActiveModelInfo = %+v, override %q; want loc-model, none", got, s.mainModel)
 		}
 	})
 }
