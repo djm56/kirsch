@@ -36,6 +36,30 @@ type Request struct {
 	Tools     []ToolDef
 	MaxTokens int
 	Thinking  ThinkingLevel
+	// Compat holds the per-model wire-compatibility flags for Model. The zero
+	// value means none is set, and the encoder builds the request it builds for
+	// a model with no catalog entry.
+	Compat Compat
+}
+
+// Compat is the neutral form of a catalog row's compat flags (model.Compat; this
+// package does not import internal/model, so the app layer copies the fields
+// across). It names no vendor: each encoder reads the flags that mean something
+// on its wire format, and ignores the others.
+//
+// Only BetweenTools is acted on so far (the anthropic-messages encoder). The
+// other three are parsed and carried, and no encoder reads them yet.
+type Compat struct {
+	// BetweenTools: with thinking off, send between_tools and effort high
+	// (anthropic-messages).
+	BetweenTools bool
+	// NoParallelTools: do not let the model call several tools in one turn.
+	NoParallelTools bool
+	// StrictTools: mark tool definitions as strict.
+	StrictTools bool
+	// MaxTokensField is the request field that carries the output limit:
+	// "max_tokens" (also the meaning when empty) or "max_completion_tokens".
+	MaxTokensField string
 }
 
 // SystemBlock is a block in the system prompt.

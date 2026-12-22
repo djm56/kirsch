@@ -2,6 +2,7 @@ package anthropic
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -70,7 +71,7 @@ func TestEncodeMatchesProbeToolResult(t *testing.T) {
 	}
 	got := encode(t, req, EncodeOptions{})
 	want := fixtureRequest(t, "minimax-m3/S3-tool-result.request.json")
-	// minimax is outside betweenToolsModels: no thinking, no output_config at off.
+	// The request carries no compat, so there is no thinking and no output_config at off.
 	delete(want, "thinking")
 	delete(want, "output_config")
 	if !reflect.DeepEqual(got, want) {
@@ -102,7 +103,7 @@ func TestEncodeMatchesProbeThinkingEcho(t *testing.T) {
 		},
 	}
 	got := encode(t, req, EncodeOptions{})
-	// minimax is outside betweenToolsModels: no thinking, no output_config at off.
+	// The request carries no compat, so there is no thinking and no output_config at off.
 	delete(want, "thinking")
 	delete(want, "output_config")
 	if !reflect.DeepEqual(got, want) {
@@ -123,7 +124,7 @@ func TestEncodeMatchesProbeCache(t *testing.T) {
 		Messages: []provider.Message{userText("Hello, world.")},
 	}
 	got := encode(t, req, EncodeOptions{PromptCaching: true})
-	// minimax is outside betweenToolsModels: no thinking, no output_config at off.
+	// The request carries no compat, so there is no thinking and no output_config at off.
 	delete(want, "thinking")
 	delete(want, "output_config")
 	if !reflect.DeepEqual(got, want) {
@@ -136,9 +137,9 @@ func TestEncodeMatchesProbeCache(t *testing.T) {
 }
 
 // TestEncodeThinkingLevelMapping checks the top-level thinking/output_config
-// fields for every ThinkingLevel, for a model in betweenToolsModels and one
-// outside it. At off a non-member sends neither key; the other levels are the
-// same for every model.
+// fields for every ThinkingLevel, with and without Compat.BetweenTools. At off,
+// without the flag, neither key is sent, whatever the model id (claude-sonnet-5-5
+// included); the other levels are the same with or without the flag.
 func TestEncodeThinkingLevelMapping(t *testing.T) {
 	adaptive := func(effort string) (map[string]any, map[string]any) {
 		return map[string]any{"type": "adaptive"}, map[string]any{"effort": effort}
@@ -147,24 +148,34 @@ func TestEncodeThinkingLevelMapping(t *testing.T) {
 	medT, medOC := adaptive("medium")
 	highT, highOC := adaptive("high")
 	btT, btOC := map[string]any{"type": "between_tools"}, map[string]any{"effort": "high"}
+	flag := provider.Compat{BetweenTools: true}
 	cases := []struct {
 		model  string
+		compat provider.Compat
 		lvl    provider.ThinkingLevel
 		wantT  map[string]any // nil means the key must be absent
 		wantOC map[string]any
 	}{
-		{"claude-sonnet-5-5", provider.ThinkingOff, btT, btOC},
-		{"claude-sonnet-5-5", provider.ThinkingLow, lowT, lowOC},
-		{"claude-sonnet-5-5", provider.ThinkingMedium, medT, medOC},
-		{"claude-sonnet-5-5", provider.ThinkingHigh, highT, highOC},
-		{"claude-haiku-5-5", provider.ThinkingOff, nil, nil},
-		{"claude-haiku-5-5", provider.ThinkingLow, lowT, lowOC},
-		{"claude-haiku-5-5", provider.ThinkingMedium, medT, medOC},
-		{"claude-haiku-5-5", provider.ThinkingHigh, highT, highOC},
+		// (a) the flag at off: between_tools plus effort high.
+		{"claude-sonnet-5-5", flag, provider.ThinkingOff, btT, btOC},
+		{"claude-haiku-5-5", flag, provider.ThinkingOff, btT, btOC}, // the flag, not the id, decides
+		// (b) no flag at off: neither field, for any id.
+		{"claude-sonnet-5-5", provider.Compat{}, provider.ThinkingOff, nil, nil},
+		{"claude-haiku-5-5", provider.Compat{}, provider.ThinkingOff, nil, nil},
+		// (c) low, medium and high are the same with and without the flag.
+		{"claude-sonnet-5-5", flag, provider.ThinkingLow, lowT, lowOC},
+		{"claude-sonnet-5-5", provider.Compat{}, provider.ThinkingLow, lowT, lowOC},
+		{"claude-sonnet-5-5", flag, provider.ThinkingMedium, medT, medOC},
+		{"claude-sonnet-5-5", provider.Compat{}, provider.ThinkingMedium, medT, medOC},
+		{"claude-sonnet-5-5", flag, provider.ThinkingHigh, highT, highOC},
+		{"claude-sonnet-5-5", provider.Compat{}, provider.ThinkingHigh, highT, highOC},
+		{"claude-haiku-5-5", provider.Compat{}, provider.ThinkingLow, lowT, lowOC},
+		{"claude-haiku-5-5", provider.Compat{}, provider.ThinkingMedium, medT, medOC},
+		{"claude-haiku-5-5", provider.Compat{}, provider.ThinkingHigh, highT, highOC},
 	}
 	for _, c := range cases {
-		t.Run(c.model+"/"+c.lvl.String(), func(t *testing.T) {
-			got := encode(t, provider.Request{Model: c.model, MaxTokens: 1, Thinking: c.lvl, Messages: []provider.Message{userText("x")}}, EncodeOptions{})
+		t.Run(fmt.Sprintf("%s/%s/flag=%v", c.model, c.lvl, c.compat.BetweenTools), func(t *testing.T) {
+			got := encode(t, provider.Request{Model: c.model, MaxTokens: 1, Thinking: c.lvl, Compat: c.compat, Messages: []provider.Message{userText("x")}}, EncodeOptions{})
 			checkKey := func(key string, want map[string]any) {
 				v, present := got[key]
 				if want == nil {
@@ -186,13 +197,15 @@ func TestEncodeThinkingLevelMapping(t *testing.T) {
 	}
 }
 
-// TestEncodeThinkingOffEverySetMember: each model in betweenToolsModels keeps
-// between_tools plus effort high at off. The IDs are written out here, not read
-// from the variable, so removing a member from it fails the matching subtest.
+// TestEncodeThinkingOffEverySetMember: a request with Compat.BetweenTools set
+// gets between_tools plus effort high at off, for each of the three ids the
+// catalog opts in (and for any other id: the encoder reads the flag, not the id).
+// TestAppRequestBytesUnchanged, in internal/app, proves the catalog rows set the
+// flag.
 func TestEncodeThinkingOffEverySetMember(t *testing.T) {
-	for _, model := range []string{"claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-1"} {
+	for _, model := range []string{"claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-1", "any-other-id"} {
 		t.Run(model, func(t *testing.T) {
-			got := encode(t, provider.Request{Model: model, MaxTokens: 1, Thinking: provider.ThinkingOff, Messages: []provider.Message{userText("x")}}, EncodeOptions{})
+			got := encode(t, provider.Request{Model: model, MaxTokens: 1, Thinking: provider.ThinkingOff, Compat: provider.Compat{BetweenTools: true}, Messages: []provider.Message{userText("x")}}, EncodeOptions{})
 			if want := (map[string]any{"type": "between_tools"}); !reflect.DeepEqual(got["thinking"], want) {
 				t.Fatalf("thinking for %s: got %v, want %v", model, got["thinking"], want)
 			}
@@ -203,13 +216,13 @@ func TestEncodeThinkingOffEverySetMember(t *testing.T) {
 	}
 }
 
-// TestEncodeThinkingOffNearMissNotMember: matching is exact, so a dated,
-// re-cased, vendor-prefixed or dotted variant of a member is a non-member and
-// sends neither key. Each subtest first checks the request was encoded for that
-// model (model and stream present), so an absent key means "not sent" rather
-// than "nothing was encoded".
-func TestEncodeThinkingOffNearMissNotMember(t *testing.T) {
-	for _, model := range []string{"claude-sonnet-5-5-20261001", "Claude-Sonnet-5-5", "claude-sonnet-5", "claude-sonnet-5-5 ", "anthropic/claude-sonnet-5-5", "claude-sonnet-5.5"} {
+// TestEncodeThinkingOffNoCompatSendsNeither: with no Compat on the request, no
+// id sends either key at off: not the three catalog ids, and not a dated,
+// re-cased, vendor-prefixed or dotted variant of one. Each subtest first checks
+// the request was encoded for that model (model and stream present), so an absent
+// key means "not sent" rather than "nothing was encoded".
+func TestEncodeThinkingOffNoCompatSendsNeither(t *testing.T) {
+	for _, model := range []string{"claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-1", "claude-sonnet-5-5-20261001", "Claude-Sonnet-5-5", "claude-sonnet-5", "claude-sonnet-5-5 ", "anthropic/claude-sonnet-5-5", "claude-sonnet-5.5"} {
 		t.Run(model, func(t *testing.T) {
 			got := encode(t, provider.Request{Model: model, MaxTokens: 1, Thinking: provider.ThinkingOff, Messages: []provider.Message{userText("x")}}, EncodeOptions{})
 			if got["model"] != model || got["stream"] != true {
@@ -217,19 +230,19 @@ func TestEncodeThinkingOffNearMissNotMember(t *testing.T) {
 			}
 			for _, key := range []string{"thinking", "output_config"} {
 				if v, present := got[key]; present {
-					t.Fatalf("%s present for near-miss %q: %v, want absent", key, model, v)
+					t.Fatalf("%s present for %q with no compat: %v, want absent", key, model, v)
 				}
 			}
 		})
 	}
-	// Control through the same path: the exact member does carry the keys.
-	t.Run("exact member control", func(t *testing.T) {
-		got := encode(t, provider.Request{Model: "claude-sonnet-5-5", MaxTokens: 1, Thinking: provider.ThinkingOff, Messages: []provider.Message{userText("x")}}, EncodeOptions{})
+	// Control through the same path: the same id with the flag does carry the keys.
+	t.Run("flag control", func(t *testing.T) {
+		got := encode(t, provider.Request{Model: "claude-sonnet-5-5", MaxTokens: 1, Thinking: provider.ThinkingOff, Compat: provider.Compat{BetweenTools: true}, Messages: []provider.Message{userText("x")}}, EncodeOptions{})
 		if _, ok := got["thinking"]; !ok {
-			t.Fatal("thinking absent for the exact member")
+			t.Fatal("thinking absent with the flag")
 		}
 		if _, ok := got["output_config"]; !ok {
-			t.Fatal("output_config absent for the exact member")
+			t.Fatal("output_config absent with the flag")
 		}
 	})
 }

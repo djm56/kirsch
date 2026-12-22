@@ -111,13 +111,32 @@ func (pm *providerModel) AnsweredModel() string {
 	return pm.answered
 }
 
+// providerCompat copies a catalog row's compat flags onto the neutral type, which
+// internal/provider declares because it does not import internal/model.
+func providerCompat(c model.Compat) provider.Compat {
+	return provider.Compat{
+		BetweenTools:    c.BetweenTools,
+		NoParallelTools: c.NoParallelTools,
+		StrictTools:     c.StrictTools,
+		MaxTokensField:  c.MaxTokensField,
+	}
+}
+
+// compatFor returns the compat flags of the catalog row for modelID, from the
+// catalog the adapter was built with (the embedded one when that is nil). A
+// model the catalog does not know has no row, and gets the zero Compat.
+func (pm *providerModel) compatFor(modelID string) model.Compat {
+	return pm.cat().Lookup(modelID).Compat
+}
+
 // buildRequest translates an agent.Request into a provider.Request for the
-// given model, prompt-caching setting and thinking level.
-func buildRequest(req agent.Request, modelID string, promptCaching bool, thinking provider.ThinkingLevel) provider.Request {
+// given model, its compat flags, prompt-caching setting and thinking level.
+func buildRequest(req agent.Request, modelID string, compat model.Compat, promptCaching bool, thinking provider.ThinkingLevel) provider.Request {
 	preq := provider.Request{
 		Model:     modelID,
 		MaxTokens: req.MaxTokens,
 		Thinking:  thinking,
+		Compat:    providerCompat(compat),
 	}
 
 	if req.System != "" {
@@ -177,7 +196,7 @@ func (pm *providerModel) Stream(ctx context.Context, req agent.Request, onEvent 
 	if pm.api == "" || pm.api == provider.APIAnthropicMessages {
 		sendReq.Messages = withoutForeignThinking(req.Messages)
 	}
-	preq := buildRequest(sendReq, pm.model, pm.promptCaching, pm.thinking)
+	preq := buildRequest(sendReq, pm.model, pm.compatFor(pm.model), pm.promptCaching, pm.thinking)
 	if pm.fallback == nil {
 		return pm.p.Stream(ctx, preq, forwardEvents(thinkingOrigin(pm.api), onEvent))
 	}
@@ -303,7 +322,7 @@ func (pm *providerModel) streamFallback(ctx context.Context, req agent.Request, 
 	fb := pm.fallback
 	freq := req
 	freq.Messages = withoutThinking(req.Messages)
-	fpreq := buildRequest(freq, fb.model, fb.promptCaching, provider.ThinkingOff)
+	fpreq := buildRequest(freq, fb.model, pm.compatFor(fb.model), fb.promptCaching, provider.ThinkingOff)
 	if limit := pm.cat().Lookup(fb.model).MaxOutput; limit > 0 && fpreq.MaxTokens > limit {
 		fpreq.MaxTokens = limit
 	}

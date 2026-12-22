@@ -88,9 +88,9 @@ func TestEmbeddedParsesAndPinsIDs(t *testing.T) {
 // TestEmbeddedRowFigures pins every field of every embedded row.
 func TestEmbeddedRowFigures(t *testing.T) {
 	tests := []ModelInfo{
-		{ID: "claude-sonnet-5-5", ContextWindow: 1000000, MaxOutput: 128000, InputPerMTok: 2.0, OutputPerMTok: 10.0, CacheReadPerMTok: 0.1, CacheWritePerMTok: 2.5},
-		{ID: "claude-opus-5-5", ContextWindow: 1000000, MaxOutput: 128000, InputPerMTok: 4.0, OutputPerMTok: 20.0, CacheReadPerMTok: 0.2, CacheWritePerMTok: 5.0},
-		{ID: "claude-fable-5-1", ContextWindow: 1000000, MaxOutput: 128000, InputPerMTok: 10.0, OutputPerMTok: 50.0, CacheReadPerMTok: 0.25, CacheWritePerMTok: 12.5},
+		{ID: "claude-sonnet-5-5", ContextWindow: 1000000, MaxOutput: 128000, InputPerMTok: 2.0, OutputPerMTok: 10.0, CacheReadPerMTok: 0.1, CacheWritePerMTok: 2.5, Compat: Compat{BetweenTools: true}},
+		{ID: "claude-opus-5-5", ContextWindow: 1000000, MaxOutput: 128000, InputPerMTok: 4.0, OutputPerMTok: 20.0, CacheReadPerMTok: 0.2, CacheWritePerMTok: 5.0, Compat: Compat{BetweenTools: true}},
+		{ID: "claude-fable-5-1", ContextWindow: 1000000, MaxOutput: 128000, InputPerMTok: 10.0, OutputPerMTok: 50.0, CacheReadPerMTok: 0.25, CacheWritePerMTok: 12.5, Compat: Compat{BetweenTools: true}},
 		{ID: "claude-haiku-4-5-20251001", ContextWindow: 200000, MaxOutput: 64000, InputPerMTok: 1.0, OutputPerMTok: 5.0, CacheReadPerMTok: 0.1, CacheWritePerMTok: 1.25},
 		// minimax-m3's window is the 512000 cap (D-m3-context-cap), not the published 1000000.
 		{ID: "minimax-m3", ContextWindow: 512000, MaxOutput: 131072, InputPerMTok: 0.30, OutputPerMTok: 1.20, CacheReadPerMTok: 0.06, CacheWritePerMTok: 0},
@@ -108,8 +108,8 @@ func TestEmbeddedRowFigures(t *testing.T) {
 			if got.Unverified != want.Unverified {
 				t.Errorf("Unverified = %v, want %v", got.Unverified, want.Unverified)
 			}
-			if len(got.Compat) != 0 {
-				t.Errorf("Compat = %v, want empty in M6", got.Compat)
+			if got.Compat != want.Compat {
+				t.Errorf("Compat = %+v, want %+v", got.Compat, want.Compat)
 			}
 			for _, f := range []struct {
 				name      string
@@ -403,15 +403,17 @@ cache_write_per_mtok = 1.75
 unverified = true
 source = "https://example.invalid/prices"
 [model.compat]
+between_tools = true
 no_parallel_tools = true
-other_flag = false
+strict_tools = true
+max_tokens_field = "max_completion_tokens"
 `)
 	got := c.Lookup("full-row")
 	want := ModelInfo{
 		ID: "full-row", Known: true, ContextWindow: 90000, MaxOutput: 9000,
 		Pricing: PricingPerToken, InputPerMTok: 1.5, OutputPerMTok: 7.5,
 		CacheReadPerMTok: 0.25, CacheWritePerMTok: 1.75, Unverified: true,
-		Compat: map[string]bool{"no_parallel_tools": true, "other_flag": false},
+		Compat: Compat{BetweenTools: true, NoParallelTools: true, StrictTools: true, MaxTokensField: "max_completion_tokens"},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("decoded row = %+v, want %+v", got, want)
@@ -637,11 +639,10 @@ func TestRowsSortedByID(t *testing.T) {
 	}
 }
 
-// TestRowsAndLookupDoNotShareCompat writes to the Compat map of a row returned
-// by Lookup and of a row returned by Rows, and checks the catalog still holds
-// the original flags. The "overlay copy" subtests do the same through
-// overlay's copy of a base row and of a user row; they build the base with
-// catalogOf rather than planting a row on the Embedded singleton.
+// TestRowsAndLookupDoNotShareCompat writes to the Compat of a row returned by
+// Lookup and of a row returned by Rows, and checks the catalog still holds the
+// original flags. Compat is a value type with no reference fields, so a copy is
+// automatic; this test fails if a slice, map or pointer is ever added to it.
 func TestRowsAndLookupDoNotShareCompat(t *testing.T) {
 	const row = `
 [[model]]
@@ -652,72 +653,152 @@ pricing = "unknown"
 [model.compat]
 no_parallel_tools = true
 `
-	want := map[string]bool{"no_parallel_tools": true}
-
-	// scribble overwrites an existing flag and adds a new one.
-	scribble := func(m map[string]bool) {
-		m["no_parallel_tools"] = false
-		m["injected"] = true
-	}
+	want := Compat{NoParallelTools: true}
 
 	t.Run("Lookup", func(t *testing.T) {
 		c := mustLoad(t, row)
 		got := c.Lookup("with-compat")
-		if !reflect.DeepEqual(got.Compat, want) {
-			t.Fatalf("control: Lookup Compat = %v, want %v", got.Compat, want)
+		if got.Compat != want {
+			t.Fatalf("control: Lookup Compat = %+v, want %+v", got.Compat, want)
 		}
-		scribble(got.Compat)
-		if now := c.Lookup("with-compat").Compat; !reflect.DeepEqual(now, want) {
-			t.Errorf("after writing to a Lookup result, catalog Compat = %v, want %v", now, want)
+		got.Compat = Compat{StrictTools: true, MaxTokensField: "max_completion_tokens"}
+		if now := c.Lookup("with-compat").Compat; now != want {
+			t.Errorf("after writing to a Lookup result, catalog Compat = %+v, want %+v", now, want)
 		}
 	})
 
 	t.Run("Rows", func(t *testing.T) {
 		c := mustLoad(t, row)
+		rows := c.Rows()
 		var found bool
-		for _, r := range c.Rows() {
-			if r.ID != "with-compat" {
+		for i := range rows {
+			if rows[i].ID != "with-compat" {
 				continue
 			}
 			found = true
-			if !reflect.DeepEqual(r.Compat, want) {
-				t.Fatalf("control: Rows Compat = %v, want %v", r.Compat, want)
+			if rows[i].Compat != want {
+				t.Fatalf("control: Rows Compat = %+v, want %+v", rows[i].Compat, want)
 			}
-			scribble(r.Compat)
+			rows[i].Compat = Compat{StrictTools: true}
 		}
 		if !found {
 			t.Fatal("control: with-compat not in Rows()")
 		}
-		for _, r := range c.Rows() {
-			if r.ID == "with-compat" && !reflect.DeepEqual(r.Compat, want) {
-				t.Errorf("after writing to a Rows result, catalog Compat = %v, want %v", r.Compat, want)
+		if now := c.Lookup("with-compat").Compat; now != want {
+			t.Errorf("after writing to a Rows result, catalog Compat = %+v, want %+v", now, want)
+		}
+	})
+}
+
+// TestCompatUnknownKeyFailsAtLoad checks a key that is not a Compat field is an
+// error naming the file and the key, whether it sits in a user file or would sit
+// in the embedded snapshot.
+func TestCompatUnknownKeyFailsAtLoad(t *testing.T) {
+	p := writeUserFile(t, `
+[[model]]
+id = "m"
+context_window = 1000
+max_output = 100
+pricing = "unknown"
+[model.compat]
+between_tools = true
+no_such_flag = true
+`)
+	_, err := Load(p)
+	if err == nil {
+		t.Fatal("Load accepted an unknown compat key")
+	}
+	if !strings.Contains(err.Error(), p) || !strings.Contains(err.Error(), "no_such_flag") {
+		t.Errorf("error = %q, want it to name %s and no_such_flag", err, p)
+	}
+}
+
+// TestCompatBadValueFailsAtLoad checks a wrongly typed flag and a bad
+// max_tokens_field are both load errors, and the max_tokens_field message names
+// the value.
+func TestCompatBadValueFailsAtLoad(t *testing.T) {
+	const head = `
+[[model]]
+id = "m"
+context_window = 1000
+max_output = 100
+pricing = "unknown"
+[model.compat]
+`
+	tests := []struct {
+		name, body, wantIn string
+	}{
+		{"bogus max_tokens_field", `max_tokens_field = "bogus"`, `"bogus"`},
+		{"max_tokens_field wrong case", `max_tokens_field = "Max_Tokens"`, `"Max_Tokens"`},
+		{"flag given a string", `between_tools = "yes"`, ""},
+		{"max_tokens_field given a bool", `max_tokens_field = true`, ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Load(writeUserFile(t, head+tc.body+"\n"))
+			if err == nil {
+				t.Fatal("Load accepted a bad compat value")
 			}
-		}
-	})
+			if !strings.Contains(err.Error(), tc.wantIn) {
+				t.Errorf("error = %q, want it to contain %q", err, tc.wantIn)
+			}
+		})
+	}
+}
 
-	t.Run("overlay copy of a base row", func(t *testing.T) {
-		base := catalogOf(ModelInfo{ID: "planted", Known: true, ContextWindow: 1000, MaxOutput: 100, Compat: map[string]bool{"no_parallel_tools": true}})
-		c := overlay(base, nil)
-		if got := c.Lookup("planted"); !reflect.DeepEqual(got.Compat, want) {
-			t.Fatalf("control: overlay carried Compat %v, want %v", got.Compat, want)
+// TestCompatMaxTokensFieldAccepted checks the three legal spellings: absent,
+// "max_tokens" and "max_completion_tokens".
+func TestCompatMaxTokensFieldAccepted(t *testing.T) {
+	for _, v := range []string{"", "max_tokens", "max_completion_tokens"} {
+		c := mustLoad(t, "[[model]]\nid = \"m\"\ncontext_window = 1000\nmax_output = 100\npricing = \"unknown\"\n[model.compat]\nmax_tokens_field = \""+v+"\"\n")
+		if got := c.Lookup("m").Compat.MaxTokensField; got != v {
+			t.Errorf("MaxTokensField = %q, want %q", got, v)
 		}
-		scribble(c.rows["planted"].Compat) // the overlay result's own copy of the row
-		if now := base.rows["planted"].Compat; !reflect.DeepEqual(now, want) {
-			t.Errorf("after writing to overlay's copy, base Compat = %v, want %v", now, want)
-		}
-	})
+	}
+}
 
-	t.Run("overlay copy of a user row", func(t *testing.T) {
-		user := map[string]ModelInfo{"planted": {ID: "planted", Known: true, ContextWindow: 1000, MaxOutput: 100, Compat: map[string]bool{"no_parallel_tools": true}}}
-		c := overlay(catalogOf(), user)
-		if got := c.Lookup("planted"); !reflect.DeepEqual(got.Compat, want) {
-			t.Fatalf("control: overlay carried Compat %v, want %v", got.Compat, want)
+// TestEmbeddedBetweenToolsRows pins which embedded rows opt in to between_tools:
+// exactly the three ids below, and no other embedded row. The ids are written
+// out so that a new row cannot join the list by accident.
+func TestEmbeddedBetweenToolsRows(t *testing.T) {
+	want := map[string]bool{
+		"claude-sonnet-5-5": true,
+		"claude-opus-5-5":   true,
+		"claude-fable-5-1":  true,
+	}
+	for _, r := range Embedded().Rows() {
+		if got := r.Compat.BetweenTools; got != want[r.ID] {
+			t.Errorf("%s: BetweenTools = %v, want %v", r.ID, got, want[r.ID])
 		}
-		scribble(c.rows["planted"].Compat) // the overlay result's own copy of the row
-		if now := user["planted"].Compat; !reflect.DeepEqual(now, want) {
-			t.Errorf("after writing to overlay's copy, user Compat = %v, want %v", now, want)
+		// No other flag is set on any embedded row.
+		other := r.Compat
+		other.BetweenTools = false
+		if other != (Compat{}) {
+			t.Errorf("%s: Compat = %+v, want only BetweenTools possibly set", r.ID, r.Compat)
 		}
-	})
+	}
+}
+
+// TestUserRowWithoutCompatDropsBetweenTools checks a user row replaces the whole
+// embedded row, compat included: a user row for claude-sonnet-5-5 with no
+// [model.compat] has BetweenTools false, and one that repeats the flag keeps it.
+func TestUserRowWithoutCompatDropsBetweenTools(t *testing.T) {
+	const row = `
+[[model]]
+id = "claude-sonnet-5-5"
+context_window = 1000000
+max_output = 128000
+pricing = "unknown"
+`
+	if !Embedded().Lookup("claude-sonnet-5-5").Compat.BetweenTools {
+		t.Fatal("control: the embedded claude-sonnet-5-5 row has no BetweenTools")
+	}
+	if mustLoad(t, row).Lookup("claude-sonnet-5-5").Compat.BetweenTools {
+		t.Error("user row without compat: BetweenTools = true, want false")
+	}
+	if !mustLoad(t, row+"[model.compat]\nbetween_tools = true\n").Lookup("claude-sonnet-5-5").Compat.BetweenTools {
+		t.Error("user row repeating the flag: BetweenTools = false, want true")
+	}
 }
 
 // TestRateFieldsCoverEveryRawRate fails when a *float64 field is added to
