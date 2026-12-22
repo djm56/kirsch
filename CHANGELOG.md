@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Development builds report `0.2.2-dev`.** A build with no release stamp now reports `0.2.2-dev`, the version after v0.2.1. A build from a release tag is unchanged.
+
+## [0.2.1] — 2026-12-22
+
 ### Added
 
 - **Docs: providers and models.** [`doc/providers.md`](doc/providers.md) explains the built-in and user endpoints, the model catalog and `models.toml`, the roles, fallback and the data flow of each endpoint.
@@ -483,7 +489,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `internal/patch`) and two through `cmd/kirsch-probe`. `go.mod` now reads
   `go 1.25.13`; CI follows it through `go-version-file`.
 
-[Unreleased]: https://github.com/djm56/kirsch/compare/v0.2.0...main
+[Unreleased]: https://github.com/djm56/kirsch/compare/v0.2.1...main
+[0.2.1]: https://github.com/djm56/kirsch/releases/tag/v0.2.1
 [0.2.0]: https://github.com/djm56/kirsch/releases/tag/v0.2.0
 [0.1.5]: https://github.com/djm56/kirsch/releases/tag/v0.1.5
 [0.1.2]: https://github.com/djm56/kirsch/releases/tag/v0.1.2
