@@ -122,6 +122,38 @@ func TestDiscoverNonBoolFails(t *testing.T) {
 	}
 }
 
+// TestProjectFileCannotSetAuthOrDiscover: endpoints are global only, so auth and
+// discover in a project file, on a built-in or a new endpoint, change nothing
+// and are reported as ignored.
+func TestProjectFileCannotSetAuthOrDiscover(t *testing.T) {
+	wantAuth := Defaults().Provider.Endpoints["opencode"].Auth
+	dir := t.TempDir()
+	p := write(t, dir, "p.toml", "[provider.opencode]\nauth = \"none\"\ndiscover = true\n[provider.mine]\nauth = \"none\"\ndiscover = true\n")
+	cfg, warns, err := Load(Options{ProjectPath: p})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	oc := cfg.Provider.Endpoints["opencode"]
+	if oc.Auth != wantAuth || !oc.NeedsKey() {
+		t.Errorf("project file changed opencode auth to %q (want %q)", oc.Auth, wantAuth)
+	}
+	if oc.Discover {
+		t.Error("project file set discover on opencode")
+	}
+	if _, ok := cfg.Provider.Endpoints["mine"]; ok {
+		t.Error("project file created an endpoint")
+	}
+	ignored := 0
+	for _, w := range warns {
+		if w.Kind == WarnProjectIgnored {
+			ignored++
+		}
+	}
+	if ignored == 0 {
+		t.Errorf("no project-ignored warning: %v", warns)
+	}
+}
+
 // TestDiscoverStillNeedsModel: model stays required with discover.
 func TestDiscoverStillNeedsModel(t *testing.T) {
 	body := "[provider]\ndefault = \"mine\"\n[provider.mine]\nbase_url = \"https://example.test/v1\"\n" +

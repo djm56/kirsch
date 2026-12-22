@@ -27,14 +27,15 @@ default models are in the
 your global config.
 
 You can also define your own endpoint under a name of your choice. It must set
-`base_url`, `auth`, `api_key_env` and `model`, because nothing is inherited:
+`base_url`, `auth` and `model`, because nothing is inherited. It must also set
+`api_key_env`, unless `auth` is `none`. This example is a local server that needs
+no key:
 
 ```toml
 # ~/.config/kirsch/config.toml
 [provider.local]
 base_url = "http://localhost:8080/v1"
-auth = "bearer"
-api_key_env = "LOCAL_API_KEY"
+auth = "none"
 model = "my-model"
 ```
 
@@ -44,10 +45,12 @@ An endpoint's fields are:
   to it. The rules for the URL are in the
   [key reference](configuration.md#provider).
 - **`auth`**: `x-api-key` sends the key in an `x-api-key` header. `bearer` sends it
-  as `Authorization: Bearer`.
+  as `Authorization: Bearer`. `none` sends no key and no auth header, and is
+  allowed for any `base_url` and `api`.
 - **`api_key_env`**: the name of the environment variable that holds the key. Keys
   are never read from a config file. Where Kirsch looks for the key is in
-  [Secrets](configuration.md#secrets).
+  [Secrets](configuration.md#secrets). It is required unless `auth` is `none`;
+  with `none` it is optional and ignored, and Kirsch reads no key for the endpoint.
 - **`model`**: the model id named in every request to this endpoint.
 
 Kirsch checks every endpoint in the file at startup, including the ones you are not

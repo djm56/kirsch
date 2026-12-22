@@ -398,7 +398,11 @@ func (c *Client) httpError(status int, body []byte, headers http.Header) *Error 
 		e.Kind = KindAuth
 		e.Type = ""
 		e.Message = fmt.Sprintf("provider %q rejected the API key (HTTP %d)", c.endpoint, status)
-		if c.keyEnv != "" {
+		switch {
+		case c.key == "":
+			// No Authorization header was sent (auth none), so there is no key to advise setting.
+			e.Message = fmt.Sprintf("provider %q refused an unauthenticated request (HTTP %d); the endpoint needs auth and api_key_env set", c.endpoint, status)
+		case c.keyEnv != "":
 			e.Message += fmt.Sprintf("; set KIRSCH_%s or %s", c.keyEnv, c.keyEnv)
 		}
 	case status == 400:

@@ -248,10 +248,20 @@ reads `no config files` when no path is set. `<error>` is a message from the lis
 
 - `provider.default = "<name>"; endpoint does not exist`. Set
   `provider.default` to the name of an endpoint defined under `[provider]`.
-- `provider.<name>.base_url is required`, and the same form for each other
-  required field. Only an endpoint you define needs these, because
-  the built-in endpoints supply them.
-- `provider.<name>.auth = "<value>"; want x-api-key or bearer`.
+- `provider.<name>.base_url is required`, and the same form for `auth` and
+  `model`. Only an endpoint you define needs these, because the built-in
+  endpoints supply them.
+- `provider.<name>.api_key_env is required unless auth = "none"`. Set
+  `api_key_env` to the name of the variable that holds the key, or set `auth` to
+  `"none"` for a server that needs no key.
+- `provider.<name>.auth = "<value>"; want x-api-key, bearer or none`.
+- `provider.<name>.auth = "x-api-key"; api "openai-chat" sends the key as a bearer
+  token, so auth must be "bearer" or "none"`. The `openai-chat` api cannot send
+  `x-api-key`. Set `auth` to `bearer` or `none`.
+- `provider.<name>.discover = true; api "<api>" does not support discovery, only
+  "openai-chat" does`. Set `discover` to `false`, or use the `openai-chat` api.
+- `provider.<name>.discover must be a bool`. Write `discover = true` or
+  `discover = false`, without quotes.
 - `provider.<name>.thinking = "<value>"; want one of off, low, medium, high`.
 - `provider.<name>.base_url: <reason>`. The reason says which rule the
   address breaks, for example `base_url scheme must be https or http, got
@@ -282,7 +292,8 @@ unless you turn on the debug log. See [Debug log](configuration.md#debug-log).
 ## key
 
 The key check reads the variable named by `api_key_env` for the default
-endpoint. It prints the variable's name, and never the key itself.
+endpoint, unless that endpoint has `auth = "none"`, which needs no key and reads
+no variable. It prints the variable's name, and never the key itself.
 
 ```text
 ok  key: endpoint <endpoint>: key found in <variable>
@@ -301,6 +312,13 @@ This is the line from the example report above, with `<endpoint>` as
 `opencode` and `<NAME>` as `OPENCODE_API_KEY`. Kirsch starts, but it cannot send a prompt. The error you
 see when you send one is described under [No API key](#no-api-key). Set the
 variable as described there.
+
+```text
+ok  key: endpoint <endpoint>: no key needed (auth = none)
+```
+
+The default endpoint has `auth = "none"`, so Kirsch sends no key and doctor has
+nothing to look for.
 
 ```text
 warn  key: endpoint <endpoint>: api_key_env does not look like an environment variable name (value withheld); fix the setting
@@ -1063,8 +1081,9 @@ When `/model` shows this notice, no list opens:
 no model to switch to: no endpoint has an API key set
 ```
 
-`/model` lists only the endpoints whose API key is set. With none set, there is
-nothing to choose.
+`/model` lists the endpoints whose API key is set, and every endpoint with
+`auth = "none"`, which needs no key. With none of either, there is nothing to
+choose.
 
 When `kirsch resume` uses a model other than the one you expected, a notice in the
 transcript explains why:

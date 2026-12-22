@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -365,6 +366,23 @@ func TestHTTPStatusErrors(t *testing.T) {
 				t.Errorf("%d requests sent; there is one attempt and no retry", rc.n())
 			}
 		})
+	}
+}
+
+// TestAuthErrorWithoutKey: a 401 or 403 from a client built with no key (auth
+// none) does not advise setting a key variable, even when KeyEnv is set (the
+// app passes it empty, but the client does not rely on that).
+func TestAuthErrorWithoutKey(t *testing.T) {
+	want := `provider "local" refused an unauthenticated request (HTTP %d); the endpoint needs auth and api_key_env set`
+	for _, status := range []int{401, 403} {
+		for _, keyEnv := range []string{"", "LOCAL_API_KEY"} {
+			srv, _ := replay(t, status, "text/plain", []byte("Unauthorized"))
+			c := newClient(t, srv.URL, func(o *Options) { o.APIKey, o.KeyEnv = "", keyEnv })
+			pe := failedWith(t, c, KindAuth, status)
+			if w := fmt.Sprintf(want, status); pe.Message != w {
+				t.Errorf("status %d keyEnv %q: Message = %q, want %q", status, keyEnv, pe.Message, w)
+			}
+		}
 	}
 }
 

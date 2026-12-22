@@ -2022,10 +2022,11 @@ type Choice struct {
 	Current  bool
 }
 
-// ModelChoices lists every endpoint whose API key resolves through the lookup
-// SetGetenv set (the one SetMainEndpoint checks, so a listed endpoint is one
-// SetMainEndpoint accepts on key grounds), sorted by endpoint name, with the
-// current main endpoint marked.
+// ModelChoices lists every endpoint that needs no key (auth none) and every
+// endpoint whose API key resolves through the lookup SetGetenv set (the one
+// SetMainEndpoint checks, so a listed endpoint is one SetMainEndpoint accepts
+// on key grounds), sorted by endpoint name, with the current main endpoint
+// marked.
 func (a *App) ModelChoices() []Choice {
 	getenv := a.envLookup()
 	current := a.mainEndpoint()
@@ -2052,8 +2053,9 @@ func (a *App) ModelChoices() []Choice {
 // compaction or another session operation is running (opMu is held by it or by
 // a Submit being started, turnsLive is above zero, or compacting is set), an
 // error naming the endpoint when it does not exist, and an error naming its key
-// variables when its key does not resolve through the lookup SetGetenv set (nil
-// means none resolves). Naming the endpoint already in use returns nil and does
+// variables when it needs a key (NeedsKey: any auth but none) and the key does
+// not resolve through the lookup SetGetenv set (nil means none resolves). An
+// auth none endpoint is never refused on key grounds. Naming the endpoint already in use returns nil and does
 // nothing else (no event, no message); that test runs after the opMu try, the
 // existence check and the key check, and before the turn and compaction check.
 // The exception is an endpoint that only the active agent profile's quick role
@@ -2139,9 +2141,10 @@ func (a *App) recordMainChoice(store *session.Store) {
 // With --model given, the flag wins: the event is not read, and the flag's
 // endpoint is written to store as a new model_changed line (recordMainChoice).
 // This is the only path that writes to store. Otherwise the event is applied
-// only if its endpoint still exists and its key resolves through the lookup
-// SetGetenv set; applying it sets the override and writes nothing, since the
-// log already holds the event. If the endpoint is gone or keyless the override
+// only if its endpoint still exists and either needs no key (auth none) or has
+// a key that resolves through the lookup SetGetenv set; applying it sets the
+// override and writes nothing, since the log already holds the event. If the
+// endpoint is gone, or needs a key and has none, the override
 // stays as it was ([models].main when nothing set it), nothing is written and
 // the notice is returned. A log with no event, or one that cannot be read,
 // changes nothing, writes nothing and returns no notice.
@@ -2561,12 +2564,18 @@ func projectTypeName(types []workspace.ProjectType) string {
 // idle timeout) from the App's config.
 func (a *App) defaultProviderBuilder(endpoint string, ep config.EndpointConfig, key, version, sessionID string, log *telemetry.Logger) (provider.Provider, error) {
 	l := a.limits()
+	// An auth none endpoint ignores api_key_env, so the adapters must not
+	// advise setting it in a 401/403 message.
+	keyEnv := ep.APIKeyEnv
+	if !ep.NeedsKey() {
+		keyEnv = ""
+	}
 	return providerRegistry().Build(ep.APIName(), provider.BuildOptions{
 		Endpoint:      endpoint,
 		BaseURL:       ep.BaseURL,
 		Auth:          ep.Auth,
 		APIKey:        key,
-		KeyEnv:        ep.APIKeyEnv,
+		KeyEnv:        keyEnv,
 		PromptCaching: ep.PromptCaching,
 		Version:       version,
 		SessionID:     sessionID,
@@ -3752,9 +3761,11 @@ func (a *App) isOpenCodeEndpoint(name string) bool {
 // separate compact endpoint has none (amendment 109 (3)). The model a
 // compaction uses when it runs on the effective main is the main model the
 // caller holds, which keeps its fallback, not the one built here. It returns a
-// nil model and a short reason when the endpoint is unknown, its key does not
-// resolve through getenv, or its provider does not build. The reason never
-// contains the key: a build error's text has the key text replaced by [key],
+// nil model and a short reason when the endpoint is unknown, it needs a key
+// (NeedsKey: any auth but none) and the key does not resolve through getenv,
+// or its provider does not build. An auth none endpoint needs no key and is
+// built with an empty one. The reason never
+// contains the key: a build error's text has a non-empty key text replaced by [key],
 // and SanitizeSingleLine then strips escape sequences, caps each line's width
 // and turns newlines into spaces. It has no cap on the total length.
 func (a *App) buildCompactModel(getenv func(string) string, name string) (*providerModel, config.EndpointConfig, string) {
@@ -3768,7 +3779,13 @@ func (a *App) buildCompactModel(getenv func(string) string, name string) (*provi
 	}
 	prov, err := a.providerBuilder(name, ep, key, a.version, a.sessionID, a.log)
 	if err != nil {
-		return nil, ep, tui.SanitizeSingleLine(strings.ReplaceAll(err.Error(), key, "[key]"))
+		text := err.Error()
+		// An auth none endpoint has no key; ReplaceAll with an empty old
+		// string would insert [key] between every character.
+		if key != "" {
+			text = strings.ReplaceAll(text, key, "[key]")
+		}
+		return nil, ep, tui.SanitizeSingleLine(text)
 	}
 	return a.newProviderModel(name, prov, ep), ep, ""
 }
@@ -3878,7 +3895,8 @@ func (a *App) runCompaction(ctx context.Context, am agent.Model, conv *agent.Con
 // GetActiveModel builds the active model from the current endpoint configuration,
 // with the first usable [models].fallback entry attached as its fallback and a
 // hook that reports each fallback attempt, fenced to the generation current when
-// it is called. It returns nil if the endpoint or API key is not available.
+// it is called. It returns nil if the endpoint does not exist, or it needs a
+// key (NeedsKey: any auth but none) and the key is not available.
 //
 // It reads a.currentGen() without opMu. Tests call it; Submit and ManualCompact
 // build their models with the generation they hold. A caller that holds the
@@ -3966,8 +3984,8 @@ func (a *App) fallbackHook(gen uint64) func(FallbackInfo) {
 }
 
 // resolveFallback returns the first [models].fallback entry whose endpoint
-// exists, whose key resolves through getenv and whose provider builds, or nil
-// when none does. Each entry skipped is logged at debug level with the endpoint
+// exists, that either needs no key (auth none) or has a key that resolves
+// through getenv, and whose provider builds, or nil when none does. Each entry skipped is logged at debug level with the endpoint
 // name and the reason; the key is never logged. mainName is the main endpoint:
 // an entry equal to it is skipped, since a request failed on it must not be
 // re-sent to it.

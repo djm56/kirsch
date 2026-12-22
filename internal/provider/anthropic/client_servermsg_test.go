@@ -250,6 +250,21 @@ func TestClientServerMessageReachesUser(t *testing.T) {
 			1, KindAuth,
 			`provider "opencode" rejected the API key (HTTP 403); set KIRSCH_OPENCODE_API_KEY or OPENCODE_API_KEY`, nil,
 		},
+		// auth none sends no key, so the text must not advise setting a key variable.
+		{
+			"401 auth none: no key advice",
+			[]http.HandlerFunc{status(401, errBody("SERVERTEXT-401"))},
+			1, KindAuth,
+			`provider "opencode" refused an unauthenticated request (HTTP 401); the endpoint needs auth and api_key_env set`,
+			func(o *Options) { o.Auth, o.APIKey, o.KeyEnv = "none", "", "" },
+		},
+		{
+			"403 auth none with ignored api_key_env: no key advice",
+			[]http.HandlerFunc{status(403, errBody("SERVERTEXT-403"))},
+			1, KindAuth,
+			`provider "opencode" refused an unauthenticated request (HTTP 403); the endpoint needs auth and api_key_env set`,
+			func(o *Options) { o.Auth, o.APIKey = "none", "" },
+		},
 		{
 			"302 mirror: no server text",
 			[]http.HandlerFunc{status(302, errBody("SERVERTEXT-302"), "Location", "https://example.test/x")},

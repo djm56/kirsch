@@ -431,7 +431,14 @@ func (c *Client) serverMessage(body []byte) string {
 func (c *Client) handleNonRetryable(status int, bodyBytes []byte, headers http.Header, attempt int, isLockout bool, reqBody []byte) *Error {
 	switch status {
 	case 401, 403:
-		msg := fmt.Sprintf("provider %q rejected the API key (HTTP %d); set KIRSCH_%s or %s", c.endpoint, status, c.keyEnv, c.keyEnv)
+		msg := fmt.Sprintf("provider %q rejected the API key (HTTP %d)", c.endpoint, status)
+		switch {
+		case c.auth == "none":
+			// No key was sent, so there is none to advise setting.
+			msg = fmt.Sprintf("provider %q refused an unauthenticated request (HTTP %d); the endpoint needs auth and api_key_env set", c.endpoint, status)
+		case c.keyEnv != "":
+			msg += fmt.Sprintf("; set KIRSCH_%s or %s", c.keyEnv, c.keyEnv)
+		}
 		return &Error{Kind: KindAuth, Status: status, Attempts: attempt, Message: msg}
 	case 400:
 		if c.isMissingSessionID(bodyBytes) {
