@@ -15,6 +15,7 @@ import (
 	"github.com/djm56/kirsch/internal/model"
 	"github.com/djm56/kirsch/internal/provider"
 	"github.com/djm56/kirsch/internal/provider/anthropic"
+	"github.com/djm56/kirsch/internal/provider/openaichat"
 )
 
 // providerModel adapts provider.Provider to agent.Model.
@@ -57,7 +58,7 @@ type FallbackInfo struct {
 	From   string // the main endpoint's name
 	To     string // the fallback endpoint's name
 	Model  string // the fallback endpoint's model id
-	Reason string // string(anthropic.ErrorKind) of main's failure, or "error" when it carried none
+	Reason string // the Kind (anthropic.ErrorKind or openaichat.ErrorKind) of main's failure, or "error" when it carried none
 	OK     bool   // true when the fallback's first event was not an error; false when it was an error, or the fallback passed no event
 }
 
@@ -249,12 +250,21 @@ func wasCancelled(ctx context.Context, errs ...error) bool {
 }
 
 // failureReason labels main's failure for FallbackInfo.Reason: the Kind of the
-// first *anthropic.Error found in errs, or "error" when none carries one.
+// first *anthropic.Error or *openaichat.Error found in errs, or "error" when
+// none carries one.
+//
+// It uses two errors.As calls rather than an interface: both error types expose
+// Kind as a field, so neither can also have a Kind() method, and adding a
+// differently named method to both adapters would widen this step for no gain.
 func failureReason(errs ...error) string {
 	for _, err := range errs {
 		var ae *anthropic.Error
 		if errors.As(err, &ae) {
 			return string(ae.Kind)
+		}
+		var oe *openaichat.Error
+		if errors.As(err, &oe) {
+			return string(oe.Kind)
 		}
 	}
 	return "error"

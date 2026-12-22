@@ -28,6 +28,7 @@ import (
 
 	"github.com/djm56/kirsch/internal/model"
 	"github.com/djm56/kirsch/internal/policy"
+	"github.com/djm56/kirsch/internal/provider"
 )
 
 // Config is the full v0.1 configuration. Blocks that nothing consumes until
@@ -118,16 +119,28 @@ type ModelsConfig struct {
 	Fallback []string `toml:"fallback"`
 }
 
-// EndpointConfig is one configured Messages-format endpoint (ADR 0008).
+// EndpointConfig is one configured endpoint (ADR 0008, ADR 0011).
 // A user-defined endpoint must set base_url, auth, api_key_env and model;
-// thinking defaults to "off" and prompt_caching to false.
+// api defaults to "anthropic-messages", thinking to "off" and prompt_caching
+// to false.
 type EndpointConfig struct {
+	API           string // wire format: "anthropic-messages" (also when empty) or "openai-chat"; read it through APIName
 	BaseURL       string // https, or http on a literal loopback host only
 	Auth          string // "x-api-key" or "bearer"
 	APIKeyEnv     string // the NAME of the variable holding the key, never the key
 	Model         string
 	PromptCaching bool
 	Thinking      string // off | low | medium | high
+}
+
+// APIName returns the endpoint's wire format: API, or "anthropic-messages" when
+// API is empty. It is the one place the default is applied, so a Config built
+// by hand without an API behaves like one loaded from a file without the key.
+func (e EndpointConfig) APIName() string {
+	if e.API == "" {
+		return provider.APIAnthropicMessages
+	}
+	return e.API
 }
 
 // PolicyConfig governs approvals and command execution.
@@ -251,11 +264,13 @@ func Defaults() Config {
 			Default: "opencode",
 			Endpoints: map[string]EndpointConfig{
 				"opencode": {
+					API:     provider.APIAnthropicMessages,
 					BaseURL: "https://opencode.ai/inference/go/anthropic/v1", Auth: "x-api-key",
 					APIKeyEnv: "OPENCODE_API_KEY", // #nosec G101 -- variable name, not a secret
 					Model:     "minimax-m3", PromptCaching: true, Thinking: "off",
 				},
 				"anthropic": {
+					API:     provider.APIAnthropicMessages,
 					BaseURL: "https://api.anthropic.com/v1", Auth: "x-api-key",
 					APIKeyEnv: "ANTHROPIC_API_KEY", // #nosec G101 -- variable name, not a secret
 					Model:     "claude-sonnet-5-5", PromptCaching: true, Thinking: "off",
@@ -440,6 +455,14 @@ func (p *ProviderConfig) UnmarshalTOML(data any) error {
 					endpt.BaseURL = s
 				} else {
 					return fmt.Errorf("provider.%s.base_url must be a string", key)
+				}
+			case "api":
+				// Stored as written; whether it names an adapter is checked by
+				// Validate, and APIName supplies the default.
+				if s, ok := fval.(string); ok {
+					endpt.API = s
+				} else {
+					return fmt.Errorf("provider.%s.api must be a string", key)
 				}
 			case "auth":
 				if s, ok := fval.(string); ok {
@@ -1302,6 +1325,21 @@ func (c Config) Validate() error {
 		// Check Auth is valid
 		if e.Auth != "x-api-key" && e.Auth != "bearer" {
 			return fmt.Errorf("provider.%s.auth = %q; want x-api-key or bearer", name, e.Auth)
+		}
+
+		// Check api names an adapter. The names come from the provider package,
+		// the one list the adapter registry also uses (ADR 0011).
+		api := e.APIName()
+		if !provider.ValidAPI(api) {
+			return fmt.Errorf("provider.%s.api = %q; want one of %s",
+				name, e.API, strings.Join(provider.APINames(), ", "))
+		}
+		// Assumption (m7-d3): the Chat Completions adapter only sends
+		// "Authorization: Bearer", so it cannot honour auth = "x-api-key". Failing
+		// at load beats sending the key in a header the server ignores.
+		if api == provider.APIOpenAIChat && e.Auth != "bearer" {
+			return fmt.Errorf("provider.%s.auth = %q; api %q sends the key as a bearer token, so auth must be \"bearer\"",
+				name, e.Auth, api)
 		}
 
 		// Check Thinking is valid
