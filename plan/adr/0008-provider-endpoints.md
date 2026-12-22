@@ -1,6 +1,6 @@
 # ADR 0008 — One Messages-format adapter, two configured endpoints
 
-- **Status:** Accepted; superseded in part by [ADR 0010](0010-model-catalog-and-roles.md) (2026-11-25; the statement that `[provider].default` names the endpoint in use)
+- **Status:** Accepted; superseded in part by [ADR 0010](0010-model-catalog-and-roles.md) (2026-11-25; the statement that `[provider].default` names the endpoint in use); amended 2026-12-22 (see the last addendum: `auth = "none"`, and `api_key_env` optional with it)
 - **Date:** 2026-10-02
 - **Deciders:** Project owner
 
@@ -320,3 +320,31 @@ operator's probe on 2026-10-29, which returned 200 on every scenario
 At `off`, `minimax-m3` does no thinking, because no thinking field is sent
 (amendment 87). This governs the "the default since amendment 83" sentence in
 the Thinking section.
+
+## Addendum — 2026-12-22 (m7-d4, mission 2026-12-22-kirsch-m7-d4-discovery)
+
+This addendum records a change made after the decision above. The original text
+is kept as written; where the two disagree, this addendum governs. There is no
+change record in the form of the earlier addenda: no plan §11 amendment covers
+this addendum, and the amendment log ends at amendment 120. The record is the
+operator's decision D-m7-d4-auth-none, 2026-12-22, in *Milestone 7 — decisions
+recorded* in `plan/PROGRESS.md`.
+
+The original sentences that still read as if every endpoint needs a key, or that
+`auth` is only `bearer` or `x-api-key` (the `auth` bullet under the config keys,
+and the sentence that a user-defined endpoint must set `base_url`, `auth`,
+`api_key_env` and `model`), are governed by the list below.
+
+**`auth = "none"`.** On 2026-12-22 the operator decided that `auth = "none"` is
+allowed for any `base_url` and any `api`. It governs the Decision text's
+statement that `auth` "is `bearer` or `x-api-key`", and its statement that a
+user-defined endpoint must set `api_key_env`:
+
+- `auth` is `x-api-key`, `bearer` or `none`. The `openai-chat` api accepts
+  `bearer` or `none` only.
+- With `auth = "none"`, `api_key_env` is optional and ignored if set. Kirsch
+  reads no key for the endpoint and sends no auth header. With any other `auth`,
+  `api_key_env` is still required.
+- The trust boundary is unchanged: `auth` and `api_key_env` are honoured only
+  from the global config file, so a project file cannot turn authentication off
+  for an endpoint.

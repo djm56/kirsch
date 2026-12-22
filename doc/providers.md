@@ -27,14 +27,15 @@ default models are in the
 your global config.
 
 You can also define your own endpoint under a name of your choice. It must set
-`base_url`, `auth`, `api_key_env` and `model`, because nothing is inherited:
+`base_url`, `auth` and `model`, because nothing is inherited. It must also set
+`api_key_env`, unless `auth` is `none`. This example is a local server that needs
+no key:
 
 ```toml
 # ~/.config/kirsch/config.toml
 [provider.local]
 base_url = "http://localhost:8080/v1"
-auth = "bearer"
-api_key_env = "LOCAL_API_KEY"
+auth = "none"
 model = "my-model"
 ```
 
@@ -44,10 +45,12 @@ An endpoint's fields are:
   to it. The rules for the URL are in the
   [key reference](configuration.md#provider).
 - **`auth`**: `x-api-key` sends the key in an `x-api-key` header. `bearer` sends it
-  as `Authorization: Bearer`.
+  as `Authorization: Bearer`. `none` sends no key and no auth header, and is
+  allowed for any `base_url` and `api`.
 - **`api_key_env`**: the name of the environment variable that holds the key. Keys
   are never read from a config file. Where Kirsch looks for the key is in
-  [Secrets](configuration.md#secrets).
+  [Secrets](configuration.md#secrets). It is required unless `auth` is `none`;
+  with `none` it is optional and ignored, and Kirsch reads no key for the endpoint.
 - **`model`**: the model id named in every request to this endpoint.
 
 Kirsch checks every endpoint in the file at startup, including the ones you are not
@@ -96,6 +99,17 @@ The catalog format, its keys and their validation are in
 [Configuration](configuration.md#the-model-catalog). The table of catalog rows
 for `kirsch models` is described in [Usage](usage.md#listing-your-models).
 
+An `openai-chat` endpoint with `discover = true` adds the models its server lists
+to that output. `kirsch models` asks the server (`GET <base_url>/models`, 2 second
+limit) and shows each id other than your configured `model` as a `(discovered)`
+row. If the catalog has the id, the row uses the catalog's figures. If it does not,
+the row has the fallback figures above and its pricing is `flat` for a server on
+your own machine (a loopback `base_url`, such as LM Studio on `127.0.0.1`) and
+`unknown` for a remote one. If the server cannot be reached, Kirsch prints one
+line to stderr and still lists your configured rows. The `/model` picker lists the
+same discovered ids and switches the main role to the one you choose; see
+[Switching model mid-session](usage.md#switching-model-mid-session).
+
 ---
 
 ## Roles
@@ -122,8 +136,9 @@ When `models.main` and `provider.default` are both set and name different endpoi
 
 A compaction sends its summary request to the `compact` endpoint, with that
 endpoint's model. It goes to the main endpoint instead, with a notice in the
-transcript, when the `compact` endpoint cannot be used (for example, it has no API
-key) or when the summary request does not fit the `compact` model's context window.
+transcript, when the `compact` endpoint cannot be used (for example, it needs an
+API key and has none) or when the summary request does not fit the `compact`
+model's context window.
 A separate `compact` endpoint has no fallback. If its call fails, the compaction
 fails. See [Compaction](usage.md#compaction).
 
@@ -139,7 +154,8 @@ startup and names the key that is wrong, for example `models.compact = "nope"`.
 `models.fallback` is an ordered list of endpoint names. It is not a role. Kirsch
 uses it only when a request to the main endpoint fails before any reply text or
 tool call has arrived. It sends the request once more to the first listed endpoint
-whose key is set. It never picks a fallback by its own choice.
+whose key is set, or that needs none (`auth = "none"`). It never picks a fallback
+by its own choice.
 
 The rules for the entries are in the
 [`[models]` key reference](configuration.md#models). The behaviour is described in
@@ -149,13 +165,15 @@ The rules for the entries are in the
 
 ## Switching model during a session
 
-`/model` opens a list of the endpoints whose key is set, one row each, as
-`endpoint/model`. Choose a row and press Enter. The switch lasts for the rest of the
+`/model` opens a list of the endpoints whose key is set, and of those that need
+none (`auth = "none"`), one row each, as `endpoint/model`. An endpoint with
+`discover = true` also gets one `(discovered)` row for each other model its server
+lists. Choose a row and press Enter. The switch lasts for the rest of the
 run, including after `/new`. The change is written to the session file as a
 `model_changed` line. It is not written to the config file.
 
 On `kirsch resume`, Kirsch restores the last choice when that endpoint still exists
-and has its key set. The full behaviour is in
+and has its key set (or needs none). The full behaviour is in
 [Switching model mid-session](usage.md#switching-model-mid-session).
 
 `--model` does the same at start-up. It takes an endpoint name, or `endpoint/model`

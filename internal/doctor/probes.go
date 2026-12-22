@@ -234,7 +234,13 @@ func resolvedResults(out Outcome, o Options) []Result {
 // pasted by mistake. When it does not match envNameRe it is never printed, on
 // either branch; the line is a warn saying the setting does not look like a
 // variable name.
+//
+// An endpoint with auth = "none" needs no key: the result is OK, says so, and
+// skips the name check, since api_key_env is ignored there.
 func keyResult(epName string, ep config.EndpointConfig, getenv func(string) string) Result {
+	if !ep.NeedsKey() {
+		return Result{StatusOK, checkKey, fmt.Sprintf("endpoint %s: no key needed (auth = none)", epName)}
+	}
 	if !envNameRe.MatchString(ep.APIKeyEnv) {
 		return Result{
 			StatusWarn, checkKey,

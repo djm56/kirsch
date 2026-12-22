@@ -275,11 +275,14 @@ func (s *Store) RecordFallbackUsed(from, to, model, reason string, ok bool) {
 
 // RecordModelChanged writes a model_changed event.
 //
-// endpoint is the main endpoint's name and model is that endpoint's model id.
+// endpoint is the main endpoint's name and model is the model id it runs.
+// discovered is true only when model is a session override chosen from the
+// models the endpoint serves (not the endpoint's configured model); the line
+// then carries "discovered":true, and a configured choice carries no such key.
 // This package decides nothing about when it is written: the caller records
 // each choice, and LoadModelChoice returns the last one in the file.
-func (s *Store) RecordModelChanged(endpoint, model string) {
-	line, err := marshalModelChanged(endpoint, model)
+func (s *Store) RecordModelChanged(endpoint, model string, discovered bool) {
+	line, err := marshalModelChanged(endpoint, model, discovered)
 	if err != nil {
 		s.report(err)
 		return

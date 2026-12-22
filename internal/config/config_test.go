@@ -781,6 +781,42 @@ func TestValidateBaseURLEdgeCases(t *testing.T) {
 	}
 }
 
+// TestIsLoopbackBaseURL pins that IsLoopbackBaseURL answers true for exactly the
+// hosts ValidateBaseURL accepts over http, and false for every one it refuses,
+// plus https hosts that are not loopback.
+func TestIsLoopbackBaseURL(t *testing.T) {
+	loop := []string{
+		"http://localhost:8080/v1", "http://LOCALHOST/v1", "http://127.0.0.1/v1",
+		"http://127.0.0.2:9/v1", "http://[::1]:8/v1", "HTTP://localhost/v1",
+		"http://127.255.255.254/v1", "https://127.0.0.1:1234/v1",
+	}
+	notLoop := []string{
+		"http://example.com/v1", "http://localhost@evil.example/", "https://user:pw@127.0.0.1/",
+		"http://[::ffff:127.0.0.1]/", "http://[::1%25eth0]/", "https://opencode.ai/zen/go/v1",
+		"https:///v1", "http:///v1", "not a url", "",
+		"http://127.1/", "http://127.00.0.1/", "http://0.0.0.0/", "http://localhost./",
+		"http://[::ffff:7f00:1]/", "http://[::]/", "http://[0:0:0:0:0:ffff:127.0.0.1]/",
+	}
+	for _, s := range loop {
+		if !IsLoopbackBaseURL(s) {
+			t.Errorf("%q not loopback", s)
+		}
+		if strings.HasPrefix(strings.ToLower(s), "http://") {
+			if err := ValidateBaseURL(s); err != nil {
+				t.Errorf("%q loopback but ValidateBaseURL refuses: %v", s, err)
+			}
+		}
+	}
+	for _, s := range notLoop {
+		if IsLoopbackBaseURL(s) {
+			t.Errorf("%q loopback", s)
+		}
+		if strings.HasPrefix(strings.ToLower(s), "http://") && ValidateBaseURL(s) == nil {
+			t.Errorf("%q not loopback but ValidateBaseURL accepts over http", s)
+		}
+	}
+}
+
 // TestProjectFileBypassShapes: other TOML spellings of the same keys get no
 // further than the table form.
 func TestProjectFileBypassShapes(t *testing.T) {

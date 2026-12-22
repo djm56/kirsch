@@ -615,6 +615,15 @@ type App struct {
 	// mu.
 	mainOverride string
 	mainFromFlag bool
+	// mainModel is the model id the session runs the main role with in place of
+	// the configured model of mainOverride's endpoint, or empty for the configured
+	// one. It is a model that discovery found (SetMainModel) and is meaningful
+	// only while mainOverride is set: every write to mainOverride writes it too
+	// (SetStartupMainEndpoint, setMain, restoreMainChoice), so it always belongs
+	// to that endpoint. Every reader of the main endpoint's model goes through
+	// mainEndpointConfig or endpointConfigFor, which apply it. Under mu, like
+	// mainOverride.
+	mainModel string
 	// profiles are the agent profiles LoadProfiles last read, sorted by name,
 	// and profile is the one in use, or nil for none. profileFromFlag reports
 	// that --agent chose it (SetStartupAgent), which makes ResumeLastSession
@@ -656,6 +665,16 @@ type App struct {
 	// catalog is the model table the App's lookups read. New sets the embedded
 	// catalog; SetCatalog replaces it.
 	catalog *model.Catalog
+
+	// discovery is the process's one cache of GET /v1/models answers, for /model.
+	// It is keyed by endpoint name only (model.DiscoveryCache), which is safe
+	// because the endpoint table, a.cfg.Provider.Endpoints, is loaded once per
+	// process and never reloaded: nothing assigns a.cfg after New, and /reload
+	// re-reads custom commands and agent profiles, not the config. A change of an
+	// endpoint's base_url or key therefore needs a restart, which empties the cache
+	// with the process. If a config reload is ever added, it must replace this
+	// cache. New sets it; tests swap it for one with a fake fetch.
+	discovery *model.DiscoveryCache
 
 	// modelInfo resolves the capability figures Submit budgets against.
 	// Production uses a closure over a.catalog that reads it at call time, so
@@ -833,6 +852,7 @@ func New(ws *workspace.Workspace, cfg config.Config, log *telemetry.Logger) *App
 		rootCancel:       cancel,
 		approvals:        make(map[int64]*approval),
 		catalog:          model.Embedded(),
+		discovery:        model.NewDiscoveryCache(nil),
 		loadProjectCtxFn: prompt.LoadProjectContext,
 		conv:             &agent.Conversation{},
 		touchedFilesSeen: make(map[string]bool),
@@ -841,7 +861,7 @@ func New(ws *workspace.Workspace, cfg config.Config, log *telemetry.Logger) *App
 	a.patchLevel.Store(a.configuredPatchLevel())
 	a.polFlags = a.configPolicyFlags()
 	a.pol = a.buildPolicy(a.polFlags)
-	a.modelInfo = func(id string) model.ModelInfo { return a.catalog.Lookup(id) }
+	a.modelInfo = a.lookupModel
 	a.reg.Register(&tool.ReadFile{WS: ws, Config: &a.cfg})
 	a.reg.Register(&tool.ListFiles{WS: ws, Config: &a.cfg})
 	a.reg.Register(&tool.SearchCode{WS: ws, Config: &a.cfg})
@@ -1786,7 +1806,8 @@ func (a *App) ResumeLastSession() error {
 	a.sessionTokensRead = 0
 	a.sessionTokensWrite = 0
 	a.sessionCostUSD = 0
-	modelID := a.cfg.Provider.Endpoints[a.mainEndpoint()].Model
+	_, mainEP, _ := a.mainEndpointConfig() // its Model is the session's model override when one is set
+	modelID := mainEP.Model
 	if totals, err := session.LoadUsageTotals(path); err != nil {
 		a.log.Debug("failed to load session usage", "error", err)
 	} else {
@@ -1798,7 +1819,7 @@ func (a *App) ResumeLastSession() error {
 		// priced once at the current model's rates, the same Cost call
 		// recordUsage makes per call. A model without per-token pricing adds
 		// nothing, as in recordUsage.
-		if cost, ok := a.catalog.Lookup(modelID).Cost(
+		if cost, ok := a.lookupModel(modelID).Cost(
 			totals.InputTokens, totals.OutputTokens,
 			totals.CacheReadTokens, totals.CacheWriteTokens,
 		); ok {
@@ -1826,7 +1847,7 @@ func (a *App) ResumeLastSession() error {
 	msgs = append(msgs, sessionUsageMsgFor(
 		a.sessionTokensIn, a.sessionTokensOut,
 		a.sessionTokensRead, a.sessionTokensWrite,
-		a.sessionCostUSD, a.catalog.Lookup(modelID),
+		a.sessionCostUSD, a.lookupModel(modelID),
 	))
 	a.sendAsyncSequence(msgs)
 	return nil
@@ -1980,6 +2001,63 @@ func (a *App) mainEndpoint() string {
 	return a.endpointFor(a.mainOverride, a.profile)
 }
 
+// endpointConfigLocked returns the configuration of the endpoint called name as
+// the session uses it: the configured entry, with Model replaced by the session's
+// model override (mainModel) when name is the overridden main endpoint. ok is
+// false when the config has no such endpoint. The caller holds mu.
+func (a *App) endpointConfigLocked(name string) (config.EndpointConfig, bool) {
+	ep, ok := a.cfg.Provider.Endpoints[name]
+	if ok && a.mainModel != "" && a.mainOverride == name {
+		ep.Model = a.mainModel
+	}
+	return ep, ok
+}
+
+// endpointConfigFor is endpointConfigLocked for a caller that does not hold mu.
+// It is what every reader of the main endpoint's configuration goes through when
+// it already has the endpoint's name, so a model chosen with SetMainModel reaches
+// it; the returned Model is the one requests use.
+func (a *App) endpointConfigFor(name string) (config.EndpointConfig, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.endpointConfigLocked(name)
+}
+
+// mainEndpointConfig returns the main endpoint's name (mainEndpoint) and its
+// configuration with the session's model override applied, from one hold of mu,
+// so the name and the model cannot come from different moments. ok is false when
+// the config has no such endpoint. It is the single route to "the main role's
+// model": Submit, activeModel, ManualCompact, ActiveModelInfo, StatusInfo and
+// ResumeLastSession read it from here and never read an endpoint's Model
+// directly.
+func (a *App) mainEndpointConfig() (name string, ep config.EndpointConfig, ok bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	name = a.endpointFor(a.mainOverride, a.profile)
+	ep, ok = a.endpointConfigLocked(name)
+	return name, ep, ok
+}
+
+// lookupModel resolves the capability figures and pricing of model id. It is the
+// catalog's Lookup, except that the session's model override, which discovery
+// found, is priced as a discovered model (Catalog.DiscoveredInfo: a catalog row
+// when the catalog knows the id, otherwise flat pricing on a loopback base_url and
+// unknown pricing elsewhere, O34). The override is recognised by its id alone, so
+// a fallback or compact model that has the same id as the override is priced the
+// same way; the figures differ from Lookup's only in the pricing of an id the
+// catalog does not hold. It takes mu, so a caller must not hold it.
+func (a *App) lookupModel(id string) model.ModelInfo {
+	a.mu.Lock()
+	endpoint, override := a.mainOverride, a.mainModel
+	a.mu.Unlock()
+	if override != "" && id == override {
+		if ep, ok := a.cfg.Provider.Endpoints[endpoint]; ok {
+			return a.catalog.DiscoveredInfo(id, config.IsLoopbackBaseURL(ep.BaseURL))
+		}
+	}
+	return a.catalog.Lookup(id)
+}
+
 // SetGetenv sets the environment lookup that envLookup returns. Called once from
 // cmd/kirsch/main.go before the session starts; with none set, no key resolves.
 func (a *App) SetGetenv(getenv func(string) string) { a.getenv = getenv }
@@ -2005,6 +2083,7 @@ func (a *App) SetStartupMainEndpoint(name string) error {
 	}
 	a.mu.Lock()
 	a.mainOverride = name
+	a.mainModel = "" // --model names an endpoint, so its configured model
 	a.mainFromFlag = true
 	a.mu.Unlock()
 	return nil
@@ -2014,21 +2093,59 @@ func (a *App) SetStartupMainEndpoint(name string) error {
 // or another session operation that holds opMu is running.
 var ErrModelSwitchBusy = errors.New("cannot switch model while a turn or session operation is running")
 
-// Choice is one endpoint ModelChoices offers: its name, its model id, and
-// whether it is the endpoint the session uses as main.
+// Choice is one row /model offers: an endpoint name, a model id, whether the
+// row is the one the session uses as main, and whether the model id came from
+// discovery (GET /v1/models) and not from the endpoint's configured model.
 type Choice struct {
-	Endpoint string
-	Model    string
-	Current  bool
+	Endpoint   string
+	Model      string
+	Current    bool
+	Discovered bool
 }
 
-// ModelChoices lists every endpoint whose API key resolves through the lookup
-// SetGetenv set (the one SetMainEndpoint checks, so a listed endpoint is one
-// SetMainEndpoint accepts on key grounds), sorted by endpoint name, with the
-// current main endpoint marked.
+// DiscoveryFailure is one endpoint whose discovery request failed: its name and
+// the reason. Reason can hold text a server sent, so a caller that shows it must
+// neutralise control characters.
+type DiscoveryFailure struct {
+	Endpoint string
+	Reason   string
+}
+
+// DiscoverySkip is one endpoint some of whose discovered ids were left out
+// (model.FilterDiscoveredIDs): its name and how many.
+type DiscoverySkip struct {
+	Endpoint string
+	Count    int
+}
+
+// usableOnKeyGrounds reports whether the endpoint ep is one /model may offer and
+// SetMainEndpoint accepts on key grounds: it needs no key (auth none), or its key
+// resolves through getenv.
+func usableOnKeyGrounds(ep config.EndpointConfig, getenv func(string) string) bool {
+	if !ep.NeedsKey() {
+		return true
+	}
+	key, _ := ep.ResolveKey(getenv)
+	return key != ""
+}
+
+// ModelChoices lists every endpoint that needs no key (auth none) and every
+// endpoint whose API key resolves through the lookup SetGetenv set (the one
+// SetMainEndpoint checks, so a listed endpoint is one SetMainEndpoint accepts
+// on key grounds), sorted by endpoint name. Each is its configured row. The
+// current main endpoint's configured row is marked current, unless the session
+// runs a model discovery found (SetMainModel): then that model is listed as a
+// Discovered row straight after its endpoint's configured row and is the one
+// marked current, so the picker shows what is in use without asking the network.
 func (a *App) ModelChoices() []Choice {
 	getenv := a.envLookup()
 	current := a.mainEndpoint()
+	a.mu.Lock()
+	override := a.mainModel
+	if a.mainOverride != current {
+		override = ""
+	}
+	a.mu.Unlock()
 	names := make([]string, 0, len(a.cfg.Provider.Endpoints))
 	for name := range a.cfg.Provider.Endpoints {
 		names = append(names, name)
@@ -2037,12 +2154,97 @@ func (a *App) ModelChoices() []Choice {
 	var out []Choice
 	for _, name := range names {
 		ep := a.cfg.Provider.Endpoints[name]
-		if key, _ := ep.ResolveKey(getenv); key == "" {
+		if !usableOnKeyGrounds(ep, getenv) {
 			continue
 		}
-		out = append(out, Choice{Endpoint: name, Model: ep.Model, Current: name == current})
+		onOverride := name == current && override != ""
+		out = append(out, Choice{Endpoint: name, Model: ep.Model, Current: name == current && !onOverride})
+		if onOverride {
+			out = append(out, Choice{Endpoint: name, Model: override, Current: true, Discovered: true})
+		}
 	}
 	return out
+}
+
+// DiscoverChoices asks every endpoint with discover = true that is usable on key
+// grounds (usableOnKeyGrounds, as ModelChoices) for the models it serves, and
+// returns them as Discovered rows, grouped by endpoint in name order, one
+// failure per endpoint whose request failed, and one skip per endpoint that sent
+// ids it left out. An id is offered only if model.ValidDiscoveredID accepts it
+// (not over model.MaxDiscoveredIDBytes, no space or control character), the same
+// rule `kirsch models` applies, so the two list the same ids; the cache holds the
+// ids as the server sent them and the rule is applied on every call. The endpoints are asked at the same
+// time, so the call takes about as long as the slowest one (model.DiscoverTimeout,
+// 2 s, at most) and never the sum. It blocks, so the caller runs it off the
+// Bubble Tea event loop (the TUI calls it only from a tea.Cmd).
+//
+// Answers come from the process's DiscoveryCache: an endpoint that answered once
+// is not asked again, and a failure is not stored, so the next call retries it.
+// An endpoint's configured model is not repeated (ModelChoices lists it). The row
+// for the model in use (SetMainModel) is marked current. The requests end when the
+// App's root context does. An endpoint that needs a key and has none is not asked
+// and gives no failure, as ModelChoices leaves it out.
+func (a *App) DiscoverChoices() ([]Choice, []DiscoveryFailure, []DiscoverySkip) {
+	getenv := a.envLookup()
+	current := a.mainEndpoint()
+	a.mu.Lock()
+	override := a.mainModel
+	if a.mainOverride != current {
+		override = ""
+	}
+	a.mu.Unlock()
+
+	var names []string
+	for name, ep := range a.cfg.Provider.Endpoints {
+		if ep.Discover && usableOnKeyGrounds(ep, getenv) {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+
+	type answer struct {
+		ids []string
+		err error
+	}
+	answers := make([]answer, len(names))
+	var wg sync.WaitGroup
+	for i, name := range names {
+		ep := a.cfg.Provider.Endpoints[name]
+		key, _ := ep.ResolveKey(getenv)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			answers[i].ids, answers[i].err = a.discovery.Models(a.rootCtx, name, ep.BaseURL, key)
+		}()
+	}
+	wg.Wait()
+
+	var choices []Choice
+	var failures []DiscoveryFailure
+	var skips []DiscoverySkip
+	for i, name := range names {
+		if answers[i].err != nil {
+			failures = append(failures, DiscoveryFailure{Endpoint: name, Reason: answers[i].err.Error()})
+			continue
+		}
+		configured := a.cfg.Provider.Endpoints[name].Model
+		ids, skipped := model.FilterDiscoveredIDs(answers[i].ids)
+		if skipped > 0 {
+			skips = append(skips, DiscoverySkip{Endpoint: name, Count: skipped})
+		}
+		for _, id := range ids {
+			if id == "" || id == configured {
+				continue
+			}
+			choices = append(choices, Choice{
+				Endpoint:   name,
+				Model:      id,
+				Current:    name == current && id == override,
+				Discovered: true,
+			})
+		}
+	}
+	return choices, failures, skips
 }
 
 // SetMainEndpoint makes name the main endpoint for the rest of this run; the
@@ -2050,8 +2252,9 @@ func (a *App) ModelChoices() []Choice {
 // compaction or another session operation is running (opMu is held by it or by
 // a Submit being started, turnsLive is above zero, or compacting is set), an
 // error naming the endpoint when it does not exist, and an error naming its key
-// variables when its key does not resolve through the lookup SetGetenv set (nil
-// means none resolves). Naming the endpoint already in use returns nil and does
+// variables when it needs a key (NeedsKey: any auth but none) and the key does
+// not resolve through the lookup SetGetenv set (nil means none resolves). An
+// auth none endpoint is never refused on key grounds. Naming the endpoint already in use returns nil and does
 // nothing else (no event, no message); that test runs after the opMu try, the
 // existence check and the key check, and before the turn and compaction check.
 // The exception is an endpoint that only the active agent profile's quick role
@@ -2063,7 +2266,50 @@ func (a *App) ModelChoices() []Choice {
 // ModelChangedMsg followed by the onboarding refresh for the new endpoint
 // (onboardingRefreshMsg). With no store open, ensureStore records the choice
 // when it opens one.
+//
+// Choosing an endpoint is choosing its configured model: it clears any model
+// SetMainModel set, so naming the endpoint that is in use while a discovered
+// model runs on it is a change (back to the configured model), not a no-op.
 func (a *App) SetMainEndpoint(name string) error {
+	return a.setMain(name, "")
+}
+
+// SetMainModel makes the main role run on endpoint with model id modelID, for the
+// rest of this run; the config file is not written. modelID is meant to be one
+// that discovery found (DiscoverChoices) and is sent to the endpoint as given;
+// nothing here checks that the server still serves it, so a stale id fails on the
+// first request as any wrong model id does.
+//
+// It refuses an empty id and an endpoint that does not set discover = true (the
+// only endpoints /model lists discovered models for), and otherwise behaves as
+// SetMainEndpoint does: the same busy, unknown endpoint and key refusals, the
+// same no-op when the endpoint and model are already in use, the same
+// model_changed record (carrying modelID) and the same ModelChangedMsg and
+// onboarding refresh. An id equal to the endpoint's configured model is the
+// configured choice, and clears the model override as SetMainEndpoint does.
+func (a *App) SetMainModel(endpoint, modelID string) error {
+	if modelID == "" {
+		return errors.New("no model named")
+	}
+	ep, ok := a.cfg.Provider.Endpoints[endpoint]
+	if !ok {
+		return fmt.Errorf("unknown endpoint %q", endpoint)
+	}
+	if !ep.Discover {
+		return fmt.Errorf("endpoint %q does not discover models (discover = true)", endpoint)
+	}
+	if modelID == ep.Model {
+		modelID = ""
+	}
+	return a.setMain(endpoint, modelID)
+}
+
+// setMain is the body of SetMainEndpoint and SetMainModel: it makes name the main
+// endpoint, running model id modelID, or the endpoint's configured model when
+// modelID is empty. The checks, the override write, the record and the messages
+// are those SetMainEndpoint's docblock lists, with "the endpoint already in use"
+// read as the endpoint and the model both already in use.
+func (a *App) setMain(name, modelID string) error {
 	if !a.opMu.TryLock() {
 		return ErrModelSwitchBusy
 	}
@@ -2073,16 +2319,21 @@ func (a *App) SetMainEndpoint(name string) error {
 	if !ok {
 		return fmt.Errorf("unknown endpoint %q", name)
 	}
-	if key, _ := ep.ResolveKey(a.envLookup()); key == "" {
-		return fmt.Errorf("no API key for endpoint %q (set %s or %s)", name, "KIRSCH_"+ep.APIKeyEnv, ep.APIKeyEnv)
+	if ep.NeedsKey() {
+		if key, _ := ep.ResolveKey(a.envLookup()); key == "" {
+			return fmt.Errorf("no API key for endpoint %q (set %s or %s)", name, "KIRSCH_"+ep.APIKeyEnv, ep.APIKeyEnv)
+		}
 	}
 
-	// Switching to the endpoint already in use changes nothing, so it writes no
-	// event and sends no message, unless an agent profile is what puts it in use
-	// (see the doc comment). opMu is held, and every write to the override
-	// outside this function is made before the TUI starts or under opMu, so the
-	// answer cannot go stale before the set below.
-	if name == a.mainEndpoint() && !a.profileChoosesMain() {
+	// Switching to the endpoint and model already in use changes nothing, so it
+	// writes no event and sends no message, unless an agent profile is what puts
+	// the endpoint in use (see the doc comment). opMu is held, and every write to
+	// the override outside this function is made before the TUI starts or under
+	// opMu, so the answer cannot go stale before the set below.
+	a.mu.Lock()
+	sameModel := a.mainModel == modelID
+	a.mu.Unlock()
+	if name == a.mainEndpoint() && sameModel && !a.profileChoosesMain() {
 		return nil
 	}
 
@@ -2092,13 +2343,18 @@ func (a *App) SetMainEndpoint(name string) error {
 		return ErrModelSwitchBusy
 	}
 	a.mainOverride = name
+	a.mainModel = modelID
 	a.mu.Unlock()
 
 	a.storeMu.Lock()
 	store := a.store
 	a.storeMu.Unlock()
 	if store != nil {
-		store.RecordModelChanged(name, ep.Model)
+		recorded := ep.Model
+		if modelID != "" {
+			recorded = modelID
+		}
+		store.RecordModelChanged(name, recorded, modelID != "")
 	}
 	// opMu is held, so NewSession cannot bump the generation under us: the
 	// message is fenced to the generation read here.
@@ -2106,10 +2362,12 @@ func (a *App) SetMainEndpoint(name string) error {
 	return nil
 }
 
-// modelChangedMsg builds the status-bar update for endpoint name: its model's
-// catalog id and context window.
+// modelChangedMsg builds the status-bar update for endpoint name: the model it
+// runs (the session's model override when name is the overridden main endpoint),
+// as its catalog id and context window.
 func (a *App) modelChangedMsg(name string) tui.ModelChangedMsg {
-	info := a.catalog.Lookup(a.cfg.Provider.Endpoints[name].Model)
+	ep, _ := a.endpointConfigFor(name)
+	info := a.lookupModel(ep.Model)
 	return tui.ModelChangedMsg{Endpoint: name, Model: info.ID, ContextWindow: info.ContextWindow}
 }
 
@@ -2117,15 +2375,21 @@ func (a *App) modelChangedMsg(name string) tui.ModelChangedMsg {
 // set, so a session opened under an override says so and resume can restore it.
 // With no override nothing is written, which keeps an empty session a
 // zero-byte file. A session whose only content is this line is still abandoned
-// (see abandonEmpty). It takes mu, so a caller may hold storeMu.
+// (see abandonEmpty). The model written is the one in use: the model override
+// (SetMainModel) when there is one, the endpoint's configured model otherwise. The
+// event carries the discovered flag exactly when the model override is set, so
+// resume can tell a discovered choice from a configured one. It takes mu, so a
+// caller may hold storeMu.
 func (a *App) recordMainChoice(store *session.Store) {
 	a.mu.Lock()
 	name := a.mainOverride
+	ep, _ := a.endpointConfigLocked(name)
+	discovered := a.mainModel != ""
 	a.mu.Unlock()
 	if name == "" {
 		return
 	}
-	store.RecordModelChanged(name, a.cfg.Provider.Endpoints[name].Model)
+	store.RecordModelChanged(name, ep.Model, discovered)
 }
 
 // restoreMainChoice sets the override from the last model_changed event of the
@@ -2135,12 +2399,21 @@ func (a *App) recordMainChoice(store *session.Store) {
 // With --model given, the flag wins: the event is not read, and the flag's
 // endpoint is written to store as a new model_changed line (recordMainChoice).
 // This is the only path that writes to store. Otherwise the event is applied
-// only if its endpoint still exists and its key resolves through the lookup
-// SetGetenv set; applying it sets the override and writes nothing, since the
-// log already holds the event. If the endpoint is gone or keyless the override
+// only if its endpoint still exists and either needs no key (auth none) or has
+// a key that resolves through the lookup SetGetenv set; applying it sets the
+// override and writes nothing, since the log already holds the event. If the
+// endpoint is gone, or needs a key and has none, the override
 // stays as it was ([models].main when nothing set it), nothing is written and
 // the notice is returned. A log with no event, or one that cannot be read,
-// changes nothing, writes nothing and returns no notice.
+// changes nothing, writes nothing and returns no notice. The event's model is
+// restored as the session's model override (SetMainModel) only when the event
+// says it was discovered, the endpoint still sets discover = true and the model
+// is not the endpoint's configured one now; otherwise the model override is
+// cleared, so the endpoint runs its configured model. A log from before the flag
+// existed, and an event for a configured choice, therefore resume on the
+// configured model, so an edit of the endpoint's model in the config always wins.
+// The restored model is not checked against the server: one it no longer serves
+// fails on the first request.
 func (a *App) restoreMainChoice(path string, store *session.Store) (applied bool, notice string) {
 	a.mu.Lock()
 	fromFlag := a.mainFromFlag
@@ -2161,11 +2434,24 @@ func (a *App) restoreMainChoice(path string, store *session.Store) (applied bool
 	if !exists {
 		return false, fmt.Sprintf(resumeModelNotice, choice.Endpoint, "no such endpoint", a.mainEndpoint())
 	}
-	if key, _ := ep.ResolveKey(a.envLookup()); key == "" {
-		return false, fmt.Sprintf(resumeModelNotice, choice.Endpoint, "no API key", a.mainEndpoint())
+	if ep.NeedsKey() {
+		if key, _ := ep.ResolveKey(a.envLookup()); key == "" {
+			return false, fmt.Sprintf(resumeModelNotice, choice.Endpoint, "no API key", a.mainEndpoint())
+		}
+	}
+	// The event's model is a model override only when it was recorded as one
+	// (choice.Discovered) and still can be: the endpoint asks discovery
+	// (SetMainModel's rule) and the model is not its configured one. A configured
+	// choice, or an event an older Kirsch wrote (no flag), restores the endpoint
+	// with its configured model, so a later edit of that model in the config is
+	// never undone by resume.
+	modelID := ""
+	if choice.Discovered && ep.Discover && choice.Model != "" && choice.Model != ep.Model {
+		modelID = choice.Model
 	}
 	a.mu.Lock()
 	a.mainOverride = choice.Endpoint
+	a.mainModel = modelID
 	a.mu.Unlock()
 	return true, ""
 }
@@ -2182,12 +2468,11 @@ const resumeModelNotice = "this session last used %s, which is unavailable (%s);
 // profile's name, and empty for none; the name is all of the profile the TUI is
 // given.
 func (a *App) ActiveModelInfo() tui.Status {
-	epName := a.mainEndpoint()
-	ep, ok := a.cfg.Provider.Endpoints[epName]
+	epName, ep, ok := a.mainEndpointConfig()
 	if !ok {
 		return tui.Status{}
 	}
-	info := a.catalog.Lookup(ep.Model)
+	info := a.lookupModel(ep.Model)
 	return tui.Status{Endpoint: epName, Model: info.ID, ContextWindow: info.ContextWindow, Agent: a.agentName(), Patches: a.patchLevelStatus()}
 }
 
@@ -2195,13 +2480,16 @@ func (a *App) ActiveModelInfo() tui.Status {
 // exposes the API key value, only the name of the variable that supplied it,
 // and it reports only the proxy hostname, stripping any userinfo. ui-spec §6.
 func (a *App) StatusInfo(getenv func(string) string) tui.StatusInfoMsg {
-	epName := a.mainEndpoint()
-	ep, ok := a.cfg.Provider.Endpoints[epName]
+	epName, ep, ok := a.mainEndpointConfig()
 	if !ok {
 		return tui.StatusInfoMsg{}
 	}
 
 	_, keySource := ep.ResolveKey(getenv)
+	if !ep.NeedsKey() {
+		// An empty source would read as a missing key in /status.
+		keySource = "none (auth = none)"
+	}
 
 	// Get the dirty count from the workspace
 	dirtyCount := 0
@@ -2346,19 +2634,19 @@ func (a *App) CheckOnboarding(getenv func(string) string) {
 // when the data-flow notice does not apply either: the notice follows
 // amendment 109 (8), through compactRoleFor and dataFlowNotice, as /status does.
 func (a *App) onboardingFor(epName string, getenv func(string) string) (msg tui.OnboardingStateMsg, say, ok bool) {
-	ep, ok := a.cfg.Provider.Endpoints[epName]
+	ep, ok := a.endpointConfigFor(epName) // Model is the session's override when epName is the overridden main
 	if !ok {
 		return tui.OnboardingStateMsg{}, false, false
 	}
 
 	key, _ := ep.ResolveKey(getenv)
-	info := a.catalog.Lookup(ep.Model)
+	info := a.lookupModel(ep.Model)
 	if !info.Known {
 		a.log.Warn("unknown model, using conservative fallback", "model", ep.Model, "endpoint", epName)
 	}
 
 	msg = tui.OnboardingStateMsg{
-		NoAPIKey:     key == "",
+		NoAPIKey:     ep.NeedsKey() && key == "",
 		KeyVars:      [2]string{"KIRSCH_" + ep.APIKeyEnv, ep.APIKeyEnv},
 		UnknownModel: !info.Known,
 		Endpoint:     epName,
@@ -2422,8 +2710,9 @@ func (a *App) Submit(userText string, getenv func(string) string) {
 		return
 	}
 
-	epName := a.mainEndpoint()
-	ep, ok := a.cfg.Provider.Endpoints[epName]
+	// ep.Model is the session's model override when one is set (mainEndpointConfig),
+	// and every later read of the model in this turn uses it.
+	epName, ep, ok := a.mainEndpointConfig()
 	if !ok {
 		a.sendAsyncSequenceFenced(gen, []tea.Msg{tui.TurnErrorMsg{
 			Kind:    "config",
@@ -2433,7 +2722,7 @@ func (a *App) Submit(userText string, getenv func(string) string) {
 	}
 
 	key, _ := ep.ResolveKey(getenv)
-	if key == "" {
+	if ep.NeedsKey() && key == "" {
 		a.sendAsyncSequenceFenced(gen, []tea.Msg{tui.TurnErrorMsg{
 			Kind:    "auth",
 			Message: fmt.Sprintf("no API key for endpoint %q (set %s or %s)", epName, "KIRSCH_"+ep.APIKeyEnv, ep.APIKeyEnv),
@@ -2551,12 +2840,18 @@ func projectTypeName(types []workspace.ProjectType) string {
 // idle timeout) from the App's config.
 func (a *App) defaultProviderBuilder(endpoint string, ep config.EndpointConfig, key, version, sessionID string, log *telemetry.Logger) (provider.Provider, error) {
 	l := a.limits()
+	// An auth none endpoint ignores api_key_env, so the adapters must not
+	// advise setting it in a 401/403 message.
+	keyEnv := ep.APIKeyEnv
+	if !ep.NeedsKey() {
+		keyEnv = ""
+	}
 	return providerRegistry().Build(ep.APIName(), provider.BuildOptions{
 		Endpoint:      endpoint,
 		BaseURL:       ep.BaseURL,
 		Auth:          ep.Auth,
 		APIKey:        key,
-		KeyEnv:        ep.APIKeyEnv,
+		KeyEnv:        keyEnv,
 		PromptCaching: ep.PromptCaching,
 		Version:       version,
 		SessionID:     sessionID,
@@ -3114,7 +3409,7 @@ func (a *App) buildSessionUsageMsg(modelID string) tui.SessionUsageMsg {
 	cost := a.sessionCostUSD
 	a.storeMu.Unlock()
 
-	return sessionUsageMsgFor(in, out, read, write, cost, a.catalog.Lookup(modelID))
+	return sessionUsageMsgFor(in, out, read, write, cost, a.lookupModel(modelID))
 }
 
 // sessionUsageMsgFor builds a SessionUsageMsg from the given totals. CostState
@@ -3148,7 +3443,7 @@ func sessionUsageMsgFor(in, out, read, write int64, cost float64, modelInfo mode
 // corrupt usage.json: session.AddUsage reports it through its first return
 // value, because that package must not write to the terminal.
 func (a *App) recordUsage(usage agent.Usage, modelID string) {
-	modelInfo := a.catalog.Lookup(modelID)
+	modelInfo := a.lookupModel(modelID)
 	costUSD, costOK := modelInfo.Cost(
 		int64(usage.InputTokens),
 		int64(usage.OutputTokens),
@@ -3742,9 +4037,11 @@ func (a *App) isOpenCodeEndpoint(name string) bool {
 // separate compact endpoint has none (amendment 109 (3)). The model a
 // compaction uses when it runs on the effective main is the main model the
 // caller holds, which keeps its fallback, not the one built here. It returns a
-// nil model and a short reason when the endpoint is unknown, its key does not
-// resolve through getenv, or its provider does not build. The reason never
-// contains the key: a build error's text has the key text replaced by [key],
+// nil model and a short reason when the endpoint is unknown, it needs a key
+// (NeedsKey: any auth but none) and the key does not resolve through getenv,
+// or its provider does not build. An auth none endpoint needs no key and is
+// built with an empty one. The reason never
+// contains the key: a build error's text has a non-empty key text replaced by [key],
 // and SanitizeSingleLine then strips escape sequences, caps each line's width
 // and turns newlines into spaces. It has no cap on the total length.
 func (a *App) buildCompactModel(getenv func(string) string, name string) (*providerModel, config.EndpointConfig, string) {
@@ -3753,12 +4050,18 @@ func (a *App) buildCompactModel(getenv func(string) string, name string) (*provi
 		return nil, ep, "unknown endpoint"
 	}
 	key, _ := ep.ResolveKey(getenv)
-	if key == "" {
+	if ep.NeedsKey() && key == "" {
 		return nil, ep, "no API key"
 	}
 	prov, err := a.providerBuilder(name, ep, key, a.version, a.sessionID, a.log)
 	if err != nil {
-		return nil, ep, tui.SanitizeSingleLine(strings.ReplaceAll(err.Error(), key, "[key]"))
+		text := err.Error()
+		// An auth none endpoint has no key; ReplaceAll with an empty old
+		// string would insert [key] between every character.
+		if key != "" {
+			text = strings.ReplaceAll(text, key, "[key]")
+		}
+		return nil, ep, tui.SanitizeSingleLine(text)
 	}
 	return a.newProviderModel(name, prov, ep), ep, ""
 }
@@ -3868,7 +4171,8 @@ func (a *App) runCompaction(ctx context.Context, am agent.Model, conv *agent.Con
 // GetActiveModel builds the active model from the current endpoint configuration,
 // with the first usable [models].fallback entry attached as its fallback and a
 // hook that reports each fallback attempt, fenced to the generation current when
-// it is called. It returns nil if the endpoint or API key is not available.
+// it is called. It returns nil if the endpoint does not exist, or it needs a
+// key (NeedsKey: any auth but none) and the key is not available.
 //
 // It reads a.currentGen() without opMu. Tests call it; Submit and ManualCompact
 // build their models with the generation they hold. A caller that holds the
@@ -3884,14 +4188,15 @@ func (a *App) GetActiveModel(getenv func(string) string) agent.Model {
 // activeModel is GetActiveModel for a caller that holds the generation its
 // messages are fenced to.
 func (a *App) activeModel(getenv func(string) string, gen uint64) agent.Model {
-	epName := a.mainEndpoint()
-	ep, ok := a.cfg.Provider.Endpoints[epName]
+	// ep.Model is the session's model override when one is set, so the model
+	// built below, and the one ManualCompact summarises with, run it.
+	epName, ep, ok := a.mainEndpointConfig()
 	if !ok {
 		return nil
 	}
 
 	key, _ := ep.ResolveKey(getenv)
-	if key == "" {
+	if ep.NeedsKey() && key == "" {
 		return nil
 	}
 
@@ -3956,8 +4261,8 @@ func (a *App) fallbackHook(gen uint64) func(FallbackInfo) {
 }
 
 // resolveFallback returns the first [models].fallback entry whose endpoint
-// exists, whose key resolves through getenv and whose provider builds, or nil
-// when none does. Each entry skipped is logged at debug level with the endpoint
+// exists, that either needs no key (auth none) or has a key that resolves
+// through getenv, and whose provider builds, or nil when none does. Each entry skipped is logged at debug level with the endpoint
 // name and the reason; the key is never logged. mainName is the main endpoint:
 // an entry equal to it is skipped, since a request failed on it must not be
 // re-sent to it.
@@ -3973,7 +4278,7 @@ func (a *App) resolveFallback(getenv func(string) string, mainName string) *fall
 			continue
 		}
 		key, _ := ep.ResolveKey(getenv)
-		if key == "" {
+		if ep.NeedsKey() && key == "" {
 			a.log.Debug("fallback skipped", "endpoint", name, "reason", "no API key")
 			continue
 		}
@@ -4080,7 +4385,7 @@ func (a *App) ManualCompact(getenv func(string) string) tui.ManualCompactMsg {
 			Detail:  "no active model available",
 		}
 	}
-	ep := a.cfg.Provider.Endpoints[a.mainEndpoint()]
+	_, ep, _ := a.mainEndpointConfig() // Model: the override when set; the same model active was built with
 	target := a.resolveCompaction(getenv, active, ep.Model, conv)
 
 	a.storeMu.Lock()

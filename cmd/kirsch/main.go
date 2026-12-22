@@ -231,7 +231,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 	// handled above, win when given with models.
 	if subcommand == "models" {
 		home, _ := os.UserHomeDir()
-		return runModels(stdout, *flagJSON, os.Getenv("XDG_CONFIG_HOME"), home)
+		return runModels(stdout, stderr, *flagJSON, os.Getenv("XDG_CONFIG_HOME"), home, os.Getenv)
 	}
 
 	ws, err := workspace.Detect(*flagWorkspace)
@@ -718,13 +718,32 @@ func wireCallbacks(m *tui.Model, a *app.App, log *telemetry.Logger) {
 	m.ModelChoices = func() []tui.ModelChoice {
 		var out []tui.ModelChoice
 		for _, c := range a.ModelChoices() {
-			out = append(out, tui.ModelChoice{Endpoint: c.Endpoint, Model: c.Model, Current: c.Current})
+			out = append(out, tui.ModelChoice{Endpoint: c.Endpoint, Model: c.Model, Current: c.Current, Discovered: c.Discovered})
+		}
+		return out
+	}
+	// DiscoverModels wires the picker's discovered rows to App.DiscoverChoices:
+	// GET /v1/models on the endpoints that set discover = true, cached for the
+	// run. It blocks for up to 2 s, which is why the TUI calls it from a tea.Cmd.
+	m.DiscoverModels = func() tui.ModelDiscovery {
+		choices, failures, skips := a.DiscoverChoices()
+		var out tui.ModelDiscovery
+		for _, c := range choices {
+			out.Choices = append(out.Choices, tui.ModelChoice{Endpoint: c.Endpoint, Model: c.Model, Current: c.Current, Discovered: c.Discovered})
+		}
+		for _, f := range failures {
+			out.Failures = append(out.Failures, tui.ModelDiscoveryFailure{Endpoint: f.Endpoint, Reason: f.Reason})
+		}
+		for _, s := range skips {
+			out.Skipped = append(out.Skipped, tui.ModelDiscoverySkip{Endpoint: s.Endpoint, Count: s.Count})
 		}
 		return out
 	}
 	// SetMainEndpoint wires the picker's Enter to App.SetMainEndpoint. Its error
 	// text is what the TUI shows.
 	m.SetMainEndpoint = a.SetMainEndpoint
+	// SetMainModel wires Enter on a discovered row to App.SetMainModel.
+	m.SetMainModel = a.SetMainModel
 	// AgentChoices wires the /agent picker to the profiles App.AgentChoices
 	// lists, "none" first. The TUI is given names and strings only.
 	m.AgentChoices = func() []tui.AgentChoice {

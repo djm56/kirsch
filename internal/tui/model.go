@@ -87,13 +87,48 @@ type OnboardingState struct {
 	ShowDataFlowNotice bool
 }
 
-// ModelChoice is one row of the /model picker: an endpoint name, the model id
-// configured for it, and whether it is the session's main endpoint. internal/app
-// builds the list; internal/tui only shows it.
+// ModelChoice is one row of the /model picker: an endpoint name, a model id,
+// whether the row is the one the session uses as main, and whether the model id
+// was discovered from the endpoint (GET /v1/models) and not configured for it.
+// internal/app builds the list; internal/tui only shows it. A discovered id is
+// server text: it is neutralised for display (SanitizeSingleLine) and passed on
+// unchanged when the row is chosen.
 type ModelChoice struct {
+	Endpoint   string
+	Model      string
+	Current    bool
+	Discovered bool
+}
+
+// ModelDiscoveryFailure is one endpoint whose discovery request failed: its name
+// and the reason. Both are shown only after SanitizeSingleLine.
+type ModelDiscoveryFailure struct {
 	Endpoint string
-	Model    string
-	Current  bool
+	Reason   string
+}
+
+// ModelDiscoverySkip is one endpoint some of whose discovered ids were left out
+// because they were too long or held spaces or control characters: its name and
+// how many. The name is shown only after SanitizeSingleLine.
+type ModelDiscoverySkip struct {
+	Endpoint string
+	Count    int
+}
+
+// ModelDiscovery is the answer of Model.DiscoverModels: the discovered rows, in
+// the order to show them (grouped by endpoint), the endpoints that failed, and
+// the endpoints some of whose ids were skipped.
+type ModelDiscovery struct {
+	Choices  []ModelChoice
+	Failures []ModelDiscoveryFailure
+	Skipped  []ModelDiscoverySkip
+}
+
+// ModelDiscoveredMsg carries a finished discovery to Update. Seq is the request
+// it answers; a message that is not the latest /model's is ignored.
+type ModelDiscoveredMsg struct {
+	Seq    int
+	Result ModelDiscovery
 }
 
 // AgentChoice is one row of the /agent picker: a profile's name, where it came
@@ -234,6 +269,18 @@ type Model struct {
 	// from the key handler. Nil means no route is wired; an Enter in the picker
 	// then shows the notice noModelSwitchNotice.
 	SetMainEndpoint func(name string) error
+	// DiscoverModels asks the endpoints that serve a model list (discover = true)
+	// for their models and returns them as discovered rows, and one failure per
+	// endpoint that did not answer. It makes network requests and blocks for up to
+	// their timeout (2 s), so the TUI calls it only from a tea.Cmd, never from
+	// Update; /model opens its picker first and adds the rows when the answer
+	// arrives (ModelDiscoveredMsg). Nil, or an empty answer, means nothing to add.
+	DiscoverModels func() ModelDiscovery
+	// SetMainModel switches the session to the named endpoint running the named
+	// discovered model and returns the App's refusal when it cannot. Like
+	// SetMainEndpoint it does not block. Nil means no route is wired; an Enter on a
+	// discovered row then shows the notice noModelSwitchNotice.
+	SetMainModel func(endpoint, model string) error
 	// AgentChoices lists the rows /agent offers: "none" first, then each profile,
 	// in the order to show them. Nil, or an empty answer, means there is nothing
 	// to pick.
@@ -302,6 +349,10 @@ type Model struct {
 	lastCtrlC    time.Time
 
 	pendingDiffSeq int // sequence number for /diff requests; ignored if stale. Only ever increases.
+	// pendingModelSeq is the sequence number of the latest /model discovery; a
+	// ModelDiscoveredMsg with another number is stale and ignored. Only ever
+	// increases.
+	pendingModelSeq int
 
 	// copySeq numbers /copy invocations that start a copy or show a copy notice;
 	// the usage hint is not a copy notice and does not take a number. A copy that

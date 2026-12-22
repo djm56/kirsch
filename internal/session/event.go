@@ -125,11 +125,15 @@ type fallbackUsedEvent struct {
 }
 
 // modelChangedEvent records the main endpoint a session is using and that
-// endpoint's model id at the time.
+// endpoint's model id at the time. Discovered is true when that model is a
+// session override picked from a discover = true endpoint's served models, not
+// the endpoint's configured model; it is omitted when false, so a line for a
+// configured model reads as it did before the field existed.
 type modelChangedEvent struct {
 	baseEvent
-	Endpoint string `json:"endpoint"`
-	Model    string `json:"model"`
+	Endpoint   string `json:"endpoint"`
+	Model      string `json:"model"`
+	Discovered bool   `json:"discovered,omitempty"`
 }
 
 // agentChangedEvent records the agent profile a session is using: its name, or
@@ -422,12 +426,14 @@ func marshalFallbackUsed(from, to, model, reason string, ok bool) ([]byte, error
 	})
 }
 
-// marshalModelChanged returns a JSONL line for a model_changed event.
-func marshalModelChanged(endpoint, model string) ([]byte, error) {
+// marshalModelChanged returns a JSONL line for a model_changed event. discovered
+// is written only when true.
+func marshalModelChanged(endpoint, model string, discovered bool) ([]byte, error) {
 	return marshalLine(modelChangedEvent{
-		baseEvent: baseEvent{Version: eventVersion, Type: eventTypeModelChanged},
-		Endpoint:  endpoint,
-		Model:     model,
+		baseEvent:  baseEvent{Version: eventVersion, Type: eventTypeModelChanged},
+		Endpoint:   endpoint,
+		Model:      model,
+		Discovered: discovered,
 	})
 }
 

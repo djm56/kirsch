@@ -120,17 +120,29 @@ type ModelsConfig struct {
 }
 
 // EndpointConfig is one configured endpoint (ADR 0008, ADR 0011).
-// A user-defined endpoint must set base_url, auth, api_key_env and model;
-// api defaults to "anthropic-messages", thinking to "off" and prompt_caching
-// to false.
+// A user-defined endpoint must set base_url, auth and model, and api_key_env
+// unless auth is "none"; api defaults to "anthropic-messages", thinking to
+// "off", prompt_caching to false and discover to false.
 type EndpointConfig struct {
 	API           string // wire format: "anthropic-messages" (also when empty) or "openai-chat"; read it through APIName
 	BaseURL       string // https, or http on a literal loopback host only
-	Auth          string // "x-api-key" or "bearer"
-	APIKeyEnv     string // the NAME of the variable holding the key, never the key
+	Auth          string // "x-api-key", "bearer" or "none" (no key, no auth header)
+	APIKeyEnv     string // the NAME of the variable holding the key, never the key; optional and ignored when Auth is "none"
 	Model         string
 	PromptCaching bool
 	Thinking      string // off | low | medium | high
+	Discover      bool   // list the endpoint's models from GET /v1/models; openai-chat only
+}
+
+// AuthNone is the Auth value for an endpoint that needs no API key: no key is
+// looked up and no auth header is sent.
+const AuthNone = "none"
+
+// NeedsKey reports whether the endpoint must have an API key to be used. It is
+// false only for auth = "none". Every place that treats a missing key as an
+// error asks this first.
+func (e EndpointConfig) NeedsKey() bool {
+	return e.Auth != AuthNone
 }
 
 // APIName returns the endpoint's wire format: API, or "anthropic-messages" when
@@ -499,6 +511,12 @@ func (p *ProviderConfig) UnmarshalTOML(data any) error {
 					endpt.PromptCaching = b
 				} else {
 					return fmt.Errorf("provider.%s.prompt_caching must be a bool", key)
+				}
+			case "discover":
+				if b, ok := fval.(bool); ok {
+					endpt.Discover = b
+				} else {
+					return fmt.Errorf("provider.%s.discover must be a bool", key)
 				}
 			case "thinking":
 				if s, ok := fval.(string); ok {
@@ -1202,7 +1220,12 @@ func ExpandHome(path, home string) string {
 
 // ResolveKey returns the endpoint's API key and the name of the variable that
 // supplied it: KIRSCH_ + APIKeyEnv first, then APIKeyEnv. Both empty: "", "".
+// An endpoint that does not need a key (NeedsKey) always gets "", "" and no
+// variable is read.
 func (e EndpointConfig) ResolveKey(getenv func(string) string) (key, source string) {
+	if !e.NeedsKey() {
+		return "", ""
+	}
 	// Try KIRSCH_ prefix first
 	prefixedKey := "KIRSCH_" + e.APIKeyEnv
 	if val := getenv(prefixedKey); val != "" {
@@ -1269,35 +1292,47 @@ func ValidateBaseURL(raw string) error {
 	}
 
 	// http is allowed only on loopback
-	// Check localhost (case-insensitive)
-	if strings.EqualFold(host, "localhost") {
+	if isLoopbackHost(host) {
 		return nil
 	}
-
-	// Try to parse as netip address
-	addr, err := netip.ParseAddr(host)
-	if err == nil {
-		// IPv4-mapped (::ffff:127.0.0.1) and zoned (::1%eth0) forms fall through:
-		// a mapped address is not Is4, and neither equals IPv6Loopback.
-		// TestValidateBaseURL and TestValidateBaseURLEdgeCases pin this.
-
-		// Check if loopback
-		if addr.Is4() {
-			// IPv4: must start with 127
-			if addr.AsSlice()[0] == 127 {
-				return nil
-			}
-		} else if addr.Is6() {
-			// IPv6: must be ::1 (IPv6 loopback)
-			if addr == netip.IPv6Loopback() {
-				return nil
-			}
-		}
+	if _, err := netip.ParseAddr(host); err == nil {
 		return fmt.Errorf("http is allowed only on loopback addresses")
 	}
 
 	// Not a valid address and not localhost
 	return fmt.Errorf("http is allowed only on localhost or loopback addresses")
+}
+
+// isLoopbackHost reports whether host, as url.Hostname returns it, is loopback
+// by the rule ValidateBaseURL applies to http: the name localhost (any case, no
+// trailing dot), an IPv4 address in 127.0.0.0/8 written as a full dotted quad,
+// or ::1. IPv4-mapped (::ffff:127.0.0.1) and zoned (::1%eth0) forms are not
+// loopback: a mapped address is not Is4, and neither equals IPv6Loopback.
+// TestValidateBaseURL and TestValidateBaseURLEdgeCases pin this.
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	if addr.Is4() {
+		return addr.AsSlice()[0] == 127
+	}
+	return addr.Is6() && addr == netip.IPv6Loopback()
+}
+
+// IsLoopbackBaseURL reports whether raw is a URL whose host is loopback under
+// exactly the rule ValidateBaseURL applies to http (see isLoopbackHost), whatever
+// the scheme. A URL that does not parse, carries userinfo or has no host is
+// false. It is the loopback fact model discovery uses for O34 pricing.
+func IsLoopbackBaseURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.User != nil {
+		return false
+	}
+	return isLoopbackHost(u.Hostname())
 }
 
 // Validate reports configuration that parses but cannot be honoured.
@@ -1358,16 +1393,18 @@ func (c Config) Validate() error {
 		if e.Auth == "" {
 			return fmt.Errorf("provider.%s.auth is required", name)
 		}
-		if e.APIKeyEnv == "" {
-			return fmt.Errorf("provider.%s.api_key_env is required", name)
+		// api_key_env names the key's variable; auth = "none" has no key, so it
+		// is optional there and ignored if set.
+		if e.NeedsKey() && e.APIKeyEnv == "" {
+			return fmt.Errorf("provider.%s.api_key_env is required unless auth = %q", name, AuthNone)
 		}
 		if e.Model == "" {
 			return fmt.Errorf("provider.%s.model is required", name)
 		}
 
 		// Check Auth is valid
-		if e.Auth != "x-api-key" && e.Auth != "bearer" {
-			return fmt.Errorf("provider.%s.auth = %q; want x-api-key or bearer", name, e.Auth)
+		if e.Auth != "x-api-key" && e.Auth != "bearer" && e.Auth != AuthNone {
+			return fmt.Errorf("provider.%s.auth = %q; want x-api-key, bearer or none", name, e.Auth)
 		}
 
 		// Check api names an adapter. The names come from the provider package,
@@ -1377,12 +1414,19 @@ func (c Config) Validate() error {
 			return fmt.Errorf("provider.%s.api = %q; want one of %s",
 				name, e.API, strings.Join(provider.APINames(), ", "))
 		}
-		// Assumption (m7-d3): the Chat Completions adapter only sends
-		// "Authorization: Bearer", so it cannot honour auth = "x-api-key". Failing
-		// at load beats sending the key in a header the server ignores.
-		if api == provider.APIOpenAIChat && e.Auth != "bearer" {
-			return fmt.Errorf("provider.%s.auth = %q; api %q sends the key as a bearer token, so auth must be \"bearer\"",
+		// The Chat Completions adapter sends the key only as "Authorization:
+		// Bearer" (or sends no header when there is no key), so it accepts auth
+		// = "bearer" or "none" and cannot honour "x-api-key". Failing at load
+		// beats sending the key in a header the server ignores.
+		if api == provider.APIOpenAIChat && e.Auth == "x-api-key" {
+			return fmt.Errorf("provider.%s.auth = %q; api %q sends the key as a bearer token, so auth must be \"bearer\" or \"none\"",
 				name, e.Auth, api)
+		}
+		// Discovery (GET /v1/models) is implemented for the Chat Completions
+		// wire format only.
+		if e.Discover && api != provider.APIOpenAIChat {
+			return fmt.Errorf("provider.%s.discover = true; api %q does not support discovery, only %q does",
+				name, api, provider.APIOpenAIChat)
 		}
 
 		// Check Thinking is valid

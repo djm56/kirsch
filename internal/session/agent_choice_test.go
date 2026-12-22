@@ -53,7 +53,7 @@ func TestLoadAgentChoiceReturnsTheLastEvent(t *testing.T) {
 	}
 	s.RecordAgentChanged("first", "global")
 	s.Record(agent.RecordAppend, userText("hi"))
-	s.RecordModelChanged("ep", "m")
+	s.RecordModelChanged("ep", "m", false)
 	s.RecordAgentChanged("second", "project")
 	if err := s.Close(); err != nil {
 		t.Fatalf("Close: %v", err)

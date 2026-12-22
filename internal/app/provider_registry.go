@@ -59,8 +59,10 @@ func buildAnthropicMessages(o provider.BuildOptions) (provider.Provider, error) 
 
 // buildOpenAIChat builds the Chat Completions client. MaxAttempts, Auth and
 // PromptCaching are not passed: the client makes one attempt per Stream, always
-// sends the key as a bearer token (config.Validate rejects an openai-chat
-// endpoint whose auth is not "bearer"), and has no prompt-cache control.
+// sends the key as a bearer token or, with no key, no auth header at all
+// (config.Validate rejects an openai-chat endpoint whose auth is "x-api-key",
+// and an auth = "none" endpoint gets an empty key), and has no prompt-cache
+// control.
 func buildOpenAIChat(o provider.BuildOptions) (provider.Provider, error) {
 	return openaichat.New(openaichat.Options{
 		Endpoint:    o.Endpoint,

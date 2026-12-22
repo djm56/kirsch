@@ -634,7 +634,7 @@ func (a *App) endpointProblem(p *agent.Profile) string {
 	if !ok {
 		return fmt.Sprintf("endpoint %q, which does not exist", name)
 	}
-	if key, _ := ep.ResolveKey(a.envLookup()); key == "" {
+	if key, _ := ep.ResolveKey(a.envLookup()); ep.NeedsKey() && key == "" {
 		return fmt.Sprintf("endpoint %q, which has no API key (set %s or %s)", name, "KIRSCH_"+ep.APIKeyEnv, ep.APIKeyEnv)
 	}
 	return ""

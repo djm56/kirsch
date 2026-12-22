@@ -248,10 +248,20 @@ reads `no config files` when no path is set. `<error>` is a message from the lis
 
 - `provider.default = "<name>"; endpoint does not exist`. Set
   `provider.default` to the name of an endpoint defined under `[provider]`.
-- `provider.<name>.base_url is required`, and the same form for each other
-  required field. Only an endpoint you define needs these, because
-  the built-in endpoints supply them.
-- `provider.<name>.auth = "<value>"; want x-api-key or bearer`.
+- `provider.<name>.base_url is required`, and the same form for `auth` and
+  `model`. Only an endpoint you define needs these, because the built-in
+  endpoints supply them.
+- `provider.<name>.api_key_env is required unless auth = "none"`. Set
+  `api_key_env` to the name of the variable that holds the key, or set `auth` to
+  `"none"` for a server that needs no key.
+- `provider.<name>.auth = "<value>"; want x-api-key, bearer or none`.
+- `provider.<name>.auth = "x-api-key"; api "openai-chat" sends the key as a bearer
+  token, so auth must be "bearer" or "none"`. The `openai-chat` api cannot send
+  `x-api-key`. Set `auth` to `bearer` or `none`.
+- `provider.<name>.discover = true; api "<api>" does not support discovery, only
+  "openai-chat" does`. Set `discover` to `false`, or use the `openai-chat` api.
+- `provider.<name>.discover must be a bool`. Write `discover = true` or
+  `discover = false`, without quotes.
 - `provider.<name>.thinking = "<value>"; want one of off, low, medium, high`.
 - `provider.<name>.base_url: <reason>`. The reason says which rule the
   address breaks, for example `base_url scheme must be https or http, got
@@ -282,7 +292,8 @@ unless you turn on the debug log. See [Debug log](configuration.md#debug-log).
 ## key
 
 The key check reads the variable named by `api_key_env` for the default
-endpoint. It prints the variable's name, and never the key itself.
+endpoint, unless that endpoint has `auth = "none"`, which needs no key and reads
+no variable. It prints the variable's name, and never the key itself.
 
 ```text
 ok  key: endpoint <endpoint>: key found in <variable>
@@ -301,6 +312,13 @@ This is the line from the example report above, with `<endpoint>` as
 `opencode` and `<NAME>` as `OPENCODE_API_KEY`. Kirsch starts, but it cannot send a prompt. The error you
 see when you send one is described under [No API key](#no-api-key). Set the
 variable as described there.
+
+```text
+ok  key: endpoint <endpoint>: no key needed (auth = none)
+```
+
+The default endpoint has `auth = "none"`, so Kirsch sends no key and doctor has
+nothing to look for.
 
 ```text
 warn  key: endpoint <endpoint>: api_key_env does not look like an environment variable name (value withheld); fix the setting
@@ -704,6 +722,20 @@ front of that message. For the default endpoint the card reads:
 agent: model stream: provider_error: auth: provider "opencode" rejected the API key (HTTP 401); set KIRSCH_OPENCODE_API_KEY or OPENCODE_API_KEY
 ```
 
+**An endpoint with `auth = "none"`.** Such an endpoint sends no key and no auth
+header, so Kirsch has no key to blame. For a 401 or a 403 from it, the text is
+different:
+
+```text
+provider "<endpoint>" refused an unauthenticated request (HTTP <status>); the endpoint needs auth and api_key_env set
+```
+
+The server wants a key that Kirsch did not send. Set the endpoint's `auth` to
+`bearer` (or `x-api-key` on an `anthropic-messages` endpoint) and set its
+`api_key_env` to the variable that holds the key, then set that variable in the
+shell you start Kirsch from. If the server should need no key, check the
+`base_url` and that you are talking to the server you meant.
+
 **Why it can mislead.** The same message appears for a 401 and for a 403, whatever
 the cause. The key is not always the problem. The endpoint may be
 wrong, or the account may not have permission to use the model. The message
@@ -764,10 +796,11 @@ the retries, run `grep 'provider retry'` on that file.
 
 **What happens.** A request to the main endpoint can fail after Kirsch has
 retried it, as in the section above, or at once, as with a refused key. When
-`[models].fallback` names an endpoint whose API key is set, Kirsch then sends the
-same request once to the first such endpoint. It does not try a second one. This
-happens only when the failure comes before any reply text or tool call has arrived,
-and never after you cancel. See [Models](configuration.md#models).
+`[models].fallback` names an endpoint whose API key is set (or that needs none),
+Kirsch then sends the same request once to the first such endpoint. It does not
+try a second one. This happens only when the failure comes before any reply text
+or tool call has arrived, and never after you cancel. See
+[Models](configuration.md#models).
 
 **What you see.** One notice line appears before the reply. When the fallback
 answers, it reads:
@@ -795,8 +828,10 @@ you saw.
 **When `failed too` appears.** Both endpoints failed the request. Check the
 fallback the same way you would check main, in this order:
 
-1. **The key.** The fallback's `api_key_env` names the variable that holds its key.
-   Confirm that variable is set in the shell you start Kirsch from.
+1. **The key.** If the fallback needs a key (its `auth` is not `none`), its
+   `api_key_env` names the variable that holds it. Confirm that variable is set
+   in the shell you start Kirsch from. A fallback with `auth = "none"` sends no
+   key, so skip to the next step.
 2. **The endpoint.** Check the fallback's `base_url` and `auth` under
    `[provider.<name>]`. See [configuration.md](configuration.md#key-reference).
 3. **The model.** Check the fallback's `model`. `kirsch models` lists each endpoint
@@ -843,9 +878,11 @@ compact. Below that, `/compact` shows `nothing to compact yet` and sends nothing
 
 **When the first notice appears.** `<reason>` says why the endpoint cannot be used.
 
-1. `no API key`. The key is not set in the shell you start Kirsch from. Set the
-   variable named by the endpoint's `api_key_env`, or `KIRSCH_` followed by that
-   name. Kirsch checks both. See [Models](configuration.md#models).
+1. `no API key`. The endpoint needs a key (its `auth` is not `none`), and the key
+   is not set in the shell you start Kirsch from. Set the variable named by the
+   endpoint's `api_key_env`, or `KIRSCH_` followed by that name. Kirsch checks
+   both. An endpoint with `auth = "none"` never gives this reason. See
+   [Models](configuration.md#models).
 2. `unknown endpoint`. Kirsch refuses a `[models].compact` name that is not in
    `[provider]` when it starts, so this reason should not appear. If it does, check
    the spelling of the name in your config file.
@@ -862,7 +899,45 @@ with a shorter history.
 **When the summary call itself fails.** A separate compact endpoint has no fallback. If
 its summary call fails, the compaction fails with a `compaction failed:` notice, and
 main is not tried, so the summary does not go to main in this case. Check the
-endpoint's key, `base_url` and `model` as in steps 1 and 3 above.
+endpoint's key (if it needs one), `base_url` and `model` as in steps 1 and 3
+above.
+
+### `kirsch models` shows no discovered rows
+
+**What happens.** An endpoint has `discover = true`, but `kirsch models` lists only
+its configured row. When discovery could not run, Kirsch prints one line to stderr
+for that endpoint and still exits 0:
+
+- `kirsch: models: endpoint "<name>": discovery failed: <reason>`. The reason is
+  one of: `HTTP <status>` (the server answered something other than 200; `401`
+  usually means the key is wrong or missing), `HTTP <status>: redirect refused`
+  (Kirsch follows no redirect, so set `base_url` to the final address), a timeout
+  (the server took longer than 2 seconds; start the server or load a model first),
+  a connection error (nothing is listening at `base_url`),
+  `response is not a model list` (the route is not an OpenAI-style `/models`), or
+  `response is larger than 1048576 bytes`.
+- `kirsch: models: endpoint "<name>": discovery skipped: no API key (set
+  KIRSCH_<VAR> or <VAR>)`. The endpoint has `auth = "bearer"` and neither variable
+  is set. Set one, or use `auth = "none"` for a server that needs no key.
+- `kirsch: models: endpoint "<name>": skipped <N> model ids: too long or containing
+  spaces or control characters`. The server answered, and <N> of its ids were left
+  out because each is over 256 bytes or holds a space or a control character. The
+  other ids are listed. Such an id cannot be used by name here; fix the id on the
+  server if you need it.
+
+The line never holds the key. With no line, the server answered and listed no
+model other than the configured one. Discovery runs in `kirsch models` and in the
+`/model` picker, and only for an `openai-chat` endpoint; see
+[Listing your models](usage.md#listing-your-models).
+
+In `/model` the same failures show as one transcript notice, `model discovery failed
+for <endpoint>: <reason>`, with the same reasons, and the configured rows stay in the
+list. An endpoint that needs a key and has none is left out of `/model` entirely, so
+it gives no notice. A failure is not remembered: open `/model` again once the server
+is up. A server that is slow to answer adds its rows up to 2 seconds after the list
+opens; the list is usable meanwhile. Ids left out as above give one notice per
+endpoint, `skipped <N> model ids from <endpoint>: too long or containing spaces or
+control characters`.
 
 ### Missing ripgrep
 
@@ -1063,8 +1138,9 @@ When `/model` shows this notice, no list opens:
 no model to switch to: no endpoint has an API key set
 ```
 
-`/model` lists only the endpoints whose API key is set. With none set, there is
-nothing to choose.
+`/model` lists the endpoints whose API key is set, and every endpoint with
+`auth = "none"`, which needs no key. With none of either, there is nothing to
+choose.
 
 When `kirsch resume` uses a model other than the one you expected, a notice in the
 transcript explains why:
@@ -1075,19 +1151,33 @@ this session last used <endpoint>, which is unavailable (<reason>); using <main>
 
 Kirsch then uses `<main>`, which is `[models].main` for the session. The reason is
 `no such endpoint` when the endpoint is no longer in your config, or `no API key`
-when its key variable is not set in the shell you started Kirsch from.
+when the endpoint needs a key and its key variable is not set in the shell you
+started Kirsch from. An endpoint with `auth = "none"` needs no key, so it never
+gives `no API key`.
+
+When `kirsch resume` runs a different model on the same endpoint, check two things.
+A model you picked from the discovered rows is restored only while the endpoint
+still has `discover = true`; without it the endpoint runs its configured `model`.
+And a session you started before Kirsch recorded the choice as discovered (an
+earlier version) always resumes on the configured `model`. If you edited the
+endpoint's `model` since the session ran, the resumed session uses the edited one:
+the config wins over the recorded line, and no notice is shown.
 
 **What to do.**
 
-- For the empty list, set the endpoint's key variable in the shell you start
-  Kirsch from, then start Kirsch again. [No API key](#no-api-key) has the variable
-  names. `kirsch doctor` shows a `key` line for each endpoint, and it says
-  `no key found` where a key is missing.
+- For the empty list, every endpoint needs a key and none has one set: an
+  endpoint with `auth = "none"` needs no key and is always listed. Set the
+  endpoint's key variable in the shell you start Kirsch from, then start Kirsch
+  again. [No API key](#no-api-key) has the variable names. `kirsch doctor`
+  checks the main endpoint's key: it shows a `key` line for that endpoint, and
+  it says `no key found` where a key is missing.
 - For the resume notice with `no API key`, set the key in that shell, then run
   `kirsch resume` again. Nothing is written when the notice shows, so the recorded
   choice still stands and the resume restores it.
 - For `no such endpoint`, the name is no longer under `[provider]` in your config.
   Add it back, or pick another endpoint with `/model`.
+- For a resumed session on the wrong model of a `discover = true` endpoint, pick the
+  model again with `/model`, or set the endpoint's `model` in your config.
 - To change the default for every start, edit `[models].main` in your global config
   file. `--model` on the command line picks the endpoint for that start and for the
   session it resumes, and a later `kirsch resume` keeps it.
@@ -1373,7 +1463,7 @@ status bar shows no agent. The transcript shows one of these notices:
 |---|---|---|
 | `no such agent` | The file was removed, renamed, or is now skipped. For a project profile, the project's files may also be no longer trusted, because a covered file changed, so the profile does not load | Put the file back, or run `kirsch trust` and restart if it is a project profile, or choose another profile with `/agent` |
 | `it now loads from "global", not from "project"` | A file with the same name now comes from a folder that takes precedence | Rename one of the two files, so the one you want is the one that loads |
-| `it uses endpoint "NAME", which has no API key (set … or …)` | The profile's `quick` role puts the main role on an endpoint with no key | Set the key, then resume again, or choose another profile |
+| `it uses endpoint "NAME", which has no API key (set … or …)` | The profile's `quick` role puts the main role on an endpoint that needs a key and has none. An endpoint with `auth = "none"` needs no key and never gives this reason | Set the key, then resume again, or choose another profile |
 
 Nothing is written when the notice shows, so the recorded choice still stands. Fix
 the cause and resume again, and the profile comes back.

@@ -269,7 +269,7 @@ type CommandOutputChunkMsg struct {
 type StatusInfoMsg struct {
 	Endpoint           string // active endpoint name, e.g. "opencode" or "anthropic"
 	BaseURLHost        string // hostname of the configured base_url
-	KeySource          string // name of the env variable that supplied the key
+	KeySource          string // name of the env variable that supplied the key; "none (auth = none)" for an endpoint that needs no key
 	ProxyHost          string // proxy hostname, or empty if none is configured
 	ContextFile        string // chosen project-context file, or empty if none
 	ContextSize        int    // on-disk size of ContextFile in bytes

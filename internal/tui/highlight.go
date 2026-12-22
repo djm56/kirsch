@@ -174,14 +174,14 @@ const hlMaxLineCols = 512
 // under the race detector and can run past 50 ms on a loaded machine, which
 // made the first line of a language miss. The steady-state lex of the worst
 // ordinary line the highlight benchmark builds, a minified script at the cutoff,
-// took under a millisecond. The value is well above that, so ordinary content
-// does not miss it on a loaded machine or under the race detector, though a
-// wall-clock deadline can still be missed by a goroutine that is descheduled for
-// longer than it. A lexer hlWarmUp does not warm still compiles inside the
-// deadline. The value is also well below chroma's per-rule timeout, which a
-// catastrophically backtracking rule can run to on every line it is given. A
-// lexer that misses the deadline costs this wait once: the breaker then keeps
-// hlLexLine from lexing with it again, so no later line waits for it at all.
+// took under a millisecond. The value is well above that steady-state lex. Being
+// wall-clock, it can still be missed on a heavily loaded machine: a forced-load
+// probe made a warmed SQL line miss it. A lexer hlWarmUp does not warm still
+// compiles inside the deadline. The value is also well below chroma's per-rule
+// timeout, which a catastrophically backtracking rule can run to on every line
+// it is given. A lexer that misses the deadline costs this wait once: the
+// breaker then keeps hlLexLine from lexing with it again, so no later line
+// waits for it at all.
 const hlLexDeadline = 50 * time.Millisecond
 
 // hlSlow is the circuit breaker's state: the names of the lexers that have
@@ -233,8 +233,12 @@ func hlRuns(lx chroma.Lexer, line string) []mdRun {
 // no config, fails, panics, or returns tokens whose text is not the line, so the
 // drawn text is the line.
 //
-// A lexer's one-time compile is done first by hlWarmUp, outside the deadline and
-// untimed, on the calling goroutine.
+// A *chroma.RegexLexer's one-time compile is done first by hlWarmUp, outside the
+// deadline and untimed, on the calling goroutine. Delegating and wrapper lexers
+// (PHTML, ERB, Go HTML Template, YAML+Jinja, the TypeRemapping lexers such as
+// Common Lisp and EmacsLisp) and sub-lexers reached through `using` are not
+// warmed, and still compile inside the deadline. Svelte is excluded anyway, by
+// hlUnsafeLexers.
 //
 // The lexing runs in a goroutine of its own and hlLexLine waits at most
 // hlLexDeadline for it. When the timer fires, a result the goroutine has
@@ -319,8 +323,9 @@ func hlWarmUp(lx chroma.Lexer, name string) {
 	hlWarmed.names[name] = true
 	// A panic in the rules function is recovered here. Chroma's sync.Once counts
 	// it as done, so it is not run again and the lexer is left with no rules;
-	// hlLexNow's Tokenise then panics on the missing state and its recover draws
-	// the line plain.
+	// Tokenise in hlLexNow returns normally, but the iterator panics on the missing
+	// state when first called on a non-empty line, and hlLexNow's recover draws the
+	// line plain.
 	defer func() { _ = recover() }()
 	_, _ = re.Tokenise(nil, "")
 }
