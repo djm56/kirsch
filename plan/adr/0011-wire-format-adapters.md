@@ -72,7 +72,7 @@ the request it got before.
 | Flag | openai-chat | anthropic-messages |
 |---|---|---|
 | `between_tools` | not read | at thinking `off`, sends `thinking.type = "between_tools"` and effort `high` |
-| `no_parallel_tools` | with tools, `parallel_tool_calls: false` | with tools, `tool_choice: {"type": "auto", "disable_parallel_tool_use": true}` |
+| `no_parallel_tools` | with tools, `parallel_tool_calls: false` | with tools, `tool_choice: {"type": "auto", "disable_parallel_tool_use": true}` (unverified: no recording confirms it is accepted alongside thinking or by gateway endpoints; forced tool choices are documented as refused with extended thinking, and `auto` is not forced) |
 | `strict_tools` | with tools, `strict: true` in each tool's `function` object | no-op: not sent |
 | `max_tokens_field` | writes the limit as `max_tokens` or `max_completion_tokens`, never both | no-op: `max_tokens` is always written |
 

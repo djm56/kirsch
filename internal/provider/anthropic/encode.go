@@ -96,7 +96,11 @@ func validateRequest(req provider.Request) error {
 //   - NoParallelTools: with tools, adds
 //     "tool_choice": {"type":"auto","disable_parallel_tool_use":true}. No
 //     tool_choice is sent otherwise, and the API's default is auto, so only
-//     parallelism changes. With no tools nothing is added.
+//     parallelism changes. With no tools nothing is added. UNVERIFIED: no
+//     recording confirms that tool_choice with disable_parallel_tool_use is
+//     accepted alongside thinking (adaptive or between_tools), or by gateway
+//     endpoints on this wire. Forced tool choices are documented as refused
+//     with extended thinking, and "auto" is not forced.
 //   - StrictTools: a documented no-op. The Messages API's strict tool use is
 //     newer than ADR 0008's verification, and which requests it needs has not
 //     been confirmed (an assumption, not a fact about the API), so the encoder
@@ -156,6 +160,10 @@ func encodeMessages(req provider.Request, opts EncodeOptions) ([]byte, error) {
 		if req.Compat.NoParallelTools {
 			// "auto" is the API's default when tool_choice is absent, so this
 			// changes only whether several tools may be called in one turn.
+			// UNVERIFIED: no recording confirms that this tool_choice is accepted
+			// alongside thinking (adaptive or between_tools), or by gateway
+			// endpoints. Forced tool choices are documented as refused with
+			// extended thinking, and "auto" is not forced.
 			reqMap["tool_choice"] = map[string]interface{}{
 				"type":                      "auto",
 				"disable_parallel_tool_use": true,

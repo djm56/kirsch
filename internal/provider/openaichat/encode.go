@@ -81,7 +81,10 @@ type reqToolDef struct {
 	Description string          `json:"description,omitempty"`
 	Parameters  json.RawMessage `json:"parameters"`
 	// Strict is written as true only by the compat flag strict_tools, and is
-	// omitted otherwise.
+	// omitted otherwise. WARNING: on a server that applies OpenAI's strict
+	// rules, every property must be listed in "required", and Kirsch's built-in
+	// tools (for example read_file) have optional properties, so such a server
+	// may refuse requests that carry tools. Kirsch sends the schemas unchanged.
 	Strict bool `json:"strict,omitempty"`
 }
 
@@ -98,7 +101,13 @@ type reqToolDef struct {
 //   - NoParallelTools: writes "parallel_tool_calls": false. Only when there are
 //     tools.
 //   - StrictTools: writes "strict": true inside the function object of each
-//     tool. Only when there are tools.
+//     tool. Only when there are tools. WARNING: on a server that applies
+//     OpenAI's strict rules, every property must be listed in "required", and
+//     Kirsch's built-in tools (for example read_file) have optional properties,
+//     so the flag can make such a server refuse requests that carry tools.
+//     Kirsch sends the schemas unchanged. The flag is for servers that accept
+//     "strict" without that rule; how LM Studio, Ollama and OpenCode Go treat
+//     it is not recorded.
 //   - MaxTokensField: "max_completion_tokens" writes the limit under that name
 //     instead of max_tokens, never both. "" and "max_tokens" both mean
 //     max_tokens. The field is still written only when MaxTokens is greater

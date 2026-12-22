@@ -371,13 +371,17 @@ built-in row, so a user row for one of the three ids must repeat
 `between_tools = true` (D-m7-d5-user-row-compat).
 
 **The other compat flags, per wire format** (D-m7-d5-per-wire-effects). The
-`anthropic-messages` encoder also reads two of them, and the original text above
-says nothing of either:
+`anthropic-messages` encoder reads only one of them, `no_parallel_tools`; the other
+two are documented no-ops it does not read. The original text above says nothing
+of any of them:
 
 - `no_parallel_tools`, only when the request has tools: the body gains
   `"tool_choice": {"type": "auto", "disable_parallel_tool_use": true}`. Without
   the flag no `tool_choice` is sent, and the API's default is `auto`, so only
-  parallelism changes.
+  parallelism changes. This is unverified: no recording confirms that
+  `tool_choice` with `disable_parallel_tool_use` is accepted alongside thinking
+  (adaptive or between_tools), or by gateway endpoints. Forced tool choices are
+  documented as refused with extended thinking, and `auto` is not forced.
 - `strict_tools` is not sent on this wire. The Messages API's strict tool use is
   newer than the verification recorded in this ADR, and which requests it needs
   has not been confirmed. This is a named assumption, not a fact about the API.
