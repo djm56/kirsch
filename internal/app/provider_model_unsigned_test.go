@@ -15,6 +15,8 @@ import (
 	"github.com/djm56/kirsch/internal/agent"
 	"github.com/djm56/kirsch/internal/config"
 	"github.com/djm56/kirsch/internal/provider"
+	"github.com/djm56/kirsch/internal/provider/anthropic"
+	"github.com/djm56/kirsch/internal/session"
 	"github.com/djm56/kirsch/internal/telemetry"
 	"github.com/djm56/kirsch/internal/tui"
 )
@@ -40,16 +42,23 @@ data: {"type":"message_stop"}
 
 `
 
-// bodyRecorder is an httptest server that answers every request with
-// textOnlySSE and keeps each request body it received.
+// bodyRecorder is an httptest server that answers every request with one fixed
+// SSE stream and keeps each request body it received.
 type bodyRecorder struct {
 	srv    *httptest.Server
 	mu     sync.Mutex
 	bodies []string
 }
 
-// newBodyRecorder starts the server and registers its shutdown with t.
+// newBodyRecorder starts a recorder that answers with textOnlySSE.
 func newBodyRecorder(t *testing.T) *bodyRecorder {
+	t.Helper()
+	return newSSERecorder(t, []byte(textOnlySSE))
+}
+
+// newSSERecorder starts a recorder that answers every request with sse, and
+// registers its shutdown with t.
+func newSSERecorder(t *testing.T, sse []byte) *bodyRecorder {
 	t.Helper()
 	r := &bodyRecorder{}
 	r.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -58,7 +67,7 @@ func newBodyRecorder(t *testing.T) *bodyRecorder {
 		r.bodies = append(r.bodies, string(b))
 		r.mu.Unlock()
 		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = w.Write([]byte(textOnlySSE))
+		_, _ = w.Write(sse)
 	}))
 	t.Cleanup(r.srv.Close)
 	return r
@@ -90,12 +99,17 @@ func userMsg(text string) agent.Message {
 	return agent.Message{Role: agent.RoleUser, Content: []agent.Block{{Kind: agent.BlockText, Text: text}}}
 }
 
-// TestMessagesEndpointDropsUnsignedThinking sends a history through a real
-// Messages client to a test server and reads the bytes it received. An unsigned
-// thinking block, as the openai-chat adapter makes from reasoning, must not be
-// sent; a signed one and a redacted one must be, unchanged. A thinking-only
-// unsigned message is dropped whole.
-func TestMessagesEndpointDropsUnsignedThinking(t *testing.T) {
+// TestMessagesEndpointDropsChatThinking sends a history through a real Messages
+// client to a test server and reads the bytes it received. A thinking block of
+// origin openai-chat must not be sent; a block of empty origin must be, unchanged,
+// whether it is signed, unsigned (the opencode qwen stream sends an empty
+// signature) or redacted. A thinking-only chat message is dropped whole, and so
+// is a thinking block with no payload (nil Thinking), on this path too.
+func TestMessagesEndpointDropsChatThinking(t *testing.T) {
+	nilPayload := agent.Message{Role: agent.RoleAssistant, Content: []agent.Block{
+		{Kind: agent.BlockThinking},
+		{Kind: agent.BlockText, Text: "a1"},
+	}}
 	tests := []struct {
 		name string
 		msgs []agent.Message
@@ -103,28 +117,46 @@ func TestMessagesEndpointDropsUnsignedThinking(t *testing.T) {
 		want, absent []string
 	}{
 		{
-			name:   "unsigned thinking beside text is dropped",
-			msgs:   []agent.Message{userMsg("q1"), thinkingMsg(agent.Thinking{Text: "LOCAL-REASONING"}, "a1"), userMsg("q2")},
+			name:   "chat thinking beside text is dropped",
+			msgs:   []agent.Message{userMsg("q1"), thinkingMsg(agent.Thinking{Text: "LOCAL-REASONING", Origin: "openai-chat"}, "a1"), userMsg("q2")},
 			want:   []string{`"a1"`},
-			absent: []string{`"thinking"`, "LOCAL-REASONING", "redacted_thinking"},
+			absent: []string{`"type":"thinking"`, "LOCAL-REASONING", "redacted_thinking"},
 		},
 		{
-			name:   "signed thinking is still sent",
+			name:   "chat thinking carrying a signature is dropped too",
+			msgs:   []agent.Message{userMsg("q1"), thinkingMsg(agent.Thinking{Text: "LOCAL-REASONING", Signature: "sigchat", Origin: "openai-chat"}, "a1"), userMsg("q2")},
+			want:   []string{`"a1"`},
+			absent: []string{`"type":"thinking"`, "LOCAL-REASONING", "sigchat"},
+		},
+		{
+			name:   "unsigned thinking of empty origin is sent",
+			msgs:   []agent.Message{userMsg("q1"), thinkingMsg(agent.Thinking{Text: "EMPTY-SIG-REASONING"}, "a1"), userMsg("q2")},
+			want:   []string{`"type":"thinking"`, "EMPTY-SIG-REASONING", `"signature":""`},
+			absent: []string{"redacted_thinking"},
+		},
+		{
+			name:   "signed thinking is sent",
 			msgs:   []agent.Message{userMsg("q1"), thinkingMsg(agent.Thinking{Text: "SIGNED-REASONING", Signature: "sig123"}, "a1"), userMsg("q2")},
 			want:   []string{`"type":"thinking"`, "SIGNED-REASONING", `"signature":"sig123"`},
 			absent: []string{"redacted_thinking"},
 		},
 		{
-			name:   "redacted thinking is still sent",
+			name:   "redacted thinking is sent",
 			msgs:   []agent.Message{userMsg("q1"), thinkingMsg(agent.Thinking{Redacted: true, Data: "REDACTED-DATA"}, "a1"), userMsg("q2")},
 			want:   []string{"redacted_thinking", "REDACTED-DATA"},
 			absent: nil,
 		},
 		{
-			name:   "unsigned thinking-only message is dropped whole",
-			msgs:   []agent.Message{userMsg("q1"), thinkingMsg(agent.Thinking{Text: "LOCAL-REASONING"}, ""), userMsg("q2")},
+			name:   "chat thinking-only message is dropped whole",
+			msgs:   []agent.Message{userMsg("q1"), thinkingMsg(agent.Thinking{Text: "LOCAL-REASONING", Origin: "openai-chat"}, ""), userMsg("q2")},
 			want:   []string{`"q1"`, `"q2"`},
-			absent: []string{`"thinking"`, "LOCAL-REASONING", `"role":"assistant"`},
+			absent: []string{`"type":"thinking"`, "LOCAL-REASONING", `"role":"assistant"`},
+		},
+		{
+			name:   "a thinking block with no payload is dropped, the text beside it is sent",
+			msgs:   []agent.Message{userMsg("q1"), nilPayload, userMsg("q2")},
+			want:   []string{`"a1"`},
+			absent: []string{`"type":"thinking"`, "redacted_thinking"},
 		},
 	}
 	for _, tc := range tests {
@@ -161,12 +193,13 @@ func TestMessagesEndpointDropsUnsignedThinking(t *testing.T) {
 	}
 }
 
-// TestUnsignedThinkingFilterLeavesTheConversationAlone: Stream filters the copy
-// it sends. The caller's messages, blocks included, are as they were.
-func TestUnsignedThinkingFilterLeavesTheConversationAlone(t *testing.T) {
+// TestChatThinkingFilterLeavesTheConversationAlone: Stream filters the copy it
+// sends. The caller's messages, blocks included, are as they were. The model is
+// hand-built with an empty api, which is a Messages endpoint as in production.
+func TestChatThinkingFilterLeavesTheConversationAlone(t *testing.T) {
 	rp := &replayProvider{body: []byte(textOnlySSE)}
-	pm := &providerModel{p: rp, model: "m", api: provider.APIAnthropicMessages}
-	msgs := []agent.Message{userMsg("q1"), thinkingMsg(agent.Thinking{Text: "LOCAL"}, "a1"), userMsg("q2")}
+	pm := &providerModel{p: rp, model: "m"}
+	msgs := []agent.Message{userMsg("q1"), thinkingMsg(agent.Thinking{Text: "LOCAL", Origin: "openai-chat"}, "a1"), userMsg("q2")}
 	if err := pm.Stream(context.Background(), agent.Request{Messages: msgs}, func(agent.Event) {}); err != nil {
 		t.Fatal(err)
 	}
@@ -281,7 +314,182 @@ func TestModelSwitchFromChatReasoningToMessages(t *testing.T) {
 	if !strings.Contains(body, "first question") || !strings.Contains(body, "second question") {
 		t.Fatalf("the Messages request does not carry the history:\n%s", body)
 	}
-	if strings.Contains(body, `"thinking"`) || strings.Contains(body, "redacted_thinking") {
+	if strings.Contains(body, `"type":"thinking"`) || strings.Contains(body, "redacted_thinking") {
 		t.Errorf("the Messages request carries a thinking block:\n%s", body)
 	}
+}
+
+// builtModel builds the agent.Model for ep the way production does: through
+// defaultProviderBuilder and newProviderModel, not a hand-built value.
+func builtModel(t *testing.T, a *App, name string, ep config.EndpointConfig) *providerModel {
+	t.Helper()
+	prov, err := a.defaultProviderBuilder(name, ep, "sk-test", "1.0.0", "sess", telemetry.Disabled())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a.newProviderModel(name, prov, ep)
+}
+
+// TestMessagesEndpointKeepsItsOwnEmptySignature is the C1 case. A Messages
+// endpoint (the recorded opencode qwen stream) sends thinking with an empty
+// signature. The next request must carry that block back with "signature":"",
+// as it did before openai-chat thinking was filtered; the filter acts on the
+// block's origin, not on its signature.
+func TestMessagesEndpointKeepsItsOwnEmptySignature(t *testing.T) {
+	sse, err := os.ReadFile(filepath.Join(sigFixtures, "2026-10-22/qwen3.8-flash/say-hello.sse"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := newSSERecorder(t, sse)
+	a := testAppWithConfig(t, config.Defaults(), newCollector(-1))
+	t.Cleanup(a.Close)
+	pm := builtModel(t, a, "msgs", config.EndpointConfig{
+		API: "anthropic-messages", BaseURL: rec.srv.URL, Auth: "x-api-key", APIKeyEnv: "K", Model: "qwen3.8-flash",
+	})
+
+	ag := &agent.Agent{Model: pm, Tools: noTools{}, MaxTokens: 64}
+	conv := &agent.Conversation{}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := ag.Turn(ctx, conv, "say hello", nil); err != nil {
+		t.Fatalf("first Turn: %v", err)
+	}
+	th := firstThinking(conv.Messages)
+	if th == nil || th.Signature != "" || th.Text == "" {
+		t.Fatalf("control: the stream should leave an unsigned thinking block with text, got %+v", th)
+	}
+	if th.Origin != "" {
+		t.Errorf("a Messages endpoint's thinking has Origin %q, want empty", th.Origin)
+	}
+	if err := ag.Turn(ctx, conv, "and again", nil); err != nil {
+		t.Fatalf("second Turn: %v", err)
+	}
+	body := rec.last(t)
+	if !strings.Contains(body, `"type":"thinking"`) || !strings.Contains(body, `"signature":""`) {
+		t.Errorf("the second request lost the empty-signature thinking block:\n%s", body)
+	}
+}
+
+// TestChatThinkingOriginSurvivesSaveAndResume runs an openai-chat turn that
+// reasons, saves the session, resumes it, and sends the resumed conversation to a
+// Messages endpoint. The block carries origin openai-chat at every stage and the
+// Messages request holds no thinking block.
+func TestChatThinkingOriginSurvivesSaveAndResume(t *testing.T) {
+	sse, err := os.ReadFile(filepath.Join("..", "..", "testdata", "probe", "lmstudio",
+		"2026-12-22T0913Z", "qwen_qwen3.5-9b", "C3-reasoning.sse"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	chat := newSSERecorder(t, sse)
+	msgs := newBodyRecorder(t)
+	a := testAppWithConfig(t, config.Defaults(), newCollector(-1))
+	t.Cleanup(a.Close)
+	chatPM := builtModel(t, a, "local", config.EndpointConfig{
+		API: "openai-chat", BaseURL: chat.srv.URL, Auth: "bearer", APIKeyEnv: "K", Model: "qwen/qwen3.5-9b",
+	})
+	msgsPM := builtModel(t, a, "msgs", config.EndpointConfig{
+		API: "anthropic-messages", BaseURL: msgs.srv.URL, Auth: "x-api-key", APIKeyEnv: "K", Model: "m",
+	})
+
+	path := filepath.Join(t.TempDir(), "session.jsonl")
+	store, err := session.New(path, session.WithCadence(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	conv := &agent.Conversation{}
+	ag := &agent.Agent{Model: chatPM, Tools: noTools{}, Recorder: store, MaxTokens: 64}
+	if err := ag.Turn(ctx, conv, "first question", nil); err != nil {
+		t.Fatalf("chat Turn: %v", err)
+	}
+	if err := store.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if th := firstThinking(conv.Messages); th == nil || th.Origin != "openai-chat" {
+		t.Fatalf("control: the chat turn should leave a block of origin openai-chat, got %+v", th)
+	}
+
+	resumed, _, err := session.Resume(path)
+	if err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	th := firstThinking(resumed.Messages)
+	if th == nil {
+		t.Fatal("control: no thinking block after resume, so the filter would have nothing to drop")
+	}
+	if th.Origin != "openai-chat" {
+		t.Errorf("after resume Origin = %q, want openai-chat", th.Origin)
+	}
+
+	ag = &agent.Agent{Model: msgsPM, Tools: noTools{}, MaxTokens: 64}
+	if err := ag.Turn(ctx, resumed, "second question", nil); err != nil {
+		t.Fatalf("Messages Turn: %v", err)
+	}
+	body := msgs.last(t)
+	if !strings.Contains(body, "first question") || !strings.Contains(body, "second question") {
+		t.Fatalf("the Messages request does not carry the history:\n%s", body)
+	}
+	if strings.Contains(body, `"type":"thinking"`) || strings.Contains(body, "redacted_thinking") {
+		t.Errorf("the Messages request carries a thinking block after resume:\n%s", body)
+	}
+}
+
+// TestFallbackReplyCarriesTheFallbackAPI: a reply answered by the fallback is
+// labelled with the fallback's api, not main's, and a reply from main with main's.
+func TestFallbackReplyCarriesTheFallbackAPI(t *testing.T) {
+	thinkingOrigins := func(evs []agent.Event) []string {
+		var out []string
+		for _, e := range evs {
+			if e.Type == agent.EventThinkingDone && e.Thinking != nil {
+				out = append(out, e.Thinking.Origin)
+			}
+		}
+		return out
+	}
+
+	t.Run("fallback is openai-chat, main is Messages", func(t *testing.T) {
+		main := &scriptProvider{err: kindErr(anthropic.KindUnavailable)}
+		fb := &scriptProvider{events: []provider.StreamEvent{evThinkDone(), evText("fb"), evDone()}}
+		f := newFallbackFixture(main, fb)
+		f.pm.api = provider.APIAnthropicMessages
+		f.pm.fallback.api = provider.APIOpenAIChat
+		if err := f.run(context.Background(), fallbackReq()); err != nil {
+			t.Fatalf("Stream: %v", err)
+		}
+		if got := thinkingOrigins(f.got); len(got) != 1 || got[0] != "openai-chat" {
+			t.Errorf("origins of the fallback's thinking = %q, want [openai-chat]", got)
+		}
+	})
+
+	t.Run("main is openai-chat, fallback is Messages", func(t *testing.T) {
+		main := &scriptProvider{err: kindErr(anthropic.KindUnavailable)}
+		fb := &scriptProvider{events: []provider.StreamEvent{evThinkDone(), evText("fb"), evDone()}}
+		f := newFallbackFixture(main, fb)
+		f.pm.api = provider.APIOpenAIChat
+		f.pm.fallback.api = provider.APIAnthropicMessages
+		if err := f.run(context.Background(), fallbackReq()); err != nil {
+			t.Fatalf("Stream: %v", err)
+		}
+		if got := thinkingOrigins(f.got); len(got) != 1 || got[0] != "" {
+			t.Errorf("origins of the fallback's thinking = %q, want [\"\"]", got)
+		}
+	})
+
+	t.Run("main answers", func(t *testing.T) {
+		main := &scriptProvider{events: []provider.StreamEvent{evThinkDone(), evText("hi"), evDone()}}
+		fb := &scriptProvider{events: []provider.StreamEvent{evText("fb"), evDone()}}
+		f := newFallbackFixture(main, fb)
+		f.pm.api = provider.APIOpenAIChat
+		f.pm.fallback.api = provider.APIAnthropicMessages
+		if err := f.run(context.Background(), fallbackReq()); err != nil {
+			t.Fatalf("Stream: %v", err)
+		}
+		if got := thinkingOrigins(f.got); len(got) != 1 || got[0] != "openai-chat" {
+			t.Errorf("origins of main's thinking = %q, want [openai-chat]", got)
+		}
+	})
 }

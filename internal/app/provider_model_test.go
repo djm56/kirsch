@@ -18,7 +18,7 @@ func TestProviderEventToAgentMapsUsage(t *testing.T) {
 	u := provider.Usage{InputTokens: 11, OutputTokens: 22, CacheReadTokens: 33, CacheWriteTokens: 44}
 
 	t.Run("MessageDone carries all four counts", func(t *testing.T) {
-		ev, _ := providerEventToAgent(provider.StreamEvent{Type: provider.EventMessageDone, Usage: &u})
+		ev, _ := providerEventToAgent(provider.StreamEvent{Type: provider.EventMessageDone, Usage: &u}, "")
 		want := agent.Usage{InputTokens: 11, OutputTokens: 22, CacheReadTokens: 33, CacheWriteTokens: 44}
 		if ev.Usage == nil || *ev.Usage != want {
 			t.Errorf("MessageDone with usage: agent usage = %+v, want %+v", ev.Usage, want)
@@ -26,14 +26,14 @@ func TestProviderEventToAgentMapsUsage(t *testing.T) {
 	})
 
 	t.Run("MessageDone without usage stays nil", func(t *testing.T) {
-		ev, _ := providerEventToAgent(provider.StreamEvent{Type: provider.EventMessageDone})
+		ev, _ := providerEventToAgent(provider.StreamEvent{Type: provider.EventMessageDone}, "")
 		if ev.Usage != nil {
 			t.Errorf("MessageDone without usage: agent usage = %+v, want nil", ev.Usage)
 		}
 	})
 
 	t.Run("a text delta never carries usage", func(t *testing.T) {
-		ev, _ := providerEventToAgent(provider.StreamEvent{Type: provider.EventTextDelta, Text: "x", Usage: &u})
+		ev, _ := providerEventToAgent(provider.StreamEvent{Type: provider.EventTextDelta, Text: "x", Usage: &u}, "")
 		if ev.Usage != nil {
 			t.Errorf("text delta: agent usage = %+v, want nil", ev.Usage)
 		}
@@ -65,7 +65,7 @@ func TestProviderEventToAgentMapsEveryType(t *testing.T) {
 			t.Errorf("provider event type %d is neither in the mapped table nor the dropped set", int(et))
 			continue
 		}
-		ae, ok := providerEventToAgent(provider.StreamEvent{Type: et})
+		ae, ok := providerEventToAgent(provider.StreamEvent{Type: et}, "")
 		if ok != mapped {
 			t.Errorf("%v: ok = %v, want %v", et, ok, mapped)
 			continue
@@ -81,7 +81,7 @@ func TestProviderEventToAgentMapsEveryType(t *testing.T) {
 // not the usage event the old numeric cast produced. The mapped cases in
 // TestProviderEventToAgentMapsEveryType are the positive control.
 func TestProviderEventToAgentRetryingUnmapped(t *testing.T) {
-	ae, ok := providerEventToAgent(provider.StreamEvent{Type: provider.EventRetrying, Retry: &provider.RetryInfo{Attempt: 1}})
+	ae, ok := providerEventToAgent(provider.StreamEvent{Type: provider.EventRetrying, Retry: &provider.RetryInfo{Attempt: 1}}, "")
 	if ok || ae.Type == agent.EventUsage {
 		t.Fatalf("ok = %v, type = %v, want unmapped", ok, ae.Type)
 	}

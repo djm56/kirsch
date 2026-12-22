@@ -97,6 +97,10 @@ type assistantThinkingEvent struct {
 	baseEvent
 	Content   string `json:"content"`
 	Signature string `json:"signature,omitempty"`
+	// Origin is agent.Thinking.Origin. It is omitted when empty, so a line
+	// written before the field existed reads as empty and a block that never came
+	// from openai-chat is written as it always was.
+	Origin string `json:"origin,omitempty"`
 }
 
 // compactionAppliedEvent records a compaction that replaced a range of events
@@ -309,6 +313,7 @@ func encodeAssistantAppend(m agent.Message) ([][]byte, error) {
 				baseEvent: baseEvent{Version: eventVersion, Type: eventTypeAssistantThinking},
 				Content:   b.Thinking.Text,
 				Signature: b.Thinking.Signature,
+				Origin:    b.Thinking.Origin,
 			})
 			if err != nil {
 				return nil, err

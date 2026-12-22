@@ -3982,7 +3982,7 @@ func (a *App) resolveFallback(getenv func(string) string, mainName string) *fall
 			a.log.Debug("fallback skipped", "endpoint", name, "reason", "provider did not build")
 			continue
 		}
-		return &fallbackTarget{endpoint: name, p: prov, model: ep.Model, promptCaching: ep.PromptCaching}
+		return &fallbackTarget{endpoint: name, p: prov, api: ep.APIName(), model: ep.Model, promptCaching: ep.PromptCaching}
 	}
 	return nil
 }
