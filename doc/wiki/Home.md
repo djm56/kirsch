@@ -2,7 +2,7 @@
 
 Kirsch is an open-source, **terminal-native coding agent written in Go**. It works inside a Git repository, investigates your code, proposes small reviewable patches, and runs commands under a policy you control. By default every patch waits for your approval and nothing is written without it; you can choose a patch approval level to change that, and the default stays `ask`.
 
-**Current release:** v0.2.0 (17 December 2026) — more than one model (a model catalog, roles for each job, and `/model`), retries with a fallback endpoint, patch approval levels, command deny rules and wildcards, and project trust. See the [changelog](https://github.com/djm56/kirsch/blob/main/CHANGELOG.md) and the [v0.2.0 release page](https://github.com/djm56/kirsch/releases/tag/v0.2.0).
+**Current release:** v0.2.1 (22 December 2026) — a patch release on v0.2.0: the path check reads a relative word against the folder the command runs in, plus documentation. v0.2.0 (17 December 2026) added more than one model (a model catalog, roles for each job, and `/model`), retries with a fallback endpoint, patch approval levels, command deny rules and wildcards, and project trust. See the [changelog](https://github.com/djm56/kirsch/blob/main/CHANGELOG.md), the [v0.2.1 release page](https://github.com/djm56/kirsch/releases/tag/v0.2.1) and the [v0.2.0 release page](https://github.com/djm56/kirsch/releases/tag/v0.2.0).
 
 ## Links
 
@@ -41,4 +41,4 @@ Or download a release archive from the [releases page](https://github.com/djm56/
 | [Contributing](Contributing) | How to contribute, PR process, code standards |
 | [Release process](Release-process) | How to tag and publish a release |
 
-The three configuration pages describe v0.2.0 plus the changes made since, which are not yet released; each such change is marked "after v0.2.0 (unreleased)". Each page carries a version note saying what a v0.1.5 build does with the newer keys.
+The three configuration pages describe v0.2.1: v0.2.0 plus the path-check change, which is marked "in v0.2.1". Each page carries a version note saying what a v0.1.5 build does with the newer keys.
