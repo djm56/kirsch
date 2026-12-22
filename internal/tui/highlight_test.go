@@ -1447,6 +1447,37 @@ func TestHighlightDeadlineGivesUpOnABlockedLexer(t *testing.T) {
 	}
 }
 
+// TestHighlightFirstUseCompileIsOutsideTheDeadline pins the cause of the flaky
+// capture of s07-fence-languages: chroma compiles a lexer's rules on its first
+// Tokenise, and that cost, on a loaded CI runner under the race detector, once
+// exceeded hlLexDeadline, so the first line of a language was drawn plain and
+// the breaker kept the language plain. Entry point: hlRuns with a real chroma
+// regex lexer whose rules take three deadlines to build, which chroma does on
+// first use. The first line must be lexed (keyword role) and the breaker must
+// not hold the lexer. Control: the real SQL lexer from the postgresql alias is a
+// *chroma.RegexLexer, so the capture's lexer takes the same path.
+func TestHighlightFirstUseCompileIsOutsideTheDeadline(t *testing.T) {
+	t.Cleanup(hlResetBreaker)
+	const name = "test-slow-first-use"
+	slow := chroma.MustNewLexer(&chroma.Config{Name: name}, func() chroma.Rules {
+		time.Sleep(3 * hlLexDeadline)
+		return chroma.Rules{"root": {{Pattern: `[a-z]+`, Type: chroma.Keyword}}}
+	})
+	for i := 1; i <= 2; i++ {
+		got := hlRuns(slow, "select")
+		if len(got) != 1 || got[0].Role != roleSynKeyword || got[0].Text != "select" {
+			t.Errorf("line %d: got %v, want the line lexed as one keyword run", i, got)
+		}
+		if hlIsSlow(name) {
+			t.Errorf("line %d: the breaker recorded a lexer whose only slowness is its first-use compile", i)
+		}
+	}
+
+	if _, ok := hlLexer(hlInfo, "postgresql").(*chroma.RegexLexer); !ok {
+		t.Errorf("control: the lexer for a postgresql fence is %T, want *chroma.RegexLexer, which hlWarmUp warms", hlLexer(hlInfo, "postgresql"))
+	}
+}
+
 // TestHighlightBreakerOnTheRealGoLexer is the same rule on chroma's own Go lexer
 // and the line that costs it a chroma timeout per line. Entry point: hlRuns with
 // the lexer from hlLexer. The adversarial line must come back plain within a

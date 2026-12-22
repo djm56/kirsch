@@ -230,6 +230,8 @@ func hlRuns(lx chroma.Lexer, line string) []mdRun {
 // no config, fails, panics, or returns tokens whose text is not the line, so the
 // drawn text is the line.
 //
+// A lexer's one-time compile is done first by hlWarmUp, outside the deadline.
+//
 // The lexing runs in a goroutine of its own and hlLexLine waits at most
 // hlLexDeadline for it. When the timer fires, a result the goroutine has
 // already sent is still taken: a select with more than one case ready picks
@@ -253,6 +255,7 @@ func hlLexLine(lx chroma.Lexer, line string) []mdRun {
 	if hlIsSlow(name) {
 		return []mdRun{{Text: line}}
 	}
+	hlWarmUp(lx, name)
 	done := make(chan []mdRun, 1)
 	go func() { done <- hlLexNow(lx, line) }()
 	timer := time.NewTimer(hlLexDeadline)
@@ -269,6 +272,39 @@ func hlLexLine(lx chroma.Lexer, line string) []mdRun {
 		hlMarkSlow(name)
 		return []mdRun{{Text: line}}
 	}
+}
+
+// hlWarmed is the names of the lexers hlWarmUp has already compiled. The mutex
+// is held while a lexer compiles, so a second caller for the same lexer waits for
+// the compile instead of lexing against it.
+var hlWarmed = struct {
+	mu    sync.Mutex
+	names map[string]bool
+}{names: map[string]bool{}}
+
+// hlWarmUp compiles a chroma regex lexer's rules, once per lexer name, on the
+// calling goroutine and outside hlLexDeadline. Chroma compiles a lexer's regular
+// expressions on its first Tokenise, which costs tens of milliseconds and more on
+// a loaded machine or under the race detector. That is a fixed cost of the lexer,
+// not of the line, and inside the deadline it made the first line of a language
+// miss the deadline: the line was drawn plain and the breaker then kept the whole
+// language plain for the life of the process. Only a *chroma.RegexLexer is warmed:
+// its compile cannot block, while Tokenise on any other lexer is not known to
+// return. A compile error is ignored here; hlLexNow meets it again and draws the
+// line plain. Tokenise with empty text compiles and lexes nothing.
+func hlWarmUp(lx chroma.Lexer, name string) {
+	re, ok := lx.(*chroma.RegexLexer)
+	if !ok {
+		return
+	}
+	hlWarmed.mu.Lock()
+	defer hlWarmed.mu.Unlock()
+	if hlWarmed.names[name] {
+		return
+	}
+	hlWarmed.names[name] = true
+	defer func() { _ = recover() }() // a panic in compile is met again, and recovered, by hlLexNow
+	_, _ = re.Tokenise(nil, "")
 }
 
 // hlLexNow lexes one line on the calling goroutine, with no deadline, and
