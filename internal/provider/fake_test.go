@@ -11,7 +11,11 @@ import (
 // fillNonZero sets v, and everything reachable from it, to a non-zero value:
 // strings, numbers and bools get a fixed value, and slices, pointers and maps
 // get one element. Only exported fields are set, as the copy is made from them.
-func fillNonZero(v reflect.Value) {
+// It fails the test on a kind it cannot fill (channels, funcs, interfaces,
+// arrays and the like) and on a struct with no exported fields (time.Time, for
+// one), so that no field is silently left zero and escapes the copy check.
+func fillNonZero(t *testing.T, v reflect.Value) {
+	t.Helper()
 	switch v.Kind() {
 	case reflect.String:
 		v.SetString("x")
@@ -25,29 +29,33 @@ func fillNonZero(v reflect.Value) {
 		v.SetBool(true)
 	case reflect.Slice:
 		s := reflect.MakeSlice(v.Type(), 1, 1)
-		fillNonZero(s.Index(0))
+		fillNonZero(t, s.Index(0))
 		v.Set(s)
 	case reflect.Pointer:
 		p := reflect.New(v.Type().Elem())
-		fillNonZero(p.Elem())
+		fillNonZero(t, p.Elem())
 		v.Set(p)
 	case reflect.Map:
 		m := reflect.MakeMap(v.Type())
 		k := reflect.New(v.Type().Key()).Elem()
 		e := reflect.New(v.Type().Elem()).Elem()
-		fillNonZero(k)
-		fillNonZero(e)
+		fillNonZero(t, k)
+		fillNonZero(t, e)
 		m.SetMapIndex(k, e)
 		v.Set(m)
 	case reflect.Struct:
+		filled := 0
 		for i := 0; i < v.NumField(); i++ {
 			if v.Type().Field(i).IsExported() {
-				fillNonZero(v.Field(i))
+				fillNonZero(t, v.Field(i))
+				filled++
 			}
 		}
+		if filled == 0 {
+			t.Fatalf("fillNonZero: struct %s has no exported fields to fill", v.Type())
+		}
 	default:
-		// Kinds Request holds none of (channels, funcs, interfaces, arrays) are
-		// left zero; add a case above if Request ever gains one.
+		t.Fatalf("fillNonZero: unhandled kind %s (type %s); add a case above", v.Kind(), v.Type())
 	}
 }
 
@@ -56,7 +64,7 @@ func fillNonZero(v reflect.Value) {
 // then record a request that differs from the one it was given.
 func TestDeepCopyRequestCoversEveryField(t *testing.T) {
 	var req Request
-	fillNonZero(reflect.ValueOf(&req).Elem())
+	fillNonZero(t, reflect.ValueOf(&req).Elem())
 
 	got := deepCopyRequest(req)
 	if !reflect.DeepEqual(got, req) {

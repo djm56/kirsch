@@ -947,13 +947,20 @@ model. For example:
 ```toml
 [[model]]
 id = "claude-sonnet-5-5"
-context_window = 200000
-max_output = 64000
-pricing = "unknown"
+context_window = 1000000
+max_output = 128000
+pricing = "per_token"
+input_per_mtok = 2.0
+output_per_mtok = 10.0
+cache_read_per_mtok = 0.1
+cache_write_per_mtok = 2.5
 
 [model.compat]
 between_tools = true
 ```
+
+The figures are the built-in row's, and only the `[model.compat]` flag is the
+point of the example.
 
 ## Environment variables
 
