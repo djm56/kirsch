@@ -22,6 +22,14 @@ type StreamError struct {
 	// field that is not a usable object or string it is the fixed text
 	// "malformed error event".
 	Message string
+
+	// rawType and rawMessage hold the server's text before clipping, bounded by
+	// the SSE event size (maxEventBytes). They are unexported so only this
+	// package reads them: the client checks them for its key before it clips, so
+	// a key hidden behind padding past the clip cannot leave a prefix in the
+	// displayed text. Empty for the fixed "malformed error event".
+	rawType    string
+	rawMessage string
 }
 
 // Error returns "provider stream error: <Type>: <Message>".
@@ -724,7 +732,7 @@ func (d *decoder) messageDone() {
 func streamError(raw json.RawMessage) error {
 	var s string
 	if json.Unmarshal(raw, &s) == nil {
-		return &StreamError{Type: "error", Message: clip(s, 512)}
+		return &StreamError{Type: "error", Message: clip(s, 512), rawMessage: s}
 	}
 	var obj struct {
 		Type    string `json:"type"`
@@ -736,7 +744,7 @@ func streamError(raw json.RawMessage) error {
 	if obj.Type == "" {
 		obj.Type = "error"
 	}
-	return &StreamError{Type: clip(obj.Type, 512), Message: clip(obj.Message, 512)}
+	return &StreamError{Type: clip(obj.Type, 512), Message: clip(obj.Message, 512), rawType: obj.Type, rawMessage: obj.Message}
 }
 
 // clamp32 converts a wire count to int, limiting it to [0, MaxInt32].

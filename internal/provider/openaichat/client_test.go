@@ -115,18 +115,20 @@ func terminals(evs []provider.StreamEvent) int {
 	return count(evs, provider.EventMessageDone) + count(evs, provider.EventError)
 }
 
-// noKey fails if the key appears in err's text or any field of an *Error.
+// noKey fails the test, and stops it, if the key appears in err's text or any
+// field of an *Error. It stops so no later message in the test can print text
+// that holds the key.
 func noKey(t *testing.T, err error) {
 	t.Helper()
 	if err == nil {
 		return
 	}
 	if strings.Contains(err.Error(), testKey) {
-		t.Errorf("key in error text")
+		t.Fatalf("key in error text")
 	}
 	var pe *Error
 	if errors.As(err, &pe) && (strings.Contains(pe.Message, testKey) || strings.Contains(pe.Type, testKey)) {
-		t.Errorf("key in Error fields")
+		t.Fatalf("key in Error fields")
 	}
 }
 
@@ -143,7 +145,8 @@ func failedWith(t *testing.T, c *Client, kind ErrorKind, status int) *Error {
 		t.Fatalf("want exactly one trailing EventError equal to the returned error; events %s", types(evs))
 	}
 	if pe.Kind != kind || pe.Status != status {
-		t.Fatalf("kind/status = %s/%d, want %s/%d (%s)", pe.Kind, pe.Status, kind, status, pe.Message)
+		// The message is left out: this runs before noKey, so it could hold the key.
+		t.Fatalf("kind/status = %s/%d, want %s/%d", pe.Kind, pe.Status, kind, status)
 	}
 	noKey(t, err)
 	return pe
@@ -353,10 +356,10 @@ func TestHTTPStatusErrors(t *testing.T) {
 			srv, rc := replay(t, tc.status, "text/plain", []byte(tc.body))
 			pe := failedWith(t, newClient(t, srv.URL, nil), tc.kind, tc.status)
 			if !strings.Contains(pe.Message, tc.has) {
-				t.Errorf("Message = %q, want it to contain %q", pe.Message, tc.has)
+				t.Errorf("Message (%d bytes) does not contain %q", len(pe.Message), tc.has)
 			}
 			if tc.not != "" && strings.Contains(pe.Message, tc.not) {
-				t.Errorf("Message = %q, must not contain %q", pe.Message, tc.not)
+				t.Errorf("Message (%d bytes) contains %q", len(pe.Message), tc.not)
 			}
 			if rc.n() != 1 {
 				t.Errorf("%d requests sent; there is one attempt and no retry", rc.n())
@@ -385,7 +388,7 @@ func TestServerMessageIsMadeSafe(t *testing.T) {
 		"split":   `"bad key ` + testKey[:10] + "\\u200b" + testKey[10:] + `"`,
 	} {
 		if m := msgOf(t, raw).Message; m != "bad request" {
-			t.Errorf("%s: Message = %q, want the server text dropped", name, m)
+			t.Errorf("%s: server text containing the key was not dropped (Message is %d bytes)", name, len(m))
 		}
 	}
 }
@@ -462,12 +465,69 @@ func TestMidStreamErrorThroughClient(t *testing.T) {
 	srv, _ = replay(t, 200, "text/event-stream", []byte(body))
 	pe = failedWith(t, newClient(t, srv.URL, nil), KindStream, 200)
 	if pe.Message != "server error (message withheld)" {
-		t.Errorf("Message = %q", pe.Message)
+		t.Errorf("server text containing the key was not withheld (Message is %d bytes)", len(pe.Message))
 	}
 	// The wrapped cause is a cleaned copy: unwrapping never reaches the key either.
 	if cause := pe.Unwrap(); cause == nil || strings.Contains(cause.Error(), testKey) {
 		t.Errorf("the cause is missing or holds the key")
 	}
+}
+
+// TestMidStreamKeyBehindPadding: a mid-stream error message of about 500 control
+// characters followed by the key is longer than the decoder's 512-byte clip once
+// the key is counted. The client must still find the key in the unclipped text,
+// so no part of it reaches the error or the event.
+func TestMidStreamKeyBehindPadding(t *testing.T) {
+	const minLeak = 8 // a key prefix this long or longer counts as a leak
+	for name, msg := range map[string]string{
+		"control characters": strings.Repeat(`\u0001`, 500) + testKey,
+		"spaces":             strings.Repeat(" ", 500) + testKey,
+	} {
+		t.Run(name, func(t *testing.T) {
+			body := `data: {"error":{"type":"t","message":"` + msg + `"}}` + "\n\n"
+			srv, _ := replay(t, 200, "text/event-stream", []byte(body))
+			evs, err := stream(context.Background(), newClient(t, srv.URL, nil))
+			var pe *Error
+			if !errors.As(err, &pe) || pe.Kind != KindStream {
+				t.Fatalf("want a KindStream *Error; events %s", types(evs))
+			}
+			shown := []string{pe.Message, pe.Error(), last(t, evs).Err.Error()}
+			if cause := pe.Unwrap(); cause != nil {
+				shown = append(shown, cause.Error())
+			}
+			for _, s := range shown {
+				for n := minLeak; n <= len(testKey); n++ {
+					if strings.Contains(s, testKey[:n]) {
+						t.Fatalf("a %d-byte prefix of the key is in the error", n)
+					}
+				}
+			}
+			if pe.Message != "server error (message withheld)" {
+				t.Errorf("Message is %d bytes, want the message withheld", len(pe.Message))
+			}
+		})
+	}
+}
+
+// TestSuccessContentTypes: a 2xx with no Content-Type is decoded as an event
+// stream, and a 2xx that is not an event stream (text/html) ends in one
+// KindStream error.
+func TestSuccessContentTypes(t *testing.T) {
+	t.Run("no content type, valid stream", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			// A nil entry stops net/http from sniffing a type from the body.
+			w.Header()["Content-Type"] = nil
+			_, _ = io.WriteString(w, txt("hi")+fin("stop")+done)
+		}))
+		t.Cleanup(srv.Close)
+		evs, err := stream(context.Background(), newClient(t, srv.URL, nil))
+		mustSucceed(t, evs, err)
+	})
+	t.Run("text/html", func(t *testing.T) {
+		srv, _ := replay(t, 200, "text/html", []byte("<html><body>captive portal</body></html>"))
+		failedWith(t, newClient(t, srv.URL, nil), KindStream, 200)
+	})
 }
 
 // TestStreamEndedEarly: a body that ends before the stream finished is a

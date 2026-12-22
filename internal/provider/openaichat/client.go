@@ -298,12 +298,22 @@ func (c *Client) streamBody(ctx context.Context, resp *http.Response, body io.Re
 func (c *Client) streamError(status int, err error) *Error {
 	var se *StreamError
 	if errors.As(err, &se) {
-		msg := c.clean(se.Message)
-		if msg == "" && se.Message != "" {
+		// Clean the unclipped text where the decoder kept it: the decoder's 512-byte
+		// clip could otherwise cut the key in half before clean looks for it, and
+		// removing control characters would then leave a key prefix on display.
+		rawMsg, rawTyp := se.rawMessage, se.rawType
+		if rawMsg == "" {
+			rawMsg = se.Message
+		}
+		if rawTyp == "" {
+			rawTyp = se.Type
+		}
+		msg := c.clean(rawMsg)
+		if msg == "" && rawMsg != "" {
 			msg = "server error (message withheld)"
 		}
 		// The cause is a cleaned copy, so unwrapping the error never reaches the raw text.
-		typ := c.clean(se.Type)
+		typ := c.clean(rawTyp)
 		return &Error{Kind: KindStream, Status: status, Type: typ, Message: msg, Err: &StreamError{Type: typ, Message: msg}}
 	}
 	return &Error{Kind: KindStream, Status: status, Message: clip(err.Error(), maxServerMessage), Err: err}
