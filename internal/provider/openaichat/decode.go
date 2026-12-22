@@ -49,6 +49,11 @@ var maxEventBytes = 16 << 20
 // thinking text, tool call ids, names and arguments, and the lead buffer.
 var maxRetainedBytes = 64 << 20
 
+// maxLeadWhitespace caps the leading whitespace held while waiting to see
+// whether the content opens with <think>. Past it the whitespace is released as
+// text, which bounds both the hold and the rescanning of it.
+const maxLeadWhitespace = 256
+
 // clip returns s if len(s) <= n, otherwise backs up to preserve UTF-8 validity
 // and returns s[:k] + "…" where k <= n.
 func clip(s string, n int) string {
@@ -415,15 +420,20 @@ func (d *decoder) content(s string) error {
 //     think block opens, and the tag and the whitespace before it are dropped.
 //   - The content is only whitespace, or whitespace and a proper prefix of
 //     "<think>" (the tag may be split across chunks): it is held, which is at
-//     most the whitespace plus len("<think>")-1 bytes.
+//     most maxLeadWhitespace plus len("<think>")-1 bytes.
 //   - Anything else cannot become the tag: it is released as text at once. This
-//     includes a "</think>" with no opening tag.
+//     includes a "</think>" with no opening tag, and more than maxLeadWhitespace
+//     bytes of leading whitespace.
 //
-// Each call is O(held bytes), and the held bytes are bounded as above, so the
-// scan is linear over the stream.
+// Each call rescans the whole held buffer, which the cap above bounds to a small
+// constant. Every held chunk adds at least one byte, so at most that many chunks
+// are ever rescanned, and the work is linear over the stream.
 func (d *decoder) settleLead() error {
 	buf := d.lead.String()
 	trimmed := strings.TrimLeft(buf, " \t\r\n")
+	if len(buf)-len(trimmed) > maxLeadWhitespace {
+		return d.releaseLead()
+	}
 	if rest, ok := strings.CutPrefix(trimmed, openTag); ok {
 		d.leading, d.inTag = false, true
 		d.lead.Reset()

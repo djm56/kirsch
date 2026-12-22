@@ -409,6 +409,33 @@ func TestThinkTagMustOpenTheContent(t *testing.T) {
 	}
 }
 
+// TestLeadWhitespaceHoldIsBounded: many whitespace-only chunks up to the cap
+// still leave room for <think>, and whitespace past the cap is released as text.
+func TestLeadWhitespaceHoldIsBounded(t *testing.T) {
+	var within string
+	for i := 0; i < maxLeadWhitespace; i++ {
+		within += txt(" ")
+	}
+	evs, err := decodeString(t, within+txt("<think>a</think>b")+fin("stop")+done)
+	mustSucceed(t, evs, err)
+	if join(evs, provider.EventThinkingDelta) != "a" || join(evs, provider.EventTextDelta) != "b" {
+		t.Errorf("within the cap: thinking %q text %q", join(evs, provider.EventThinkingDelta), join(evs, provider.EventTextDelta))
+	}
+
+	over := within + txt(" ") + txt("<think>a</think>b")
+	evs, err = decodeString(t, over+fin("stop")+done)
+	mustSucceed(t, evs, err)
+	want := strings.Repeat(" ", maxLeadWhitespace+1) + "<think>a</think>b"
+	if got := join(evs, provider.EventTextDelta); got != want || count(evs, provider.EventThinkingDelta) != 0 {
+		t.Errorf("past the cap: text %q events %s", got, types(evs))
+	}
+	// The whitespace went out as soon as the cap was passed, before the tag arrived.
+	first := ofType(evs, provider.EventTextDelta)
+	if len(first) == 0 || first[0].Text != strings.Repeat(" ", maxLeadWhitespace+1) {
+		t.Errorf("first text delta %+v, want the whitespace alone", first)
+	}
+}
+
 // TestLeadReleasedBeforeToolCall: lead text is text, and comes out before the call.
 func TestLeadReleasedBeforeToolCall(t *testing.T) {
 	evs, err := decodeString(t, txt("I'll read it.")+call(0, "c1", "read_file", `{}`)+fin("tool_calls")+done)
@@ -479,12 +506,13 @@ func TestReasoningContent(t *testing.T) {
 // both fields, reasoning_content is used and reasoning is ignored, so the text is
 // not doubled.
 func TestReasoningField(t *testing.T) {
-	both := dc(`{"reasoning_content":"ab","reasoning":"ab"}`)
+	// Different values, so choosing the wrong field, or both, fails the test.
+	both := dc(`{"reasoning_content":"RC","reasoning":"R"}`)
 	for name, tc := range map[string]struct {
 		sse, think, text string
 	}{
 		"reasoning only":         {dc(`{"reasoning":"a"}`) + dc(`{"reasoning":"b"}`) + fin("stop") + done, "ab", ""},
-		"both in one delta":      {both + both + fin("stop") + done, "abab", ""},
+		"both in one delta":      {both + both + fin("stop") + done, "RCRC", ""},
 		"reasoning then content": {dc(`{"reasoning":"hm"}`) + txt("hi") + fin("stop") + done, "hm", "hi"},
 	} {
 		evs, err := decodeString(t, tc.sse)
