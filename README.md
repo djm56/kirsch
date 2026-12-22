@@ -191,6 +191,10 @@ no `npm` or `node`. See
 [`plan/testing/`](plan/testing/) for the manual walkthroughs and for what the
 suite deliberately does not cover.
 
+## Written up
+
+Why Kirsch exists and how each release was built: [the Building Kirsch series](https://maidens.co.za/kirsch/?mtm_campaign=github-readme&mtm_kwd=kirsch#series).
+
 ## License
 
 [MIT](LICENSE) © 2026 Donovan Maidens
