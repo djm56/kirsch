@@ -550,9 +550,10 @@ off.
 ## When the main endpoint fails
 
 If a request to `main` fails and `[models].fallback` names an endpoint that is
-usable (it has its API key, or needs none), Kirsch sends the request once more to that endpoint. The rules for the
-list are in [Providers and models](providers.md#fallback). Before its reply,
-the transcript shows one notice. When the fallback answers, the notice reads, for
+usable (it has its API key, or needs none), Kirsch sends the request once more to
+that endpoint. The rules for the list are in
+[Providers and models](providers.md#fallback). Before its reply, the transcript
+shows one notice. When the fallback answers, the notice reads, for
 example, `· fake failed (auth); fake2 answered (fake2-model)`, where `fake` is `main`
 and `fake2` is the fallback. When the fallback fails too, it reads
 `· fake failed (auth); fake2 failed too`, and the error card after it is the
@@ -592,8 +593,10 @@ notice before the summary request:
 compact endpoint <name> is not usable (<reason>); compacting on <main>
 ```
 
-`<reason>` is `no API key`, `unknown endpoint`, or the provider's build error on one
-line, with the key text replaced by `[key]`. The compaction then runs on main.
+`<reason>` is `no API key` (the endpoint needs a key and has none; an endpoint
+with `auth = "none"` never gives it), `unknown endpoint`, or the provider's build
+error on one line, with the key text replaced by `[key]`. The compaction then runs
+on main.
 
 When the summary request would not fit the compact model's context window, the
 transcript shows this notice before the summary request:
@@ -684,10 +687,11 @@ How endpoints and roles fit together is in [Providers and models](providers.md#s
 
 `/model` opens a list of the endpoints that have an API key set, and of those that
 need none (`auth = "none"`), one row each, shown as `endpoint/model`. An endpoint
-with `discover = true` also gets `(discovered)` rows, described below. The current endpoint is marked `(current)`. Up and
-Down move the selection, and so do `k` and `j`. Enter switches to the selected
-endpoint. Esc and Ctrl+C close the list with no change. When no endpoint is
-usable, `/model` shows a notice instead of a list:
+with `discover = true` also gets `(discovered)` rows, described below. The
+current endpoint is marked `(current)`. Up and Down move the selection, and so do
+`k` and `j`. Enter switches to the selected endpoint. Esc and Ctrl+C close the
+list with no change. When no endpoint is usable, `/model` shows a notice instead
+of a list:
 
 ```text
 no model to switch to: no endpoint has an API key set
@@ -730,14 +734,14 @@ Enter on a discovered row runs the main role on that endpoint with that model id
 for the rest of the run. The id goes into requests as the server listed it. Its
 context window and price come from the model table when the table knows the id; for
 any other id they are the fallback figures, with pricing `flat` on a loopback
-`base_url` and `unknown` on any other host. The row is marked `(current)` the next time you open
-`/model`. Enter on a configured row
-goes back to that endpoint's configured `model`, including the endpoint already in
-use. The `compact` role follows the main endpoint, so when it is not set to another
-endpoint a compaction summary uses the discovered model too. Fallback and the other
-roles keep their own endpoints and configured models. Kirsch does not check that
-the server still serves the id: one that has gone fails on the first request, as any
-wrong model id does.
+`base_url` and `unknown` on any other host. The row is marked `(current)` the
+next time you open `/model`. Enter on a configured row goes back to that
+endpoint's configured `model`, including the endpoint already in use. The
+`compact` role follows the main endpoint, so when it is not set to another
+endpoint a compaction summary uses the discovered model too. Fallback and the
+other roles keep their own endpoints and configured models. Kirsch does not check
+that the server still serves the id: one that has gone fails on the first
+request, as any wrong model id does.
 
 The status bar shows the endpoint and model in use after a switch. The switch
 stays in effect for the rest of the run, including after `/new`. A start with
@@ -750,22 +754,23 @@ in use, a discovered one included. A line for a discovered model also holds
 `--model` never write the config file. To change the default, edit `[models].main`.
 
 **On resume.** `kirsch resume` restores the last recorded choice when that
-endpoint still exists and has an API key (or needs none). A recorded model id is restored as the
-session's model only when its line says `"discovered":true` and the endpoint
-still has `discover = true`; in every other case the endpoint runs its configured
-`model` as it is in your config now. So if you edit an endpoint's `model` after
-a session, resuming that session uses the new one. A session file written by an
-earlier Kirsch has no `discovered` key, so it resumes on the configured model.
-Otherwise (the endpoint is gone, or it needs a key and has none) Kirsch keeps `[models].main`
-and shows a notice in the transcript, for example:
+endpoint still exists and has an API key (or needs none). A recorded model id is
+restored as the session's model only when its line says `"discovered":true` and
+the endpoint still has `discover = true`; in every other case the endpoint runs
+its configured `model` as it is in your config now. So if you edit an endpoint's
+`model` after a session, resuming that session uses the new one. A session file
+written by an earlier Kirsch has no `discovered` key, so it resumes on the
+configured model. Otherwise (the endpoint is gone, or it needs a key and has none)
+Kirsch keeps `[models].main` and shows a notice in the transcript, for example:
 
 ```text
 this session last used <endpoint>, which is unavailable (<reason>); using <main>
 ```
 
 The reason says why the endpoint cannot be used. Nothing is written when the
-notice shows, so the recorded choice still stands. Set the key and resume again to
-restore it. [Troubleshooting](troubleshooting.md#model-shows-no-endpoints-or-kirsch-resume-uses-a-different-model)
+notice shows, so the recorded choice still stands. When the reason is
+`no API key`, set the key and resume again to restore it.
+[Troubleshooting](troubleshooting.md#model-shows-no-endpoints-or-kirsch-resume-uses-a-different-model)
 says what to check.
 
 **A profile and the model.** A `/model` or `--model` choice wins over the endpoint
@@ -1076,9 +1081,10 @@ A `/model` choice stays in force when you switch profiles with `/agent`. The bui
 `review` profile has the `quick` role, so with no `[models].quick` set it runs on the
 main endpoint.
 
-When the profile's `quick` endpoint has no API key, `--agent` stops the start with
-an error that names the profile, the endpoint and the key variables. `/agent` shows
-the same error as a notice and keeps the profile in use as it was.
+When the profile's `quick` endpoint needs an API key and has none, `--agent` stops
+the start with an error that names the profile, the endpoint and the key
+variables. An endpoint with `auth = "none"` needs no key and never stops it.
+`/agent` shows the same error as a notice and keeps the profile in use as it was.
 
 ### What is recorded, and what resume restores
 
@@ -1087,8 +1093,8 @@ with the profile's name and the folder it came from. A session that holds only c
 lines counts as empty, as for model switches.
 
 On `kirsch resume`, the last recorded profile is restored when it still loads from the
-same folder and, for a `quick` profile, its endpoint has an API key or needs none. Otherwise the
-session runs with no profile and shows a notice:
+same folder and, for a `quick` profile, its endpoint has an API key or needs none.
+Otherwise the session runs with no profile and shows a notice:
 
 ```text
 this session last used agent "NAME", which is unavailable (REASON); using none

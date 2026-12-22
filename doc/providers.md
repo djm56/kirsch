@@ -136,8 +136,9 @@ When `models.main` and `provider.default` are both set and name different endpoi
 
 A compaction sends its summary request to the `compact` endpoint, with that
 endpoint's model. It goes to the main endpoint instead, with a notice in the
-transcript, when the `compact` endpoint cannot be used (for example, it has no API
-key) or when the summary request does not fit the `compact` model's context window.
+transcript, when the `compact` endpoint cannot be used (for example, it needs an
+API key and has none) or when the summary request does not fit the `compact`
+model's context window.
 A separate `compact` endpoint has no fallback. If its call fails, the compaction
 fails. See [Compaction](usage.md#compaction).
 

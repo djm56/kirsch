@@ -796,10 +796,11 @@ the retries, run `grep 'provider retry'` on that file.
 
 **What happens.** A request to the main endpoint can fail after Kirsch has
 retried it, as in the section above, or at once, as with a refused key. When
-`[models].fallback` names an endpoint whose API key is set (or that needs none), Kirsch then sends the
-same request once to the first such endpoint. It does not try a second one. This
-happens only when the failure comes before any reply text or tool call has arrived,
-and never after you cancel. See [Models](configuration.md#models).
+`[models].fallback` names an endpoint whose API key is set (or that needs none),
+Kirsch then sends the same request once to the first such endpoint. It does not
+try a second one. This happens only when the failure comes before any reply text
+or tool call has arrived, and never after you cancel. See
+[Models](configuration.md#models).
 
 **What you see.** One notice line appears before the reply. When the fallback
 answers, it reads:
@@ -827,8 +828,10 @@ you saw.
 **When `failed too` appears.** Both endpoints failed the request. Check the
 fallback the same way you would check main, in this order:
 
-1. **The key.** The fallback's `api_key_env` names the variable that holds its key.
-   Confirm that variable is set in the shell you start Kirsch from.
+1. **The key.** If the fallback needs a key (its `auth` is not `none`), its
+   `api_key_env` names the variable that holds it. Confirm that variable is set
+   in the shell you start Kirsch from. A fallback with `auth = "none"` sends no
+   key, so skip to the next step.
 2. **The endpoint.** Check the fallback's `base_url` and `auth` under
    `[provider.<name>]`. See [configuration.md](configuration.md#key-reference).
 3. **The model.** Check the fallback's `model`. `kirsch models` lists each endpoint
@@ -875,9 +878,11 @@ compact. Below that, `/compact` shows `nothing to compact yet` and sends nothing
 
 **When the first notice appears.** `<reason>` says why the endpoint cannot be used.
 
-1. `no API key`. The key is not set in the shell you start Kirsch from. Set the
-   variable named by the endpoint's `api_key_env`, or `KIRSCH_` followed by that
-   name. Kirsch checks both. See [Models](configuration.md#models).
+1. `no API key`. The endpoint needs a key (its `auth` is not `none`), and the key
+   is not set in the shell you start Kirsch from. Set the variable named by the
+   endpoint's `api_key_env`, or `KIRSCH_` followed by that name. Kirsch checks
+   both. An endpoint with `auth = "none"` never gives this reason. See
+   [Models](configuration.md#models).
 2. `unknown endpoint`. Kirsch refuses a `[models].compact` name that is not in
    `[provider]` when it starts, so this reason should not appear. If it does, check
    the spelling of the name in your config file.
@@ -894,7 +899,8 @@ with a shorter history.
 **When the summary call itself fails.** A separate compact endpoint has no fallback. If
 its summary call fails, the compaction fails with a `compaction failed:` notice, and
 main is not tried, so the summary does not go to main in this case. Check the
-endpoint's key, `base_url` and `model` as in steps 1 and 3 above.
+endpoint's key (if it needs one), `base_url` and `model` as in steps 1 and 3
+above.
 
 ### `kirsch models` shows no discovered rows
 
@@ -1145,7 +1151,9 @@ this session last used <endpoint>, which is unavailable (<reason>); using <main>
 
 Kirsch then uses `<main>`, which is `[models].main` for the session. The reason is
 `no such endpoint` when the endpoint is no longer in your config, or `no API key`
-when its key variable is not set in the shell you started Kirsch from.
+when the endpoint needs a key and its key variable is not set in the shell you
+started Kirsch from. An endpoint with `auth = "none"` needs no key, so it never
+gives `no API key`.
 
 When `kirsch resume` runs a different model on the same endpoint, check two things.
 A model you picked from the discovered rows is restored only while the endpoint
@@ -1160,9 +1168,9 @@ the config wins over the recorded line, and no notice is shown.
 - For the empty list, every endpoint needs a key and none has one set: an
   endpoint with `auth = "none"` needs no key and is always listed. Set the
   endpoint's key variable in the shell you start Kirsch from, then start Kirsch
-  again. [No API key](#no-api-key) has the variable names. `kirsch doctor` checks the
-  main endpoint's key: it shows a `key` line for that endpoint, and it says
-  `no key found` where a key is missing.
+  again. [No API key](#no-api-key) has the variable names. `kirsch doctor`
+  checks the main endpoint's key: it shows a `key` line for that endpoint, and
+  it says `no key found` where a key is missing.
 - For the resume notice with `no API key`, set the key in that shell, then run
   `kirsch resume` again. Nothing is written when the notice shows, so the recorded
   choice still stands and the resume restores it.
@@ -1455,7 +1463,7 @@ status bar shows no agent. The transcript shows one of these notices:
 |---|---|---|
 | `no such agent` | The file was removed, renamed, or is now skipped. For a project profile, the project's files may also be no longer trusted, because a covered file changed, so the profile does not load | Put the file back, or run `kirsch trust` and restart if it is a project profile, or choose another profile with `/agent` |
 | `it now loads from "global", not from "project"` | A file with the same name now comes from a folder that takes precedence | Rename one of the two files, so the one you want is the one that loads |
-| `it uses endpoint "NAME", which has no API key (set … or …)` | The profile's `quick` role puts the main role on an endpoint with no key | Set the key, then resume again, or choose another profile |
+| `it uses endpoint "NAME", which has no API key (set … or …)` | The profile's `quick` role puts the main role on an endpoint that needs a key and has none. An endpoint with `auth = "none"` needs no key and never gives this reason | Set the key, then resume again, or choose another profile |
 
 Nothing is written when the notice shows, so the recorded choice still stands. Fix
 the cause and resume again, and the profile comes back.
