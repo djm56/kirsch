@@ -119,11 +119,13 @@ type Thinking struct {
 	// assembled thinking block and preserved by the deep-copy helpers.
 	DropOnSummary bool
 	// Origin names the wire format that produced the block, so a later request
-	// to an endpoint of another format can tell whether to send it. The one
-	// value in use is "openai-chat": thinking an openai-chat endpoint made from
-	// reasoning text, which carries no signature and is not meant to be sent to
-	// a Messages endpoint. Empty means anthropic-messages or unknown, and is what
-	// every block made before the field existed holds. It is a plain string
+	// to an endpoint of another format can tell whether to send it. It holds the
+	// name of any api other than anthropic-messages; "openai-chat" is the one in
+	// use: thinking an openai-chat endpoint made from reasoning text, which
+	// carries no signature and is not meant to be sent to a Messages endpoint. A
+	// Messages endpoint drops every block with a non-empty Origin. Empty means
+	// anthropic-messages or unknown, and is what every block made before the
+	// field existed holds. It is a plain string
 	// because internal/agent does not import internal/provider.
 	Origin string
 }

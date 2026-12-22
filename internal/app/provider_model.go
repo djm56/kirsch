@@ -27,7 +27,7 @@ type providerModel struct {
 	// api is the wire format of the endpoint (provider.APIAnthropicMessages or
 	// provider.APIOpenAIChat). It labels the thinking the endpoint makes (see
 	// thinkingOrigin) and, on a Messages endpoint, makes Stream leave out
-	// openai-chat thinking (see withoutChatThinking). Empty is
+	// thinking from any other api (see withoutForeignThinking). Empty is
 	// provider.APIAnthropicMessages, as in EndpointConfig.APIName, so a
 	// hand-built value takes the same path as one from newProviderModel.
 	api string
@@ -175,7 +175,7 @@ func (pm *providerModel) Stream(ctx context.Context, req agent.Request, onEvent 
 	// streamFallback is given the unfiltered req, and drops all thinking itself.
 	sendReq := req
 	if pm.api == "" || pm.api == provider.APIAnthropicMessages {
-		sendReq.Messages = withoutChatThinking(req.Messages)
+		sendReq.Messages = withoutForeignThinking(req.Messages)
 	}
 	preq := buildRequest(sendReq, pm.model, pm.promptCaching, pm.thinking)
 	if pm.fallback == nil {
@@ -346,29 +346,32 @@ func withoutThinking(msgs []agent.Message) []agent.Message {
 }
 
 // thinkingOrigin returns the agent.Thinking.Origin label for thinking made by an
-// endpoint of the wire format api: provider.APIOpenAIChat for an openai-chat
-// endpoint, and empty for anything else. A Messages endpoint's blocks stay
-// unlabelled, so they are stored and replayed exactly as before the field
-// existed.
+// endpoint of the wire format api: empty for "" and for
+// provider.APIAnthropicMessages, and the api name itself for any other value
+// (provider.APIOpenAIChat today). A Messages endpoint's blocks stay unlabelled,
+// so they are stored and replayed exactly as before the field existed. Labelling
+// every other api fails safe: thinking from an adapter added later is already
+// marked, so withoutForeignThinking drops it without a change here.
 func thinkingOrigin(api string) string {
-	if api == provider.APIOpenAIChat {
-		return provider.APIOpenAIChat
+	if api == "" || api == provider.APIAnthropicMessages {
+		return ""
 	}
-	return ""
+	return api
 }
 
-// withoutChatThinking returns a copy of msgs without the thinking blocks whose
-// Origin is provider.APIOpenAIChat. The openai-chat adapter makes those from
-// reasoning_content and <think> text (O33 says they are never echoed back), and
-// after /model, a fallback or a resume they sit in a conversation now sent to a
-// Messages endpoint, which has no signature to check them against. Every other
-// block is kept, signed or not: a Messages endpoint can itself send an empty
-// signature (the opencode qwen stream does), and that block must come back as it
-// went out. A message left with no block is dropped, as withoutThinking does.
-// msgs and its blocks are not modified.
-func withoutChatThinking(msgs []agent.Message) []agent.Message {
+// withoutForeignThinking returns a copy of msgs without the thinking blocks
+// that have a non-empty Origin, that is, the ones a non-Messages adapter made.
+// The openai-chat adapter makes them from reasoning_content and <think> text
+// (O33 says they are never echoed back), and after /model, a fallback or a
+// resume they sit in a conversation now sent to a Messages endpoint, which has no
+// signature to check them against. Every block with an empty Origin is kept,
+// signed or not: a Messages endpoint can itself send an empty signature (the
+// opencode qwen stream does), and that block must come back as it went out. A
+// message left with no block is dropped, as withoutThinking does. msgs and its
+// blocks are not modified.
+func withoutForeignThinking(msgs []agent.Message) []agent.Message {
 	return filterThinking(msgs, func(t *agent.Thinking) bool {
-		return t.Origin == provider.APIOpenAIChat
+		return t.Origin != ""
 	})
 }
 

@@ -211,6 +211,37 @@ func TestChatThinkingFilterLeavesTheConversationAlone(t *testing.T) {
 	}
 }
 
+// TestThinkingOriginFailsSafeForNewAPIs pins the inverted rule: thinkingOrigin
+// leaves "" and anthropic-messages unlabelled and labels every other api with its
+// own name, and a Messages endpoint drops a block with any non-empty origin, so
+// an adapter added later is filtered with no change to the filter.
+func TestThinkingOriginFailsSafeForNewAPIs(t *testing.T) {
+	for api, want := range map[string]string{
+		"":                            "",
+		provider.APIAnthropicMessages: "",
+		provider.APIOpenAIChat:        "openai-chat",
+		"future-api":                  "future-api",
+	} {
+		if got := thinkingOrigin(api); got != want {
+			t.Errorf("thinkingOrigin(%q) = %q, want %q", api, got, want)
+		}
+	}
+
+	rp := &replayProvider{body: []byte(textOnlySSE)}
+	pm := &providerModel{p: rp, model: "m", api: provider.APIAnthropicMessages}
+	msgs := []agent.Message{
+		userMsg("q1"),
+		thinkingMsg(agent.Thinking{Text: "FUTURE", Origin: thinkingOrigin("future-api")}, "a1"),
+		userMsg("q2"),
+	}
+	if err := pm.Stream(context.Background(), agent.Request{Messages: msgs}, func(agent.Event) {}); err != nil {
+		t.Fatal(err)
+	}
+	if got := firstThinking(providerMessagesToAgent(rp.reqs[0].Messages)); got != nil {
+		t.Errorf("a block labelled future-api reached a Messages endpoint: %+v", got)
+	}
+}
+
 // providerMessagesToAgent maps just the thinking blocks of msgs back to agent
 // messages, so firstThinking can look for one in a provider.Request.
 func providerMessagesToAgent(msgs []provider.Message) []agent.Message {
@@ -435,6 +466,96 @@ func TestChatThinkingOriginSurvivesSaveAndResume(t *testing.T) {
 	}
 	if strings.Contains(body, `"type":"thinking"`) || strings.Contains(body, "redacted_thinking") {
 		t.Errorf("the Messages request carries a thinking block after resume:\n%s", body)
+	}
+}
+
+// TestFallbackWiringLabelsChatReasoning runs the production path: config names a
+// Messages main and an openai-chat fallback in [models].fallback, so
+// resolveFallback builds the fallback target (and its api) itself. The first
+// request to main fails, the fallback answers with the recorded reasoning stream,
+// and a second turn on main must then send no thinking block. Without the api
+// field in resolveFallback the fallback's block is unlabelled and goes out.
+func TestFallbackWiringLabelsChatReasoning(t *testing.T) {
+	sse, err := os.ReadFile(filepath.Join("..", "..", "testdata", "probe", "lmstudio",
+		"2026-12-22T0913Z", "qwen_qwen3.5-9b", "C3-reasoning.sse"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	chat := newSSERecorder(t, sse)
+
+	// main answers its first request with a 400 (not retried) and every later one
+	// with a text reply; it keeps each body.
+	var (
+		mu     sync.Mutex
+		bodies []string
+	)
+	main := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		bodies = append(bodies, string(b))
+		n := len(bodies)
+		mu.Unlock()
+		if n == 1 {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"type":"error","error":{"type":"invalid_request_error","message":"boom"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(textOnlySSE))
+	}))
+	t.Cleanup(main.Close)
+
+	cfg := config.Defaults()
+	cfg.Provider.Default = "msgs"
+	cfg.Provider.Endpoints["msgs"] = config.EndpointConfig{
+		API: "anthropic-messages", BaseURL: main.URL, Auth: "x-api-key", APIKeyEnv: "MSGS_KEY", Model: "m",
+	}
+	cfg.Provider.Endpoints["local"] = config.EndpointConfig{
+		API: "openai-chat", BaseURL: chat.srv.URL, Auth: "bearer", APIKeyEnv: "LOCAL_KEY", Model: "qwen/qwen3.5-9b",
+	}
+	cfg.Models.Fallback = []string{"local"}
+	c := newCollector(-1)
+	a := testAppWithConfig(t, cfg, c)
+	t.Cleanup(a.Close)
+	a.SetSessionID("sess-fallback-wiring")
+	a.SetVersion("test")
+	getenv := func(string) string { return "sk-test" }
+	a.SetGetenv(getenv)
+
+	a.Submit("first question", getenv)
+	waitTurns(t, a, c, 1)
+
+	// Control: main failed, the fallback answered, and its reply held reasoning.
+	mu.Lock()
+	failed := len(bodies) == 1
+	mu.Unlock()
+	if !failed {
+		t.Fatal("control: main should have received exactly one request before the fallback answered")
+	}
+	reasoned := false
+	for _, m := range c.snapshot() {
+		if _, ok := m.(tui.ThinkingDeltaMsg); ok {
+			reasoned = true
+		}
+	}
+	if !reasoned {
+		t.Fatal("control: the fallback produced no thinking delta; the test would filter nothing")
+	}
+
+	a.Submit("second question", getenv)
+	waitTurns(t, a, c, 2)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(bodies) != 2 {
+		t.Fatalf("main received %d requests, want 2", len(bodies))
+	}
+	body := bodies[1]
+	if !strings.Contains(body, "first question") || !strings.Contains(body, "second question") {
+		t.Fatalf("the second Messages request does not carry the history:\n%s", body)
+	}
+	if strings.Contains(body, `"type":"thinking"`) || strings.Contains(body, "redacted_thinking") {
+		t.Errorf("the second Messages request carries the fallback's thinking block:\n%s", body)
 	}
 }
 

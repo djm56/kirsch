@@ -299,9 +299,11 @@ redirect body is not error-shaped.
 unchanged through decode, session storage, resume and encode. Its test is
 `TestThinkingSignatureRoundTrip` (`internal/app/signature_roundtrip_test.go`).
 It pins current behaviour and does not assert that the endpoint accepts an
-empty signature. Thinking from an openai-chat endpoint (`Origin` `openai-chat`
-on the stored block) is not sent to a Messages endpoint (O33, m7-d3); a block
-with any other origin, signed or not, is sent as stored.
+empty signature. Thinking from a non-Messages endpoint (a non-empty `Origin` on
+the stored block, `openai-chat` today) is not sent to a Messages endpoint (O33,
+m7-d3); a block with an empty origin, signed or not, is sent as stored. Two
+exceptions: on a fallback request all thinking is dropped, and a block with no
+payload is dropped.
 
 ## Addendum — 2026-10-29 (mission-20261029-01)
 
