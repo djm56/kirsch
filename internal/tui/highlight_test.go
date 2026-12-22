@@ -1339,11 +1339,17 @@ func TestDiffModalWrapsLongMarkedLines(t *testing.T) {
 // test that trips the breaker registers it with t.Cleanup, so that no later test
 // in the package finds a real lexer already tripped. Nothing outside tests
 // clears the set. The breaker is package state, so a test that trips it or
-// resets it must not run in parallel with another.
+// resets it must not run in parallel with another. It also forgets which lexers
+// hlWarmUp has warmed: warm-up is keyed by name, so under -count a test that
+// builds a fresh lexer with the same name would otherwise find it already marked
+// warm and have its compile land inside the deadline.
 func hlResetBreaker() {
 	hlSlow.mu.Lock()
 	defer hlSlow.mu.Unlock()
 	hlSlow.names = map[string]bool{}
+	hlWarmed.mu.Lock()
+	defer hlWarmed.mu.Unlock()
+	hlWarmed.names = map[string]bool{}
 }
 
 // hlGateLexer is a chroma.Lexer that counts its Tokenise calls and, when gate is

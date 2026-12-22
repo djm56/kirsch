@@ -168,14 +168,17 @@ func hlRole(t chroma.TokenType) mdRole {
 const hlMaxLineCols = 512
 
 // hlLexDeadline is how long hlLexLine waits for one line to be lexed before it
-// gives the line up as plain. The value rests on these measurements. A lexer
-// compiles its rules on first use, once per process, and the first lex of a
-// short line took a few milliseconds at most for the lexers of the common fence
-// languages. The steady-state lex of the worst ordinary line the highlight
-// benchmark builds, a minified script at the cutoff, took under a millisecond.
-// The value is well above each of them, so ordinary content, a lexer's first
-// use included, does not miss it on a loaded machine or under the race
-// detector. It is also well below chroma's per-rule timeout, which a
+// gives the line up as plain. The deadline times the lex, not the lexer's
+// one-time compile: hlWarmUp does that first, outside it, because a compile
+// inside the deadline was measured at about 18 ms for the SQL lexer unloaded
+// under the race detector and can run past 50 ms on a loaded machine, which
+// made the first line of a language miss. The steady-state lex of the worst
+// ordinary line the highlight benchmark builds, a minified script at the cutoff,
+// took under a millisecond. The value is well above that, so ordinary content
+// does not miss it on a loaded machine or under the race detector, though a
+// wall-clock deadline can still be missed by a goroutine that is descheduled for
+// longer than it. A lexer hlWarmUp does not warm still compiles inside the
+// deadline. The value is also well below chroma's per-rule timeout, which a
 // catastrophically backtracking rule can run to on every line it is given. A
 // lexer that misses the deadline costs this wait once: the breaker then keeps
 // hlLexLine from lexing with it again, so no later line waits for it at all.
@@ -230,7 +233,8 @@ func hlRuns(lx chroma.Lexer, line string) []mdRun {
 // no config, fails, panics, or returns tokens whose text is not the line, so the
 // drawn text is the line.
 //
-// A lexer's one-time compile is done first by hlWarmUp, outside the deadline.
+// A lexer's one-time compile is done first by hlWarmUp, outside the deadline and
+// untimed, on the calling goroutine.
 //
 // The lexing runs in a goroutine of its own and hlLexLine waits at most
 // hlLexDeadline for it. When the timer fires, a result the goroutine has
@@ -241,7 +245,8 @@ func hlRuns(lx chroma.Lexer, line string) []mdRun {
 // finish on its own with its result discarded; it sends on a buffered channel,
 // so it never blocks. Once a lexer's name is in hlSlow, hlLexLine returns the
 // plain line for that lexer without starting a goroutine, so a lexer costs at
-// most one deadline's wait and one abandoned goroutine per process. A line
+// most one untimed compile, one deadline's wait and one abandoned goroutine per
+// process. A line
 // lexed in time is returned as hlLexNow returns it.
 func hlLexLine(lx chroma.Lexer, line string) []mdRun {
 	if lx == nil || line == "" {
@@ -284,14 +289,23 @@ var hlWarmed = struct {
 
 // hlWarmUp compiles a chroma regex lexer's rules, once per lexer name, on the
 // calling goroutine and outside hlLexDeadline. Chroma compiles a lexer's regular
-// expressions on its first Tokenise, which costs tens of milliseconds and more on
-// a loaded machine or under the race detector. That is a fixed cost of the lexer,
-// not of the line, and inside the deadline it made the first line of a language
-// miss the deadline: the line was drawn plain and the breaker then kept the whole
-// language plain for the life of the process. Only a *chroma.RegexLexer is warmed:
-// its compile cannot block, while Tokenise on any other lexer is not known to
-// return. A compile error is ignored here; hlLexNow meets it again and draws the
-// line plain. Tokenise with empty text compiles and lexes nothing.
+// expressions on its first Tokenise, which cost about 18 ms for the SQL lexer
+// unloaded under the race detector and more on a loaded machine. That is a fixed
+// cost of the lexer, not of the line, and inside the deadline it made the first
+// line of a language miss the deadline: the line was drawn plain and the breaker
+// then kept the whole language plain for the life of the process.
+//
+// The trade is a decision: the compile is untimed and runs on the drawing
+// goroutine, once per language per process, so the UI waits for all of it. For
+// chroma's built-in lexers it is bounded and does not depend on the line. A
+// RegexLexer's rules function is arbitrary Go code, though, and nothing here
+// bounds it. Only a *chroma.RegexLexer is warmed, because Tokenise on any other
+// lexer is not known to return. Wrapper and delegating lexers, and sub-lexers
+// reached through `using`, are not warmed and still compile inside the deadline;
+// that is deferred.
+//
+// A compile error is ignored here; Tokenise returns it again to hlLexNow, which
+// draws the line plain. Tokenise with empty text compiles and lexes nothing.
 func hlWarmUp(lx chroma.Lexer, name string) {
 	re, ok := lx.(*chroma.RegexLexer)
 	if !ok {
@@ -303,7 +317,11 @@ func hlWarmUp(lx chroma.Lexer, name string) {
 		return
 	}
 	hlWarmed.names[name] = true
-	defer func() { _ = recover() }() // a panic in compile is met again, and recovered, by hlLexNow
+	// A panic in the rules function is recovered here. Chroma's sync.Once counts
+	// it as done, so it is not run again and the lexer is left with no rules;
+	// hlLexNow's Tokenise then panics on the missing state and its recover draws
+	// the line plain.
+	defer func() { _ = recover() }()
 	_, _ = re.Tokenise(nil, "")
 }
 
