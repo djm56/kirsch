@@ -369,13 +369,13 @@ func TestEncodeThinkingNeverEchoed(t *testing.T) {
 func TestEncodeThinkingOnlyAssistantOmitted(t *testing.T) {
 	thinkOnly := msg(asstRole, blkThink(provider.Thinking{Text: "SECRET", Signature: "SIG", Data: "DATA"}))
 
-	// Between two user messages: omitted, and the user texts are joined so the
-	// roles still alternate.
+	// Between two user messages: omitted, and the two user messages stay
+	// separate (not merged), as withoutThinking does.
 	req := provider.Request{Model: "m", Messages: []provider.Message{uText("first"), thinkOnly, uText("second")}}
 	wantBody(t, req, `{"model":"m","stream":true,"stream_options":{"include_usage":true},
-		"messages":[{"role":"user","content":"first\n\nsecond"}]}`)
+		"messages":[{"role":"user","content":"first"},{"role":"user","content":"second"}]}`)
 
-	// After a tool result the neighbours are tool and user: nothing to join.
+	// After a tool result the neighbours are tool and user: nothing to merge.
 	req = provider.Request{Model: "m", Messages: []provider.Message{
 		uText("go"),
 		msg(asstRole, blkCall("a", "t", `{}`)),
@@ -396,8 +396,7 @@ func TestEncodeThinkingOnlyAssistantOmitted(t *testing.T) {
 	wantBody(t, req, `{"model":"m","stream":true,"stream_options":{"include_usage":true},
 		"messages":[{"role":"user","content":"hi"}]}`)
 
-	// Two user messages that the caller put side by side are NOT joined: only a
-	// gap left by an omitted message is closed.
+	// Two user messages that the caller put side by side are not joined either.
 	req = provider.Request{Model: "m", Messages: []provider.Message{uText("a"), uText("b")}}
 	wantBody(t, req, `{"model":"m","stream":true,"stream_options":{"include_usage":true},
 		"messages":[{"role":"user","content":"a"},{"role":"user","content":"b"}]}`)

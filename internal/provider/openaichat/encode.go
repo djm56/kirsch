@@ -100,9 +100,9 @@ type reqToolDef struct {
 //     call blocks become tool_calls (Input as a JSON string), whatever their
 //     position among the text. A message with calls and no text has content "".
 //     Thinking blocks are dropped whole, never sent (O33): Text, Signature and
-//     Data alike. An assistant message left with nothing else is omitted. If
-//     that leaves two user messages in a row, the second's text is joined into
-//     the first, so strict-alternation templates still accept the history.
+//     Data alike. An assistant message left with nothing else is omitted; this
+//     can leave two messages of the same role next to each other, and they are
+//     not merged, as withoutThinking (internal/app/provider_model.go) does.
 //
 // Req.Thinking is not sent: no field is honoured by every server the adapter
 // targets, and none is invented.
@@ -258,35 +258,19 @@ func encodeMessages(req provider.Request) []reqMessage {
 		out = append(out, reqMessage{Role: "system", Content: strings.Join(system, textJoiner)})
 	}
 
-	// omitted is true when the last assistant message was dropped (thinking only)
-	// and nothing has been written since. It lets a following user text join the
-	// user message before the gap rather than sit beside it.
-	omitted := false
-	addUserText := func(text string) {
-		if n := len(out); omitted && n > 0 && out[n-1].Role == "user" {
-			out[n-1].Content += textJoiner + text
-		} else {
-			out = append(out, reqMessage{Role: "user", Content: text})
-		}
-		omitted = false
-	}
-
 	for _, msg := range req.Messages {
 		if msg.Role == provider.RoleAssistant {
-			am, ok := encodeAssistant(msg)
-			if !ok {
-				omitted = true
-				continue
+			// A thinking-only message is omitted and nothing around it is merged.
+			if am, ok := encodeAssistant(msg); ok {
+				out = append(out, am)
 			}
-			out = append(out, am)
-			omitted = false
 			continue
 		}
 
 		var texts []string
 		flush := func() {
 			if len(texts) > 0 {
-				addUserText(strings.Join(texts, textJoiner))
+				out = append(out, reqMessage{Role: "user", Content: strings.Join(texts, textJoiner)})
 				texts = nil
 			}
 		}
@@ -301,7 +285,6 @@ func encodeMessages(req provider.Request) []reqMessage {
 					content = errorPrefix + content
 				}
 				out = append(out, reqMessage{Role: "tool", ToolCallID: b.ToolResult.CallID, Content: content})
-				omitted = false
 			case provider.BlockThinking, provider.BlockToolCall:
 				// Refused by validateRequest in a user message; never reached.
 			}
