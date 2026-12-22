@@ -1,0 +1,35 @@
+{
+  "Access-Control-Allow-Headers": [
+    "Content-Type, Authorization, X-Api-Key, X-Opencode-Org-Id, X-Org-Id, Anthropic-Version"
+  ],
+  "Access-Control-Allow-Methods": [
+    "GET, OPTIONS"
+  ],
+  "Access-Control-Allow-Origin": [
+    "*"
+  ],
+  "Cache-Control": [
+    "no-store"
+  ],
+  "Cf-Placement": [
+    "remote-IAD"
+  ],
+  "Cf-Ray": [
+    "a6de0b1ddab6bf11-CPT"
+  ],
+  "Content-Type": [
+    "application/json"
+  ],
+  "Date": [
+    "Tue, 22 Dec 2026 09:19:11 GMT"
+  ],
+  "Server": [
+    "cloudflare"
+  ],
+  "Server-Timing": [
+    "gateway;dur=23, total;dur=23"
+  ],
+  "X-Opencode-Log-Id": [
+    "01a29d0c-3027-73ee-9020-b0b52aa37e9c"
+  ]
+}

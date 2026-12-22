@@ -31,7 +31,7 @@ All read on 2026-12-22.
 - `C1-text.sse`: text arrives as `content` in each chunk (streaming page: "Each chunk includes the `content`").
 - `C2-tool-call.sse`: the tool call arrives complete in one chunk, with its name and all its arguments (basis, a paraphrase: the streaming tool-calling blog's example output shows one native `/api/chat` chunk carrying the full call). The name `get_current_weather` and the arguments `{"format":"celsius","location":"Toronto"}` are that blog's example. The docs show the arguments as a JSON object on Ollama's native API; here they are a JSON-encoded string, as the OpenAI shape requires and as the parser reads. That conversion is assumed.
 - `C3-reasoning.sse`: nothing about reasoning on this endpoint. The docs name only `reasoning_effort` and `reasoning.effort` as request controls, and, on the native API, a `thinking` field. See Unverified.
-- `C4-error.status`: the errors page lists `404: Not Found (model doesn't exist, etc.)`. The page shows this for Ollama's native API. Whether `/v1/chat/completions` returns 404 for an unknown model is unverified.
+- `C4-error.status`: the errors page lists `404: Not Found (model doesn't exist, etc.)`. Whether `/v1/chat/completions` returns 404 for an unknown model is unverified.
 - `C4-error.sse`: the errors page says OpenAI-compatible endpoints "generally return structured error objects with fields such as `error.message` and `error.type`". The body has that shape. Its values are marked `PLACEHOLDER`. The same page also shows string-form bodies on the native API, such as `{"error":"the model failed to generate a response"}`.
 
 ## Unverified

@@ -1,0 +1,1 @@
+{"max_tokens":1024,"messages":[{"content":"What is 17 × 23? Answer briefly.","role":"user"}],"model":"minimax-m3.1-flash","stream":true,"stream_options":{"include_usage":true}}

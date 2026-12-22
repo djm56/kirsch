@@ -1,0 +1,29 @@
+{
+  "Cache-Control": [
+    "no-cache"
+  ],
+  "Cf-Placement": [
+    "remote-IAD"
+  ],
+  "Cf-Ray": [
+    "a6de0b452d1cbf11-CPT"
+  ],
+  "Content-Type": [
+    "text/event-stream"
+  ],
+  "Date": [
+    "Tue, 22 Dec 2026 09:19:18 GMT"
+  ],
+  "Server": [
+    "cloudflare"
+  ],
+  "Server-Timing": [
+    "gateway;dur=10, upstream;dur=697, total;dur=707"
+  ],
+  "X-Opencode-Log-Id": [
+    "01a29d0c-47bf-7c50-9585-41dbd7a6fc7e"
+  ],
+  "X-Zen-Model": [
+    "minimax-m3.1-flash"
+  ]
+}

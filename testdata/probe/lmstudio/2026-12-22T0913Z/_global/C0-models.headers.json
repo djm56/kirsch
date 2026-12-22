@@ -1,0 +1,23 @@
+{
+  "Connection": [
+    "keep-alive"
+  ],
+  "Content-Length": [
+    "275"
+  ],
+  "Content-Type": [
+    "application/json; charset=utf-8"
+  ],
+  "Date": [
+    "Tue, 22 Dec 2026 09:13:39 GMT"
+  ],
+  "Etag": [
+    "W/\"113-IctmQpZVLqCjgZ5mEtNeFAIdLMs\""
+  ],
+  "Keep-Alive": [
+    "timeout=5"
+  ],
+  "X-Powered-By": [
+    "Express"
+  ]
+}

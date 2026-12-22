@@ -1,0 +1,17 @@
+{
+  "Cache-Control": [
+    "no-cache"
+  ],
+  "Connection": [
+    "keep-alive"
+  ],
+  "Content-Type": [
+    "text/event-stream"
+  ],
+  "Date": [
+    "Tue, 22 Dec 2026 09:13:40 GMT"
+  ],
+  "X-Powered-By": [
+    "Express"
+  ]
+}
