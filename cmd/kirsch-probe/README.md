@@ -225,7 +225,7 @@ read -rs OPENCODE_API_KEY && export OPENCODE_API_KEY
 npm run probe -- -run -api openai-chat -name opencode-chat -base-url https://opencode.ai/inference/go/v1 -models minimax-m3.1-flash
 ```
 
-**Ollama.** Its fixture is constructed from Ollama's documentation, not recorded, so there is nothing here to re-record.
+**Ollama.** Its fixtures are constructed from Ollama's documentation, not recorded. See [`testdata/probe/ollama/constructed/README.md`](../../testdata/probe/ollama/constructed/README.md), which also says how to replace them with a real recording.
 
 ## Troubleshooting
 

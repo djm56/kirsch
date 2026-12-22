@@ -1,0 +1,5 @@
+: CONSTRUCTED from Ollama's published documentation, not recorded from a server. See ../README.md.
+data: {"object":"chat.completion.chunk","model":"qwen3:8b","choices":[{"index":0,"delta":{"role":"assistant","content":"Hello"}}]}
+
+data: {"object":"chat.completion.chunk","model":"qwen3:8b","choices":[{"index":0,"delta":{"content":" there."}}]}
+

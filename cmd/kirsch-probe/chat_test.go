@@ -1368,3 +1368,37 @@ func TestChatToolsDefinition(t *testing.T) {
 		t.Errorf("tool does not match S2's: %v", tools[0])
 	}
 }
+
+// TestOllamaConstructedFixtures runs the constructed Ollama fixtures (built from
+// Ollama's documentation, not recorded; see the README beside them) through the
+// parser, and asserts only what that README says the files show.
+func TestOllamaConstructedFixtures(t *testing.T) {
+	dirs, err := chatModelDirs([]string{"qwen3:8b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join("..", "..", "testdata", "probe", "ollama", "constructed", dirs["qwen3:8b"])
+
+	text := parseChatStream(mustReadFile(t, filepath.Join(dir, scenarioC1+".sse")), "")
+	if text.Chunks != 2 || text.TextLen == 0 || len(text.Errors) != 0 {
+		t.Errorf("C1: want 2 chunks, text and no errors, got %+v", text)
+	}
+
+	tool := parseChatStream(mustReadFile(t, filepath.Join(dir, scenarioC2+".sse")), "")
+	if len(tool.ToolCalls) != 1 || tool.ToolCalls[0].Name != "get_current_weather" || !tool.ToolCalls[0].ValidJSON {
+		t.Errorf("C2: want one get_current_weather call with valid JSON arguments, got %+v", tool.ToolCalls)
+	}
+
+	// The docs show no reasoning form for this endpoint, so the file has none.
+	reasoning := parseChatStream(mustReadFile(t, filepath.Join(dir, scenarioC3+".sse")), "")
+	if reasoning.TextLen == 0 || reasoning.Reasoning != "none" || reasoning.ReasoningLen != 0 {
+		t.Errorf("C3: want text and no reasoning, got %+v", reasoning)
+	}
+
+	if got := string(mustReadFile(t, filepath.Join(dir, scenarioC4+".status"))); got != "404\n" {
+		t.Errorf("C4 status = %q, want 404", got)
+	}
+	if errs := parseChatBodyError(mustReadFile(t, filepath.Join(dir, scenarioC4+".sse")), ""); len(errs) != 1 {
+		t.Errorf("C4: want one error from the body, got %v", errs)
+	}
+}
