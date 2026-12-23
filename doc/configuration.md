@@ -218,9 +218,46 @@ Keys are written with their full dotted name, as they appear in the file.
 | Key | Default | Valid values | Scope | What it does |
 |---|---|---|---|---|
 | `provider.default` | `"opencode"` | The name of an endpoint defined under `[provider]`, built-in or your own | Global | Chooses the endpoint that serves model turns. Startup fails when no endpoint has this name. |
-| `provider.offline` | `false` | `true` or `false` | Global only; a project file's value is ignored with a warning | When `true`, Kirsch calls only endpoints on this machine: a `base_url` whose host is `localhost` written in lowercase, in `127.0.0.0/8` or `::1` (a spelling such as `LOCALHOST` is refused). Startup fails, naming the role and the endpoint, when `[models].main` (or `[provider].default`), `compact`, `quick` or a `fallback` entry names any other endpoint. `--offline` turns it on for one run; the flag cannot turn it off. Any other value fails the load. `offline` is a setting, so it cannot be used as an endpoint name: a `[provider.offline]` table fails the load. |
+| `provider.offline` | `false` | `true` or `false` | Global only; a project file's value is ignored with a warning | When `true`, Kirsch calls only endpoints on this machine: a `base_url` whose host is `localhost` written in lowercase, in `127.0.0.0/8` or `::1` (a spelling such as `LOCALHOST` is refused). Startup fails, naming the role and the endpoint, when `[models].main` (or `[provider].default`), `compact`, `quick` or a `fallback` entry names any other endpoint. `--offline` turns it on for one run; the flag cannot turn it off. Any other value fails the load. `offline` is a setting, so it cannot be used as an endpoint name: a `[provider.offline]` table fails the load. The built-in `[provider].default` is `opencode`, a remote endpoint, so offline mode needs `[models].main` or `[provider].default` set to a loopback endpoint of your own. `--model` alone does not do it: Kirsch also checks the configured main, because `/agent none` or `/reload` can bring it back into use, and refuses to start while it is remote. See [Offline mode](#offline-mode) for an example and its limits. |
 | `provider.retry_attempts` | `3` | A whole number from `1` to `6` | Global; a project file may lower it, and raise it only after trust | The number of requests one model call may send, the first included, so `3` is two retries. A value outside the range is ignored with a warning. |
 | `provider.request_timeout_seconds` | `600` | A whole number from `30` to `3600` | Global; a project file may change it only after trust | How long a model request may go with no bytes arriving before it fails with `no data from the provider for N s`. It covers the wait for the reply to begin and each gap between the pieces of the reply. It is a stall timeout, not a cap on the whole reply: a long reply that keeps arriving is never cut by it. A request that stalls before the reply begins is retried, within `provider.retry_attempts`, like other network failures; one that stalls partway through a reply is not retried. A value outside the range is ignored with a warning. |
+
+#### Offline mode
+
+Offline mode makes Kirsch call only endpoints on this machine. Turn it on with
+`provider.offline = true` in the global config file, or with `kirsch --offline` for
+one run. Every role has to be on a loopback endpoint, and the built-in default is
+remote, so set the main role yourself. This is a minimal setup:
+
+```toml
+# ~/.config/kirsch/config.toml
+[provider]
+default = "local"
+offline = true
+
+[provider.local]
+base_url = "http://127.0.0.1:8080/v1"
+api = "openai-chat"
+auth = "none"
+model = "my-model"
+```
+
+With that file, `kirsch --offline` and plain `kirsch` both work. Without `default`
+(or `[models].main`) pointing at a loopback endpoint, Kirsch stops at start and
+names the setting and the endpoint. `kirsch doctor` shows an `offline` line that
+lists each endpoint as allowed or refused, makes no network call, and fails when a
+setting would stop the start; `kirsch doctor --offline` shows the line as if the
+flag were given. While it is on, the status bar shows the word `offline`.
+
+Limits of offline mode:
+
+- **The name `localhost` is looked up by the system.** When the connection is made,
+  the system resolver turns `localhost` into an address. If `localhost` maps to a
+  non-loopback address on your machine, a request can leave it. Write the address
+  itself, `127.0.0.1` or `[::1]`, to avoid the lookup. Kirsch accepts `localhost`
+  only in lowercase, because a proxy setting treats `LOCALHOST` as a remote host.
+- **It covers Kirsch's own calls only.** A command you approve through
+  `run_command` runs as you do, and it can still use the network.
 
 How endpoints are used, and how the wire format and data flow work, is explained in
 [Providers and models](providers.md).

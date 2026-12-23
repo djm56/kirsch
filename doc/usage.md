@@ -30,6 +30,8 @@ kirsch --debug               # also write a structured debug log
 kirsch --budget-usd 5        # cap this run's session cost at $5; 0 means no cap
 kirsch --model anthropic     # use one endpoint as main, recorded in the session (or anthropic/<its model>)
 kirsch --agent review        # use one agent profile for this run; "none" means no profile
+kirsch --offline             # call only endpoints on this machine (loopback); refuse the rest
+kirsch doctor --offline      # check the install as `--offline` would run it
 kirsch trust                 # list this project's config, commands and agent profiles, ask, and record trust
 kirsch trust --yes           # the same, without asking
 ```
@@ -52,6 +54,15 @@ Kirsch does not know stops the start with an error that names `--agent` and list
 the names it does know. The profile applies to this run, and the choice is
 recorded in the session. [Agent profiles](#agent-profiles) says what a profile
 does and how it interacts with `--model`.
+
+`--offline` makes Kirsch call only endpoints on this machine, the same as
+`provider.offline = true` in the global config file. The flag can turn it on and
+cannot turn it off. A start with a remote main, compact, quick or fallback endpoint,
+or a remote `--model` or `--agent`, stops with an error that names the setting and
+the endpoint, and `/model` leaves remote endpoints out. The built-in default
+endpoint is remote, so offline mode needs a loopback endpoint set as main, and
+`--model` alone is not enough. [Offline mode](configuration.md#offline-mode) has an
+example and the limits. The status bar shows `offline` while it is on.
 
 `kirsch trust` records that you trust this workspace's project files: its
 `.kirsch/config.toml`, its `.kirsch/commands` and its `.kirsch/agents`. It lists
@@ -236,8 +247,9 @@ error cards have no marker.
 
 **Status bar.** Endpoint and model as `endpoint/model`, the agent profile in use as
 `agent NAME` when one is in use, current state, session token totals and cost, and
-any active session grants. On a narrow window the agent name is dropped before the
-model name is. Persistent warnings, for
+any active session grants. In offline mode the word `offline` follows the model
+(and the agent and patch level, when shown). On a narrow window the agent name is
+dropped before the model name is; `offline` is never dropped. Persistent warnings, for
 example a recovered session or another Kirsch running in the same workspace,
 sit at the right. No narrowing step removes them, but on a very narrow terminal
 a long one is cut at the right edge.

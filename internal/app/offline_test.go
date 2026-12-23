@@ -2,12 +2,9 @@ package app
 
 import (
 	"errors"
-	"net/url"
 	"strings"
 	"sync"
 	"testing"
-
-	"golang.org/x/net/http/httpproxy"
 
 	"github.com/djm56/kirsch/internal/config"
 	"github.com/djm56/kirsch/internal/provider"
@@ -87,88 +84,9 @@ func newOfflineApp(t *testing.T, cfg config.Config) (*App, *builderLog) {
 	return a, b
 }
 
-// TestMayCallEndpoint: entry point MayCallEndpoint, the one rule. With offline
-// off every endpoint may be called; with it on only a loopback base_url may, and a
-// URL that does not parse, has userinfo or has no host may not.
-func TestMayCallEndpoint(t *testing.T) {
-	for _, tc := range []struct {
-		baseURL        string
-		offline, allow bool
-	}{
-		{"https://far.example/v1", false, true},
-		{"https://far.example/v1", true, false},
-		{"http://127.0.0.1:8080/v1", true, true},
-		{"http://127.9.9.9/v1", true, true},
-		{"http://localhost:11434/v1", true, true},
-		{"http://[::1]:8080/v1", true, true},
-		{"https://localhost.evil.example/v1", true, false},
-		{"http://127.0.0.1@far.example/v1", true, false},
-		{"http://10.0.0.5/v1", true, false},
-		{"", true, false},
-		{"not a url", true, false},
-		// Go's proxy exemption matches only the lowercase "localhost", so these
-		// would be sent to HTTP_PROXY: offline refuses them, offline off does not.
-		{"http://LOCALHOST:11434/v1", true, false},
-		{"http://Localhost:11434/v1", true, false},
-		{"http://localHost:11434/v1", true, false},
-		{"https://LOCALHOST/v1", true, false},
-		{"http://LOCALHOST:11434/v1", false, true},
-		{"http://Localhost:11434/v1", false, true},
-		{"http://localHost:11434/v1", false, true},
-	} {
-		got := MayCallEndpoint(tc.offline, config.EndpointConfig{BaseURL: tc.baseURL})
-		if got != tc.allow {
-			t.Errorf("MayCallEndpoint(offline=%v, %q) = %v, want %v", tc.offline, tc.baseURL, got, tc.allow)
-		}
-	}
-}
-
-// TestMayCallEndpointAgreesWithProxyRule: entry point MayCallEndpoint against
-// Go's own proxy rule. For every base_url offline accepts, the proxy func built
-// from a non-loopback proxy returns nil (the request goes direct), so the offline
-// check and the real connection agree. Spellings offline refuses are listed with
-// what the proxy rule does for them, so a mixed-case localhost is shown to be the
-// proxied case.
-func TestMayCallEndpointAgreesWithProxyRule(t *testing.T) {
-	proxyFor := (&httpproxy.Config{
-		HTTPProxy:  "http://proxy.invalid:3128",
-		HTTPSProxy: "http://proxy.invalid:3128",
-	}).ProxyFunc()
-	for _, tc := range []struct {
-		baseURL string
-		allowed bool // MayCallEndpoint(true, ...)
-	}{
-		{"http://localhost:11434/v1", true},
-		{"https://localhost/v1", true},
-		{"http://127.0.0.1:8080/v1", true},
-		{"http://127.9.9.9/v1", true},
-		{"http://[::1]:8080/v1", true},
-		{"http://LOCALHOST:11434/v1", false},
-		{"http://Localhost:11434/v1", false},
-		{"http://localHost:11434/v1", false},
-		{"https://far.example/v1", false},
-	} {
-		got := MayCallEndpoint(true, config.EndpointConfig{BaseURL: tc.baseURL})
-		if got != tc.allowed {
-			t.Errorf("MayCallEndpoint(offline, %q) = %v, want %v", tc.baseURL, got, tc.allowed)
-		}
-		u, err := url.Parse(tc.baseURL)
-		if err != nil {
-			t.Fatal(err)
-		}
-		proxied, err := proxyFor(u)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got && proxied != nil {
-			t.Errorf("offline accepts %q but Go would send it to the proxy %v", tc.baseURL, proxied)
-		}
-		// The accepted set is exactly the unproxied loopback set for these rows.
-		if tc.allowed != (proxied == nil) {
-			t.Errorf("%q: allowed = %v but proxied = %v", tc.baseURL, tc.allowed, proxied)
-		}
-	}
-}
+// MayCallEndpoint itself (and its proxy-rule agreement test) moved to
+// internal/config with the function, so doctor can share it; see
+// internal/config/offline_test.go.
 
 // TestCheckOfflineMixedCaseLocalhost: entry point CheckOffline. A role whose
 // base_url host is LOCALHOST is refused with the reason naming the lowercase
@@ -303,7 +221,7 @@ func TestCheckOfflineRoles(t *testing.T) {
 				if err == nil {
 					t.Fatal("CheckOffline = nil, want a refusal")
 				}
-				for _, want := range []string{"offline:", tc.wantRole, `"` + tc.wantEP + `"`, "not on this machine", "loopback"} {
+				for _, want := range []string{"offline:", tc.wantRole, `"` + tc.wantEP + `"`, "offline mode refuses", "loopback"} {
 					if !strings.Contains(err.Error(), want) {
 						t.Errorf("error %q lacks %q", err, want)
 					}
@@ -341,7 +259,7 @@ func TestOfflineModelFlag(t *testing.T) {
 	if err == nil {
 		t.Fatal("SetStartupMainEndpoint(far2) = nil, want a refusal")
 	}
-	for _, want := range []string{"--model", `"far2"`, "offline:", "not on this machine"} {
+	for _, want := range []string{"--model", `"far2"`, "offline:", "offline mode refuses"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error %q lacks %q", err, want)
 		}
@@ -391,7 +309,7 @@ func TestOfflineAgentProfile(t *testing.T) {
 		if err == nil {
 			t.Fatal("SetStartupAgent = nil, want a refusal")
 		}
-		for _, want := range []string{"--agent", "r-quick", `"far"`, "not on this machine"} {
+		for _, want := range []string{"--agent", "r-quick", `"far"`, "offline mode refuses"} {
 			if !strings.Contains(err.Error(), want) {
 				t.Errorf("error %q lacks %q", err, want)
 			}
@@ -406,7 +324,7 @@ func TestOfflineAgentProfile(t *testing.T) {
 	t.Run("runtime switch", func(t *testing.T) {
 		e := newEnv(t, true, "far")
 		err := e.SetAgent("r-quick")
-		if err == nil || !strings.Contains(err.Error(), `"far"`) || !strings.Contains(err.Error(), "not on this machine") {
+		if err == nil || !strings.Contains(err.Error(), `"far"`) || !strings.Contains(err.Error(), "offline mode refuses") {
 			t.Fatalf("SetAgent = %v, want a refusal naming far", err)
 		}
 		if _, ok := e.activeProfile(); ok {
@@ -490,7 +408,7 @@ func TestOfflineSetMain(t *testing.T) {
 			t.Errorf("%s(far) = nil, want a refusal", name)
 			continue
 		}
-		for _, want := range []string{"offline:", "/model", `"far"`, "not on this machine"} {
+		for _, want := range []string{"offline:", "/model", `"far"`, "offline mode refuses"} {
 			if !strings.Contains(err.Error(), want) {
 				t.Errorf("%s error %q lacks %q", name, err, want)
 			}
@@ -634,6 +552,20 @@ func TestOfflineCompactModel(t *testing.T) {
 	c, _ := newOfflineApp(t, offlineConfig(false))
 	if pm, _, reason := c.buildCompactModel(offlineKeys, "far"); pm == nil || reason != "" {
 		t.Errorf("offline off: buildCompactModel(far) = (%v, %q), want a model", pm, reason)
+	}
+}
+
+// TestOfflineStatusBar: entry point ActiveModelInfo, what the TUI's status bar
+// reads. Status.Offline follows [provider] offline (and so --offline, which
+// ApplyFlags folds into it): true when on, false when off.
+func TestOfflineStatusBar(t *testing.T) {
+	on, _ := newOfflineApp(t, offlineConfig(true))
+	if !on.ActiveModelInfo().Offline {
+		t.Error("offline on: ActiveModelInfo().Offline = false")
+	}
+	off, _ := newOfflineApp(t, offlineConfig(false))
+	if off.ActiveModelInfo().Offline {
+		t.Error("offline off: ActiveModelInfo().Offline = true")
 	}
 }
 

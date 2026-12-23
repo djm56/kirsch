@@ -953,6 +953,44 @@ func TestRunDoctorPassesOptions(t *testing.T) {
 	}
 }
 
+// TestRunDoctorOfflineFlag: entry point run with `doctor --offline`. The flag
+// reaches doctor.Options.Offline (and is false without it), and the real probes
+// then report the offline line: with the built-in remote default, a fail that names
+// [provider].default, which makes doctor return errDoctorFailed.
+func TestRunDoctorOfflineFlag(t *testing.T) {
+	orig := doctorProbes
+	t.Cleanup(func() { doctorProbes = orig })
+	isolatedEnv(t)
+	t.Chdir(t.TempDir())
+
+	var got doctor.Options
+	doctorProbes = func(o doctor.Options) doctor.Outcome {
+		got = o
+		return doctor.Outcome{}
+	}
+	if _, _, err := doctorRun(t); err != nil {
+		t.Fatal(err)
+	}
+	if got.Offline {
+		t.Error("Offline = true without --offline")
+	}
+	if _, _, err := doctorRun(t, "--offline"); err != nil {
+		t.Fatal(err)
+	}
+	if !got.Offline {
+		t.Error("Offline = false with --offline")
+	}
+
+	doctorProbes = orig
+	stdout, _, err := doctorRun(t, "--offline")
+	if !errors.Is(err, errDoctorFailed) {
+		t.Errorf("doctor --offline with the built-in default = %v, want errDoctorFailed", err)
+	}
+	if !strings.Contains(stdout, "fail  offline: on; allowed: none; refused: ") || !strings.Contains(stdout, "start refused: [provider].default names") {
+		t.Errorf("doctor --offline stdout lacks the failing offline line:\n%s", stdout)
+	}
+}
+
 // TestRunDoctorVersionAndHelpFlags checks that --version and --help given with
 // doctor are answered by the flag handling: the version alone, or the help text,
 // with no doctor report.

@@ -10,7 +10,6 @@ import (
 	"strings"
 	"text/tabwriter"
 
-	"github.com/djm56/kirsch/internal/app"
 	"github.com/djm56/kirsch/internal/config"
 	"github.com/djm56/kirsch/internal/model"
 )
@@ -124,7 +123,7 @@ func discoverEndpoints(ctx context.Context, stderr io.Writer, cfg config.Config,
 	for name, ep := range cfg.Provider.Endpoints {
 		// Offline mode asks no remote endpoint, and prints nothing about it:
 		// its configured row is still listed, with no discovered rows.
-		if ep.Discover && app.MayCallEndpoint(cfg.Provider.Offline, ep) {
+		if ep.Discover && config.MayCallEndpoint(cfg.Provider.Offline, ep) {
 			names = append(names, name)
 		}
 	}

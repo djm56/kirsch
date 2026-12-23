@@ -2484,10 +2484,10 @@ const resumeModelNotice = "this session last used %s, which is unavailable (%s);
 func (a *App) ActiveModelInfo() tui.Status {
 	epName, ep, ok := a.mainEndpointConfig()
 	if !ok {
-		return tui.Status{}
+		return tui.Status{Offline: a.cfg.Provider.Offline}
 	}
 	info := a.lookupModel(ep.Model)
-	return tui.Status{Endpoint: epName, Model: info.ID, ContextWindow: info.ContextWindow, Agent: a.agentName(), Patches: a.patchLevelStatus()}
+	return tui.Status{Endpoint: epName, Model: info.ID, ContextWindow: info.ContextWindow, Agent: a.agentName(), Patches: a.patchLevelStatus(), Offline: a.cfg.Provider.Offline}
 }
 
 // StatusInfo returns the plain facts the /status command needs. It never

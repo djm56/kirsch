@@ -61,6 +61,7 @@ ok  git: found at /usr/bin/git
 ok  rg: found at /usr/local/bin/rg
 ok  repository: /home/you/project
 ok  config: settings valid
+ok  offline: off
 warn  key: endpoint opencode: no key found (set KIRSCH_OPENCODE_API_KEY or OPENCODE_API_KEY); kirsch starts but cannot send a prompt
 ok  backend: search_code uses ripgrep
 ok  model: endpoint opencode, model minimax-m3: context window 512000 tokens
@@ -68,7 +69,7 @@ ok  context: AGENTS.md, 6854 bytes
 ok  state: /home/you/.local/share/kirsch/sessions/3f9a1c07b2d4 exists and is writable
 ok  lock: free
 ok  trust: nothing to trust: no project config, commands or agent profiles
-doctor: 10 ok, 1 warn, 0 fail
+doctor: 11 ok, 1 warn, 0 fail
 ```
 
 ---
@@ -286,6 +287,26 @@ file was never read.
 
 Config warnings appear in doctor's report. They do not appear in the program
 unless you turn on the debug log. See [Debug log](configuration.md#debug-log).
+
+---
+
+## offline
+
+```text
+ok  offline: off
+ok  offline: on; allowed: local; refused: anthropic, opencode
+fail  offline: on; allowed: local; refused: anthropic, opencode; start refused: [provider].default names "opencode"
+```
+
+Offline mode is on when `provider.offline` is `true` or you ran
+`kirsch doctor --offline`. The line then lists every endpoint, built-in or yours,
+as allowed (a loopback `base_url`) or refused, in name order, with `none` for an
+empty list. It makes no network call. It fails when `[models].main` (or
+`[provider].default`), `compact`, `quick` or a `fallback` entry names a refused
+endpoint, because Kirsch would not start; the text after `start refused:` names
+the first such setting. Point that setting at an allowed endpoint. See
+[Offline mode](configuration.md#offline-mode). With a config that did not load the
+line reads `skipped: config did not load`.
 
 ---
 

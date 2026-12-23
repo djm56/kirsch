@@ -2,10 +2,11 @@ package app
 
 // Offline mode (m7-d6). With [provider] offline = true or --offline, Kirsch
 // calls only endpoints on this machine: a base_url whose host is loopback
-// (the lowercase name localhost, 127.0.0.0/8, ::1), decided by MayCallEndpoint
-// on top of config.IsLoopbackBaseURL. Every rule
-// about it lives in this file and goes through MayCallEndpoint, so there is one
-// definition of "may this endpoint be called".
+// (the lowercase name localhost, 127.0.0.0/8, ::1), decided by
+// config.MayCallEndpoint on top of config.IsLoopbackBaseURL. Every rule about it
+// lives in this file and goes through config.MayCallEndpoint, so there is one
+// definition of "may this endpoint be called" (shared with `kirsch doctor` and
+// `kirsch models`, which is why it is in internal/config and not here).
 //
 // The rules, in the order a run meets them:
 //   - CheckOffline refuses to start when a setting names a remote endpoint
@@ -24,45 +25,16 @@ package app
 
 import (
 	"fmt"
-	"net/netip"
-	"net/url"
 
 	"github.com/djm56/kirsch/internal/config"
 	"github.com/djm56/kirsch/internal/provider"
 )
 
-// offlineWhy is the reason text every offline refusal ends with. It states the
-// fact (the endpoint is not on this machine) and the test applied to it,
-// including the lowercase rule so a refused LOCALHOST is explained.
-const offlineWhy = `which is not on this machine (base_url host must be "localhost" in lowercase or a loopback address)`
-
-// MayCallEndpoint reports whether Kirsch may call ep: always when offline is
-// off, and only for a loopback base_url when it is on. It is the single rule for
-// offline mode; the App, `kirsch models` and every other caller use it and do
-// not test for loopback themselves.
-//
-// Offline is stricter than config.IsLoopbackBaseURL on the name: the host must
-// be exactly "localhost" (lowercase) or an IP literal. IsLoopbackBaseURL accepts
-// any case, but Go's proxy exemption (httpproxy useProxy) matches only the
-// lowercase "localhost", so with HTTP_PROXY set a request to "LOCALHOST" would
-// go to the proxy. Offline must never allow that, so it refuses the spelling.
-func MayCallEndpoint(offline bool, ep config.EndpointConfig) bool {
-	if !offline {
-		return true
-	}
-	if !config.IsLoopbackBaseURL(ep.BaseURL) {
-		return false
-	}
-	u, err := url.Parse(ep.BaseURL)
-	if err != nil {
-		return false
-	}
-	host := u.Hostname()
-	if _, err := netip.ParseAddr(host); err == nil {
-		return true // a loopback IP literal; the proxy rule exempts it
-	}
-	return host == "localhost"
-}
+// offlineWhy is the reason text every offline refusal ends with. It says offline
+// mode refuses the endpoint and gives the test applied to it, including the
+// lowercase rule, so a refused LOCALHOST (on this machine, but not accepted) is
+// explained as well as a remote host.
+const offlineWhy = `which offline mode refuses (base_url host must be "localhost" in lowercase or a loopback address)`
 
 // OfflineRefusal is the error for what (a role such as "[models].fallback", or
 // "--model") naming the endpoint called name, which offline mode refuses. The
@@ -71,9 +43,9 @@ func OfflineRefusal(what, name string) error {
 	return fmt.Errorf("offline: %s names %q, %s", what, name, offlineWhy)
 }
 
-// mayCall is MayCallEndpoint with the App's offline setting.
+// mayCall is config.MayCallEndpoint with the App's offline setting.
 func (a *App) mayCall(ep config.EndpointConfig) bool {
-	return MayCallEndpoint(a.cfg.Provider.Offline, ep)
+	return config.MayCallEndpoint(a.cfg.Provider.Offline, ep)
 }
 
 // buildProvider builds the provider client for endpoint name through
@@ -102,38 +74,13 @@ func (a *App) CheckOffline() error {
 	if !a.cfg.Provider.Offline {
 		return nil
 	}
-	refused := func(what, name string) error {
-		if ep, ok := a.cfg.Provider.Endpoints[name]; ok && !a.mayCall(ep) {
-			return OfflineRefusal(what, name)
-		}
-		return nil
-	}
-
 	a.mu.Lock()
 	override := a.mainOverride
 	a.mu.Unlock()
-	if override != "" {
-		if err := refused("--model", override); err != nil {
-			return err
-		}
-	}
-	what := "[provider].default"
-	if a.cfg.Models.Main != "" {
-		what = "[models].main"
-	}
-	if err := refused(what, a.cfg.MainEndpoint()); err != nil {
-		return err
-	}
-	if err := refused("[models].compact", a.cfg.Models.Compact); err != nil {
-		return err
-	}
-	if err := refused("[models].quick", a.cfg.Models.Quick); err != nil {
-		return err
-	}
-	for _, name := range a.cfg.Models.Fallback {
-		if err := refused("[models].fallback", name); err != nil {
-			return err
-		}
+	// The list of settings and their order are shared with `kirsch doctor`
+	// (config.OfflineSettings), so the two cannot drift apart.
+	if s, bad := config.FirstOfflineRefusal(a.cfg, override); bad {
+		return OfflineRefusal(s.What, s.Endpoint)
 	}
 	return nil
 }

@@ -216,6 +216,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 			HomeDir:          home,
 			LookPath:         exec.LookPath,
 			Getenv:           os.Getenv,
+			Offline:          *flagOffline,
 
 			DataRootInsideWorkspace: dataRootInsideWorkspace,
 		})
