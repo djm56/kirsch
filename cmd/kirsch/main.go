@@ -18,6 +18,7 @@ import (
 	"regexp"
 	"runtime/debug"
 	"strings"
+	"time"
 
 	atotto "github.com/atotto/clipboard"
 	tea "github.com/charmbracelet/bubbletea"
@@ -107,12 +108,14 @@ const usageText = `Usage:
   kirsch resume [flags]
   kirsch doctor [flags]
   kirsch models [--json]
+  kirsch usage
   kirsch trust [--yes]
 
 Commands:
   resume    resume the most recent session for this workspace
   doctor    check the installation and report problems
   models    list the global config's endpoints, their models and roles
+  usage     show each endpoint's use over 5 hours, 7 days and the month, and its quota
   trust     trust this project's config, commands and agent profiles (.kirsch)
 
 Flags:
@@ -130,10 +133,11 @@ Flags:
 `
 
 // run parses args and starts the TUI. Output goes to stdout and stderr so the
-// tests can capture it. Requests for help or the version, the doctor report and
-// the models list are answered here, before the workspace is detected and the
-// config loaded for a session; doctor does its own detection and loading, and
-// models loads its own config and does no detection. --json without models
+// tests can capture it. Requests for help or the version, the doctor report, the
+// models list and the usage report are answered here, before the workspace is
+// detected and the config loaded for a session; doctor does its own detection and
+// loading, models and usage load their own config and do no detection, and usage
+// is read only (runUsage). --json without models
 // returns an error before any of these but help, and so does --yes without
 // trust. Help and the version return nil unless the write fails. A doctor
 // report with a failing check returns errDoctorFailed; an error from writing
@@ -156,6 +160,9 @@ func run(args []string, stdout, stderr io.Writer) error {
 			args = args[1:]
 		case "models":
 			subcommand = "models"
+			args = args[1:]
+		case "usage":
+			subcommand = "usage"
 			args = args[1:]
 		case "trust":
 			subcommand = "trust"
@@ -235,6 +242,14 @@ func run(args []string, stdout, stderr io.Writer) error {
 	if subcommand == "models" {
 		home, _ := os.UserHomeDir()
 		return runModels(stdout, stderr, *flagJSON, *flagOffline, os.Getenv("XDG_CONFIG_HOME"), home, os.Getenv)
+	}
+
+	// Usage reads the global config, the quota ledger and usage.json, and nothing
+	// else: no workspace, no session, no lock, no write. --help and --version,
+	// handled above, win when given with usage.
+	if subcommand == "usage" {
+		home, _ := os.UserHomeDir()
+		return runUsage(stdout, os.Getenv("XDG_CONFIG_HOME"), home, time.Now(), time.Local)
 	}
 
 	ws, err := workspace.Detect(*flagWorkspace)

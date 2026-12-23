@@ -270,3 +270,9 @@ func IndexPath(root string) string {
 func UsagePath(root string) string {
 	return filepath.Join(root, "usage.json")
 }
+
+// QuotaPath returns the path to quota.jsonl at the kirsch data root: the per-call
+// quota ledger (see quota.go).
+func QuotaPath(root string) string {
+	return filepath.Join(root, "quota.jsonl")
+}

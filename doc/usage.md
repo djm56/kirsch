@@ -746,6 +746,26 @@ How it is counted:
 
 ---
 
+## Checking your quota
+
+Some plans cap use per 5 hours, per week or per month. Kirsch keeps a ledger of
+every model call (`quota.jsonl` in the data folder, `~/.local/share/kirsch` by
+default): the time, the endpoint that served the call, and its four token counts.
+It records every call, whether or not you set a quota, and keeps 32 days.
+
+`kirsch usage` prints, for each endpoint, what it used in the last 5 hours, the
+last 7 days and the calendar month (from local midnight on the 1st), in tokens
+(input, output, cache read and cache write) and in requests (model calls,
+compaction summaries included). Where you set a quota with
+`[[provider.<name>.quota]]` (see [Configuration](configuration.md#provider)), the
+row also shows the limit and the percent used, and says `over quota` at 100% or
+more. Below the table is the lifetime total from `usage.json`. The command is read
+only: it starts no session and writes nothing.
+
+A quota is only shown. Kirsch never refuses a request because one is reached.
+
+---
+
 ## Switching model mid-session
 
 How endpoints and roles fit together is in [Providers and models](providers.md#switching-model-during-a-session).

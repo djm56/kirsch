@@ -3339,6 +3339,7 @@ func (a *App) RunTurn(ag *agent.Agent, conv *agent.Conversation, userText string
 			// Record before the switch: the summary call is billed whether or
 			// not the compaction was applied.
 			a.recordCompactionUsage(gen, comp, answeredModel(target.model, target.modelID))
+			a.recordCompactionQuota(comp, target)
 			switch {
 			case errors.Is(err, context.Canceled):
 				// Cancelled: runCompaction returned before touching conv or
@@ -3404,10 +3405,17 @@ func (a *App) RunTurn(ag *agent.Agent, conv *agent.Conversation, userText string
 		}
 
 		var cutOff cutOffTracker
+		mainName := a.mainEndpoint()
 		emit := func(ev agent.Event) {
 			// One call per event: the event's messages enter the outbox
 			// together and in order, behind everything sent before them.
 			a.sendAsyncSequenceFenced(gen, a.turnEventMsgs(ev, &textBlock, &thinkingBlock, callIDs, answeredModel(ag.Model, compParams.modelID), &cutOff, ag.MaxTokens))
+			// The quota ledger comes after the event is queued, so it cannot delay
+			// what the user sees. The call is counted against the endpoint that
+			// served it: main, or the fallback when main failed.
+			if ev.Type == agent.EventUsage && ev.Usage != nil {
+				a.recordQuotaCall(*ev.Usage, answeredEndpoint(ag.Model, mainName))
+			}
 		}
 
 		err := ag.Turn(ctx, conv, userText, emit)
@@ -3473,6 +3481,19 @@ func (a *App) recordCompactionUsage(gen uint64, comp *session.Compaction, modelI
 	}
 	a.recordUsageCall(comp.Usage, modelID, true)
 	a.sendAsyncSequenceFenced(gen, []tea.Msg{a.buildSessionUsageMsg(modelID)})
+}
+
+// recordCompactionQuota appends a compaction's summary call to the quota ledger,
+// under the endpoint that served it: target.endpoint, the compact endpoint or main,
+// or main's fallback when main failed and the fallback answered. Like
+// recordCompactionUsage it records whenever the call reported usage, whether or not
+// the compaction was applied, and records nothing for a nil comp or an all-zero
+// Usage.
+func (a *App) recordCompactionQuota(comp *session.Compaction, target compactTarget) {
+	if comp == nil || !comp.Usage.Nonzero() {
+		return
+	}
+	a.recordQuotaCall(comp.Usage, answeredEndpoint(target.model, target.endpoint))
 }
 
 // buildSessionUsageMsg builds a SessionUsageMsg from the current session totals.
@@ -4118,6 +4139,7 @@ func (a *App) ResolveToolApproval(id int64, decision policy.Decision) {
 type compactTarget struct {
 	model     agent.Model // the model that takes the summary request
 	modelID   string      // its configured model id, for the catalog and pricing
+	endpoint  string      // the endpoint model was built for, for the quota ledger; main's name when it is main
 	maxTokens int         // the output cap of the summary request
 	// notice is the transcript notice to send before the summary request, or
 	// empty. It is set only when the compact endpoint was passed over for main.
@@ -4265,6 +4287,7 @@ func (a *App) resolveCompaction(getenv func(string) string, mainModel agent.Mode
 		maxTokens: min(a.modelInfo(mainID).MaxOutput, outputReserve),
 	}
 	name, main := a.compactEndpoint()
+	onMain.endpoint = main
 	if name == main {
 		return onMain
 	}
@@ -4286,7 +4309,7 @@ func (a *App) resolveCompaction(getenv func(string) string, mainModel agent.Mode
 		onMain.notice = fmt.Sprintf("compaction does not fit %s; compacting on %s", name, main)
 		return onMain
 	}
-	return compactTarget{model: pm, modelID: ep.Model, maxTokens: maxTokens}
+	return compactTarget{model: pm, modelID: ep.Model, endpoint: name, maxTokens: maxTokens}
 }
 
 // runCompaction summarises the middle of conv.Messages with one model call,
@@ -4392,6 +4415,54 @@ func answeredModel(m agent.Model, configured string) string {
 		return am.AnsweredModel()
 	}
 	return configured
+}
+
+// answeredEndpoint returns the name of the endpoint that served m's latest call,
+// for the quota ledger: m's AnsweredEndpoint when it has one and it is not empty,
+// so a call the fallback answered counts against the fallback, and configured
+// otherwise (a model that is not a providerModel, such as a test double).
+func answeredEndpoint(m agent.Model, configured string) string {
+	if am, ok := m.(interface{ AnsweredEndpoint() string }); ok {
+		if name := am.AnsweredEndpoint(); name != "" {
+			return name
+		}
+	}
+	return configured
+}
+
+// recordQuotaCall appends one model call to the quota ledger under endpoint, the
+// endpoint that actually served it. It runs after the call's usage is known and
+// never blocks the request: the call has already been made and its reply is
+// streaming or done, so the worst the ledger can add is the lock wait of
+// session.AppendQuota (about 1s under contention, the same as usage.json's).
+//
+// Every call is recorded whether or not a quota is configured, so `kirsch usage`
+// shows history from the first call, and a call that reported no tokens still
+// counts as a request. A write that fails is logged at Warn and dropped; the turn
+// is not affected. With no layout (no state root) or no endpoint name nothing is
+// written: an entry that no endpoint owns counts toward no quota.
+func (a *App) recordQuotaCall(usage agent.Usage, endpoint string) {
+	if endpoint == "" {
+		return
+	}
+	a.storeMu.Lock()
+	layout := a.layout
+	a.storeMu.Unlock()
+	if layout == nil {
+		return
+	}
+	now := time.Now().UTC()
+	err := session.AppendQuota(layout.Root, session.QuotaEntry{
+		Time:       now,
+		Endpoint:   endpoint,
+		Input:      int64(usage.InputTokens),
+		Output:     int64(usage.OutputTokens),
+		CacheRead:  int64(usage.CacheReadTokens),
+		CacheWrite: int64(usage.CacheWriteTokens),
+	}, now)
+	if err != nil {
+		a.log.Warn("quota ledger update failed", "error", err)
+	}
 }
 
 // attachFallback sets pm's fallback to the first usable [models].fallback entry
@@ -4579,6 +4650,7 @@ func (a *App) ManualCompact(getenv func(string) string) tui.ManualCompactMsg {
 	// Record before classifying the outcome: the summary call is billed whether
 	// or not the compaction was applied.
 	a.recordCompactionUsage(gen, comp, answeredModel(target.model, target.modelID))
+	a.recordCompactionQuota(comp, target)
 	a.flushStore(gen, store)
 
 	switch {
