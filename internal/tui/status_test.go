@@ -224,8 +224,8 @@ func TestStatusCommandRendersCacheWasteLine(t *testing.T) {
 		return flatten(strings.Join(out.(Model).plainLines, "\n"))
 	}
 	for _, tc := range []struct{ waste, want string }{
-		{"$1.80 (2 turns)", "cache waste $1.80 (2 turns)"},
-		{"400 tokens (1 turn)", "cache waste 400 tokens (1 turn)"},
+		{"$1.80 (2 calls)", "cache waste $1.80 (2 calls)"},
+		{"400 tokens (1 call)", "cache waste 400 tokens (1 call)"},
 	} {
 		if text := render(tc.waste); !strings.Contains(text, tc.want) {
 			t.Errorf("/status output lacks %q:\n%s", tc.want, text)

@@ -30,6 +30,11 @@ type UsageTotals struct {
 	// CacheWasteCalls is the number of turn calls after the first whose
 	// cache_write is above zero.
 	CacheWasteCalls int64
+	// TurnCacheTokens is the sum of cache_read and cache_write over the turn
+	// calls only. A compaction summary's cache tokens are in CacheReadTokens and
+	// CacheWriteTokens but never in it. /status shows the cache-waste line only
+	// when it is above zero (D-m7-d8-main-only-hide).
+	TurnCacheTokens int64
 }
 
 // LoadUsageTotals reads the JSONL session log at path and returns the sum of
@@ -40,8 +45,8 @@ type UsageTotals struct {
 // summary, and carries no model id or price, so the sum is tokens only; the
 // caller prices it. Events a compaction summary wrote carry a "compaction" mark
 // and are in the four token sums but not in TurnCalls or the cache-waste
-// figures. A log written before the mark existed has none, so its compaction
-// calls count as turn calls.
+// figures or in TurnCacheTokens. A log written before the mark existed has none,
+// so its compaction calls count as turn calls.
 //
 // A torn or invalid JSON line, or a usage event whose fields do not decode, is
 // treated as the end of the log, matching LoadGrants and the repair-on-load
@@ -86,6 +91,7 @@ func LoadUsageTotals(path string) (UsageTotals, error) {
 		if ev.Compaction {
 			continue
 		}
+		total.TurnCacheTokens += int64(ev.CacheRead) + int64(ev.CacheWrite)
 		// The session's first turn call writes the cache for the first time;
 		// that is not waste. Every later turn call that writes is.
 		if total.TurnCalls > 0 && ev.CacheWrite > 0 {

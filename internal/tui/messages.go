@@ -279,7 +279,7 @@ type StatusInfoMsg struct {
 	TokensIn           int    // cumulative input tokens for this session
 	TokensOut          int    // cumulative output tokens for this session
 	TokensCache        int    // cumulative cache tokens (read + write) for this session
-	CacheWaste         string // the cache waste figure, already worded by the app ("$0.03 (3 turns)"); empty to omit it
+	CacheWaste         string // the cache waste figure, already worded by the app ("$0.03 (3 calls)"); empty to omit it
 	CompactionPercent  int    // estimated budget consumption as a percentage, or -1 if not yet computed
 	ActiveGrants       int    // number of active session grants, or 0 if none
 	Budget             string // the budget line, already worded by the app; empty to omit it
