@@ -1,9 +1,9 @@
 # Kirsch demo: start, ask for a small change, approve the patch, run it.
-# After the patch lands the model usually wants to check its work (go build,
-# go vet, which go...), and each try opens another card. The tape doesn't
-# guess how many: it presses Esc a few seconds after "patch applied". Esc
-# cancels a pending card or a running turn, and on an idle prompt it only
-# clears the composer, so it is safe either way.
+# The model likes to check its work with go version, go build or which go.
+# setup.sh allows those in the demo repo, so the patch is the only approval
+# card, and the tape waits for "view diff", which only a patch card shows.
+# Esc a few seconds after "patch applied" ends anything still running; on an
+# idle prompt it only clears the composer.
 #
 # Render from the repository root (needs vhs, ttyd and Go; setup.sh builds the
 # latest release tag, or KIRSCH_DEMO_REF, into /tmp/kirsch-demo-bin):
@@ -56,7 +56,7 @@ Enter
 
 # Kirsch reads the file and proposes a patch. Wait until the approval card is
 # on screen: a key typed before it is lost, and a stray key releases the card.
-Wait+Screen@120s /\[y\] approve/
+Wait+Screen@120s /view diff/
 Sleep 3s
 
 # Approve this once. (Not Esc: on a pending card it cancels the turn.)

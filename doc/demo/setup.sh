@@ -37,5 +37,15 @@ func main() {
 	fmt.Println("Hello, world")
 }
 GO
+# Let the commands the model uses to check its work (go version, go build,
+# go vet, which go) run without a card, so the patch is the only approval and
+# the tape always knows what is on screen. Allow entries in a project file
+# apply once the project is trusted, which the last line records.
+mkdir -p .kirsch
+cat > .kirsch/config.toml <<'TOML'
+[policy]
+allow = ["go *", "gofmt *", "which *"]
+TOML
 git add -A
 git commit -q -m "Hello, world"
+"$bin/kirsch" trust --yes >/dev/null
