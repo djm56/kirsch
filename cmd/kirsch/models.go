@@ -10,6 +10,7 @@ import (
 	"strings"
 	"text/tabwriter"
 
+	"github.com/djm56/kirsch/internal/app"
 	"github.com/djm56/kirsch/internal/config"
 	"github.com/djm56/kirsch/internal/model"
 )
@@ -121,7 +122,9 @@ func modelRows(cfg config.Config, cat *model.Catalog, found map[string][]string)
 func discoverEndpoints(ctx context.Context, stderr io.Writer, cfg config.Config, getenv func(string) string) map[string][]string {
 	names := make([]string, 0, len(cfg.Provider.Endpoints))
 	for name, ep := range cfg.Provider.Endpoints {
-		if ep.Discover {
+		// Offline mode asks no remote endpoint, and prints nothing about it:
+		// its configured row is still listed, with no discovered rows.
+		if ep.Discover && app.MayCallEndpoint(cfg.Provider.Offline, ep) {
 			names = append(names, name)
 		}
 	}
@@ -189,8 +192,11 @@ func pricingText(r modelRow) string {
 // (discoverEndpoints, key read through getenv) and lists the ids that differ
 // from the configured model as extra rows. A discovery problem never fails the
 // command: it is one line per endpoint on stderr, the configured rows still
-// print and the error is nil.
-func runModels(stdout, stderr io.Writer, asJSON bool, xdgConfigHome, home string, getenv func(string) string) error {
+// print and the error is nil. With offline set (--offline, or [provider]
+// offline = true) discovery skips every endpoint whose base_url is not loopback,
+// silently; the configured rows of those endpoints are still listed, because the
+// table and the JSON have no column to mark them and the shape does not change.
+func runModels(stdout, stderr io.Writer, asJSON, offline bool, xdgConfigHome, home string, getenv func(string) string) error {
 	cfg, _, err := config.Load(config.Options{
 		GlobalPath: config.GlobalPath(xdgConfigHome, home),
 		HomeDir:    home,
@@ -198,6 +204,8 @@ func runModels(stdout, stderr io.Writer, asJSON bool, xdgConfigHome, home string
 	if err != nil {
 		return err
 	}
+	// --offline can only turn offline mode on (config.ApplyFlags).
+	config.ApplyFlags(&cfg, &config.Config{Provider: config.ProviderConfig{Offline: offline}})
 	if err := cfg.Validate(); err != nil {
 		return err
 	}

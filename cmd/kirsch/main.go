@@ -122,6 +122,7 @@ Flags:
   --budget-usd <n>    cap this run's session cost in US dollars; 0 means no cap
   --model <name>      use this endpoint (or endpoint/model) as main for this run
   --agent <name>      use this agent profile for this run; "none" means no profile
+  --offline           call only endpoints on this machine (loopback); refuse the rest
   --json              print the models list as JSON (kirsch models only)
   --yes               trust without asking (kirsch trust only)
   --version           print the version and exit
@@ -174,6 +175,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 	flagVersion := fs.Bool("version", false, "print the version and exit")
 	flagJSON := fs.Bool("json", false, "print the models list as JSON (kirsch models only)")
 	flagYes := fs.Bool("yes", false, "trust without asking (kirsch trust only)")
+	flagOffline := fs.Bool("offline", false, "call only endpoints on this machine (loopback); refuse the rest")
 
 	// The flag set writes into buf; where buf goes depends on the outcome below.
 	var buf strings.Builder
@@ -231,7 +233,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 	// handled above, win when given with models.
 	if subcommand == "models" {
 		home, _ := os.UserHomeDir()
-		return runModels(stdout, stderr, *flagJSON, os.Getenv("XDG_CONFIG_HOME"), home, os.Getenv)
+		return runModels(stdout, stderr, *flagJSON, *flagOffline, os.Getenv("XDG_CONFIG_HOME"), home, os.Getenv)
 	}
 
 	ws, err := workspace.Detect(*flagWorkspace)
@@ -247,6 +249,10 @@ func run(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	// --offline can only turn offline mode on; [provider] offline = true stays on
+	// whatever the flag says (ApplyFlags). It is applied before the App is built,
+	// so --model and the agent checks below already see it.
+	config.ApplyFlags(&cfg, &config.Config{Provider: config.ProviderConfig{Offline: *flagOffline}})
 	// `kirsch trust` needs the workspace and the loaded config, and nothing
 	// else: it never starts a session.
 	if subcommand == "trust" {
@@ -337,6 +343,11 @@ func run(args []string, stdout, stderr io.Writer) error {
 	// program is attached.
 	agentWarnings, err := startAgents(a, ws.Root, os.Getenv("XDG_CONFIG_HOME"), home, agentSet, *flagAgent)
 	if err != nil {
+		return err
+	}
+	// Offline mode: refuse to start when a role names a remote endpoint, now that
+	// --model and --agent have settled the main endpoint, and before any request.
+	if err := a.CheckOffline(); err != nil {
 		return err
 	}
 
