@@ -295,18 +295,40 @@ unless you turn on the debug log. See [Debug log](configuration.md#debug-log).
 ```text
 ok  offline: off
 ok  offline: on; allowed: local; refused: anthropic, opencode
-fail  offline: on; allowed: local; refused: anthropic, opencode; start refused: [provider].default names "opencode"
+warn  offline: on; allowed: local; refused: anthropic, opencode; start needs --model naming an allowed endpoint: [provider].default names "opencode"
+fail  offline: on; allowed: local; refused: anthropic, opencode; start refused: [models].compact names "anthropic"
 ```
 
 Offline mode is on when `provider.offline` is `true` or you ran
 `kirsch doctor --offline`. The line then lists every endpoint, built-in or yours,
 as allowed (a loopback `base_url`) or refused, in name order, with `none` for an
-empty list. It makes no network call. It fails when `[models].main` (or
-`[provider].default`), `compact`, `quick` or a `fallback` entry names a refused
-endpoint, because Kirsch would not start; the text after `start refused:` names
-the first such setting. Point that setting at an allowed endpoint. See
-[Offline mode](configuration.md#offline-mode). With a config that did not load the
-line reads `skipped: config did not load`.
+empty list. It makes no network call.
+
+It fails when `[models].compact`, `[models].quick` or a `[models].fallback` entry
+names a refused endpoint, because Kirsch would not start whatever `--model` says;
+the text after `start refused:` names the first such setting. Point that setting at
+an allowed endpoint.
+
+It is a warning when the only refused setting is the configured main
+(`[models].main`, or `[provider].default` when that is not set). `kirsch doctor`
+has no `--model` flag, so it cannot know how you will start. `kirsch --offline
+--model <endpoint>` starts with an allowed `<endpoint>` whatever the configured main
+is, so the warning says `start needs --model naming an allowed endpoint` and names the
+setting. To start without `--model`, point that setting at an allowed endpoint. A
+fail on a role wins over this warning.
+
+With offline mode on, a request can also fail at connect with
+`offline: refusing to connect to <address> (not a loopback address)`. It appears in
+a turn error, in `kirsch models` as `discovery failed: ...` and in the `/model`
+notice. It means the `base_url` passed the check on its text, but the name resolved
+to an address that is not on this machine, so Kirsch refused to connect and sent
+nothing. The usual cause is a `localhost` line in `/etc/hosts` or a resolver that
+maps the name to another host. Fix the mapping, or write `127.0.0.1` or `[::1]` in
+`base_url`. Offline mode never uses a proxy, so `HTTP_PROXY` and `HTTPS_PROXY` do
+not apply to it.
+
+See [Offline mode](configuration.md#offline-mode). With a config that did not load
+the line reads `skipped: config did not load`.
 
 ---
 

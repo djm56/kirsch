@@ -68,6 +68,44 @@ func TestRunOfflineRefusesAtStart(t *testing.T) {
 	}
 }
 
+// TestRunOfflineModelFlagStart: entry point run with no subcommand, against a real
+// repository (D-m7-d6-model-flag-suffices). With offline on and the built-in remote
+// default as the configured main, the rows here are starts that offline mode
+// refuses before the TUI is built, so run returns at once. The control, no --model,
+// is refused naming [provider].default. With --model naming a loopback endpoint the
+// configured main is not named: a remote compact is refused naming
+// [models].compact instead, which shows --model reaches CheckOffline in cmd.
+//
+// The passing start (--model loopback, remote default, no refusal) is not tested
+// here: it would build a Bubble Tea program, which can open the real terminal and
+// wait for keys. It is covered at the seam that decides it, in
+// internal/app/offline_test.go (TestOfflineModelFlag, which calls
+// SetStartupMainEndpoint and then CheckOffline).
+func TestRunOfflineModelFlagStart(t *testing.T) {
+	repo := gitRepoOrSkip(t)
+	// lm is on loopback; [provider].default is left at its remote built-in.
+	const base = "[provider]\noffline = true\n\n[provider.lm]\napi = \"openai-chat\"\nbase_url = \"http://127.0.0.1:1/v1\"\nauth = \"none\"\nmodel = \"m\"\n"
+	for _, tc := range []struct {
+		name        string
+		config      string
+		args        []string
+		wantRefusal string
+	}{
+		{"no --model, remote default", base, nil, "[provider].default"},
+		{"--model loopback, remote compact", base + "\n[models]\ncompact = \"anthropic\"\n", []string{"--model=lm"}, "[models].compact"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfgHome := isolatedEnv(t)
+			writeUserConfig(t, cfgHome, tc.config)
+			var stdout, stderr bytes.Buffer
+			err := run(append([]string{"--workspace", repo}, tc.args...), &stdout, &stderr)
+			if err == nil || !strings.Contains(err.Error(), "offline:") || !strings.Contains(err.Error(), tc.wantRefusal) {
+				t.Errorf("run = %v, want an offline refusal naming %s", err, tc.wantRefusal)
+			}
+		})
+	}
+}
+
 // TestUsageTextListsOfflineFlag: entry point run with --help. The help text names
 // --offline.
 func TestUsageTextListsOfflineFlag(t *testing.T) {
