@@ -77,7 +77,9 @@ its pricing. Kirsch uses those facts to size requests and to show cost.
   in the binary. Run `kirsch models` to see the rows in effect.
 - **Your file.** `~/.config/kirsch/models.toml` (or `$XDG_CONFIG_HOME/kirsch/models.toml`)
   adds rows or replaces them. A row with the same `id` as a built-in row replaces the
-  whole built-in row. A row with a new `id` is added.
+  whole built-in row, its compat flags included, so a row for a model that has a
+  flag must repeat it (see [Compat flags](configuration.md#compat-flags)). A row
+  with a new `id` is added.
 - **A model not in the catalog.** Kirsch still works, but it treats the model with
   caution. The exact figures are in
   [the catalog section of Configuration](configuration.md#the-model-catalog). In

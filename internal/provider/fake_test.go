@@ -3,9 +3,74 @@ package provider
 import (
 	"context"
 	"errors"
+	"reflect"
 	"testing"
 	"time"
 )
+
+// fillNonZero sets v, and everything reachable from it, to a non-zero value:
+// strings, numbers and bools get a fixed value, and slices, pointers and maps
+// get one element. Only exported fields are set, as the copy is made from them.
+// It fails the test on a kind it cannot fill (channels, funcs, interfaces,
+// arrays and the like) and on a struct with no exported fields (time.Time, for
+// one), so that no field is silently left zero and escapes the copy check.
+func fillNonZero(t *testing.T, v reflect.Value) {
+	t.Helper()
+	switch v.Kind() {
+	case reflect.String:
+		v.SetString("x")
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		v.SetInt(1)
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		v.SetUint(1)
+	case reflect.Float32, reflect.Float64:
+		v.SetFloat(1)
+	case reflect.Bool:
+		v.SetBool(true)
+	case reflect.Slice:
+		s := reflect.MakeSlice(v.Type(), 1, 1)
+		fillNonZero(t, s.Index(0))
+		v.Set(s)
+	case reflect.Pointer:
+		p := reflect.New(v.Type().Elem())
+		fillNonZero(t, p.Elem())
+		v.Set(p)
+	case reflect.Map:
+		m := reflect.MakeMap(v.Type())
+		k := reflect.New(v.Type().Key()).Elem()
+		e := reflect.New(v.Type().Elem()).Elem()
+		fillNonZero(t, k)
+		fillNonZero(t, e)
+		m.SetMapIndex(k, e)
+		v.Set(m)
+	case reflect.Struct:
+		filled := 0
+		for i := 0; i < v.NumField(); i++ {
+			if v.Type().Field(i).IsExported() {
+				fillNonZero(t, v.Field(i))
+				filled++
+			}
+		}
+		if filled == 0 {
+			t.Fatalf("fillNonZero: struct %s has no exported fields to fill", v.Type())
+		}
+	default:
+		t.Fatalf("fillNonZero: unhandled kind %s (type %s); add a case above", v.Kind(), v.Type())
+	}
+}
+
+// TestDeepCopyRequestCoversEveryField fails when a field is added to Request,
+// or to a type it holds, and deepCopyRequest does not copy it: the Fake would
+// then record a request that differs from the one it was given.
+func TestDeepCopyRequestCoversEveryField(t *testing.T) {
+	var req Request
+	fillNonZero(t, reflect.ValueOf(&req).Elem())
+
+	got := deepCopyRequest(req)
+	if !reflect.DeepEqual(got, req) {
+		t.Errorf("deepCopyRequest dropped or changed a field:\n got  %+v\n want %+v", got, req)
+	}
+}
 
 // TestFakeEmitsEveryEventType proves the Fake can emit every StreamEvent type
 // defined by the Provider interface, and that a blocking turn holds open until

@@ -36,6 +36,38 @@ type Request struct {
 	Tools     []ToolDef
 	MaxTokens int
 	Thinking  ThinkingLevel
+	// Compat holds the per-model wire-compatibility flags for Model. The zero
+	// value means none is set, and the encoder builds the request it builds for
+	// a model with no catalog entry.
+	Compat Compat
+}
+
+// Compat is the neutral form of a catalog row's compat flags (model.Compat; this
+// package does not import internal/model, so the app layer copies the fields
+// across). It names no vendor: each encoder reads the flags that mean something
+// on its wire format, and ignores the others.
+//
+// What each flag does, per wire format:
+//   - BetweenTools: anthropic-messages only.
+//   - NoParallelTools, with tools only: openai-chat sends parallel_tool_calls
+//     false; anthropic-messages sends tool_choice auto with
+//     disable_parallel_tool_use true.
+//   - StrictTools, with tools only: openai-chat sets function.strict true on
+//     each tool; anthropic-messages does not send it (strict tool use there is
+//     unverified).
+//   - MaxTokensField: openai-chat writes the limit under that name;
+//     anthropic-messages ignores it and always writes max_tokens.
+type Compat struct {
+	// BetweenTools: with thinking off, send between_tools and effort high
+	// (anthropic-messages).
+	BetweenTools bool
+	// NoParallelTools: do not let the model call several tools in one turn.
+	NoParallelTools bool
+	// StrictTools: mark tool definitions as strict (openai-chat).
+	StrictTools bool
+	// MaxTokensField is the request field that carries the output limit:
+	// "max_tokens" (also the meaning when empty) or "max_completion_tokens".
+	MaxTokensField string
 }
 
 // SystemBlock is a block in the system prompt.

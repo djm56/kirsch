@@ -843,10 +843,10 @@ works as the `[compaction]` rule above does.
 
 Kirsch carries a built-in table of models: each model's context window, output
 limit and pricing. Your `models.toml` file adds rows to that table, or replaces
-a built-in row with the same `id`. A replacement replaces the whole row, so
-write every field the row needs. Kirsch reads the file when it starts. How the
-catalog is used to size requests is explained in
-[Providers and models](providers.md#the-model-catalog).
+a built-in row with the same `id`. A replacement replaces the whole row, the
+`[model.compat]` table included, so write every field the row needs. Kirsch
+reads the file when it starts. How the catalog is used to size requests is
+explained in [Providers and models](providers.md#the-model-catalog).
 
 Each row is a `[[model]]` table. Rates are USD per million tokens. Kirsch
 checks each key as follows:
@@ -863,7 +863,7 @@ checks each key as follows:
 | `cache_write_per_mtok` | number | Yes, for `per_token` | 0 or above. Absent or 0 for `flat` and `unknown`. |
 | `unverified` | boolean | No, default `false` | `true` marks the figures as not yet confirmed against a published source. |
 | `source` | string | No | Where the figures came from. Kirsch accepts it and does not use it. |
-| `compat` | table | No | Reserved. The file may hold it, but no flag is defined or read yet. |
+| `compat` | table | No | Per-model compatibility flags, written as `[model.compat]`. See [Compat flags](#compat-flags). |
 
 Every rate you set must be a finite number of no more than `1000000`, whatever
 the pricing. A larger rate stops startup. The error gives the file path and the
@@ -922,6 +922,49 @@ source = "https://opencode.ai/data/minimax/minimax-m3.md (read 2026-12-15)"
 
 The `unverified` line is added, because the window is a figure you have not
 checked. Leaving it out marks the row as verified.
+
+### Compat flags
+
+A row may hold a `[model.compat]` table of flags for a model's quirks. Each key
+has a type, and Kirsch checks it when it reads the file:
+
+| Key | Type | Valid values | What it does |
+|---|---|---|---|
+| `between_tools` | boolean | `true` or `false` | On an `anthropic-messages` endpoint with thinking set to off, sends `thinking.type = "between_tools"` with effort high. Without it, no thinking field is sent at off. An `openai-chat` endpoint ignores it. |
+| `no_parallel_tools` | boolean | `true` or `false` | Stops the model calling several tools in one turn. Applies only when the request has tools; with none, the request is unchanged. On `openai-chat`, sends `parallel_tool_calls: false`. On `anthropic-messages`, sends `tool_choice: {"type": "auto", "disable_parallel_tool_use": true}`. Without a flag, Kirsch sends no `tool_choice`, and the API's default is `auto`, so only parallelism changes. Unverified on `anthropic-messages`: no recording confirms that `tool_choice` with `disable_parallel_tool_use` is accepted alongside thinking (adaptive or between_tools), or by gateway endpoints. Forced tool choices are documented as refused with extended thinking, and `auto` is not forced. |
+| `strict_tools` | boolean | `true` or `false` | Applies only when the request has tools. On `openai-chat`, sets `strict: true` inside the `function` object of each tool. On `anthropic-messages`, it does nothing: Kirsch does not send it. The Messages API's strict tool use is newer than the checks recorded in ADR 0008, and which requests it needs has not been confirmed, so this is an assumption, not a known fact about that API. Warning for `openai-chat`: on a server that applies OpenAI's strict rules, every property must be listed in `required`, and Kirsch's built-in tools (for example `read_file`) have optional properties, so the flag can make such a server refuse requests that carry tools. Kirsch sends the schemas unchanged. Use the flag only with a server that accepts `strict` without that rule; how LM Studio, Ollama and OpenCode Go treat it is not recorded. |
+| `max_tokens_field` | string | `"max_tokens"` or `"max_completion_tokens"` | On `openai-chat`, names the request field that carries the output limit. `"max_completion_tokens"` sends the limit as `max_completion_tokens` and not as `max_tokens`; Kirsch never sends both. `"max_tokens"`, or no key, sends `max_tokens`. The field is written only when the limit is above 0. On `anthropic-messages`, it does nothing: that API requires `max_tokens`, so Kirsch always sends `max_tokens`. |
+
+A model with no `[model.compat]` table, or one Kirsch does not know, gets none of
+these changes: its requests are the same as before the flags existed.
+
+An unknown compat key, or a value of the wrong type, stops startup with an error
+that names the file and the key. A `max_tokens_field` outside the valid values
+stops startup with an error that names the file, the key and the value you wrote.
+
+The built-in rows for `claude-sonnet-5-5`, `claude-opus-5-5` and
+`claude-fable-5-1` set `between_tools = true`. Because a replacement row replaces
+the whole built-in row, a row of yours for one of those ids must repeat the flag
+under `[model.compat]`. Without it, thinking off sends no thinking field for that
+model. For example:
+
+```toml
+[[model]]
+id = "claude-sonnet-5-5"
+context_window = 1000000
+max_output = 128000
+pricing = "per_token"
+input_per_mtok = 2.0
+output_per_mtok = 10.0
+cache_read_per_mtok = 0.1
+cache_write_per_mtok = 2.5
+
+[model.compat]
+between_tools = true
+```
+
+The figures are the built-in row's, and only the `[model.compat]` flag is the
+point of the example.
 
 ## Environment variables
 

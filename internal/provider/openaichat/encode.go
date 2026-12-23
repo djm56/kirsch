@@ -26,11 +26,19 @@ type reqBody struct {
 	Model    string       `json:"model"`
 	Messages []reqMessage `json:"messages"`
 	Tools    []reqTool    `json:"tools,omitempty"`
-	// MaxTokens is the classic field name. Servers that want
-	// max_completion_tokens instead are handled by the compat flags (m7-d5).
-	MaxTokens     int              `json:"max_tokens,omitempty"`
-	Stream        bool             `json:"stream"`
-	StreamOptions reqStreamOptions `json:"stream_options"`
+	// MaxTokens is the classic field name for the output limit. It is used
+	// unless the compat flag max_tokens_field selects max_completion_tokens, in
+	// which case MaxCompletionTokens carries the limit instead. Never both.
+	MaxTokens int `json:"max_tokens,omitempty"`
+	// MaxCompletionTokens is the newer field name some servers want instead of
+	// max_tokens (compat max_tokens_field = "max_completion_tokens").
+	MaxCompletionTokens int `json:"max_completion_tokens,omitempty"`
+	// ParallelToolCalls is a pointer so that false is written and nil is not:
+	// omitempty would drop a plain false. Set to false only by the compat flag
+	// no_parallel_tools, and only when the request has tools.
+	ParallelToolCalls *bool            `json:"parallel_tool_calls,omitempty"`
+	Stream            bool             `json:"stream"`
+	StreamOptions     reqStreamOptions `json:"stream_options"`
 }
 
 // reqStreamOptions asks for usage in a final chunk, which Decode reads.
@@ -72,6 +80,12 @@ type reqToolDef struct {
 	Name        string          `json:"name"`
 	Description string          `json:"description,omitempty"`
 	Parameters  json.RawMessage `json:"parameters"`
+	// Strict is written as true only by the compat flag strict_tools, and is
+	// omitted otherwise. WARNING: on a server that applies OpenAI's strict
+	// rules, every property must be listed in "required", and Kirsch's built-in
+	// tools (for example read_file) have optional properties, so such a server
+	// may refuse requests that carry tools. Kirsch sends the schemas unchanged.
+	Strict bool `json:"strict,omitempty"`
 }
 
 // EncodeRequest renders req as a streaming Chat Completions request body. It
@@ -79,10 +93,26 @@ type reqToolDef struct {
 //
 // The body always has model, messages, stream:true and
 // stream_options:{"include_usage":true} (Decode reads usage from the final
-// chunk). tools is written only when req.Tools is not empty, and max_tokens
-// only when req.MaxTokens is greater than 0. The max_tokens name is fixed here;
-// per-model variants such as max_completion_tokens belong to the compat flags
-// (m7-d5), not to this function.
+// chunk). tools is written only when req.Tools is not empty, and the output
+// limit only when req.MaxTokens is greater than 0.
+//
+// Compat flags (req.Compat; the zero value changes nothing, so a model with no
+// catalog entry gets the body described above):
+//   - NoParallelTools: writes "parallel_tool_calls": false. Only when there are
+//     tools.
+//   - StrictTools: writes "strict": true inside the function object of each
+//     tool. Only when there are tools. WARNING: on a server that applies
+//     OpenAI's strict rules, every property must be listed in "required", and
+//     Kirsch's built-in tools (for example read_file) have optional properties,
+//     so the flag can make such a server refuse requests that carry tools.
+//     Kirsch sends the schemas unchanged. The flag is for servers that accept
+//     "strict" without that rule; how LM Studio, Ollama and OpenCode Go treat
+//     it is not recorded.
+//   - MaxTokensField: "max_completion_tokens" writes the limit under that name
+//     instead of max_tokens, never both. "" and "max_tokens" both mean
+//     max_tokens. The field is still written only when MaxTokens is greater
+//     than 0.
+//   - BetweenTools is read by the anthropic-messages encoder only.
 //
 // Message mapping:
 //   - System: the non-empty SystemBlock texts are joined with a blank line into
@@ -132,7 +162,11 @@ func EncodeRequest(req provider.Request) ([]byte, error) {
 		StreamOptions: reqStreamOptions{IncludeUsage: true},
 	}
 	if req.MaxTokens > 0 {
-		body.MaxTokens = req.MaxTokens
+		if req.Compat.MaxTokensField == "max_completion_tokens" {
+			body.MaxCompletionTokens = req.MaxTokens
+		} else {
+			body.MaxTokens = req.MaxTokens
+		}
 	}
 	if len(body.Messages) == 0 || (len(body.Messages) == 1 && body.Messages[0].Role == "system") {
 		return nil, fmt.Errorf("EncodeRequest: no messages left to send (thinking-only messages are omitted)")
@@ -142,8 +176,13 @@ func EncodeRequest(req provider.Request) ([]byte, error) {
 			Type: "function",
 			Function: reqToolDef{
 				Name: t.Name, Description: t.Description, Parameters: t.InputSchema,
+				Strict: req.Compat.StrictTools,
 			},
 		})
+	}
+	if len(body.Tools) > 0 && req.Compat.NoParallelTools {
+		noParallel := false
+		body.ParallelToolCalls = &noParallel
 	}
 
 	// HTML escaping is off so that "<", ">" and "&" are sent as they are.

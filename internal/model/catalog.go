@@ -72,10 +72,49 @@ type ModelInfo struct {
 	CacheWritePerMTok float64
 	// Unverified is true when the row's figures are not yet confirmed against a published source.
 	Unverified bool
-	// Compat holds per-model wire-compatibility flags. The catalog parses and
-	// carries them; no flag is defined or read in Milestone 6.
-	Compat map[string]bool
+	// Compat holds the model's wire-compatibility flags, from the row's
+	// [model.compat] table. The zero value (no table) means no flag is set and
+	// the request is built as for any model without a catalog entry.
+	Compat Compat
 }
+
+// Compat holds per-model wire-compatibility flags: places where a model, or the
+// endpoint serving it, departs from the wire format its api names. It is a
+// value type with no reference fields, so a ModelInfo copy shares nothing with
+// the catalog row. The zero value means "behave as for an unknown model".
+//
+// Each flag is parsed, validated, and carried onto the request, where the
+// encoder of the model's wire format reads it:
+//   - BetweenTools: anthropic-messages only.
+//   - NoParallelTools, with tools: openai-chat sends parallel_tool_calls false;
+//     anthropic-messages sends tool_choice auto with disable_parallel_tool_use.
+//   - StrictTools, with tools: openai-chat sets function.strict on each tool;
+//     anthropic-messages does not send it (unverified there).
+//   - MaxTokensField: openai-chat only; anthropic-messages needs max_tokens.
+type Compat struct {
+	// BetweenTools opts the model in to interleaved thinking between tool calls
+	// when thinking is off: the anthropic-messages encoder then sends
+	// between_tools with effort high. Absent or false sends neither field.
+	BetweenTools bool `toml:"between_tools"`
+	// NoParallelTools asks the encoder to stop the model calling several tools
+	// in one turn. It has an effect only when the request has tools.
+	NoParallelTools bool `toml:"no_parallel_tools"`
+	// StrictTools asks the encoder to mark tool definitions as strict (openai-chat
+	// only; it has an effect only when the request has tools).
+	StrictTools bool `toml:"strict_tools"`
+	// MaxTokensField names the request field that carries the output limit:
+	// "max_tokens" (also the meaning when empty or absent) or
+	// "max_completion_tokens". Any other value is a load error.
+	MaxTokensField string `toml:"max_tokens_field"`
+}
+
+// Values MaxTokensField may take, besides the empty string.
+const (
+	// MaxTokensFieldMaxTokens is the default output-limit field.
+	MaxTokensFieldMaxTokens = "max_tokens"
+	// MaxTokensFieldMaxCompletionTokens is the field some chat endpoints use instead.
+	MaxTokensFieldMaxCompletionTokens = "max_completion_tokens"
+)
 
 // Cost computes the USD cost for the given token counts.
 // For PricingPerToken models, it returns the sum of each token count divided by 1e6
@@ -102,22 +141,11 @@ func CostState(p Pricing) string {
 	}
 }
 
-// clone returns a copy of m that shares no mutable state with it: the Compat
-// map is copied, and a nil map stays nil.
-func (m ModelInfo) clone() ModelInfo {
-	if m.Compat != nil {
-		c := make(map[string]bool, len(m.Compat))
-		for k, v := range m.Compat {
-			c[k] = v
-		}
-		m.Compat = c
-	}
-	return m
-}
-
 // Catalog is a set of model rows keyed by id. It is immutable after
-// construction, so it is safe for concurrent use: Lookup and Rows return rows
-// whose Compat map is a copy, so a caller's writes cannot reach the catalog.
+// construction, so it is safe for concurrent use: ModelInfo holds no map, slice
+// or pointer, so Lookup and Rows return copies and a caller's writes cannot
+// reach the catalog. A field of reference type added to ModelInfo or Compat
+// would break that, and TestRowsAndLookupDoNotShareCompat is there to catch it.
 type Catalog struct {
 	rows map[string]ModelInfo
 }
@@ -125,17 +153,17 @@ type Catalog struct {
 // rawRow is one [[model]] table as decoded. The rates are pointers so that a
 // missing key can be told from an explicit zero.
 type rawRow struct {
-	ID                string          `toml:"id"`
-	ContextWindow     int             `toml:"context_window"`
-	MaxOutput         int             `toml:"max_output"`
-	Pricing           string          `toml:"pricing"`
-	InputPerMTok      *float64        `toml:"input_per_mtok"`
-	OutputPerMTok     *float64        `toml:"output_per_mtok"`
-	CacheReadPerMTok  *float64        `toml:"cache_read_per_mtok"`
-	CacheWritePerMTok *float64        `toml:"cache_write_per_mtok"`
-	Unverified        bool            `toml:"unverified"`
-	Source            string          `toml:"source"`
-	Compat            map[string]bool `toml:"compat"`
+	ID                string   `toml:"id"`
+	ContextWindow     int      `toml:"context_window"`
+	MaxOutput         int      `toml:"max_output"`
+	Pricing           string   `toml:"pricing"`
+	InputPerMTok      *float64 `toml:"input_per_mtok"`
+	OutputPerMTok     *float64 `toml:"output_per_mtok"`
+	CacheReadPerMTok  *float64 `toml:"cache_read_per_mtok"`
+	CacheWritePerMTok *float64 `toml:"cache_write_per_mtok"`
+	Unverified        bool     `toml:"unverified"`
+	Source            string   `toml:"source"`
+	Compat            Compat   `toml:"compat"`
 }
 
 // MaxRatePerMTok is the ceiling on any rate in a catalog row, in USD per
@@ -219,10 +247,10 @@ func Load(userPath string) (*Catalog, error) {
 func overlay(base *Catalog, user map[string]ModelInfo) *Catalog {
 	merged := make(map[string]ModelInfo, len(base.rows)+len(user))
 	for id, m := range base.rows {
-		merged[id] = m.clone()
+		merged[id] = m
 	}
 	for id, m := range user {
-		merged[id] = m.clone()
+		merged[id] = m
 	}
 	return &Catalog{rows: merged}
 }
@@ -284,6 +312,11 @@ func (r rawRow) validate() (ModelInfo, error) {
 	}
 	if r.MaxOutput > r.ContextWindow {
 		return ModelInfo{}, fmt.Errorf("max_output %d must not exceed context_window %d", r.MaxOutput, r.ContextWindow)
+	}
+	switch r.Compat.MaxTokensField {
+	case "", MaxTokensFieldMaxTokens, MaxTokensFieldMaxCompletionTokens:
+	default:
+		return ModelInfo{}, fmt.Errorf("compat.max_tokens_field must be \"max_tokens\" or \"max_completion_tokens\", got %q", r.Compat.MaxTokensField)
 	}
 	info := ModelInfo{
 		ID:            r.ID,
@@ -350,7 +383,7 @@ func (r rawRow) validate() (ModelInfo, error) {
 // UnknownModelMaxOutput as the output limit, and PricingUnknown.
 func (c *Catalog) Lookup(id string) ModelInfo {
 	if m, ok := c.rows[id]; ok {
-		return m.clone()
+		return m
 	}
 	return ModelInfo{
 		ID:            id,
@@ -400,7 +433,7 @@ func (c *Catalog) ConservativeMaxOutput() int {
 func (c *Catalog) Rows() []ModelInfo {
 	out := make([]ModelInfo, 0, len(c.rows))
 	for _, m := range c.rows {
-		out = append(out, m.clone())
+		out = append(out, m)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out

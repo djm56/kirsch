@@ -14,6 +14,25 @@
 # Cache read pricing: 10% of input price (5% on claude-opus-5-5 and claude-sonnet-5-5,
 # 2.5% on claude-fable-5-1).
 # Cache write figures are the published 5-minute cache-write rates, read 2026-11-05.
+#
+# [model.compat] holds per-model wire-compatibility flags. Every key is optional
+# and absent means false (or "max_tokens" for max_tokens_field); an unknown key
+# or a bad value fails at load:
+#   between_tools     = true   anthropic-messages: with thinking off, send
+#                              between_tools and effort "high"
+#   no_parallel_tools = true   with tools: openai-chat sends parallel_tool_calls
+#                              false; anthropic-messages sends tool_choice auto
+#                              with disable_parallel_tool_use true
+#   strict_tools      = true   with tools: openai-chat sets function.strict true
+#                              on each tool; anthropic-messages ignores it
+#   max_tokens_field  = "max_tokens" or "max_completion_tokens"
+#                              openai-chat writes the output limit under that
+#                              name; anthropic-messages ignores it (it needs
+#                              max_tokens)
+# A model with no [model.compat] table, an unknown model included, gets none of
+# them. A user row replaces the whole embedded row, compat included, so a user
+# row for claude-sonnet-5-5, claude-opus-5-5 or claude-fable-5-1 must repeat
+# between_tools = true to keep that behaviour.
 
 [[model]]
 id = "claude-sonnet-5-5"
@@ -25,6 +44,9 @@ output_per_mtok = 10.0
 cache_read_per_mtok = 0.1
 cache_write_per_mtok = 2.5
 
+[model.compat]
+between_tools = true
+
 [[model]]
 id = "claude-opus-5-5"
 context_window = 1000000
@@ -35,6 +57,9 @@ output_per_mtok = 20.0
 cache_read_per_mtok = 0.2
 cache_write_per_mtok = 5.0
 
+[model.compat]
+between_tools = true
+
 [[model]]
 id = "claude-fable-5-1"
 context_window = 1000000
@@ -44,6 +69,9 @@ input_per_mtok = 10.0
 output_per_mtok = 50.0
 cache_read_per_mtok = 0.25
 cache_write_per_mtok = 12.5
+
+[model.compat]
+between_tools = true
 
 [[model]]
 id = "claude-haiku-4-5-20251001"
