@@ -47,3 +47,5 @@ deny = ["go *", "gofmt *"]
 TOML
 git add -A
 git commit -q -m "Hello, world"
+# Record trust for that file, so no "not trusted" notice shows on screen.
+"$bin/kirsch" trust --yes >/dev/null
