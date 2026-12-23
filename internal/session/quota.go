@@ -220,6 +220,14 @@ func pruneQuota(path string, now time.Time) error {
 // before since, in file order. A line that is not valid JSON, or has no time or no
 // endpoint, is skipped: it is a torn write or damage, and the rest is still good. A
 // missing file is no entries and no error.
+//
+// Every line is still read, because lines are not guaranteed to be in time order (a
+// clock that was wrong when a line was written leaves it out of place), so the
+// read cannot stop at the first line that is new enough. What it saves is decoding:
+// a line is first decoded for its time field alone, and one that is older than
+// since is skipped there, without building values for its other fields (the
+// decoder still scans the line). The result is the same as decoding every line. The cost is still proportional to the size of the file,
+// which is bounded by the prune (about a month of calls).
 func readQuotaFile(path string, since time.Time) ([]QuotaEntry, error) {
 	f, err := os.Open(path) // #nosec G304 -- fixed basename under the state root
 	if err != nil {
@@ -234,7 +242,7 @@ func readQuotaFile(path string, since time.Time) ([]QuotaEntry, error) {
 	r := bufio.NewReader(f)
 	for {
 		line, err := r.ReadBytes('\n')
-		if len(line) > 0 {
+		if len(line) > 0 && !quotaLineTooOld(line, since) {
 			var e QuotaEntry
 			if json.Unmarshal(line, &e) == nil && !e.Time.IsZero() && e.Endpoint != "" && !e.Time.Before(since) {
 				out = append(out, e)
@@ -247,6 +255,17 @@ func readQuotaFile(path string, since time.Time) ([]QuotaEntry, error) {
 			return out, fmt.Errorf("read quota ledger: %w", err)
 		}
 	}
+}
+
+// quotaLineTooOld reports whether line is a ledger line whose time is before
+// since, decoding only its time field. It is true only for a line that the full
+// decode would also have dropped for its time; a line that does not parse, or has
+// no time, is left to the full decode and its rules (false here).
+func quotaLineTooOld(line []byte, since time.Time) bool {
+	var t struct {
+		Time time.Time `json:"time"`
+	}
+	return json.Unmarshal(line, &t) == nil && !t.Time.IsZero() && t.Time.Before(since)
 }
 
 // ReadQuota returns the ledger's entries from since on, in file order. It takes no

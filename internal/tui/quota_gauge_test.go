@@ -1,8 +1,11 @@
 package tui
 
 import (
+	"fmt"
 	"strings"
 	"testing"
+
+	tea "github.com/charmbracelet/bubbletea"
 )
 
 // Tests for the m7-d9 quota gauge in the status bar and the quota part of /status.
@@ -90,43 +93,84 @@ func TestStatusBarQuotaGaugeStyles(t *testing.T) {
 	}
 }
 
-// TestStatusBarQuotaGaugeNarrowWidths: entry point Model.statusRow at every
-// content width from 200 down to 30, with and without session totals, a warning
-// and grants. The gauge is on the right, never dropped, and the row never exceeds
-// the width: the left segment gives way to it. At 100% the words "over quota" are
-// there too.
+// TestStatusBarQuotaGaugeNarrowWidths: entry point Model.View, the drawn frame
+// after every row has been cut to the width, at every terminal width from 200 down
+// to 30, with and without a 32-cell warning, session totals and grants, and with
+// offline mode on and off. At 40 columns (the supported minimum, ui-spec §1) and
+// up, the status row ends with the gauge whole, in its full text or its short form
+// ("q 82%", "over 120%"), and holds "idle". Below 40 the gauge is whole or absent,
+// never cut. Beside the gauge, the row from statusRow is never wider than the bar
+// from 40 columns up, which is what stops View cutting it. At 100% the words "over"
+// are there too, so the state reads with colour off.
 func TestStatusBarQuotaGaugeNarrowWidths(t *testing.T) {
+	const warning = "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww" // 32 cells
 	for _, over := range []bool{false, true} {
-		pct, want := 82, "quota 7d 82%"
+		pct, full, short := 82, "quota 7d 82%", "q 82%"
 		if over {
-			pct, want = 120, "over quota 7d 120%"
+			pct, full, short = 120, "over quota 7d 120%", "over 120%"
 		}
 		for _, warn := range []bool{false, true} {
-			m := gaugeModel(false, QuotaGauge{Show: true, Window: "7d", Percent: pct})
-			m.status.SessionTokensIn, m.status.SessionTokensOut = 1000, 200
-			m.GetGrantCount = func() int { return 12 }
-			if warn {
-				m.status.Warnings = []string{"recovered session"}
-			}
-			for w := 200; w >= 30; w-- {
-				row := m.statusRow(Layout{TermW: w + 4, ContentW: w, Pad: 2, ShowTokens: w >= 76})
-				if !strings.HasSuffix(row, want) {
-					t.Fatalf("over=%v warn=%v ContentW %d: row %q does not end with %q", over, warn, w, row, want)
-				}
-				// The width check is for the supported minimum (40 columns, ui-spec §1)
-				// and up. A long warning beside the gauge at 40-59 columns can leave
-				// less room than the narrowest left rung, as it can without a gauge
-				// (the last rung is chosen even when it does not fit), so that case
-				// is checked from 60.
-				limit := 40
-				if warn {
-					limit = 60
-				}
-				if w >= limit && cellWidth(row) > w {
-					t.Fatalf("over=%v warn=%v ContentW %d: row is %d cells wide: %q", over, warn, w, cellWidth(row), row)
+			for _, offline := range []bool{false, true} {
+				for tw := 200; tw >= 30; tw-- {
+					m := gaugeModel(false, QuotaGauge{Show: true, Window: "7d", Percent: pct})
+					m.status.SessionTokensIn, m.status.SessionTokensOut = 1000, 200
+					m.status.Offline = offline
+					m.GetGrantCount = func() int { return 12 }
+					if warn {
+						m.status.Warnings = []string{warning}
+					}
+					m = drive(m, tea.WindowSizeMsg{Width: tw, Height: 24})
+					name := fmt.Sprintf("over=%v warn=%v offline=%v TermW %d", over, warn, offline, tw)
+
+					// The drawn status row: the last line of the frame with the state word.
+					var row string
+					for _, ln := range strings.Split(stripEscapes(m.View()), "\n") {
+						if strings.Contains(ln, " idle") {
+							row = strings.TrimRight(ln, " ")
+						}
+					}
+					if row == "" {
+						if tw >= 40 {
+							t.Fatalf("%s: no status row in the frame", name)
+						}
+						continue
+					}
+					whole := strings.HasSuffix(row, full) || strings.HasSuffix(row, short)
+					switch {
+					case tw >= 40 && !whole:
+						t.Fatalf("%s: drawn row %q does not end with %q or %q", name, row, full, short)
+					case !whole && (strings.Contains(row, "quota") || strings.Contains(row, "q ") || strings.Contains(row, "over")):
+						t.Fatalf("%s: drawn row %q has a cut gauge", name, row)
+					}
+					if tw >= 40 {
+						lay := m.layout()
+						if got := cellWidth(m.statusRow(lay)); got > lay.ContentW {
+							t.Fatalf("%s: statusRow is %d cells, the bar is %d", name, got, lay.ContentW)
+						}
+					}
 				}
 			}
 		}
+	}
+}
+
+// TestStatusBarQuotaGaugeShrinksWarning: entry point Model.statusRow. At a width
+// where the narrowest left rung plus a long warning plus the gauge would be wider
+// than the bar, the warning is cut with the truncation glyph and the gauge keeps
+// its full text. Without a warning the row is as wide as it was.
+func TestStatusBarQuotaGaugeShrinksWarning(t *testing.T) {
+	m := gaugeModel(false, QuotaGauge{Show: true, Window: "7d", Percent: 82})
+	m.status.Warnings = []string{"wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww"}
+	lay := Layout{TermW: 54, ContentW: 50, Pad: 2}
+	row := m.statusRow(lay)
+	if !strings.HasSuffix(row, "quota 7d 82%") {
+		t.Errorf("row %q does not end with the whole gauge", row)
+	}
+	if !strings.Contains(row, m.gly.Trunc) {
+		t.Errorf("row %q: want the warning cut with %q", row, m.gly.Trunc)
+	}
+	if cellWidth(row) > lay.ContentW {
+		t.Errorf("row is %d cells, the bar is %d: %q", cellWidth(row), lay.ContentW, row)
 	}
 }
 

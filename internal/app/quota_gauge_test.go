@@ -14,6 +14,7 @@ package app
 import (
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -170,6 +171,65 @@ func TestQuotaGaugeFollowsModelChange(t *testing.T) {
 	m, _ = frameWith(m, h.c.snapshot(), n)
 	if !strings.Contains(m.View(), "quota 7d 25%") {
 		t.Errorf("gauge not back on main:\n%s", m.View())
+	}
+}
+
+// TestSetMainEndpointDoesNotReadLedgerOnCallerGoroutine: entry point
+// App.SetMainEndpoint, which the TUI calls on its update loop. The ledger read is
+// held by quotaReadHook. SetMainEndpoint must still return, the ModelChangedMsg
+// must be delivered while the read is held, and the gauge must arrive only after
+// the hook is released. A synchronous read would block SetMainEndpoint on the hook.
+func TestSetMainEndpointDoesNotReadLedgerOnCallerGoroutine(t *testing.T) {
+	h := newHookEnv(t, &seqProvider{steps: []*scriptProvider{answerStep("ok", hookUsage1)}}, &seqProvider{})
+	h.a.cfg.Provider.Quotas = map[string][]config.Quota{"main": gaugeQuotas}
+	h.a.SetGetenv(getenvKey)
+	h.submit()
+	if err := h.a.SetMainEndpoint("fb"); err != nil {
+		t.Fatalf("SetMainEndpoint(fb): %v", err)
+	}
+	n := len(h.c.snapshot())
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	releaseOnce := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(releaseOnce) // never leave the read goroutine held if the test fails
+	h.a.quotaReadHook = func() {
+		select {
+		case <-entered:
+		default:
+			close(entered)
+		}
+		<-release
+	}
+
+	returned := make(chan error, 1)
+	go func() { returned <- h.a.SetMainEndpoint("main") }()
+	select {
+	case err := <-returned:
+		if err != nil {
+			t.Fatalf("SetMainEndpoint(main): %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("SetMainEndpoint did not return while the ledger read was held: it reads the ledger on its caller's goroutine")
+	}
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the ledger read never started")
+	}
+	waitForMsgAfter[tui.ModelChangedMsg](t, h.c, n-1, 2*time.Second)
+	if gs := quotaGauges(h.c.snapshot()[n:]); len(gs) != 0 {
+		t.Fatalf("gauge delivered while the read was held: %#v", gs)
+	}
+
+	releaseOnce()
+	waitForMsgAfter[tui.QuotaGaugeMsg](t, h.c, n-1, 2*time.Second)
+	after := h.c.snapshot()[n:]
+	mi := firstMsgIndex(after, func(m any) bool { _, ok := m.(tui.ModelChangedMsg); return ok })
+	gi := firstMsgIndex(after, func(m any) bool { _, ok := m.(tui.QuotaGaugeMsg); return ok })
+	if mi < 0 || gi < mi {
+		t.Errorf("ModelChangedMsg at %d, QuotaGaugeMsg at %d; want the gauge after the clear", mi, gi)
 	}
 }
 

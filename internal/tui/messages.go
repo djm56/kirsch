@@ -206,7 +206,9 @@ type SessionUsageMsg struct {
 // The status bar draws it on the right, after any warnings: "quota 7d 82%", or
 // "over quota 7d 112%" at 100% or more. Percent below 80 is muted, 80 to 99 is the
 // warning style and 100 and above the error style; the words carry the state when
-// colour is off. It never blocks a request.
+// colour is off. When the full text cannot fit beside the narrowest left rung it is
+// the short form "q 82%" or "over 112%", and it is never drawn cut. It never blocks
+// a request.
 type QuotaGauge struct {
 	Show    bool   // false draws nothing: no quota on the main endpoint, or the ledger could not be read
 	Window  string // the fullest quota's window: "5h", "7d" or "month"
@@ -216,7 +218,8 @@ type QuotaGauge struct {
 // QuotaGaugeMsg replaces the status bar's quota gauge. internal/app sends it after
 // each model call is recorded in the ledger, after a /model switch (or an agent
 // change that moves the main endpoint) and on resume, and only when the main
-// endpoint has a quota. A ModelChangedMsg clears the gauge, so the one that follows
+// endpoint has a quota. The one after a /model switch or an agent change is read on
+// its own goroutine and queued behind the ModelChangedMsg. A ModelChangedMsg clears the gauge, so the one that follows
 // it is the new endpoint's.
 type QuotaGaugeMsg struct {
 	Gauge QuotaGauge

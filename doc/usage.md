@@ -781,17 +781,37 @@ warnings, shows the fullest of its quotas: the one with the highest percent used
 | `over quota month 112%` | A quota is at 100% or more. |
 
 It is muted below 80%, in the warning colour from 80% and in the error colour
-from 100%. With colour off the words `over quota` still tell you. It shows at
-every width and is never dropped, so on a narrow terminal the model name and the
-token count give way to it. With no quota on the main endpoint, nothing is shown.
+from 100%. With colour off the words `over quota` still tell you. It is never
+drawn cut, and on a narrow terminal the other parts give way to it, in this order:
+the token count, the grants and the agent on the left, then a warning on the right,
+which is shortened with `…` (it is left out when less than two columns remain for
+it). When the full text does not fit beside the narrowest left part, the gauge is
+the short form: `q 82%`, or `over 112%` from 100%. Below the 40-column minimum, where
+even that does not fit, it is left out, and the state and `offline` stay. With no
+quota on the main endpoint, nothing is shown.
 
-The gauge follows the main endpoint: switching with `/model` shows the new
-endpoint's gauge, or none when it has no quota. It is worked out from the ledger
-when a session starts or resumes, after each model call is recorded and after
-`/model`; it is not re-read on a timer. A 5-hour window that has run out reads
-the same until the next call, and a call that moves it past 80% or 100% shows
-straight away. If the ledger cannot be read, the gauge is hidden and the reason
-is logged.
+The gauge follows the main endpoint: switching with `/model`, or with an agent that
+moves the main endpoint, shows the new endpoint's gauge, or none when it has no
+quota. It is worked out from the ledger when a session starts or resumes, after
+each model call is recorded and after `/model`; it is not re-read on a timer. A
+5-hour window that has run out reads the same until the next call, and a call that
+moves it past 80% or 100% shows straight away. If the ledger cannot be read, the
+gauge is hidden and the reason is logged.
+
+Each of those reads goes through the whole ledger file, which holds about 32 days
+of calls, so its cost grows with the file and not with the calls in the window
+(lines older than the earliest window are skipped without being fully decoded). It
+runs in one of three places:
+
+- After a recorded call, on the goroutine that runs the turn, beside the write to
+  the ledger.
+- After `/model` or an agent switch, on a goroutine of its own, so the screen does
+  not wait for it: the new endpoint's gauge appears when the read is done, just
+  after the status bar clears the old one.
+- For `/status`, in the screen's update loop, as the command runs. This one waits:
+  `/status` can pause for as long as the read takes.
+
+At start and on resume the read is made as Kirsch starts up, before any turn.
 
 `/status` adds a `quota` part with one entry for each quota of the main endpoint:
 the window, what has been used of the limit, the unit and the percent, with

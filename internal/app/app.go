@@ -559,6 +559,10 @@ type App struct {
 	// sendFn overrides delivery. Tests set it; production leaves it nil and
 	// goes through program.Send.
 	sendFn func(any)
+	// quotaReadHook, when set, is called by mainQuotaUse just before it reads the
+	// quota ledger. Tests set it to hold a read where it is, to show which goroutine
+	// made it; production leaves it nil.
+	quotaReadHook func()
 	// out is the queue every message for the TUI goes through, in the order it
 	// was enqueued (see outbox).
 	out outbox
@@ -2435,12 +2439,37 @@ func (a *App) setMain(name, modelID string) error {
 	// opMu is held, so NewSession cannot bump the generation under us: the
 	// message is fenced to the generation read here.
 	// The quota gauge follows the model change: the TUI clears the old endpoint's
-	// on ModelChangedMsg, and the new endpoint's is sent when it has a quota. This
-	// reads the quota ledger once, on the caller's goroutine, as /status does.
-	msgs := []tea.Msg{a.modelChangedMsg(name), a.onboardingRefreshMsg(name)}
-	msgs = append(msgs, a.quotaGaugeMsgsNow()...)
-	a.sendAsyncSequenceFenced(a.currentGen(), msgs)
+	// on ModelChangedMsg, and the new endpoint's is sent when it has a quota. The
+	// ledger is read on a goroutine of its own, not here: this runs on the TUI's
+	// update loop, and the read scans the whole file. The gauge is queued behind
+	// the messages below, so it arrives after the clear.
+	gen := a.currentGen()
+	a.sendAsyncSequenceFenced(gen, []tea.Msg{a.modelChangedMsg(name), a.onboardingRefreshMsg(name)})
+	a.sendQuotaGaugeAsync(gen, name)
 	return nil
+}
+
+// sendQuotaGaugeAsync reads the quota ledger on a new goroutine and queues the
+// resulting gauge, fenced to gen, for the status bar. It returns at once and never
+// blocks on the ledger, so a caller on the TUI's update loop (/model, an agent
+// switch) may call it. The caller queues its ModelChangedMsg first: the outbox is
+// in order, so the gauge, queued after the read, arrives after the clear.
+//
+// endpoint is the main endpoint the caller switched to. If main has changed again
+// by the time the read is done, the gauge is dropped: the later switch sends its
+// own, and this one would show the wrong endpoint's figure after that switch's clear.
+// A switch between that check and the queueing is not excluded; the later switch's
+// own gauge follows, so the bar corrects at once.
+//
+// A main endpoint with no quota sends nothing (see quotaGaugeMsgs).
+func (a *App) sendQuotaGaugeAsync(gen uint64, endpoint string) {
+	go func() {
+		msgs := a.quotaGaugeMsgsNow()
+		if len(msgs) == 0 || a.mainEndpoint() != endpoint {
+			return
+		}
+		a.sendAsyncSequenceFenced(gen, msgs)
+	}()
 }
 
 // modelChangedMsg builds the status-bar update for endpoint name: the model it
@@ -4520,7 +4549,10 @@ func (a *App) mainQuotaUse(root string) ([]quotaUse, error) {
 		return nil, nil
 	}
 	now := time.Now()
-	// Read only as far back as the earliest window starts.
+	// Entries older than the earliest window start are skipped without being fully
+	// decoded; every line of the file is still scanned (see session.readQuotaFile),
+	// so the cost grows with the size of the ledger, which the prune bounds to about
+	// a month of calls, not with the calls inside the windows.
 	since := now
 	for _, q := range qs {
 		start, err := session.QuotaWindowStart(q.Window, now, time.Local)
@@ -4530,6 +4562,9 @@ func (a *App) mainQuotaUse(root string) ([]quotaUse, error) {
 		if start.Before(since) {
 			since = start
 		}
+	}
+	if a.quotaReadHook != nil {
+		a.quotaReadHook()
 	}
 	entries, err := session.ReadQuota(root, since)
 	if err != nil {

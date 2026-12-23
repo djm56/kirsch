@@ -631,8 +631,9 @@ var knownUnfenced = map[string]string{
 var fencedCallers = map[string][]string{
 	"App.Submit":                {"gen", "currentGen()"},
 	"App.ClearGrants":           {"currentGen()"},
-	"App.setMain":               {"currentGen()"}, // the body of SetMainEndpoint and SetMainModel
-	"App.sendAgentChange":       {"currentGen()"},
+	"App.setMain":               {"gen"}, // the body of SetMainEndpoint and SetMainModel; gen is currentGen() read under opMu
+	"App.sendAgentChange":       {"gen"}, // gen is currentGen(), read once for the agent and endpoint messages and the gauge
+	"App.sendQuotaGaugeAsync":   {"gen"}, // the quota gauge after /model or an agent switch (m7-d9); its goroutine queues behind the caller's messages
 	"App.SetPatchLevel":         {"currentGen()"},
 	"App.NewSession":            {"currentGen()"},
 	"App.RunTurn":               {"gen"},

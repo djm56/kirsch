@@ -123,6 +123,55 @@ func TestQuotaTornAndInvalidLinesSkipped(t *testing.T) {
 	}
 }
 
+// TestQuotaReadOutOfOrderLines: lines out of time order (a wrong clock wrote
+// them) are all considered. An old line before, between and after new ones is
+// skipped on its own and never ends the read, and the result is exactly what a
+// full decode of every line, filtered by since, gives, in file order.
+func TestQuotaReadOutOfOrderLines(t *testing.T) {
+	root := t.TempDir()
+	line := func(ts, ep string, in int) string {
+		return `{"time":"` + ts + `","endpoint":"` + ep + `","input":` + string(rune('0'+in)) + `,"output":0,"cache_read":0,"cache_write":0}`
+	}
+	body := strings.Join([]string{
+		line("2026-12-20T10:00:00Z", "a", 1), // old
+		line("2026-12-23T10:00:00Z", "a", 2), // new
+		line("2026-12-01T10:00:00Z", "a", 3), // old, after a new one
+		line("2027-01-05T10:00:00Z", "a", 4), // in the future: kept, the sums leave it out
+		`not json at all`,
+		line("2026-12-22T10:00:00Z", "a", 5),        // exactly the cut-off
+		line("2026-12-21T23:59:59Z", "a", 6),        // just before it
+		`{"time":"2026-12-23T09:00:00Z","input":7}`, // new, but no endpoint
+		line("2026-12-23T08:00:00Z", "b", 8),        // new, earlier than line 2
+	}, "\n") + "\n"
+	if err := os.WriteFile(QuotaPath(root), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	since := at(t, "2026-12-22T10:00:00Z")
+	got, err := ReadQuota(root, since)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The reference: decode every line in full, then filter.
+	var want []QuotaEntry
+	for _, l := range strings.Split(strings.TrimSpace(body), "\n") {
+		var e QuotaEntry
+		if json.Unmarshal([]byte(l), &e) == nil && !e.Time.IsZero() && e.Endpoint != "" && !e.Time.Before(since) {
+			want = append(want, e)
+		}
+	}
+	if len(want) != 4 {
+		t.Fatalf("fixture: reference has %d entries, want 4", len(want))
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %d entries %+v, want %d %+v", len(got), got, len(want), want)
+	}
+	for i := range want {
+		if !got[i].Time.Equal(want[i].Time) || got[i].Endpoint != want[i].Endpoint || got[i].Tokens() != want[i].Tokens() {
+			t.Errorf("entry %d = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+}
+
 // TestQuotaPrune: an old first line triggers a rewrite that drops entries older
 // than 32 days and unparseable lines, keeps the rest in order, and keeps the new
 // entry. A first line only a little past 32 days does not trigger one.

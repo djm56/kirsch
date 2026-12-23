@@ -1101,8 +1101,11 @@ status+composer     unchanged, still live                    muted       248  #a
   reads `quota 7d 82%`: the window and the percent used of the fullest quota. From 100% it reads
   `over quota 7d 112%`. It is `muted` below 80%, `warning` from 80% and `error` from 100%, and
   the words carry the state with colour off, so every screen here, which sets no quota, is
-  unchanged. It is on the right like a warning, so no width drops it; the left segment narrows
-  to make room (`TestStatusBarQuotaGaugeNarrowWidths`). `/status` adds a `quota` part, one entry
+  unchanged. It is on the right like a warning and is never drawn cut: the left segment narrows
+  to make room, then a warning beside it is shortened with `⋯`, then the gauge takes its short
+  form (`q 82%`, `over 112%`), and below 40 columns, where that does not fit, it is left out. The
+  test draws the whole frame at widths 30 to 200, with and without a 32-cell warning
+  (`TestStatusBarQuotaGaugeNarrowWidths`). `/status` adds a `quota` part, one entry
   per quota, with `over quota` at 100% or more (`TestStatusCommandRendersQuotaPart`).
 
 ---

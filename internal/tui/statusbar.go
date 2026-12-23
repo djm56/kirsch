@@ -18,7 +18,7 @@ type Status struct {
 	ContextWindow   int        // model max context in tokens; 0 means unknown
 	Warnings        []string   // persistent conditions, never transient errors
 	Offline         bool       // offline mode is on; the status bar shows the word "offline" on every rung, after the patches
-	Quota           QuotaGauge // the main endpoint's fullest quota; drawn on the right, after the warnings, at every width (m7-d9)
+	Quota           QuotaGauge // the main endpoint's fullest quota; drawn on the right, after the warnings, whole, at every supported width (m7-d9)
 
 	// Session totals from the status bar's perspective (wide layout).
 	SessionTokensIn     int
@@ -59,12 +59,18 @@ const outputReserve = 4096
 // Narrower than the wide layout no token figure is shown. The per-call figure
 // (Status.Tokens) is never a fallback once session totals exist.
 //
-// Warnings are never dropped: at narrow widths they are the entire reason the
-// bar exists. ui-spec §2.3.
+// Warnings are never dropped from a bar that has no quota gauge: at narrow widths
+// they are the entire reason the bar exists. ui-spec §2.3.
 //
 // Status.Quota, the quota gauge (m7-d9), is the last item of the right segment,
-// after the warnings and the context figure, and is never dropped either: at every
-// width the left ladder gives way to it. See quotaGauge for its text and styles.
+// after the warnings and the context figure. The left ladder gives way to it first.
+// When even the narrowest left rung does not fit beside it, the warnings part is cut
+// with the truncation glyph to the room left (and dropped when under the glyph plus
+// one cell is left), so the gauge is never the end of a row that View cuts. When the
+// full gauge does not fit beside the narrowest rung, it is the short form ("q 82%");
+// when that does not fit either, which is below the 40-column minimum, it is
+// dropped, and the rung, which holds "offline", is kept. See quotaGauge for the
+// text and styles.
 func (m Model) statusRow(lay Layout) string {
 	dot := " " + m.gly.Bullet + " "
 
@@ -87,34 +93,24 @@ func (m Model) statusRow(lay Layout) string {
 		budgetPlain = fmt.Sprintf("context %d%% full", pct)
 	}
 
-	rightPlain := warnPlain
-	rightStyled := warn
+	// restPlain and restStyled are the warnings and the context figure: the part of
+	// the right segment before the quota gauge, and the part that gives way to it.
+	restPlain := warnPlain
+	restStyled := warn
 	if budgetPlain != "" {
-		if rightPlain != "" {
-			rightPlain += "  " + budgetPlain
-			rightStyled += "  " + m.sty.Warning(budgetPlain)
+		if restPlain != "" {
+			restPlain += "  " + budgetPlain
+			restStyled += "  " + m.sty.Warning(budgetPlain)
 		} else {
-			rightPlain = budgetPlain
-			rightStyled = m.sty.Warning(budgetPlain)
+			restPlain = budgetPlain
+			restStyled = m.sty.Warning(budgetPlain)
 		}
 	}
-	// The quota gauge is last on the right, so it is never dropped and the left
-	// segment gives way to it, as it does for a warning.
-	if gaugePlain, gaugeStyled := m.quotaGauge(); gaugePlain != "" {
-		if rightPlain != "" {
-			rightPlain += "  " + gaugePlain
-			rightStyled += "  " + gaugeStyled
-		} else {
-			rightPlain = gaugePlain
-			rightStyled = gaugeStyled
-		}
-	}
-
-	// Build the left segment at descending detail until it fits.
-	leftBudget := lay.ContentW - cellWidth(rightPlain)
-	if rightPlain != "" {
-		leftBudget-- // at least one space between segments
-	}
+	// The quota gauge is last on the right. The left segment gives way to it as it
+	// does for a warning, and when even the narrowest left rung leaves too little
+	// room, the warnings part gives way to it too (see the fit step below).
+	gaugePlain, gaugeStyled := m.quotaGauge(false)
+	rightPlain, rightStyled := joinRight(restPlain, restStyled, gaugePlain, gaugeStyled)
 
 	type variant struct{ plain, styled string }
 
@@ -235,12 +231,54 @@ func (m Model) statusRow(lay Layout) string {
 		})
 	}
 
+	// Pick the first left rung that fits beside the whole right segment.
+	leftBudget := lay.ContentW - cellWidth(rightPlain)
+	if rightPlain != "" {
+		leftBudget-- // at least one space between segments
+	}
 	chosen := candidates[len(candidates)-1]
+	fits := false
 	for _, c := range candidates {
 		if cellWidth(c.plain) <= leftBudget {
-			chosen = c
+			chosen, fits = c, true
 			break
 		}
+	}
+
+	// No rung fits beside the right segment, so the narrowest one is used, and the
+	// row would be wider than the bar. View cuts every row from its end, and the
+	// gauge is the end of the row, so a cut would take the gauge or part of its
+	// number. So the right segment is made to fit the narrowest rung instead, in
+	// this order, and only when a gauge is shown (a row with no gauge is as it was):
+	//   1. the gauge keeps its full text when it fits beside the rung at all;
+	//   2. the warnings part takes what is left, cut to that room with the
+	//      truncation glyph, and dropped when under the glyph plus one cell is left;
+	//   3. when the full gauge does not fit, its short form, "q 82%" or "over 112%";
+	//   4. when even that does not fit beside the narrowest rung, no gauge: the
+	//      rung, which holds the state and "offline", is the one thing never given
+	//      up. That is narrower than any supported terminal (40 columns, ui-spec §1).
+	// The gauge is never drawn cut.
+	if !fits && gaugePlain != "" {
+		avail := lay.ContentW - cellWidth(chosen.plain) - 1 // the whole right segment
+		if cellWidth(gaugePlain) > avail {
+			gaugePlain, gaugeStyled = m.quotaGauge(true)
+		}
+		if cellWidth(gaugePlain) > avail {
+			gaugePlain, gaugeStyled = "", ""
+		}
+		room := avail
+		if gaugePlain != "" {
+			room = avail - cellWidth(gaugePlain) - 2 // the two spaces before the gauge
+		}
+		if restPlain != "" && cellWidth(restPlain) > room {
+			if room >= cellWidth(m.gly.Trunc)+1 {
+				restPlain = truncEnd(restPlain, room, m.gly.Trunc)
+				restStyled = truncEnd(restStyled, room, m.gly.Trunc)
+			} else {
+				restPlain, restStyled = "", ""
+			}
+		}
+		rightPlain, rightStyled = joinRight(restPlain, restStyled, gaugePlain, gaugeStyled)
 	}
 	if rightStyled == "" {
 		return chosen.styled
@@ -262,12 +300,28 @@ const (
 	quotaShownMax = 999
 )
 
+// joinRight joins the right segment's two parts, the warnings part and the quota
+// gauge, with two spaces between them when both are there. Either may be empty.
+func joinRight(restPlain, restStyled, gaugePlain, gaugeStyled string) (plain, styled string) {
+	switch {
+	case restPlain == "":
+		return gaugePlain, gaugeStyled
+	case gaugePlain == "":
+		return restPlain, restStyled
+	}
+	return restPlain + "  " + gaugePlain, restStyled + "  " + gaugeStyled
+}
+
 // quotaGauge returns the gauge's plain and styled text, or two empty strings when
 // no gauge is shown. The text is "quota 7d 82%"; at 100% or more it is "over quota
 // 7d 112%", so the state reads with colour off as well. The style is muted below
 // 80%, the warning style from 80% and the error style from 100%. A percent above
 // 999 is drawn "999%+". The width is the same in every style (ui-spec §12).
-func (m Model) quotaGauge() (plain, styled string) {
+//
+// With short set it is the short form, used only when the full text cannot fit
+// beside the narrowest left rung: "q 82%", and "over 112%" from 100%. It drops the
+// window and keeps the percent whole, and the state still reads in the words.
+func (m Model) quotaGauge(short bool) (plain, styled string) {
 	q := m.status.Quota
 	if !q.Show {
 		return "", ""
@@ -280,15 +334,19 @@ func (m Model) quotaGauge() (plain, styled string) {
 	if pct > quotaShownMax {
 		shown = fmt.Sprintf("%d%%+", quotaShownMax)
 	}
+	label, overLabel := "quota "+q.Window, "over quota "+q.Window
+	if short {
+		label, overLabel = "q", "over"
+	}
 	switch {
 	case pct >= quotaOverPercent:
-		plain = fmt.Sprintf("over quota %s %s", q.Window, shown)
+		plain = overLabel + " " + shown
 		return plain, m.sty.Error(plain)
 	case pct >= quotaWarnPercent:
-		plain = fmt.Sprintf("quota %s %s", q.Window, shown)
+		plain = label + " " + shown
 		return plain, m.sty.Warning(plain)
 	}
-	plain = fmt.Sprintf("quota %s %s", q.Window, shown)
+	plain = label + " " + shown
 	return plain, m.sty.Muted(plain)
 }
 

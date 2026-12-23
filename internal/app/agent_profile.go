@@ -690,15 +690,23 @@ func (a *App) agentChangedMsg() tui.AgentChangedMsg {
 // sendAgentChange tells the TUI the profile changed, and the endpoint too when it
 // is not before. The messages are fenced to the generation read here, as
 // SetMainEndpoint's are.
+//
+// The TUI clears the quota gauge on ModelChangedMsg; the new endpoint's follows
+// when it has a quota. It is read on a goroutine of its own and queued behind the
+// clear (sendQuotaGaugeAsync), so this, which runs on the TUI's update loop, does
+// not read the ledger.
 func (a *App) sendAgentChange(before string) {
 	msgs := []tea.Msg{a.agentChangedMsg()}
-	if after := a.mainEndpoint(); after != before {
+	after := a.mainEndpoint()
+	changed := after != before
+	if changed {
 		msgs = append(msgs, a.modelChangedMsg(after), a.onboardingRefreshMsg(after))
-		// The TUI clears the quota gauge on ModelChangedMsg; the new endpoint's
-		// follows when it has a quota.
-		msgs = append(msgs, a.quotaGaugeMsgsNow()...)
 	}
-	a.sendAsyncSequenceFenced(a.currentGen(), msgs)
+	gen := a.currentGen()
+	a.sendAsyncSequenceFenced(gen, msgs)
+	if changed {
+		a.sendQuotaGaugeAsync(gen, after)
+	}
 }
 
 // restoreAgentChoice sets the profile from the last agent_changed event of the
