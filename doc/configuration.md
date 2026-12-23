@@ -249,8 +249,9 @@ names the setting and the endpoint, unless you give `--model`.
 `kirsch --offline --model local` works with the built-in default left alone:
 `--model` names the main for the whole run, and Kirsch does not check the configured
 main when `--model` is given. The configured main never comes into use in that run.
-`/agent none`, `/reload`, `/new` and resuming a session keep the `--model` endpoint,
-and a resumed session whose log names a remote endpoint stays on it too. The
+`/agent none`, `/reload`, `/new` and resuming a session keep the `--model` endpoint.
+A resumed session whose log names a remote endpoint does not go back to that
+endpoint: it stays on the `--model` endpoint. The
 `--model` endpoint has to be one offline mode allows, and `compact`, `quick` and
 `fallback` still have to be on loopback endpoints: `--model` does not excuse a
 remote one of those.

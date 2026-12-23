@@ -8,7 +8,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 )
 
 // offlineLocalConfig is a global config whose main endpoint "lm" is on loopback
@@ -71,11 +70,17 @@ func TestRunOfflineRefusesAtStart(t *testing.T) {
 
 // TestRunOfflineModelFlagStart: entry point run with no subcommand, against a real
 // repository (D-m7-d6-model-flag-suffices). With offline on and the built-in remote
-// default as the configured main, --model naming a loopback endpoint passes the
-// offline start check: whatever the run returns afterwards (there is no terminal
-// in a test), it is not an offline refusal. The same config with no --model is
-// refused naming [provider].default (the control), and --model with a remote
-// compact is refused naming [models].compact.
+// default as the configured main, the rows here are starts that offline mode
+// refuses before the TUI is built, so run returns at once. The control, no --model,
+// is refused naming [provider].default. With --model naming a loopback endpoint the
+// configured main is not named: a remote compact is refused naming
+// [models].compact instead, which shows --model reaches CheckOffline in cmd.
+//
+// The passing start (--model loopback, remote default, no refusal) is not tested
+// here: it would build a Bubble Tea program, which can open the real terminal and
+// wait for keys. It is covered at the seam that decides it, in
+// internal/app/offline_test.go (TestOfflineModelFlag, which calls
+// SetStartupMainEndpoint and then CheckOffline).
 func TestRunOfflineModelFlagStart(t *testing.T) {
 	repo := gitRepoOrSkip(t)
 	// lm is on loopback; [provider].default is left at its remote built-in.
@@ -84,9 +89,8 @@ func TestRunOfflineModelFlagStart(t *testing.T) {
 		name        string
 		config      string
 		args        []string
-		wantRefusal string // "" means the offline check must pass
+		wantRefusal string
 	}{
-		{"--model loopback, remote default", base, []string{"--model=lm"}, ""},
 		{"no --model, remote default", base, nil, "[provider].default"},
 		{"--model loopback, remote compact", base + "\n[models]\ncompact = \"anthropic\"\n", []string{"--model=lm"}, "[models].compact"},
 	} {
@@ -94,22 +98,7 @@ func TestRunOfflineModelFlagStart(t *testing.T) {
 			cfgHome := isolatedEnv(t)
 			writeUserConfig(t, cfgHome, tc.config)
 			var stdout, stderr bytes.Buffer
-			done := make(chan error, 1)
-			go func() {
-				done <- run(append([]string{"--workspace", repo}, tc.args...), &stdout, &stderr)
-			}()
-			var err error
-			select {
-			case err = <-done:
-			case <-time.After(20 * time.Second):
-				t.Fatal("run did not return: the start passed the offline check and the TUI is waiting")
-			}
-			if tc.wantRefusal == "" {
-				if err != nil && strings.Contains(err.Error(), "offline:") {
-					t.Errorf("run = %v, want no offline refusal", err)
-				}
-				return
-			}
+			err := run(append([]string{"--workspace", repo}, tc.args...), &stdout, &stderr)
 			if err == nil || !strings.Contains(err.Error(), "offline:") || !strings.Contains(err.Error(), tc.wantRefusal) {
 				t.Errorf("run = %v, want an offline refusal naming %s", err, tc.wantRefusal)
 			}
