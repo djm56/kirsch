@@ -142,8 +142,10 @@ func AppendQuota(root string, e QuotaEntry, now time.Time) error {
 }
 
 // quotaNeedsPrune reports whether the ledger at path should be rewritten: its
-// first line is older than quotaKeep+quotaPruneSlack before now, or is not a
-// parseable entry. A missing or empty file needs none.
+// first line is older than quotaKeep+quotaPruneSlack before now, is stamped more
+// than quotaPruneSlack after now (a clock that was ahead when it was written;
+// without this the file would grow unpruned until wall time caught up), or is not
+// a parseable entry. A missing or empty file needs none.
 func quotaNeedsPrune(path string, now time.Time) bool {
 	f, err := os.Open(path) // #nosec G304 -- fixed basename under the state root
 	if err != nil {
@@ -161,15 +163,27 @@ func quotaNeedsPrune(path string, now time.Time) bool {
 	if json.Unmarshal(line, &e) != nil || e.Time.IsZero() {
 		return true
 	}
-	return e.Time.Before(now.Add(-(quotaKeep + quotaPruneSlack)))
+	return e.Time.Before(now.Add(-(quotaKeep + quotaPruneSlack))) ||
+		e.Time.After(now.Add(quotaPruneSlack))
 }
 
 // pruneQuota rewrites the ledger at path keeping the parseable entries not older
-// than quotaKeep before now. The caller holds the ledger lock.
+// than quotaKeep before now and not stamped more than quotaPruneSlack after now.
+// A line stamped further ahead than that is a clock error and is dropped: kept, it
+// would trigger a rewrite on every append until wall time passed it. (The sums
+// already leave a line stamped after now out of every window.) A line stamped
+// ahead by less than the slack is kept. The caller holds the ledger lock.
 func pruneQuota(path string, now time.Time) error {
-	entries, err := readQuotaFile(path, now.Add(-quotaKeep))
+	all, err := readQuotaFile(path, now.Add(-quotaKeep))
 	if err != nil {
 		return err
+	}
+	latest := now.Add(quotaPruneSlack)
+	entries := all[:0:0]
+	for _, e := range all {
+		if !e.Time.After(latest) {
+			entries = append(entries, e)
+		}
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(path), "quota.jsonl.tmp-*") // 0600
 	if err != nil {

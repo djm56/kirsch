@@ -181,6 +181,47 @@ func TestQuotaPrune(t *testing.T) {
 			t.Error("ledger was rewritten inside the slack")
 		}
 	})
+
+	t.Run("future first line triggers a rewrite that drops future lines", func(t *testing.T) {
+		root := t.TempDir()
+		// Stamped 3 days ahead (a clock that was wrong): past the one-day slack, so
+		// the file is pruned and the line is dropped; a line ahead by less than the
+		// slack, later in the file, is kept.
+		body := line(now.Add(3*24*time.Hour), "future") + line(now.Add(-time.Hour), "keep") +
+			line(now.Add(12*time.Hour), "near")
+		if err := os.WriteFile(QuotaPath(root), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := AppendQuota(root, QuotaEntry{Time: now, Endpoint: "new", Input: 1}, now); err != nil {
+			t.Fatal(err)
+		}
+		got, _ := ReadQuota(root, time.Time{})
+		var names []string
+		for _, e := range got {
+			names = append(names, e.Endpoint)
+		}
+		if strings.Join(names, ",") != "keep,near,new" {
+			t.Errorf("after prune = %v, want keep,near,new", names)
+		}
+	})
+
+	t.Run("first line slightly in the future: no rewrite", func(t *testing.T) {
+		root := t.TempDir()
+		body := line(now.Add(12*time.Hour), "ahead") + line(now.Add(-time.Hour), "keep")
+		if err := os.WriteFile(QuotaPath(root), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if quotaNeedsPrune(QuotaPath(root), now) {
+			t.Error("quotaNeedsPrune = true for a first line 12h ahead")
+		}
+		if err := AppendQuota(root, QuotaEntry{Time: now, Endpoint: "new", Input: 1}, now); err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := os.ReadFile(QuotaPath(root))
+		if !strings.HasPrefix(string(raw), body) {
+			t.Error("ledger was rewritten for a first line under a day ahead")
+		}
+	})
 }
 
 // jsonLine is one ledger line for a test fixture.

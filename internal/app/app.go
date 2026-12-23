@@ -3410,9 +3410,13 @@ func (a *App) RunTurn(ag *agent.Agent, conv *agent.Conversation, userText string
 			// One call per event: the event's messages enter the outbox
 			// together and in order, behind everything sent before them.
 			a.sendAsyncSequenceFenced(gen, a.turnEventMsgs(ev, &textBlock, &thinkingBlock, callIDs, answeredModel(ag.Model, compParams.modelID), &cutOff, ag.MaxTokens))
-			// The quota ledger comes after the event is queued, so it cannot delay
-			// what the user sees. The call is counted against the endpoint that
-			// served it: main, or the fallback when main failed.
+			// The quota ledger comes after the event is queued, so the append
+			// does not hold up the usage display. It does run on this turn
+			// goroutine, after the call's stream has ended: under lock contention
+			// it can delay the turn's next step (a tool run, the next model
+			// request or the turn's end) by up to about 1s. The call is counted
+			// against the endpoint that served it: main, or the fallback when
+			// main failed.
 			if ev.Type == agent.EventUsage && ev.Usage != nil {
 				a.recordQuotaCall(*ev.Usage, answeredEndpoint(ag.Model, mainName))
 			}
@@ -4431,16 +4435,20 @@ func answeredEndpoint(m agent.Model, configured string) string {
 }
 
 // recordQuotaCall appends one model call to the quota ledger under endpoint, the
-// endpoint that actually served it. It runs after the call's usage is known and
-// never blocks the request: the call has already been made and its reply is
-// streaming or done, so the worst the ledger can add is the lock wait of
-// session.AppendQuota (about 1s under contention, the same as usage.json's).
+// endpoint that actually served it. It runs on the turn goroutine after the call's
+// stream has ended and its usage event is queued. It never refuses or cancels a
+// request, but under lock contention the lock wait of session.AppendQuota (about
+// 1s, beside the same wait for usage.json) can delay the turn's next step: a tool
+// run, the next model request, or the turn's end.
 //
-// Every call is recorded whether or not a quota is configured, so `kirsch usage`
-// shows history from the first call, and a call that reported no tokens still
-// counts as a request. A write that fails is logged at Warn and dropped; the turn
-// is not affected. With no layout (no state root) or no endpoint name nothing is
-// written: an entry that no endpoint owns counts toward no quota.
+// Every call that completed and reported usage is recorded whether or not a quota
+// is configured, so `kirsch usage` shows history from the first call. A call that
+// failed or was cancelled, or whose stream sent no usage event, is not recorded.
+// A usage event whose payload is all zeros is still recorded for a turn call (as
+// one request with no tokens); a compaction summary with all-zero usage is not
+// (see recordCompactionQuota). A write that fails is logged at Warn and dropped;
+// the turn is not affected. With no layout (no state root) or no endpoint name
+// nothing is written: an entry that no endpoint owns counts toward no quota.
 func (a *App) recordQuotaCall(usage agent.Usage, endpoint string) {
 	if endpoint == "" {
 		return
