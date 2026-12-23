@@ -2,9 +2,12 @@ package app
 
 import (
 	"errors"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
+
+	"golang.org/x/net/http/httpproxy"
 
 	"github.com/djm56/kirsch/internal/config"
 	"github.com/djm56/kirsch/internal/provider"
@@ -103,12 +106,165 @@ func TestMayCallEndpoint(t *testing.T) {
 		{"http://10.0.0.5/v1", true, false},
 		{"", true, false},
 		{"not a url", true, false},
+		// Go's proxy exemption matches only the lowercase "localhost", so these
+		// would be sent to HTTP_PROXY: offline refuses them, offline off does not.
+		{"http://LOCALHOST:11434/v1", true, false},
+		{"http://Localhost:11434/v1", true, false},
+		{"http://localHost:11434/v1", true, false},
+		{"https://LOCALHOST/v1", true, false},
+		{"http://LOCALHOST:11434/v1", false, true},
+		{"http://Localhost:11434/v1", false, true},
+		{"http://localHost:11434/v1", false, true},
 	} {
 		got := MayCallEndpoint(tc.offline, config.EndpointConfig{BaseURL: tc.baseURL})
 		if got != tc.allow {
 			t.Errorf("MayCallEndpoint(offline=%v, %q) = %v, want %v", tc.offline, tc.baseURL, got, tc.allow)
 		}
 	}
+}
+
+// TestMayCallEndpointAgreesWithProxyRule: entry point MayCallEndpoint against
+// Go's own proxy rule. For every base_url offline accepts, the proxy func built
+// from a non-loopback proxy returns nil (the request goes direct), so the offline
+// check and the real connection agree. Spellings offline refuses are listed with
+// what the proxy rule does for them, so a mixed-case localhost is shown to be the
+// proxied case.
+func TestMayCallEndpointAgreesWithProxyRule(t *testing.T) {
+	proxyFor := (&httpproxy.Config{
+		HTTPProxy:  "http://proxy.invalid:3128",
+		HTTPSProxy: "http://proxy.invalid:3128",
+	}).ProxyFunc()
+	for _, tc := range []struct {
+		baseURL string
+		allowed bool // MayCallEndpoint(true, ...)
+	}{
+		{"http://localhost:11434/v1", true},
+		{"https://localhost/v1", true},
+		{"http://127.0.0.1:8080/v1", true},
+		{"http://127.9.9.9/v1", true},
+		{"http://[::1]:8080/v1", true},
+		{"http://LOCALHOST:11434/v1", false},
+		{"http://Localhost:11434/v1", false},
+		{"http://localHost:11434/v1", false},
+		{"https://far.example/v1", false},
+	} {
+		got := MayCallEndpoint(true, config.EndpointConfig{BaseURL: tc.baseURL})
+		if got != tc.allowed {
+			t.Errorf("MayCallEndpoint(offline, %q) = %v, want %v", tc.baseURL, got, tc.allowed)
+		}
+		u, err := url.Parse(tc.baseURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		proxied, err := proxyFor(u)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got && proxied != nil {
+			t.Errorf("offline accepts %q but Go would send it to the proxy %v", tc.baseURL, proxied)
+		}
+		// The accepted set is exactly the unproxied loopback set for these rows.
+		if tc.allowed != (proxied == nil) {
+			t.Errorf("%q: allowed = %v but proxied = %v", tc.baseURL, tc.allowed, proxied)
+		}
+	}
+}
+
+// TestCheckOfflineMixedCaseLocalhost: entry point CheckOffline. A role whose
+// base_url host is LOCALHOST is refused with the reason naming the lowercase
+// rule; the same config with offline off starts.
+func TestCheckOfflineMixedCaseLocalhost(t *testing.T) {
+	cfg := offlineConfig(true)
+	cfg.Provider.Endpoints["mixed"] = config.EndpointConfig{BaseURL: "http://LOCALHOST:11434/v1", API: "openai-chat", Auth: "none", Model: "m", Thinking: "off"}
+	cfg.Models.Compact = "mixed"
+	a, b := newOfflineApp(t, cfg)
+	err := a.CheckOffline()
+	if err == nil {
+		t.Fatal("CheckOffline = nil, want a refusal")
+	}
+	for _, want := range []string{"[models].compact", `"mixed"`, "lowercase", "loopback"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q lacks %q", err, want)
+		}
+	}
+	b.noRequests(t)
+
+	cfg.Provider.Offline = false
+	off, _ := newOfflineApp(t, cfg)
+	if err := off.CheckOffline(); err != nil {
+		t.Errorf("offline off: CheckOffline = %v, want nil", err)
+	}
+}
+
+// TestCheckOfflineConfiguredMain: entry point CheckOffline. The configured main
+// ([models].main, else [provider].default) is checked whatever --model or an
+// agent profile puts in effect, because /agent none or a /reload can bring it
+// back. Each refusal is labelled by the setting it reads. Offline off starts.
+func TestCheckOfflineConfiguredMain(t *testing.T) {
+	t.Run("loopback --model hides remote [models].main", func(t *testing.T) {
+		cfg := offlineConfig(true)
+		cfg.Models.Main = "far"
+		a, b := newOfflineApp(t, cfg)
+		if err := a.SetStartupMainEndpoint("loc2"); err != nil {
+			t.Fatalf("SetStartupMainEndpoint(loc2) = %v", err)
+		}
+		err := a.CheckOffline()
+		if err == nil || !strings.Contains(err.Error(), "[models].main") || !strings.Contains(err.Error(), `"far"`) {
+			t.Fatalf("CheckOffline = %v, want a refusal naming [models].main and far", err)
+		}
+		if strings.Contains(err.Error(), "--model") {
+			t.Errorf("error %q is labelled from what is in effect (--model)", err)
+		}
+		b.noRequests(t)
+
+		cfg.Provider.Offline = false
+		off, _ := newOfflineApp(t, cfg)
+		if err := off.SetStartupMainEndpoint("loc2"); err != nil {
+			t.Fatal(err)
+		}
+		if err := off.CheckOffline(); err != nil {
+			t.Errorf("offline off: CheckOffline = %v, want nil", err)
+		}
+	})
+	t.Run("loopback --model hides remote [provider].default", func(t *testing.T) {
+		cfg := offlineConfig(true)
+		cfg.Provider.Default = "far"
+		a, _ := newOfflineApp(t, cfg)
+		if err := a.SetStartupMainEndpoint("loc2"); err != nil {
+			t.Fatalf("SetStartupMainEndpoint(loc2) = %v", err)
+		}
+		err := a.CheckOffline()
+		if err == nil || !strings.Contains(err.Error(), "[provider].default") {
+			t.Fatalf("CheckOffline = %v, want a refusal naming [provider].default", err)
+		}
+	})
+	t.Run("quick profile hides remote default", func(t *testing.T) {
+		files := map[string]string{"r-quick": profileFile("q.", "role: quick")}
+		newEnv := func(offline bool) *agentEnv {
+			cfg := offlineConfig(offline)
+			cfg.Provider.Default = "far"
+			cfg.Models.Quick = "loc2"
+			e, warns := newAgentEnv(t, cfg, 0, files)
+			if len(warns) != 0 {
+				t.Fatalf("profile warnings: %v", warns)
+			}
+			if err := e.SetStartupAgent("r-quick"); err != nil {
+				t.Fatalf("SetStartupAgent = %v", err)
+			}
+			return e
+		}
+		e := newEnv(true)
+		err := e.CheckOffline()
+		if err == nil || !strings.Contains(err.Error(), "[provider].default") || !strings.Contains(err.Error(), `"far"`) {
+			t.Fatalf("CheckOffline = %v, want a refusal naming [provider].default and far", err)
+		}
+		if len(e.fake.Requests()) != 0 || e.built != "" {
+			t.Error("a provider was built or called")
+		}
+		if err := newEnv(false).CheckOffline(); err != nil {
+			t.Errorf("offline off: CheckOffline = %v, want nil", err)
+		}
+	})
 }
 
 // TestCheckOfflineRoles: entry point CheckOffline. With offline on, each role that
@@ -173,9 +329,9 @@ func TestCheckOfflineRoles(t *testing.T) {
 
 // TestOfflineModelFlag: entry point SetStartupMainEndpoint (what --model calls). A
 // remote endpoint is refused with an error naming --model and the endpoint, and
-// the override stays unset. A loopback endpoint is accepted, and then a remote
-// [provider].default is no longer the main in effect, so CheckOffline passes.
-// With offline off the remote endpoint is accepted.
+// the override stays unset. A loopback endpoint is accepted, but a remote
+// [provider].default is still refused by CheckOffline, since the configured main
+// can come back into effect. With offline off the remote endpoint is accepted.
 func TestOfflineModelFlag(t *testing.T) {
 	cfg := offlineConfig(true)
 	cfg.Provider.Default = "far"
@@ -200,8 +356,8 @@ func TestOfflineModelFlag(t *testing.T) {
 	if err := a.SetStartupMainEndpoint("loc2"); err != nil {
 		t.Fatalf("SetStartupMainEndpoint(loc2) = %v", err)
 	}
-	if err := a.CheckOffline(); err != nil {
-		t.Errorf("CheckOffline with a loopback --model = %v, want nil", err)
+	if err := a.CheckOffline(); err == nil || !strings.Contains(err.Error(), "[provider].default") {
+		t.Errorf("CheckOffline with a loopback --model and a remote default = %v, want a refusal naming [provider].default", err)
 	}
 	b.noRequests(t)
 

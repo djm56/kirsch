@@ -4073,7 +4073,7 @@ func (a *App) buildCompactModel(getenv func(string) string, name string) (*provi
 	if !a.mayCall(ep) {
 		return nil, ep, "offline"
 	}
-	prov, err := a.providerBuilder(name, ep, key, a.version, a.sessionID, a.log)
+	prov, err := a.buildProvider(name, ep, key)
 	if err != nil {
 		text := err.Error()
 		// An auth none endpoint has no key; ReplaceAll with an empty old

@@ -22,7 +22,7 @@ func TestProviderOfflineKey(t *testing.T) {
 		{"false", "[provider]\noffline = false\n", false, ""},
 		{"string", "[provider]\noffline = \"yes\"\n", false, "provider.offline must be true or false"},
 		{"number", "[provider]\noffline = 1\n", false, "provider.offline must be true or false"},
-		{"table", "[provider.offline]\nbase_url = \"http://127.0.0.1/v1\"\n", false, "provider.offline must be true or false"},
+		{"table", "[provider.offline]\nbase_url = \"http://127.0.0.1/v1\"\n", false, "provider.offline is a setting, not an endpoint name"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := write(t, t.TempDir(), "c.toml", tc.body)

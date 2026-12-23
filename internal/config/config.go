@@ -446,6 +446,9 @@ func (p *ProviderConfig) UnmarshalTOML(data any) error {
 		if key == "offline" {
 			b, isBool := val.(bool)
 			if !isBool {
+				if _, isTable := val.(map[string]any); isTable {
+					return fmt.Errorf("provider.offline is a setting, not an endpoint name; it must be true or false")
+				}
 				return fmt.Errorf("provider.offline must be true or false")
 			}
 			p.Offline = b
