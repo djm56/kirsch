@@ -1875,7 +1875,7 @@ func (a *App) ResumeLastSession() error {
 			a.sessionCostUSD = cost
 		}
 		// Cache waste is rebuilt the same way: the log's waste tokens priced once
-		// at the current model (write minus read rate), and the live count carries
+		// at the current model (write minus read rate, floored at zero), and the live count carries
 		// on from the log's turn calls, so the next call is not taken for the
 		// session's first.
 		a.sessionTurnCalls = totals.TurnCalls
@@ -3530,13 +3530,24 @@ func (a *App) recordUsage(usage agent.Usage, modelID string) {
 }
 
 // cacheWasteCost prices tokens of re-written cache at modelInfo: tokens × (cache
-// write price − cache read price) / 1e6. A flat or unknown model has no price,
-// so it returns 0.
+// write price − cache read price) / 1e6, never below zero. A flat or unknown
+// model has no price, so it returns 0.
+//
+// The floor is for a model whose write price is at or below its read price
+// (minimax-m3 writes at 0): the rewrite still counts in the token and call
+// figures, but it costs nothing extra, so it adds $0.00 and never subtracts. The
+// live path calls this per call, so a cheap rewrite adds 0; the resume path
+// calls it once on the summed tokens, which has the same sign as each call's
+// price because the rate is one number for all of them.
 func cacheWasteCost(modelInfo model.ModelInfo, tokens int64) float64 {
 	if modelInfo.Pricing != model.PricingPerToken {
 		return 0
 	}
-	return float64(tokens) * (modelInfo.CacheWritePerMTok - modelInfo.CacheReadPerMTok) / 1e6
+	cost := float64(tokens) * (modelInfo.CacheWritePerMTok - modelInfo.CacheReadPerMTok) / 1e6
+	if cost < 0 {
+		return 0
+	}
+	return cost
 }
 
 // cacheWasteStatusLine is the cache-waste part of /status, worded for the TUI as
@@ -3575,8 +3586,10 @@ func (a *App) resetCacheWasteLocked() {
 // different system prompt, so the cache it writes is not a rewrite of the turns'.
 //
 // A turn call after the session's first that writes cache (cache_write above
-// zero) is waste: those tokens were written again where they could have been
-// read. The first turn call's write is the cache's first write, never waste.
+// zero) is counted as waste: those tokens were written again, whatever the cause
+// (a model switch, a fallback endpoint's first write, an expired cache, a change
+// to the dynamic block), and not every cause is one that a read could have
+// avoided. The first turn call's write is the cache's first write, never waste.
 func (a *App) recordUsageCall(usage agent.Usage, modelID string, compaction bool) {
 	modelInfo := a.lookupModel(modelID)
 	costUSD, costOK := modelInfo.Cost(

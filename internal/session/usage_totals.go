@@ -23,7 +23,8 @@ type UsageTotals struct {
 	// compaction summary's. The first of them is the session's first call.
 	TurnCalls int64
 	// CacheWasteTokens is the sum of cache_write over the turn calls after the
-	// first: cached-prefix tokens written again where they could have been read.
+	// first: cached-prefix tokens written again, whatever the cause (a model
+	// switch, a fallback endpoint, an expired cache, a changed prompt block).
 	// A compaction summary's cache write is never in it.
 	CacheWasteTokens int64
 	// CacheWasteCalls is the number of turn calls after the first whose

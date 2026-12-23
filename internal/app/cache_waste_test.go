@@ -18,11 +18,13 @@ package app
 
 import (
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/djm56/kirsch/internal/agent"
+	"github.com/djm56/kirsch/internal/model"
 	"github.com/djm56/kirsch/internal/provider"
 	"github.com/djm56/kirsch/internal/session"
 	"github.com/djm56/kirsch/internal/tui"
@@ -220,6 +222,83 @@ func TestCacheWasteStatusLineWording(t *testing.T) {
 			t.Errorf("after calls with no cache tokens cache waste = %q, want it omitted", got)
 		}
 	})
+}
+
+// perTokenCatalog returns a catalog holding one per-token row named id with the
+// given cache read and write prices (USD per million tokens).
+func perTokenCatalog(t *testing.T, id string, read, write string) *model.Catalog {
+	t.Helper()
+	return userCatalog(t, "[[model]]\nid = \""+id+"\"\ncontext_window = 128000\nmax_output = 4096\n"+
+		"pricing = \"per_token\"\ninput_per_mtok = 1\noutput_per_mtok = 2\n"+
+		"cache_read_per_mtok = "+read+"\ncache_write_per_mtok = "+write+"\n")
+}
+
+// TestCacheWasteCostIsFlooredAtZero: a model whose cache write price is below, or
+// equal to, its read price adds $0.00 for a rewrite, never a negative figure,
+// while the tokens and n still count it. The same figure comes back from the log
+// on resume.
+func TestCacheWasteCostIsFlooredAtZero(t *testing.T) {
+	first := agent.Usage{CacheWriteTokens: 1_000_000}
+	rewrite := agent.Usage{CacheReadTokens: 1_000_000, CacheWriteTokens: 500_000}
+
+	cases := []struct {
+		name        string
+		read, write string
+		wantCost    float64
+		wantStatus  string
+	}{
+		{"write below read", "0.5", "0", 0, "$0.00 (2 turns)"},
+		{"write equal to read", "0.5", "0.5", 0, "$0.00 (2 turns)"},
+		// Control: 1000000 tokens at (2.5 - 0.5) USD per million.
+		{"write above read, control", "0.5", "2.5", 2.0, "$2.00 (2 turns)"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			info := model.ModelInfo{Pricing: model.PricingPerToken}
+			info.CacheReadPerMTok, _ = strconv.ParseFloat(tc.read, 64)
+			info.CacheWritePerMTok, _ = strconv.ParseFloat(tc.write, 64)
+			if got := cacheWasteCost(info, 1_000_000); got != tc.wantCost {
+				t.Errorf("cacheWasteCost = %v, want %v", got, tc.wantCost)
+			}
+
+			// Live: each call is floored when it is added.
+			a, status := statusInfoApp(t)
+			a.SetCatalog(perTokenCatalog(t, "floor-test-model", tc.read, tc.write))
+			ep := a.cfg.Provider.Endpoints[a.cfg.Provider.Default]
+			ep.Model = "floor-test-model"
+			a.cfg.Provider.Endpoints[a.cfg.Provider.Default] = ep
+			a.recordUsageCall(first, "floor-test-model", false)
+			a.recordUsageCall(rewrite, "floor-test-model", false)
+			a.recordUsageCall(rewrite, "floor-test-model", false)
+			if got := status().CacheWaste; got != tc.wantStatus {
+				t.Errorf("live cache waste = %q, want %q", got, tc.wantStatus)
+			}
+			a.storeMu.Lock()
+			tokens, usd := a.sessionWasteTokens, a.sessionWasteUSD
+			a.storeMu.Unlock()
+			if tokens != 1_000_000 {
+				t.Errorf("waste tokens = %d, want 1000000 (the floor changes the cost, not the count)", tokens)
+			}
+			if usd < 0 {
+				t.Errorf("waste USD = %v, want it never below zero", usd)
+			}
+		})
+	}
+}
+
+// TestCacheWasteResumeFloorsAtZero: on resume the summed waste tokens are priced
+// once, and a model whose write price is below its read price gives $0.00 there
+// too.
+func TestCacheWasteResumeFloorsAtZero(t *testing.T) {
+	a, _ := resumeApp(t, t.TempDir())
+	a.SetCatalog(perTokenCatalog(t, sonnetID, "0.5", "0"))
+	writeWasteLog(t, a, wasteCalls)
+	if err := a.ResumeLastSession(); err != nil {
+		t.Fatalf("ResumeLastSession: %v", err)
+	}
+	if got, want := a.StatusInfo(getenvKey).CacheWaste, "$0.00 (2 turns)"; got != want {
+		t.Errorf("resumed cache waste = %q, want %q", got, want)
+	}
 }
 
 // wasteCall is one usage event of a fixture log: a turn call, or a compaction

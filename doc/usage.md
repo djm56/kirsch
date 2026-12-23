@@ -694,15 +694,15 @@ says what to do when the notice appears.
 
 ### Cache waste in `/status`
 
-With prompt caching on, a model call after the session's first should read the
-cached start of its request, not write it again. When it writes it again, you pay
-the write price for tokens that could have cost the (lower) read price. `/status`
-shows what that has cost in this session, after the token totals and before the
-budget part:
+With prompt caching on, a model call after the session's first normally reads the
+cached start of its request, not writes it again. When it writes it again, you pay
+the write price where a read, at the (usually lower) read price, would have done,
+if the cache had still held. `/status` shows what that has cost in this session,
+after the token totals and before the budget part:
 
 | Part | Meaning |
 |---|---|
-| `cache waste $1.80 (2 turns)` | Two calls wrote cache again, and the extra cost, at the model's cache write price minus its cache read price, was $1.80. |
+| `cache waste $1.80 (2 turns)` | Two calls wrote cache again, and the extra cost, at the model's cache write price minus its cache read price (never below $0.00), was $1.80. |
 | `cache waste 400 tokens (1 turn)` | The same figure for a flat-rate or unknown-cost model, which has no price, so it is shown as the tokens written again. |
 | `cache waste $0.00 (0 turns)` | The cache is in use and nothing has been written again. |
 
@@ -712,6 +712,19 @@ How it is counted:
   call's cache write tokens, after the session's first model call, are waste.
   The first call's write is the cache's first write, so it is never waste. An
   unchanged turn that only reads the cache adds nothing.
+- Waste counts every rewrite after the first, whatever its cause. Kirsch cannot
+  tell the causes apart, and not every one could have been avoided. The causes
+  are:
+  - a model change with `/model`, since the new model has its own cache;
+  - a call answered by the fallback endpoint, whose first write is a write on a
+    cache that endpoint never held;
+  - an expired cache, after a pause longer than the cache lifetime or a
+    `kirsch resume` after a gap;
+  - a change to the dynamic part of the system prompt: `/agent`, a change to the
+    project context, or to the environment facts it holds.
+- The cost is never below $0.00. A model whose cache write price is at or below
+  its read price, such as `minimax-m3`, adds $0.00 for each rewrite, never a
+  negative figure. The rewrite still counts in the tokens and in `(n turns)`.
 - `(n turns)` counts model calls, not messages you sent. A turn that uses tools
   makes several calls, and each call that wrote cache again counts. One call
   reads `(1 turn)`.
@@ -724,8 +737,7 @@ How it is counted:
   model in use at resume, as the session's cost already is. The line shows tokens
   instead of dollars whenever the current model is flat-rate or its cost is
   unknown.
-- Changing model with `/model` makes the new model write the cache again, so the
-  first call after a switch counts. `/new` starts the figure again.
+- `/new` starts the figure again.
 - The part is not shown when the session has no cache tokens at all: before the
   first call, on an endpoint with no cache (`api = "openai-chat"`), or with
   `prompt_caching` off.
