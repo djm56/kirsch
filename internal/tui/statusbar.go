@@ -252,7 +252,9 @@ func (m Model) statusRow(lay Layout) string {
 
 	// The context figure is not a warning and is never drawn cut. When no rung fits
 	// beside the right segment it is dropped whole, before anything else gives way,
-	// and the rung is picked again without it: a wider rung may now fit.
+	// and the rung is picked again without it: a wider rung may now fit. This holds on
+	// every narrow bar, with a quota gauge or without one: it is the one change to a
+	// bar with no gauge (the figure was once cut at the row's end by View).
 	if !fits && budgetPlain != "" {
 		restPlain, restStyled = warnPlain, warn
 		rightPlain, rightStyled = joinRight(restPlain, restStyled, gaugePlain, gaugeStyled)
@@ -263,7 +265,8 @@ func (m Model) statusRow(lay Layout) string {
 	// row would be wider than the bar. View cuts every row from its end, and the
 	// gauge is the end of the row, so a cut would take the gauge or part of its
 	// number. So the right segment is made to fit the narrowest rung instead, and
-	// only when a gauge is shown (a row with no gauge is as it was). The warnings
+	// only when a gauge is shown (apart from the context figure above, a row with no
+	// gauge is as it was). The warnings
 	// part outranks the gauge: from 40 columns it is never removed, only cut with
 	// the truncation glyph. The first of these that fits is used:
 	//   1. the full gauge and the whole warnings part;

@@ -782,10 +782,10 @@ warnings, shows the fullest of its quotas: the one with the highest percent used
 
 It is muted below 80%, in the warning colour from 80% and in the error colour
 from 100%. With colour off the words `over quota` still tell you. It is never
-drawn cut. On a narrow terminal the left parts give way to it first: the token
+drawn cut. On a narrow terminal the left parts give way to it: the token
 count, the grants and the agent. The `context N% full` figure is not a warning and is
-never drawn cut: when the row does not fit, it is dropped whole before anything
-else. When that is not enough, a warning comes before
+never drawn cut: when no left part fits beside the right side of the row, it is
+dropped whole first, with or without a quota. When that is not enough, a warning comes before
 the gauge: from 40 columns a warning is never removed, and the gauge gives way
 instead. In this order, the first that fits is used: the full gauge and the whole
 warning; the short gauge (`q 82%`, or `over 112%` from 100%) and the whole warning;

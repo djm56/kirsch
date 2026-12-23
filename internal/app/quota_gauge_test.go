@@ -399,6 +399,48 @@ func TestQuotaGaugeReadIsForItsEndpointNotForMain(t *testing.T) {
 	}
 }
 
+// TestQuotaGaugeReadDoneAfterMainMovedIsDropped: entry points
+// App.sendQuotaGaugeAsync (called directly) and App.SetMainEndpoint, with the
+// messages fed into a real tui.Model. Main is "main" (a quota at 25%) and "fb" has
+// none. A gauge read for "main", which is a read that finds a quota, is held in the
+// ledger read (quotaReadHook); main then moves to "fb"; released, the read has a
+// gauge in hand and only the "main is still this endpoint" check in the gauge
+// goroutine stops it from landing on fb's bar after fb's clear. The bar must end
+// with no gauge. The test above holds a read for "fb", which finds no quota and
+// sends nothing with or without that check, so it cannot catch the check's removal.
+func TestQuotaGaugeReadDoneAfterMainMovedIsDropped(t *testing.T) {
+	h := newHookEnv(t, &seqProvider{steps: []*scriptProvider{answerStep("ok", hookUsage1)}}, &seqProvider{})
+	h.a.cfg.Provider.Quotas = map[string][]config.Quota{"main": gaugeQuotas}
+	h.a.SetGetenv(getenvKey)
+	h.submit()
+	m, n := frameWith(newFrameModel(), h.c.snapshot(), 0)
+	if !strings.Contains(m.View(), "quota 7d 25%") {
+		t.Fatalf("setup: no gauge on main:\n%s", m.View())
+	}
+
+	hook, entered, release := holdHook(t)
+	h.a.quotaReadHook = hook
+	h.a.sendQuotaGaugeAsync(h.a.currentGen(), "main")
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the ledger read for main never started")
+	}
+
+	if err := h.a.SetMainEndpoint("fb"); err != nil {
+		t.Fatalf("SetMainEndpoint(fb): %v", err)
+	}
+	release()
+	settleAfterClears(t, h.c, n, 1)
+	if gs := quotaGauges(h.c.snapshot()[n:]); len(gs) != 0 {
+		t.Errorf("a gauge was queued after main moved to fb: %#v", gs)
+	}
+	m, _ = frameWith(m, h.c.snapshot(), n)
+	if strings.Contains(m.View(), "quota") {
+		t.Errorf("the gauge of main is on the bar after the switch to fb, which has no quota:\n%s", m.View())
+	}
+}
+
 // staleGaugeEnv is an agentEnv with a quota on "quickep" (one ledger call, 25%) and
 // the profile "r-quick" (role quick, [models].quick = quickep) in use, so main is
 // "quickep". "dflt", the configured main, has no quota. The returned frame model has

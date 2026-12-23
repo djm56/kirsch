@@ -205,14 +205,19 @@ right  [⚠ warnings] [quota <window> <percent>%]
 - **Quota gauge** (m7-d9) is the last item of the right segment, after the warnings:
   `quota 7d 82%`, the window and the percent used of the fullest of the main
   endpoint's quotas. It is absent when the main endpoint has no quota, so every
-  other bar is unchanged. From 100% it reads `over quota 7d 112%`, so the state is
+  other bar is unchanged, with one exception: the `context N% full` figure rule below
+  applies to every narrow bar, with or without a quota. From 100% it reads `over quota 7d 112%`, so the state is
   in the words with colour off (§13). Below 80% it is `muted`, from 80% `warning`
   and from 100% `error`; a percent above 999 reads `999%+`. It is drawn whole and
   never cut. It is on the right with the warnings, so the left segment narrows to
   make room, which makes the token count, grants and agent segments go sooner than
   they would without it. The `context N% full` figure is not a warning and is never
   drawn cut: when no left rung fits beside the right segment it is dropped whole
-  first, before the gauge or a warning gives way (`TestStatusBarContextFigureYieldsWholeOrAbsent`).
+  first, before the gauge or a warning gives way. This is on every narrow bar, with
+  a quota gauge or without one, so a bar with no quota that used to show the figure
+  cut at the row's end now shows it whole or not at all
+  (`TestStatusBarContextFigureYieldsWholeOrAbsent`,
+  `TestStatusBarContextFigureYieldsWholeOrAbsentWithoutQuota`).
   When even the narrowest left rung does not fit beside the
   rest of the right segment, the warnings outrank the gauge. The first of these that
   fits is used: the full gauge and the whole warnings part; the short gauge,

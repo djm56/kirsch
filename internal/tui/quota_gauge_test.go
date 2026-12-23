@@ -221,6 +221,54 @@ func TestStatusBarContextFigureYieldsWholeOrAbsent(t *testing.T) {
 	}
 }
 
+// TestStatusBarContextFigureYieldsWholeOrAbsentWithoutQuota: entry point
+// Model.View, the drawn frame, at every terminal width from 200 down to 40, with a
+// context figure and NO quota gauge, with and without a 32-cell warning. The drop
+// of the context figure applies to every narrow bar, not only one that shows a
+// gauge (an operator decision; see ui-spec §2.3), so here too the figure is whole or
+// absent, never cut, and the warning is on the bar when there is one. At 200 columns
+// everything fits, so the figure is there.
+func TestStatusBarContextFigureYieldsWholeOrAbsentWithoutQuota(t *testing.T) {
+	const (
+		warning = "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww" // 32 cells
+		context = "context 42% full"
+	)
+	for _, warn := range []bool{false, true} {
+		for tw := 200; tw >= 40; tw-- {
+			m := gaugeModel(false, QuotaGauge{})
+			m.status.ContextWindow = outputReserve + 1000
+			m.status.EstimatedTokens = 420
+			if warn {
+				m.status.Warnings = []string{warning}
+			}
+			m = drive(m, tea.WindowSizeMsg{Width: tw, Height: 24})
+			name := fmt.Sprintf("warn=%v TermW %d", warn, tw)
+
+			var row string
+			for _, ln := range strings.Split(stripEscapes(m.View()), "\n") {
+				if strings.Contains(ln, " idle") {
+					row = strings.TrimRight(ln, " ")
+				}
+			}
+			if row == "" {
+				t.Fatalf("%s: no status row in the frame", name)
+			}
+			if strings.Contains(row, "context") && !strings.Contains(row, context) {
+				t.Fatalf("%s: drawn row %q has a cut context figure", name, row)
+			}
+			if tw == 200 && !strings.Contains(row, context) {
+				t.Fatalf("%s: drawn row %q lacks the context figure although everything fits", name, row)
+			}
+			if strings.Contains(row, "quota") {
+				t.Fatalf("%s: drawn row %q has a gauge, want none", name, row)
+			}
+			if warn && !strings.Contains(row, m.gly.Warn) {
+				t.Fatalf("%s: drawn row %q has lost the warning", name, row)
+			}
+		}
+	}
+}
+
 // TestStatusBarQuotaGaugeWarningOutranksGauge: entry point Model.statusRow. At a
 // width where the narrowest left rung plus a long warning plus the full gauge would
 // be wider than the bar, the warning outranks the gauge: first the gauge takes its

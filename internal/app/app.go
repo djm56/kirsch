@@ -589,9 +589,10 @@ type App struct {
 	// switch and the one gauge goroutine, which take gaugeMu too. Nothing that a turn
 	// or the TUI's drawing needs waits on it.
 	//
-	// Two paths move main without it: ResumeLastSession (restoreMainChoice,
-	// restoreAgentChoice) and SetStartupAgent. Both are called from start-up
-	// (cmd/kirsch/main.go), before the TUI takes input, when no switch has run and so
+	// Three paths move main without it: ResumeLastSession (restoreMainChoice,
+	// restoreAgentChoice), SetStartupAgent and SetStartupMainEndpoint (--model, called
+	// at cmd/kirsch/main.go:350). All are called from start-up (cmd/kirsch/main.go,
+	// before p.Run()), before the TUI takes input, when no switch has run and so
 	// no gauge goroutine exists. The resume reads its own gauge in line, not on a
 	// goroutine, and queues it after its own ModelChangedMsg, so there is no stale
 	// read for it to race.
