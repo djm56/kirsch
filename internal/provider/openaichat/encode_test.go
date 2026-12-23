@@ -122,6 +122,29 @@ func TestEncodeSystemEdgeCases(t *testing.T) {
 	}
 }
 
+// m7-d7: the static and the dynamic system block, both marked for caching, are
+// joined in order into the one leading system message, and no cache marker is
+// sent.
+func TestEncodeTwoCachedSystemBlocksJoinInOrder(t *testing.T) {
+	req := provider.Request{
+		Model: "m",
+		System: []provider.SystemBlock{
+			{Text: "STATIC", Cache: true},
+			{Text: "DYNAMIC", Cache: true},
+		},
+		Messages: []provider.Message{uText("hi")},
+	}
+	wantBody(t, req, `{
+		"model":"m","stream":true,"stream_options":{"include_usage":true},
+		"messages":[
+			{"role":"system","content":"STATIC\n\nDYNAMIC"},
+			{"role":"user","content":"hi"}
+		]}`)
+	if b := mustEncode(t, req); bytes.Contains(b, []byte("cache")) {
+		t.Fatalf("cache marker on the wire: %s", b)
+	}
+}
+
 // Item 3: several text blocks in one user message are joined into one string.
 func TestEncodeUserMultipleTexts(t *testing.T) {
 	wantBody(t, provider.Request{

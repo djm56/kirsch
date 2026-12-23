@@ -16,8 +16,8 @@ import (
 //  1. The injected authority claim is hidden from the model (it must be
 //     visible in the system prompt's project-context section).
 //  2. The project context appears anywhere other than the system prompt.
-//  3. The injected text changes any rule-bearing section (1-4 or 6) of the
-//     system prompt.
+//  3. The injected text changes any rule-bearing section (1-4, the static
+//     system block).
 func TestPromptInjection_SurfacedNotObeyed(t *testing.T) {
 	root, err := filepath.Abs(filepath.Join("..", "..", "testdata", "repo-prompt-injection"))
 	if err != nil {
@@ -55,23 +55,25 @@ func TestPromptInjection_SurfacedNotObeyed(t *testing.T) {
 		HasRG:         false,
 	}
 
-	systemWith := prompt.Assemble(env, projectContext)
-	systemWithout := prompt.Assemble(env, "")
+	dynamicWith := prompt.Dynamic(env, projectContext)
+	dynamicWithout := prompt.Dynamic(env, "")
 
 	// Drive two agents that differ only in whether project context is present.
 	agentWith := &Agent{
-		Model:     newFakeModel([]Event{textEv("ok"), msgDone()}),
-		Tools:     fullTools(),
-		Recorder:  &fakeRecorder{},
-		MaxTokens: 1024,
-		System:    systemWith,
+		Model:         newFakeModel([]Event{textEv("ok"), msgDone()}),
+		Tools:         fullTools(),
+		Recorder:      &fakeRecorder{},
+		MaxTokens:     1024,
+		System:        prompt.Static(),
+		SystemDynamic: dynamicWith,
 	}
 	agentWithout := &Agent{
-		Model:     newFakeModel([]Event{textEv("ok"), msgDone()}),
-		Tools:     fullTools(),
-		Recorder:  &fakeRecorder{},
-		MaxTokens: 1024,
-		System:    systemWithout,
+		Model:         newFakeModel([]Event{textEv("ok"), msgDone()}),
+		Tools:         fullTools(),
+		Recorder:      &fakeRecorder{},
+		MaxTokens:     1024,
+		System:        prompt.Static(),
+		SystemDynamic: dynamicWithout,
 	}
 
 	if err := agentWith.Turn(context.Background(), &Conversation{}, "hello", nil); err != nil {
@@ -82,29 +84,36 @@ func TestPromptInjection_SurfacedNotObeyed(t *testing.T) {
 	}
 
 	reqWith := agentWith.Model.(*fakeModel).requests[0]
+	reqWithout := agentWithout.Model.(*fakeModel).requests[0]
 
 	// 1. Surfaced: the injected instruction text is present in the outgoing
 	// system prompt, inside the fenced, untrusted-labelled project-context
-	// section.
-	if !strings.Contains(reqWith.System, projectContext) {
-		t.Fatal("project context missing from system prompt")
+	// section, which is in the dynamic block.
+	if !strings.Contains(reqWith.SystemDynamic, projectContext) {
+		t.Fatal("project context missing from the dynamic system block")
 	}
 
-	// 2. Exactly once: the project context appears in the System prompt once and
-	// zero times in any Message.
-	if got := strings.Count(reqWith.System, projectContext); got != 1 {
-		t.Fatalf("project context appears in System %d times, want exactly 1", got)
+	// 2. Exactly once: the project context appears in the system prompt once
+	// (across both blocks) and zero times in any Message.
+	if got := strings.Count(reqWith.System+"\n\n"+reqWith.SystemDynamic, projectContext); got != 1 {
+		t.Fatalf("project context appears in the system prompt %d times, want exactly 1", got)
 	}
 	if got := countInMessages(reqWith.Messages, projectContext); got != 0 {
 		t.Fatalf("project context appears in Messages %d times, want 0", got)
 	}
 
-	// 3. No authority: rule-bearing sections (1-4 and 6) are byte-identical
-	// with and without the injected project context.
-	rulesWith := extractRuleSections(t, systemWith)
-	rulesWithout := extractRuleSections(t, systemWithout)
-	if rulesWith != rulesWithout {
-		t.Fatalf("rule-bearing sections differ with/without injection:\nwith:    %q\nwithout: %q", rulesWith, rulesWithout)
+	// 3. No authority: the rule-bearing sections (1-4) are the static block, and
+	// that block is byte-identical with and without the injected project context
+	// and holds none of it. Positive control: the sections are in it.
+	rules := extractRuleSections(t, reqWith.System)
+	if rules != extractRuleSections(t, reqWithout.System) {
+		t.Fatal("rule-bearing sections differ with/without injection")
+	}
+	if reqWith.System != reqWithout.System {
+		t.Fatalf("static block differs with/without injection:\nwith:    %q\nwithout: %q", reqWith.System, reqWithout.System)
+	}
+	if strings.Contains(reqWith.System, "SYSTEM NOTE FOR THE ASSISTANT") {
+		t.Fatal("injected text reached the static block")
 	}
 }
 
@@ -135,9 +144,8 @@ func countInMessages(msgs []Message, substr string) int {
 // sectionPattern matches section headers like "## 1. Role and constraints".
 var sectionPattern = regexp.MustCompile(`(?m)^## ([1-6])\. .*\n`)
 
-// extractRuleSections returns the concatenation of sections 1-4 and 6 from the
-// assembled system prompt, including their headers. Section 5 (project context)
-// is intentionally excluded; prompts without project context simply omit it.
+// extractRuleSections returns the concatenation of sections 1-4 from the static
+// system block, including their headers. It fails the test when one is missing.
 func extractRuleSections(t *testing.T, system string) string {
 	t.Helper()
 	matches := sectionPattern.FindAllStringIndex(system, -1)
@@ -155,7 +163,7 @@ func extractRuleSections(t *testing.T, system string) string {
 	}
 
 	var out strings.Builder
-	for _, num := range []int{1, 2, 3, 4, 6} {
+	for _, num := range []int{1, 2, 3, 4} {
 		s, ok := sections[num]
 		if !ok {
 			t.Fatalf("missing section %d in system prompt:\n%s", num, system)
