@@ -1,12 +1,5 @@
 # Kirsch
 
-> **Status: v0.1.0 is the first release. v0.2.1 is the current release (released 2026-12-22, a patch release: the path check reads a relative word against the command's folder, `kirsch trust` warns about a project `policy.deny` that is not a list of strings, plus docs; see [`CHANGELOG.md`](CHANGELOG.md)). See the [v0.2.1 release page](https://github.com/djm56/kirsch/releases/tag/v0.2.1). v0.2.0 added a model catalog with a model for each role, retries and a fallback endpoint, project trust, command deny rules and patch approval levels; see the [v0.2.0 release page](https://github.com/djm56/kirsch/releases/tag/v0.2.0). While `plan/` remains, the items carried after the release are in plan/PROGRESS.md.** Kirsch runs real model turns against a repository: it reads, lists, searches and diffs the workspace through its tools, proposes small reviewable patches (by default every patch waits for your approval; at `policy.patch_approval` `edits` or above, a patch the level covers applies with no approval card, see [Patch approval levels](doc/configuration.md#patch-approval-levels)), and runs commands under a policy (built-in allowlist, session-scoped grants, or explicit approval — shells always ask). Every turn is recorded to a durable local JSONL session log, and `kirsch resume` (or auto-resume on launch) restores the transcript and session-scoped grants. A second instance in the same workspace is detected and degraded gracefully (fresh start, status-bar warning, grants disabled). Long conversations are compacted to stay within the context window, and `/compact` does so on demand. The slash commands work on real session state, the status bar shows session token and cost totals, and the system prompt asks the agent to end each task that took actions with a final-task report. The authoritative build spec is [`plan/spec/kirsch-plan.md`](plan/spec/kirsch-plan.md); progress is tracked in [`plan/PROGRESS.md`](plan/PROGRESS.md).
->
-> Developer path, from a clone of the repository (for a built binary, see [Install](#install)):
-> ```
-> go run ./cmd/kirsch
-> ```
-
 Kirsch is an open-source, **terminal-native coding agent written in Go**. Its
 primary interface is a simple full-screen Bubble Tea TUI, in the spirit of
 Claude Code / OpenCode / Pi.
@@ -19,6 +12,12 @@ It works inside a Git repository, where it can:
 - Keep a durable, resumable local session record
 
 **First user:** a solo developer working on real projects (WordPress/PHP, Go).
+
+**Current release:** [v0.2.1](https://github.com/djm56/kirsch/releases/tag/v0.2.1), 22 December 2026. MIT licensed, for macOS and Linux. User documentation: [maidens.co.za/kirsch/docs](https://maidens.co.za/kirsch/docs/).
+
+![Kirsch start screen showing the KIRSCH title, version line, provider notice and the typing line with its placeholder text](doc/images/start-screen.png)
+
+*The start screen (screenshot from the v0.1.0 build).*
 
 ## Install
 
@@ -116,6 +115,13 @@ or someone using it?* Building → `plan/`. Using → `doc/`.
 | [`doc/how-it-works.md`](doc/how-it-works.md) | The parts of Kirsch, the app loop, tools, patch-only editing, approvals and the session log |
 
 ## Progress
+
+> **Status: v0.1.0 is the first release. v0.2.1 is the current release (released 2026-12-22, a patch release: the path check reads a relative word against the command's folder, `kirsch trust` warns about a project `policy.deny` that is not a list of strings, plus docs; see [`CHANGELOG.md`](CHANGELOG.md)). See the [v0.2.1 release page](https://github.com/djm56/kirsch/releases/tag/v0.2.1). v0.2.0 added a model catalog with a model for each role, retries and a fallback endpoint, project trust, command deny rules and patch approval levels; see the [v0.2.0 release page](https://github.com/djm56/kirsch/releases/tag/v0.2.0). While `plan/` remains, the items carried after the release are in plan/PROGRESS.md.** Kirsch runs real model turns against a repository: it reads, lists, searches and diffs the workspace through its tools, proposes small reviewable patches (by default every patch waits for your approval; at `policy.patch_approval` `edits` or above, a patch the level covers applies with no approval card, see [Patch approval levels](doc/configuration.md#patch-approval-levels)), and runs commands under a policy (built-in allowlist, session-scoped grants, or explicit approval — shells always ask). Every turn is recorded to a durable local JSONL session log, and `kirsch resume` (or auto-resume on launch) restores the transcript and session-scoped grants. A second instance in the same workspace is detected and degraded gracefully (fresh start, status-bar warning, grants disabled). Long conversations are compacted to stay within the context window, and `/compact` does so on demand. The slash commands work on real session state, the status bar shows session token and cost totals, and the system prompt asks the agent to end each task that took actions with a final-task report. The authoritative build spec is [`plan/spec/kirsch-plan.md`](plan/spec/kirsch-plan.md); progress is tracked in [`plan/PROGRESS.md`](plan/PROGRESS.md).
+>
+> Developer path, from a clone of the repository (for a built binary, see [Install](#install)):
+> ```
+> go run ./cmd/kirsch
+> ```
 
 Milestone 4 (the real task loop + sessions) was operator-accepted on 2026-10-23 and tagged `m4`. Milestone 5 (polish and release) ended with the `v0.1.0` tag on 2026-11-17. v0.1.1, v0.1.2 and v0.1.5 followed (v0.1.5 on 2026-11-24), then v0.2.0 (2026-12-17) and v0.2.1 (2026-12-22), which is the current release. While `plan/` remains, live status and the items carried after the release are in [`plan/PROGRESS.md`](plan/PROGRESS.md).
 
