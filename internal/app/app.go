@@ -2081,6 +2081,9 @@ func (a *App) SetStartupMainEndpoint(name string) error {
 	if _, ok := a.cfg.Provider.Endpoints[name]; !ok {
 		return fmt.Errorf("--model: unknown endpoint %q", name)
 	}
+	if ep := a.cfg.Provider.Endpoints[name]; !a.mayCall(ep) {
+		return fmt.Errorf("--model: %w", OfflineRefusal("--model", name))
+	}
 	a.mu.Lock()
 	a.mainOverride = name
 	a.mainModel = "" // --model names an endpoint, so its configured model
@@ -2154,7 +2157,7 @@ func (a *App) ModelChoices() []Choice {
 	var out []Choice
 	for _, name := range names {
 		ep := a.cfg.Provider.Endpoints[name]
-		if !usableOnKeyGrounds(ep, getenv) {
+		if !usableOnKeyGrounds(ep, getenv) || !a.mayCall(ep) {
 			continue
 		}
 		onOverride := name == current && override != ""
@@ -2196,7 +2199,8 @@ func (a *App) DiscoverChoices() ([]Choice, []DiscoveryFailure, []DiscoverySkip) 
 
 	var names []string
 	for name, ep := range a.cfg.Provider.Endpoints {
-		if ep.Discover && usableOnKeyGrounds(ep, getenv) {
+		// Offline mode never asks a remote endpoint for its models.
+		if ep.Discover && usableOnKeyGrounds(ep, getenv) && a.mayCall(ep) {
 			names = append(names, name)
 		}
 	}
@@ -2295,6 +2299,9 @@ func (a *App) SetMainModel(endpoint, modelID string) error {
 	if !ok {
 		return fmt.Errorf("unknown endpoint %q", endpoint)
 	}
+	if !a.mayCall(ep) {
+		return OfflineRefusal("/model", endpoint)
+	}
 	if !ep.Discover {
 		return fmt.Errorf("endpoint %q does not discover models (discover = true)", endpoint)
 	}
@@ -2318,6 +2325,9 @@ func (a *App) setMain(name, modelID string) error {
 	ep, ok := a.cfg.Provider.Endpoints[name]
 	if !ok {
 		return fmt.Errorf("unknown endpoint %q", name)
+	}
+	if !a.mayCall(ep) {
+		return OfflineRefusal("/model", name)
 	}
 	if ep.NeedsKey() {
 		if key, _ := ep.ResolveKey(a.envLookup()); key == "" {
@@ -2434,6 +2444,10 @@ func (a *App) restoreMainChoice(path string, store *session.Store) (applied bool
 	if !exists {
 		return false, fmt.Sprintf(resumeModelNotice, choice.Endpoint, "no such endpoint", a.mainEndpoint())
 	}
+	if !a.mayCall(ep) {
+		// A session saved with offline off can name a remote endpoint.
+		return false, fmt.Sprintf(resumeModelNotice, choice.Endpoint, "offline: "+offlineWhy, a.mainEndpoint())
+	}
 	if ep.NeedsKey() {
 		if key, _ := ep.ResolveKey(a.envLookup()); key == "" {
 			return false, fmt.Sprintf(resumeModelNotice, choice.Endpoint, "no API key", a.mainEndpoint())
@@ -2470,10 +2484,10 @@ const resumeModelNotice = "this session last used %s, which is unavailable (%s);
 func (a *App) ActiveModelInfo() tui.Status {
 	epName, ep, ok := a.mainEndpointConfig()
 	if !ok {
-		return tui.Status{}
+		return tui.Status{Offline: a.cfg.Provider.Offline}
 	}
 	info := a.lookupModel(ep.Model)
-	return tui.Status{Endpoint: epName, Model: info.ID, ContextWindow: info.ContextWindow, Agent: a.agentName(), Patches: a.patchLevelStatus()}
+	return tui.Status{Endpoint: epName, Model: info.ID, ContextWindow: info.ContextWindow, Agent: a.agentName(), Patches: a.patchLevelStatus(), Offline: a.cfg.Provider.Offline}
 }
 
 // StatusInfo returns the plain facts the /status command needs. It never
@@ -2744,7 +2758,7 @@ func (a *App) Submit(userText string, getenv func(string) string) {
 		return
 	}
 
-	prov, err := a.providerBuilder(epName, ep, key, a.version, a.sessionID, a.log)
+	prov, err := a.buildProvider(epName, ep, key)
 	if err != nil {
 		a.sendAsyncSequenceFenced(gen, []tea.Msg{tui.TurnErrorMsg{
 			Kind:    "provider",
@@ -4053,7 +4067,13 @@ func (a *App) buildCompactModel(getenv func(string) string, name string) (*provi
 	if ep.NeedsKey() && key == "" {
 		return nil, ep, "no API key"
 	}
-	prov, err := a.providerBuilder(name, ep, key, a.version, a.sessionID, a.log)
+	// Offline mode never builds a client for a remote endpoint. CheckOffline
+	// already refuses a configured remote compact role; this covers any other way
+	// one could reach here, and the caller then summarises on main.
+	if !a.mayCall(ep) {
+		return nil, ep, "offline"
+	}
+	prov, err := a.buildProvider(name, ep, key)
 	if err != nil {
 		text := err.Error()
 		// An auth none endpoint has no key; ReplaceAll with an empty old
@@ -4200,7 +4220,7 @@ func (a *App) activeModel(getenv func(string) string, gen uint64) agent.Model {
 		return nil
 	}
 
-	prov, err := a.providerBuilder(epName, ep, key, a.version, a.sessionID, a.log)
+	prov, err := a.buildProvider(epName, ep, key)
 	if err != nil {
 		return nil
 	}
@@ -4277,12 +4297,18 @@ func (a *App) resolveFallback(getenv func(string) string, mainName string) *fall
 			a.log.Debug("fallback skipped", "endpoint", name, "reason", "unknown endpoint")
 			continue
 		}
+		// Belt and braces: CheckOffline refuses a remote fallback entry at start,
+		// but a runtime switch of main could still change what is reachable.
+		if !a.mayCall(ep) {
+			a.log.Debug("fallback skipped", "endpoint", name, "reason", "offline")
+			continue
+		}
 		key, _ := ep.ResolveKey(getenv)
 		if ep.NeedsKey() && key == "" {
 			a.log.Debug("fallback skipped", "endpoint", name, "reason", "no API key")
 			continue
 		}
-		prov, err := a.providerBuilder(name, ep, key, a.version, a.sessionID, a.log)
+		prov, err := a.buildProvider(name, ep, key)
 		if err != nil {
 			a.log.Debug("fallback skipped", "endpoint", name, "reason", "provider did not build")
 			continue

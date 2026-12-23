@@ -1,0 +1,86 @@
+package app
+
+// Offline mode (m7-d6). With [provider] offline = true or --offline, Kirsch
+// calls only endpoints on this machine: a base_url whose host is loopback
+// (the lowercase name localhost, 127.0.0.0/8, ::1), decided by
+// config.MayCallEndpoint on top of config.IsLoopbackBaseURL. Every rule about it
+// lives in this file and goes through config.MayCallEndpoint, so there is one
+// definition of "may this endpoint be called" (shared with `kirsch doctor` and
+// `kirsch models`, which is why it is in internal/config and not here).
+//
+// The rules, in the order a run meets them:
+//   - CheckOffline refuses to start when a setting names a remote endpoint
+//     (--model, the configured main, [models].compact, [models].quick, each
+//     [models].fallback).
+//   - SetStartupMainEndpoint (--model), the agent profile checks and the resume
+//     restores refuse a remote endpoint the same way.
+//   - /model leaves remote endpoints out (ModelChoices, DiscoverChoices) and
+//     refuses one that is named (setMain).
+//   - buildProvider, the one place a provider client is built, refuses a remote
+//     endpoint as a last guard, so even a path the rules above missed sends no
+//     request.
+//
+// An endpoint that is configured but named by no role is not an error: the
+// built-in anthropic endpoint always exists.
+
+import (
+	"fmt"
+
+	"github.com/djm56/kirsch/internal/config"
+	"github.com/djm56/kirsch/internal/provider"
+)
+
+// offlineWhy is the reason text every offline refusal ends with. It says offline
+// mode refuses the endpoint and gives the test applied to it, including the
+// lowercase rule, so a refused LOCALHOST (on this machine, but not accepted) is
+// explained as well as a remote host.
+const offlineWhy = `which offline mode refuses (base_url host must be "localhost" in lowercase or a loopback address)`
+
+// OfflineRefusal is the error for what (a role such as "[models].fallback", or
+// "--model") naming the endpoint called name, which offline mode refuses. The
+// text names the role and the endpoint and says why.
+func OfflineRefusal(what, name string) error {
+	return fmt.Errorf("offline: %s names %q, %s", what, name, offlineWhy)
+}
+
+// mayCall is config.MayCallEndpoint with the App's offline setting.
+func (a *App) mayCall(ep config.EndpointConfig) bool {
+	return config.MayCallEndpoint(a.cfg.Provider.Offline, ep)
+}
+
+// buildProvider builds the provider client for endpoint name through
+// a.providerBuilder. It refuses, without calling the builder, an endpoint that
+// offline mode does not allow, so no client exists for it and no request can be
+// sent. The error says offline mode is the reason.
+func (a *App) buildProvider(name string, ep config.EndpointConfig, key string) (provider.Provider, error) {
+	if !a.mayCall(ep) {
+		return nil, OfflineRefusal("the endpoint in use", name)
+	}
+	return a.providerBuilder(name, ep, key, a.version, a.sessionID, a.log)
+}
+
+// CheckOffline is the start check. With offline off it returns nil. With it on
+// it returns an error for the first setting, in this order, that names an
+// endpoint offline mode refuses: --model when set, the configured main
+// ([models].main, else [provider].default), [models].compact, [models].quick,
+// then each [models].fallback entry. The configured main is checked whatever
+// --model or an agent profile says, because /agent none or a /reload can later
+// put it back in effect. Each check is labelled by the setting it reads, not by
+// what is in effect. The error names the setting and the endpoint. A name the config does not hold is
+// skipped; cfg.Validate reports it. Call it after SetStartupMainEndpoint and
+// SetStartupAgent and before the TUI starts, so a refusal stops the start with
+// no request sent.
+func (a *App) CheckOffline() error {
+	if !a.cfg.Provider.Offline {
+		return nil
+	}
+	a.mu.Lock()
+	override := a.mainOverride
+	a.mu.Unlock()
+	// The list of settings and their order are shared with `kirsch doctor`
+	// (config.OfflineSettings), so the two cannot drift apart.
+	if s, bad := config.FirstOfflineRefusal(a.cfg, override); bad {
+		return OfflineRefusal(s.What, s.Endpoint)
+	}
+	return nil
+}

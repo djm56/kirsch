@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os/exec"
 	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/djm56/kirsch/internal/agent/prompt"
@@ -25,6 +26,7 @@ const (
 	checkBackend    = "backend"
 	checkModel      = "model"
 	checkContext    = "context"
+	checkOffline    = "offline"
 )
 
 // envNameRe is what a name printed by the key line must match: upper-case
@@ -87,6 +89,11 @@ type Options struct {
 	// cannot make it itself: it compares file identity, and lives in main. Nil
 	// makes the trust line warn that it did not check.
 	DataRootInsideWorkspace func(dataRoot, canonicalRoot string) (bool, error)
+	// Offline is the value of --offline. It can only turn offline mode on: the
+	// offline line reads it as on when this or [provider] offline is true, the
+	// same rule as config.ApplyFlags in main. Doctor loads the config itself, so
+	// the flag comes in here instead of through a loaded config.
+	Offline bool
 }
 
 // Outcome is what Run returns: the results to report, plus the facts that the
@@ -109,10 +116,11 @@ type Outcome struct {
 }
 
 // Run performs the environment, repository and config probes: git, rg, the
-// repository and the config file, then the key, search_code backend, model and
-// project-context lines (resolvedResults), then the state-folder and lock lines
-// (stateResults), then the project trust line (trustResult). It never stops at the first failure; every check that can run
-// does run. It only reads: it creates no file or folder and uses no network. Its
+// repository and the config file, then the offline line (offlineResult; a fail
+// when offline mode would refuse the start), then the key, search_code backend,
+// model and project-context lines (resolvedResults), then the state-folder and
+// lock lines (stateResults), then the project trust line (trustResult). It never
+// stops at the first failure; every check that can run does run. It only reads: it creates no file or folder and uses no network. Its
 // lock activity is a momentary, non-blocking shared lock attempt on an
 // existing .lock file (session.ProbeLock), which it drops at once. It never
 // disturbs a kirsch that already holds the lock, but a kirsch starting in that
@@ -178,6 +186,7 @@ func Run(o Options) Outcome {
 		projectPath = config.ProjectPath(ws.Root)
 	}
 	out.Results = append(out.Results, loadConfig(&out, o, projectPath)...)
+	out.Results = append(out.Results, offlineResult(out, o))
 	out.Results = append(out.Results, resolvedResults(out, o)...)
 	out.Results = append(out.Results, stateResults(out, o.HomeDir)...)
 	out.Results = append(out.Results, trustResult(out, o))
@@ -220,6 +229,52 @@ func resolvedResults(out Outcome, o Options) []Result {
 		modelResult(epName, ep, o.ModelsPath),
 		contextResult(out.Config.Context, out.Workspace),
 	}
+}
+
+// offlineResult is the offline line. Offline is on when --offline (Options.Offline)
+// or [provider] offline is true. With it off the line is ok and reads "off". With
+// it on it lists every configured endpoint by name, the ones config.MayCallEndpoint
+// allows and the ones it refuses ("none" for an empty list), both in name order.
+// It is a fail, with "; start refused: <setting> names "<endpoint>"" appended,
+// when a setting offline mode reads names a refused endpoint (the first, per
+// config.FirstOfflineRefusal), because kirsch would refuse to start. --model is
+// not a doctor flag, so only the configured settings are read. With no loaded
+// config it is a skipped warn, like the other lines that read the config.
+//
+// It judges base_url text only: no endpoint is contacted and no name is resolved.
+func offlineResult(out Outcome, o Options) Result {
+	if !out.ConfigLoaded {
+		return Result{StatusWarn, checkOffline, skippedNoConfig}
+	}
+	cfg := out.Config
+	cfg.Provider.Offline = cfg.Provider.Offline || o.Offline
+	if !cfg.Provider.Offline {
+		return Result{StatusOK, checkOffline, "off"}
+	}
+	names := make([]string, 0, len(cfg.Provider.Endpoints))
+	for name := range cfg.Provider.Endpoints {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	var allowed, refused []string
+	for _, name := range names {
+		if config.MayCallEndpoint(true, cfg.Provider.Endpoints[name]) {
+			allowed = append(allowed, name)
+		} else {
+			refused = append(refused, name)
+		}
+	}
+	list := func(l []string) string {
+		if len(l) == 0 {
+			return "none"
+		}
+		return strings.Join(l, ", ")
+	}
+	detail := "on; allowed: " + list(allowed) + "; refused: " + list(refused)
+	if s, bad := config.FirstOfflineRefusal(cfg, ""); bad {
+		return Result{StatusFail, checkOffline, fmt.Sprintf("%s; start refused: %s names %q", detail, s.What, s.Endpoint)}
+	}
+	return Result{StatusOK, checkOffline, detail}
 }
 
 // keyResult reports whether the main endpoint's API key can be resolved and

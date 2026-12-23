@@ -90,6 +90,12 @@ type ProviderConfig struct {
 	// supplied Default, as opposed to the built-in value. Load warns about a
 	// conflict with [models].main only when it is true.
 	defaultSet bool
+	// Offline is provider.offline or the --offline flag (m7-d6). When true,
+	// Kirsch calls only loopback endpoints; app.Offline* enforces it. It is
+	// global only: mergeProjectFile ignores provider.offline with a warning,
+	// because a repository must not choose where a turn goes. A flag can only
+	// turn it on.
+	Offline bool
 }
 
 // ModelsConfig holds the [models] table: an endpoint name per role (ADR 0010).
@@ -433,6 +439,19 @@ func (p *ProviderConfig) UnmarshalTOML(data any) error {
 			} else {
 				return fmt.Errorf("provider.default must be a string")
 			}
+			continue
+		}
+		// offline is a boolean at the top level; it must not fall through to the
+		// unknown-key branch below.
+		if key == "offline" {
+			b, isBool := val.(bool)
+			if !isBool {
+				if _, isTable := val.(map[string]any); isTable {
+					return fmt.Errorf("provider.offline is a setting, not an endpoint name; it must be true or false")
+				}
+				return fmt.Errorf("provider.offline must be true or false")
+			}
+			p.Offline = b
 			continue
 		}
 		// The two limits under [provider]. They are stored as decoded; the range
@@ -1124,6 +1143,11 @@ func ApplyFlags(cfg *Config, f *Config) {
 	if f.Provider.Default != "" {
 		cfg.Provider.Default = f.Provider.Default
 		cfg.Provider.defaultSet = true
+	}
+	// A flag can only turn offline on: --offline=false does not undo a config
+	// value of true (m7-d6, assumption (a)).
+	if f.Provider.Offline {
+		cfg.Provider.Offline = true
 	}
 	if f.Session.StorageDir != "" {
 		cfg.Session.StorageDir = f.Session.StorageDir

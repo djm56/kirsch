@@ -191,12 +191,17 @@ the band relocates it rather than removing it.
 ### 2.3 Status bar
 
 ```
-left   <endpoint>/<model> [· agent <name>] · <state> · <tokens> [· <n grants>]
+left   <endpoint>/<model> [· agent <name>] [· patches <level>] [· offline] · <state> · <tokens> [· <n grants>]
 right  [⚠ warnings]
 ```
 
 - **Agent** is the active agent profile's name (m6-d13, amendment 112), shown as
   `agent review` straight after the model, and absent while no profile is in use.
+- **Offline** (m7-d6) is the word `offline`, shown after the model, the agent and
+  the patch level when offline mode is on, and absent when it is off. It is the
+  same word in UTF-8 and ASCII; only the bullet that joins it differs. It is a
+  persistent condition like a warning, so no truncation step drops it: it stays on
+  every rung, the family-only and bare-spinner ones included.
 
 - **State** is `idle`, or a spinner plus a verb: `thinking`, `running go test`,
   `applying patch`, `compacting`, `cancelling`.
@@ -219,7 +224,8 @@ wider session-total forms (`in X out Y cache R/W`, with or without the cost)
 come before the session sum and are not checked by it. The token count is only
 present at 80 columns and wider (§2.2), so below 80 the order starts at the
 grants indicator. **Warnings are never
-dropped**; at narrow widths they are the entire reason the bar exists.
+dropped**; at narrow widths they are the entire reason the bar exists. **`offline`
+is never dropped either** (`TestStatusBarOfflineIsNeverDropped`).
 
 ### 2.4 Scroll and pinning
 

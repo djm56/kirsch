@@ -634,6 +634,9 @@ func (a *App) endpointProblem(p *agent.Profile) string {
 	if !ok {
 		return fmt.Sprintf("endpoint %q, which does not exist", name)
 	}
+	if !a.mayCall(ep) {
+		return fmt.Sprintf("endpoint %q for its quick role, %s; offline mode calls only loopback endpoints", name, offlineWhy)
+	}
 	if key, _ := ep.ResolveKey(a.envLookup()); ep.NeedsKey() && key == "" {
 		return fmt.Sprintf("endpoint %q, which has no API key (set %s or %s)", name, "KIRSCH_"+ep.APIKeyEnv, ep.APIKeyEnv)
 	}

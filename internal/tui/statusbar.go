@@ -17,6 +17,7 @@ type Status struct {
 	EstimatedTokens int      // chars/4 estimate for the pending request; 0 when no turn is active
 	ContextWindow   int      // model max context in tokens; 0 means unknown
 	Warnings        []string // persistent conditions, never transient errors
+	Offline         bool     // offline mode is on; the status bar shows the word "offline" on every rung, after the patches
 
 	// Session totals from the status bar's perspective (wide layout).
 	SessionTokensIn     int
@@ -49,7 +50,10 @@ const outputReserve = 4096
 // With Status.Agent set, "model" is that followed by " · agent NAME" on every rung
 // that has a model, and one more rung, the model without the agent, comes before
 // the family-only rung. A Status.Patches other than "ask" adds " · patches LEVEL"
-// after the agent in the same way, and is dropped with it.
+// after the agent in the same way, and is dropped with it. Status.Offline adds
+// " · offline" after those, and is never dropped: it stays on every rung, the
+// family-only and bare-spinner ones included, because a bar that stopped saying
+// the run is offline would hide a mode the operator chose for a safety reason.
 //
 // Narrower than the wide layout no token figure is shown. The per-call figure
 // (Status.Tokens) is never a fallback once session totals exist.
@@ -176,32 +180,42 @@ func (m Model) statusRow(lay Layout) string {
 		shown += dot + "patches " + SanitizeSingleLine(p)
 	}
 
+	// Offline mode follows the patches as the word "offline" (m7-d6). It is a
+	// persistent condition, like a warning: it is on every rung below, including
+	// the family-only and bare-spinner ones, so no width drops it, and so it is
+	// never dropped before the model is. withOff adds it to a rung's model segment.
+	offWord := ""
+	if m.status.Offline {
+		offWord = dot + "offline"
+	}
+	withOff := func(s string) string { return s + offWord }
+
 	candidates := []variant{}
 	if lay.ShowTokens {
 		if hasSessionTokens {
 			candidates = append(candidates,
-				build(shown, tokensDetailCost, true),
-				build(shown, tokensDetail, true),
-				build(shown, tokensSessionSum, true),
+				build(withOff(shown), tokensDetailCost, true),
+				build(withOff(shown), tokensDetail, true),
+				build(withOff(shown), tokensSessionSum, true),
 			)
 		} else {
-			candidates = append(candidates, build(shown, tokensLastCall, true))
+			candidates = append(candidates, build(withOff(shown), tokensLastCall, true))
 		}
 	}
 	candidates = append(candidates,
-		build(shown, tokensNone, true),
-		build(shown, tokensNone, false),
+		build(withOff(shown), tokensNone, true),
+		build(withOff(shown), tokensNone, false),
 	)
 	if shown != label {
-		candidates = append(candidates, build(label, tokensNone, false))
+		candidates = append(candidates, build(withOff(label), tokensNone, false))
 	}
-	candidates = append(candidates, build(m.status.Family, tokensNone, false))
+	candidates = append(candidates, build(withOff(m.status.Family), tokensNone, false))
 
 	if spinner != "" {
-		// Last resort: the bare spinner, no verb.
+		// Last resort: the bare spinner, no verb. It keeps "offline".
 		candidates = append(candidates, variant{
-			plain:  spinner,
-			styled: m.sty.Accent(spinner),
+			plain:  spinner + offWord,
+			styled: m.sty.Accent(spinner) + m.sty.Muted(offWord),
 		})
 	}
 
