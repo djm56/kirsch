@@ -57,7 +57,7 @@ Enter
 # Kirsch reads the file and proposes a patch. Wait until the approval card is
 # on screen: a key typed before it is lost, and a stray key releases the card.
 Wait+Screen@120s /view diff/
-Sleep 3s
+Sleep 7s
 
 # Approve this once. (Not Esc: on a pending card it cancels the turn.)
 Type "y"
@@ -66,7 +66,7 @@ Type "y"
 # whatever the model is doing next: Ctrl+C twice within a second force-quits
 # in any state (Esc doesn't, if the status line is idle between tool rounds).
 Wait+Screen@60s /patch applied/
-Sleep 4s
+Sleep 6s
 Hide
 Ctrl+C
 Sleep 200ms
