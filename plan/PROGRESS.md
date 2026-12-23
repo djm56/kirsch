@@ -1218,7 +1218,7 @@ The operator answered these on 2026-12-22 (mission 2026-12-22-kirsch-m7-sprint-0
   - 5-S4 [closed in mission-20261125-03] — `SetCatalog` is unguarded against future goroutines in `New`.
   - 5-S5 [closed in mission-20261125-03] — doctor Options docblock `probes.go:52-55` omits ModelsPath; the FAIL line could add "; kirsch will not start".
 - CHANGELOG line (was owed at m6-d14): "minimax costs now shown per token; ~/.config/kirsch/models.toml". Partly covered in [0.2.0]: CHANGELOG.md:29 covers `models.toml` and the pricing kind in `kirsch models`, and CHANGELOG.md:56 gives the `minimax-m3` window and output figures and rates only for `minimax-m3.1-flash`. No CHANGELOG line says minimax sessions are now billed and costed per token, and the words "per token" are not in it. Not added: `[0.2.0]` is released and is not edited (the same reasoning as in the m6-d20 list above).
-- `Kirsch — Build Plan v0.2 to v0.6.md` at the repo root is a tracked, stale copy of the build plan. Its m6-d1 row still names `internal/provider/models.go`. The operator decides whether to delete it.
+- `Kirsch - Build Plan v0.2 to v0.6.md` at the repo root (renamed 2026-12-23 from the em-dash name, which stopped `go install` packaging the module) is a tracked, stale copy of the build plan. Its m6-d1 row still names `internal/provider/models.go`. The operator decides whether to delete it.
 
 ## Open from m6-d2 (mission-20261125-03)
 
