@@ -1,4 +1,6 @@
 # Kirsch demo: start, ask for a small change, approve the patch, run it.
+# The request says not to run anything, so there is exactly one approval card;
+# a command card (go vet, go run) would block the wait for the idle line.
 #
 # Render from the repository root (needs vhs, ttyd and Go; setup.sh builds the
 # latest release tag, or KIRSCH_DEMO_REF, into /tmp/kirsch-demo-bin):
@@ -45,7 +47,7 @@ Sleep 400ms
 Enter
 Sleep 4s
 
-Type "Add a --name flag so it greets someone by name. Keep the default greeting."
+Type "Add a --name flag so it greets someone by name. Keep the default greeting. Only edit main.go; I will run it myself."
 Sleep 600ms
 Enter
 
