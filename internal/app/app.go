@@ -561,8 +561,23 @@ type App struct {
 	sendFn func(any)
 	// quotaReadHook, when set, is called by mainQuotaUse just before it reads the
 	// quota ledger. Tests set it to hold a read where it is, to show which goroutine
-	// made it; production leaves it nil.
+	// made it; production leaves it nil. A test sets it before the read it means to
+	// hold starts, and does not change it while a read is running: it is read
+	// without a lock.
 	quotaReadHook func()
+	// quotaQueueHook, when set, is called by sendQuotaGaugeAsync's goroutine after
+	// it has checked that main is still the endpoint and before it queues the gauge,
+	// with gaugeMu held. Tests set it to hold that step open; production leaves it
+	// nil. The same rule as quotaReadHook applies to setting it.
+	quotaQueueHook func()
+	// gaugeMu makes "main moved, and its clear was queued" one step against "main is
+	// still this endpoint, and its gauge was queued" (sendQuotaGaugeAsync). The three
+	// places that move main (setMain, SetAgent and the profile reload) hold it from
+	// the change to the queueing of their ModelChangedMsg. It is not opMu: a switch
+	// only tries opMu, so a goroutine holding it would make /model answer "busy", and
+	// compaction and NewSession hold it for long. Held only for in-memory work and
+	// the outbox append, which never blocks. Lock order: gaugeMu before mu.
+	gaugeMu sync.Mutex
 	// out is the queue every message for the TUI goes through, in the order it
 	// was enqueued (see outbox).
 	out outbox
@@ -1686,6 +1701,13 @@ func (a *App) NewSession(getenv func(string) string) error {
 	if a.patchLevel.Load() != levelBefore {
 		a.sendAsyncSequenceFenced(a.currentGen(), []tea.Msg{a.patchLevelChangedMsg()})
 	}
+	// A gauge read for the old session and still in flight is dropped by the fence
+	// above, and a ModelChangedMsg that was delivered before it may have cleared the
+	// bar. The ledger is shared by every session, so the main endpoint's gauge is
+	// the same in the new one: send it again, fenced to the new generation. It is
+	// read on its own goroutine, so /new does not wait on the ledger, and nothing is
+	// sent when main has no quota.
+	a.sendQuotaGaugeAsync(a.currentGen(), a.mainEndpoint())
 
 	// C52: a fresh provider session id, so the provider sees a new conversation.
 	// No race with a turn reading it: opMu is held and the old turn has finished.
@@ -2417,6 +2439,13 @@ func (a *App) setMain(name, modelID string) error {
 		return nil
 	}
 
+	// gaugeMu is held from the change of main to the queueing of the clear below, so
+	// a quota read still in flight for the old endpoint (sendQuotaGaugeAsync) either
+	// queues its gauge before the clear, which then wipes it, or sees the new main
+	// and drops it. Nothing between the two can queue a stale gauge after the clear.
+	a.gaugeMu.Lock()
+	defer a.gaugeMu.Unlock()
+
 	a.mu.Lock()
 	if a.compacting || a.turnsLive > 0 {
 		a.mu.Unlock()
@@ -2455,18 +2484,30 @@ func (a *App) setMain(name, modelID string) error {
 // switch) may call it. The caller queues its ModelChangedMsg first: the outbox is
 // in order, so the gauge, queued after the read, arrives after the clear.
 //
-// endpoint is the main endpoint the caller switched to. If main has changed again
-// by the time the read is done, the gauge is dropped: the later switch sends its
-// own, and this one would show the wrong endpoint's figure after that switch's clear.
-// A switch between that check and the queueing is not excluded; the later switch's
-// own gauge follows, so the bar corrects at once.
+// endpoint is the main endpoint the caller switched to, or is on. If main has
+// changed by the time the read is done, the gauge is dropped: the later switch
+// queues its own clear, and this one would show the wrong endpoint's figure after
+// it. The check and the queueing are made under gaugeMu, which every switch holds
+// from the change of main to the queueing of its clear, so no switch falls between
+// them: the gauge is queued either before that switch's clear (which wipes it) or
+// not at all. The later switch's own call to this function then sends the right
+// gauge, or nothing when that endpoint has no quota, and then the clear leaves the
+// bar with no gauge, which is right.
 //
 // A main endpoint with no quota sends nothing (see quotaGaugeMsgs).
 func (a *App) sendQuotaGaugeAsync(gen uint64, endpoint string) {
 	go func() {
 		msgs := a.quotaGaugeMsgsNow()
-		if len(msgs) == 0 || a.mainEndpoint() != endpoint {
+		if len(msgs) == 0 {
 			return
+		}
+		a.gaugeMu.Lock()
+		defer a.gaugeMu.Unlock()
+		if a.mainEndpoint() != endpoint {
+			return
+		}
+		if a.quotaQueueHook != nil {
+			a.quotaQueueHook()
 		}
 		a.sendAsyncSequenceFenced(gen, msgs)
 	}()

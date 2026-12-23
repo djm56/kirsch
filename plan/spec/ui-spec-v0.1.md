@@ -211,12 +211,13 @@ right  [⚠ warnings] [quota <window> <percent>%]
   never cut. It is on the right with the warnings, so the left segment narrows to
   make room, which makes the token count, grants and agent segments go sooner than
   they would without it. When even the narrowest left rung does not fit beside the
-  whole right segment, the warnings part (not the gauge) gives way: it is cut with
-  `⋯` to the room left, or left out when under two cells remain. When the full
-  gauge does not fit beside the narrowest rung either, it is the short form,
-  `q 82%` (`over 112%` from 100%); below the 40-column minimum of §1, where that
-  does not fit either, it is left out, because the narrowest rung, with the state
-  and `offline`, is never given up. `TestStatusBarQuotaGaugeNarrowWidths` checks
+  whole right segment, the warnings outrank the gauge. The first of these that
+  fits is used: the full gauge and the whole warnings part; the short gauge,
+  `q 82%` (`over 112%` from 100%), and the whole warnings part; the short gauge and
+  the warnings part cut with `⋯`, which needs `⋯` and one more cell; and last no
+  gauge, with the warnings part cut with `⋯` to all the room. The narrowest rung,
+  with the state and `offline`, is never given up.
+  `TestStatusBarQuotaGaugeNarrowWidths` checks
   the drawn frame at widths 30 to 200. It only shows a figure: no request
   is ever blocked by a quota. internal/app computes it and sends it as a
   `QuotaGaugeMsg` after each model call is recorded, after `/model` or an agent
@@ -244,11 +245,10 @@ dropped the verb before shortening the model would draw the same rows. The
 wider session-total forms (`in X out Y cache R/W`, with or without the cost)
 come before the session sum and are not checked by it. The token count is only
 present at 80 columns and wider (§2.2), so below 80 the order starts at the
-grants indicator. **Warnings are never
-dropped**; at narrow widths they are the entire reason the bar exists. (With a quota
-gauge showing, a warning that leaves no room for the gauge is cut with `⋯`, as
-above, and left out only when under two cells remain for it.) **`offline`
-is never dropped either** (`TestStatusBarOfflineIsNeverDropped`).
+grants indicator. **From 40 columns up a
+warning is always on the bar**, cut with `⋯` when it must be; at narrow widths
+warnings are the entire reason the bar exists. With a quota gauge showing, the
+gauge gives way to the warning, as above. **`offline` is never dropped either** (`TestStatusBarOfflineIsNeverDropped`).
 
 ### 2.4 Scroll and pinning
 

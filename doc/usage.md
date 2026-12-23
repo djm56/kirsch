@@ -782,13 +782,15 @@ warnings, shows the fullest of its quotas: the one with the highest percent used
 
 It is muted below 80%, in the warning colour from 80% and in the error colour
 from 100%. With colour off the words `over quota` still tell you. It is never
-drawn cut, and on a narrow terminal the other parts give way to it, in this order:
-the token count, the grants and the agent on the left, then a warning on the right,
-which is shortened with `…` (it is left out when less than two columns remain for
-it). When the full text does not fit beside the narrowest left part, the gauge is
-the short form: `q 82%`, or `over 112%` from 100%. Below the 40-column minimum, where
-even that does not fit, it is left out, and the state and `offline` stay. With no
-quota on the main endpoint, nothing is shown.
+drawn cut. On a narrow terminal the left parts give way to it first: the token
+count, the grants and the agent. When that is not enough, a warning comes before
+the gauge: from 40 columns a warning is never removed, and the gauge gives way
+instead. In this order, the first that fits is used: the full gauge and the whole
+warning; the short gauge (`q 82%`, or `over 112%` from 100%) and the whole warning;
+the short gauge and the warning shortened with the truncation mark (`⋯`, or `...`
+in ASCII), which needs the mark and one more column; and last, no gauge, with the
+warning taking all the room, shortened with the mark. The state and `offline` always
+stay. With no quota on the main endpoint, nothing is shown.
 
 The gauge follows the main endpoint: switching with `/model`, or with an agent that
 moves the main endpoint, shows the new endpoint's gauge, or none when it has no

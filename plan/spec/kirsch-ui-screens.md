@@ -656,8 +656,9 @@ NOTE                no token changes at any width — only which SPANS are emitt
                     Truncation never substitutes a colour.
 ```
 
-- Status-bar truncation order: tokens → grants → model family → bare spinner. Warnings
-  survive to the end. §2.2.
+- Status-bar truncation order: tokens → grants → model family → bare spinner. From 40
+  columns a warning is always on the bar, cut with `⋯` when it must be; a quota gauge
+  gives way to it, not the other way round. §2.2.
 - Below 40 cols the transcript hides; below 5 rows the header goes. Neither panics.
 - Long paths and commands ellipsize in the middle (`internal/…/store.go`), never wrap
   inside a card title.
@@ -1102,9 +1103,10 @@ status+composer     unchanged, still live                    muted       248  #a
   `over quota 7d 112%`. It is `muted` below 80%, `warning` from 80% and `error` from 100%, and
   the words carry the state with colour off, so every screen here, which sets no quota, is
   unchanged. It is on the right like a warning and is never drawn cut: the left segment narrows
-  to make room, then a warning beside it is shortened with `⋯`, then the gauge takes its short
-  form (`q 82%`, `over 112%`), and below 40 columns, where that does not fit, it is left out. The
-  test draws the whole frame at widths 30 to 200, with and without a 32-cell warning
+  to make room, and then a warning outranks the gauge, since from 40 columns a warning is
+  never removed. The first that fits is used: the full gauge and the whole warning; the short
+  gauge (`q 82%`, `over 112%`) and the whole warning; the short gauge and the warning cut with
+  `⋯`; and last no gauge, with the warning cut with `⋯`. The test draws the whole frame at widths 30 to 200, with and without a 32-cell warning
   (`TestStatusBarQuotaGaugeNarrowWidths`). `/status` adds a `quota` part, one entry
   per quota, with `over quota` at 100% or more (`TestStatusCommandRendersQuotaPart`).
 

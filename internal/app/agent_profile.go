@@ -401,6 +401,10 @@ func (a *App) LoadProfiles() []string {
 	// An edit of the profile in use is not a switch: only a profile that is gone
 	// or unusable is an agent_changed event.
 	switched := current != nil && next == nil
+	// gaugeMu is held from the change of profile to the queueing of the clear in
+	// sendAgentChange (see sendQuotaGaugeAsync).
+	a.gaugeMu.Lock()
+	defer a.gaugeMu.Unlock()
 	a.mu.Lock()
 	a.profile = next
 	a.mu.Unlock()
@@ -587,6 +591,11 @@ func (a *App) SetAgent(name string) error {
 	if err := a.checkAgentEndpoint(next); err != nil {
 		return err
 	}
+
+	// gaugeMu is held from the change of profile, which can move main, to the
+	// queueing of the clear in sendAgentChange (see sendQuotaGaugeAsync).
+	a.gaugeMu.Lock()
+	defer a.gaugeMu.Unlock()
 
 	a.mu.Lock()
 	if a.compacting || a.turnsLive > 0 {

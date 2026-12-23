@@ -59,17 +59,17 @@ const outputReserve = 4096
 // Narrower than the wide layout no token figure is shown. The per-call figure
 // (Status.Tokens) is never a fallback once session totals exist.
 //
-// Warnings are never dropped from a bar that has no quota gauge: at narrow widths
-// they are the entire reason the bar exists. ui-spec §2.3.
+// From 40 columns up a warning is always on the bar: at narrow widths it is the
+// entire reason the bar exists. ui-spec §2.3.
 //
 // Status.Quota, the quota gauge (m7-d9), is the last item of the right segment,
 // after the warnings and the context figure. The left ladder gives way to it first.
-// When even the narrowest left rung does not fit beside it, the warnings part is cut
-// with the truncation glyph to the room left (and dropped when under the glyph plus
-// one cell is left), so the gauge is never the end of a row that View cuts. When the
-// full gauge does not fit beside the narrowest rung, it is the short form ("q 82%");
-// when that does not fit either, which is below the 40-column minimum, it is
-// dropped, and the rung, which holds "offline", is kept. See quotaGauge for the
+// When even the narrowest left rung does not fit beside it, the warnings outrank
+// the gauge: the full gauge and the whole warnings part, else the short gauge
+// ("q 82%") and the whole warnings part, else the short gauge and the warnings part
+// cut with the truncation glyph, else no gauge and the warnings part cut with the
+// glyph. So the gauge is never the end of a row that View cuts, and never drawn
+// cut. The rung, which holds "offline", is always kept. See quotaGauge for the
 // text and styles.
 func (m Model) statusRow(lay Layout) string {
 	dot := " " + m.gly.Bullet + " "
@@ -248,35 +248,45 @@ func (m Model) statusRow(lay Layout) string {
 	// No rung fits beside the right segment, so the narrowest one is used, and the
 	// row would be wider than the bar. View cuts every row from its end, and the
 	// gauge is the end of the row, so a cut would take the gauge or part of its
-	// number. So the right segment is made to fit the narrowest rung instead, in
-	// this order, and only when a gauge is shown (a row with no gauge is as it was):
-	//   1. the gauge keeps its full text when it fits beside the rung at all;
-	//   2. the warnings part takes what is left, cut to that room with the
-	//      truncation glyph, and dropped when under the glyph plus one cell is left;
-	//   3. when the full gauge does not fit, its short form, "q 82%" or "over 112%";
-	//   4. when even that does not fit beside the narrowest rung, no gauge: the
-	//      rung, which holds the state and "offline", is the one thing never given
-	//      up. That is narrower than any supported terminal (40 columns, ui-spec §1).
-	// The gauge is never drawn cut.
+	// number. So the right segment is made to fit the narrowest rung instead, and
+	// only when a gauge is shown (a row with no gauge is as it was). The warnings
+	// part outranks the gauge: from 40 columns it is never removed, only cut with
+	// the truncation glyph. The first of these that fits is used:
+	//   1. the full gauge and the whole warnings part;
+	//   2. the short gauge ("q 82%", "over 112%") and the whole warnings part;
+	//   3. the short gauge and the warnings part cut with the glyph, which needs the
+	//      glyph plus one cell;
+	//   4. no gauge, and the warnings part takes all the room, cut with the glyph.
+	// The rung, which holds the state and "offline", is never given up. The gauge is
+	// never drawn cut.
 	if !fits && gaugePlain != "" {
 		avail := lay.ContentW - cellWidth(chosen.plain) - 1 // the whole right segment
-		if cellWidth(gaugePlain) > avail {
-			gaugePlain, gaugeStyled = m.quotaGauge(true)
+		shortPlain, shortStyled := m.quotaGauge(true)
+		restW := cellWidth(restPlain)
+		// need is the width of a gauge beside the whole warnings part; the two
+		// spaces between them are there only when the warnings part is.
+		need := func(gauge string) int {
+			if restW == 0 {
+				return cellWidth(gauge)
+			}
+			return restW + 2 + cellWidth(gauge)
 		}
-		if cellWidth(gaugePlain) > avail {
-			gaugePlain, gaugeStyled = "", ""
-		}
-		room := avail
-		if gaugePlain != "" {
-			room = avail - cellWidth(gaugePlain) - 2 // the two spaces before the gauge
-		}
-		if restPlain != "" && cellWidth(restPlain) > room {
-			if room >= cellWidth(m.gly.Trunc)+1 {
+		cut := func(room int) {
+			if restPlain != "" && restW > room && room >= cellWidth(m.gly.Trunc)+1 {
 				restPlain = truncEnd(restPlain, room, m.gly.Trunc)
 				restStyled = truncEnd(restStyled, room, m.gly.Trunc)
-			} else {
-				restPlain, restStyled = "", ""
 			}
+		}
+		switch {
+		case need(gaugePlain) <= avail: // 1: as it is
+		case need(shortPlain) <= avail:
+			gaugePlain, gaugeStyled = shortPlain, shortStyled // 2
+		case restW > 0 && avail-cellWidth(shortPlain)-2 >= cellWidth(m.gly.Trunc)+1:
+			gaugePlain, gaugeStyled = shortPlain, shortStyled // 3
+			cut(avail - cellWidth(shortPlain) - 2)
+		default: // 4
+			gaugePlain, gaugeStyled = "", ""
+			cut(avail)
 		}
 		rightPlain, rightStyled = joinRight(restPlain, restStyled, gaugePlain, gaugeStyled)
 	}
@@ -295,8 +305,8 @@ func (m Model) statusRow(lay Layout) string {
 const (
 	quotaWarnPercent = 80
 	quotaOverPercent = 100
-	// quotaShownMax caps the percent drawn, so a runaway figure cannot widen a
-	// segment that is never dropped.
+	// quotaShownMax caps the percent drawn, so a runaway figure cannot widen the
+	// gauge past the few cells the narrow-width fit step budgets for it.
 	quotaShownMax = 999
 )
 

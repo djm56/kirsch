@@ -97,11 +97,13 @@ func TestStatusBarQuotaGaugeStyles(t *testing.T) {
 // after every row has been cut to the width, at every terminal width from 200 down
 // to 30, with and without a 32-cell warning, session totals and grants, and with
 // offline mode on and off. At 40 columns (the supported minimum, ui-spec §1) and
-// up, the status row ends with the gauge whole, in its full text or its short form
-// ("q 82%", "over 120%"), and holds "idle". Below 40 the gauge is whole or absent,
-// never cut. Beside the gauge, the row from statusRow is never wider than the bar
-// from 40 columns up, which is what stops View cutting it. At 100% the words "over"
-// are there too, so the state reads with colour off.
+// up, the status row holds "idle", and with no warning it ends with the gauge
+// whole, in its full text or its short form ("q 82%", "over 120%"). With a warning
+// it always holds the warning glyph, and the gauge is whole or absent: the warning
+// outranks the gauge. Below 40 the gauge is whole or absent, never cut. The row from
+// statusRow is never wider than the bar from 40 columns up, which is what stops View
+// cutting it. At 100% the words "over" are there too, so the state reads with colour
+// off.
 func TestStatusBarQuotaGaugeNarrowWidths(t *testing.T) {
 	const warning = "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww" // 32 cells
 	for _, over := range []bool{false, true} {
@@ -136,11 +138,18 @@ func TestStatusBarQuotaGaugeNarrowWidths(t *testing.T) {
 						continue
 					}
 					whole := strings.HasSuffix(row, full) || strings.HasSuffix(row, short)
+					cutGauge := strings.Contains(row, "quota") || strings.Contains(row, "q ") || strings.Contains(row, "over")
 					switch {
-					case tw >= 40 && !whole:
+					case tw >= 40 && !warn && !whole:
 						t.Fatalf("%s: drawn row %q does not end with %q or %q", name, row, full, short)
-					case !whole && (strings.Contains(row, "quota") || strings.Contains(row, "q ") || strings.Contains(row, "over")):
+					case !whole && cutGauge:
 						t.Fatalf("%s: drawn row %q has a cut gauge", name, row)
+					}
+					// A warning outranks the gauge: from 40 columns it is on the bar,
+					// cut with the truncation mark when it must be, and the gauge is
+					// whole or absent (the case above).
+					if tw >= 40 && warn && !strings.Contains(row, m.gly.Warn) {
+						t.Fatalf("%s: drawn row %q has lost the warning", name, row)
 					}
 					if tw >= 40 {
 						lay := m.layout()
@@ -154,23 +163,49 @@ func TestStatusBarQuotaGaugeNarrowWidths(t *testing.T) {
 	}
 }
 
-// TestStatusBarQuotaGaugeShrinksWarning: entry point Model.statusRow. At a width
-// where the narrowest left rung plus a long warning plus the gauge would be wider
-// than the bar, the warning is cut with the truncation glyph and the gauge keeps
-// its full text. Without a warning the row is as wide as it was.
-func TestStatusBarQuotaGaugeShrinksWarning(t *testing.T) {
-	m := gaugeModel(false, QuotaGauge{Show: true, Window: "7d", Percent: 82})
-	m.status.Warnings = []string{"wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww"}
-	lay := Layout{TermW: 54, ContentW: 50, Pad: 2}
-	row := m.statusRow(lay)
-	if !strings.HasSuffix(row, "quota 7d 82%") {
-		t.Errorf("row %q does not end with the whole gauge", row)
-	}
-	if !strings.Contains(row, m.gly.Trunc) {
-		t.Errorf("row %q: want the warning cut with %q", row, m.gly.Trunc)
-	}
-	if cellWidth(row) > lay.ContentW {
-		t.Errorf("row is %d cells, the bar is %d: %q", cellWidth(row), lay.ContentW, row)
+// TestStatusBarQuotaGaugeWarningOutranksGauge: entry point Model.statusRow. At a
+// width where the narrowest left rung plus a long warning plus the full gauge would
+// be wider than the bar, the warning outranks the gauge: first the gauge takes its
+// short form beside the whole warning, then the warning is cut with the truncation
+// glyph beside the short gauge, and last, where even that leaves the warning under
+// the glyph plus one cell, the gauge goes and the warning is cut to all the room.
+// The warning is on the bar in every case, and the row is never wider than the bar.
+func TestStatusBarQuotaGaugeWarningOutranksGauge(t *testing.T) {
+	const warning = "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww" // 32 cells
+	for _, tc := range []struct {
+		name          string
+		contentW      int
+		offline       bool
+		wantGauge     string // "" for no gauge
+		wantWholeWarn bool   // the warning is whole, with no truncation glyph
+	}{
+		{"short gauge, whole warning", 62, false, "q 82%", true},
+		{"short gauge, cut warning", 50, false, "q 82%", false},
+		{"no gauge, cut warning", 36, true, "", false},
+	} {
+		m := gaugeModel(false, QuotaGauge{Show: true, Window: "7d", Percent: 82})
+		m.status.Warnings = []string{warning}
+		m.status.Offline = tc.offline
+		lay := Layout{TermW: tc.contentW + 4, ContentW: tc.contentW, Pad: 2}
+		row := m.statusRow(lay)
+		if cellWidth(row) > lay.ContentW {
+			t.Errorf("%s: row is %d cells, the bar is %d: %q", tc.name, cellWidth(row), lay.ContentW, row)
+		}
+		if !strings.Contains(row, m.gly.Warn) {
+			t.Errorf("%s: row %q has lost the warning", tc.name, row)
+		}
+		if tc.wantGauge != "" && !strings.HasSuffix(row, tc.wantGauge) {
+			t.Errorf("%s: row %q does not end with %q", tc.name, row, tc.wantGauge)
+		}
+		if tc.wantGauge == "" && (strings.Contains(row, "q 8") || strings.Contains(row, "quota")) {
+			t.Errorf("%s: row %q has a gauge, want none", tc.name, row)
+		}
+		if got := strings.Contains(row, m.gly.Trunc); got == tc.wantWholeWarn {
+			t.Errorf("%s: row %q: truncation glyph present = %v, whole warning wanted = %v", tc.name, row, got, tc.wantWholeWarn)
+		}
+		if tc.wantWholeWarn && !strings.Contains(row, warning) {
+			t.Errorf("%s: row %q lacks the whole warning", tc.name, row)
+		}
 	}
 }
 

@@ -233,6 +233,142 @@ func TestSetMainEndpointDoesNotReadLedgerOnCallerGoroutine(t *testing.T) {
 	}
 }
 
+// holdHook returns a hook that stops its caller until release is called, and a
+// channel that is closed when the hook was first entered. release is safe to call
+// more than once, and runs at test cleanup, so a failed test never leaves a
+// goroutine held.
+func holdHook(t *testing.T) (hook func(), entered <-chan struct{}, release func()) {
+	t.Helper()
+	in := make(chan struct{})
+	rel := make(chan struct{})
+	var enterOnce, relOnce sync.Once
+	release = func() { relOnce.Do(func() { close(rel) }) }
+	t.Cleanup(release)
+	hook = func() {
+		enterOnce.Do(func() { close(in) })
+		<-rel
+	}
+	return hook, in, release
+}
+
+// TestQuotaGaugeStaleReadAfterSwitchToEndpointWithoutQuota: entry points
+// App.SetMainEndpoint, with the messages fed into a real tui.Model. Main is "fb"
+// (no quota) and is switched to "main" (a quota); that switch's read passes its
+// "main is still this endpoint" check and is held just before it queues the gauge
+// (quotaQueueHook). Main then moves back to "fb" while it is held. Released, the
+// stale gauge must not land after fb's clear: fb has no quota, so nothing follows
+// to correct it, and the bar must end with no gauge. The step between the check and
+// the queueing is the window the old code left open.
+func TestQuotaGaugeStaleReadAfterSwitchToEndpointWithoutQuota(t *testing.T) {
+	h := newHookEnv(t, &seqProvider{steps: []*scriptProvider{answerStep("ok", hookUsage1)}}, &seqProvider{})
+	h.a.cfg.Provider.Quotas = map[string][]config.Quota{"main": gaugeQuotas}
+	h.a.SetGetenv(getenvKey)
+	h.submit()
+	if err := h.a.SetMainEndpoint("fb"); err != nil {
+		t.Fatalf("SetMainEndpoint(fb): %v", err)
+	}
+	m, n := frameWith(newFrameModel(), h.c.snapshot(), 0)
+
+	hook, entered, release := holdHook(t)
+	h.a.quotaQueueHook = hook
+	if err := h.a.SetMainEndpoint("main"); err != nil {
+		t.Fatalf("SetMainEndpoint(main): %v", err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the gauge goroutine never reached the queueing step")
+	}
+
+	// Back to fb while the gauge for main is held at the queueing step. With the
+	// lock this call waits for the goroutine, so it may not return until release;
+	// either way the outcome below must be the same.
+	done := make(chan error, 1)
+	go func() { done <- h.a.SetMainEndpoint("fb") }()
+	var switchErr error
+	returned := false
+	select {
+	case switchErr = <-done:
+		returned = true
+	case <-time.After(200 * time.Millisecond):
+	}
+	release()
+	if !returned {
+		select {
+		case switchErr = <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("SetMainEndpoint(fb) did not return after the hold was released")
+		}
+	}
+	if switchErr != nil {
+		t.Fatalf("SetMainEndpoint(fb): %v", switchErr)
+	}
+	// Both clears must have arrived (the one for main, the one for fb) before the
+	// frame is judged, and a short settle lets a stale gauge, if the code queues
+	// one, reach the collector.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		clears := 0
+		for _, msg := range h.c.snapshot()[n:] {
+			if _, ok := msg.(tui.ModelChangedMsg); ok {
+				clears++
+			}
+		}
+		if clears >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("want 2 ModelChangedMsgs after the first frame, got %d", clears)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(100 * time.Millisecond)
+	m, _ = frameWith(m, h.c.snapshot(), n)
+	if strings.Contains(m.View(), "quota") {
+		t.Errorf("a gauge for main is on the bar after the switch back to fb, which has no quota:\n%s", m.View())
+	}
+}
+
+// TestQuotaGaugeAfterNewSessionDuringRead: entry points App.SetMainEndpoint and
+// App.NewSession, with the messages fed into a real tui.Model. Main has a quota.
+// After a /model that cleared the bar, the read for the new gauge is held, /new
+// bumps the generation, and the read is released. The held read's gauge is dropped
+// by the fence (it was queued for the old session), so the new session's own gauge,
+// which NewSession sends, must be the one that ends up on the bar.
+func TestQuotaGaugeAfterNewSessionDuringRead(t *testing.T) {
+	h := newHookEnv(t, &seqProvider{steps: []*scriptProvider{answerStep("ok", hookUsage1)}}, &seqProvider{})
+	h.a.cfg.Provider.Quotas = map[string][]config.Quota{"main": gaugeQuotas}
+	h.a.SetGetenv(getenvKey)
+	h.submit()
+	if err := h.a.SetMainEndpoint("fb"); err != nil {
+		t.Fatalf("SetMainEndpoint(fb): %v", err)
+	}
+	m, n := frameWith(newFrameModel(), h.c.snapshot(), 0)
+
+	hook, entered, release := holdHook(t)
+	h.a.quotaReadHook = hook
+	if err := h.a.SetMainEndpoint("main"); err != nil {
+		t.Fatalf("SetMainEndpoint(main): %v", err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the ledger read never started")
+	}
+	// The clear for main is delivered; the bar has no gauge and the read is held.
+	waitForMsgAfter[tui.ModelChangedMsg](t, h.c, n-1, 2*time.Second)
+
+	if err := h.a.NewSession(getenvKey); err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	release()
+	waitForMsgAfter[tui.QuotaGaugeMsg](t, h.c, n-1, 2*time.Second)
+	m, _ = frameWith(m, h.c.snapshot(), n)
+	if !strings.Contains(m.View(), "quota 7d 25%") {
+		t.Errorf("no gauge on the bar for the new session:\n%s", m.View())
+	}
+}
+
 // TestQuotaGaugeAtStart: entry point App.ActiveModelInfo, the Status the TUI is
 // built with. The ledger holds one call, so a quota of 4 requests reads 25%; with
 // no quota the field is the zero value.
