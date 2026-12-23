@@ -53,29 +53,40 @@ func (a *App) mayCall(ep config.EndpointConfig) bool {
 	return config.MayCallEndpoint(a.cfg.Provider.Offline, ep)
 }
 
-// offlineHTTPClient returns the HTTP client the provider adapters must send with:
+// newGuardedClient builds the App's one guarded HTTP client, called once by New:
 // with offline on, a client whose transport uses no proxy and refuses to connect
 // to any address that is not loopback (netguard.Transport, the second line behind
 // config.MayCallEndpoint: it also catches a name that resolves elsewhere); with
-// offline off, nil, so each adapter makes the client it always has. a.cfg is not
-// written after New, so the answer does not change during a run. The adapters copy
-// the client and set their own redirect refusal on the copy.
-func (a *App) offlineHTTPClient() *http.Client {
-	if !a.cfg.Provider.Offline {
+// offline off, nil. Building it once means every provider build and the discovery
+// cache share one connection pool, so keep-alive connections are reused and none
+// is orphaned by a dropped transport; App.Close closes the idle ones.
+func newGuardedClient(offline bool) *http.Client {
+	if !offline {
 		return nil
 	}
 	return &http.Client{Transport: netguard.Transport()}
 }
 
-// discoveryFetch returns the fetch the App's DiscoveryCache is built with: with
-// offline on, model discovery over the guarded transport (same rules as
-// offlineHTTPClient, redirect refusal, timeout and key redaction kept); with
-// offline off, nil, which NewDiscoveryCache reads as model.Discover.
-func discoveryFetch(offline bool) model.DiscoveryFetch {
-	if !offline {
+// offlineHTTPClient returns the HTTP client the provider adapters must send with:
+// the App's guardedClient, the same one on every call, so all builds share one
+// pool; nil with offline off, so each adapter makes the client it always has. It is
+// set in New and not written after, so the answer does not change during a run.
+// The adapters copy the client and set their own redirect refusal on the copy; the
+// copy shares the transport, and so the pool.
+func (a *App) offlineHTTPClient() *http.Client {
+	return a.guardedClient
+}
+
+// discoveryFetch returns the fetch the App's DiscoveryCache is built with: given
+// the guarded client (offline on), model discovery over its transport, so
+// discovery shares the provider clients' pool (redirect refusal, timeout and key
+// redaction kept); given nil (offline off), nil, which NewDiscoveryCache reads as
+// model.Discover.
+func discoveryFetch(guarded *http.Client) model.DiscoveryFetch {
+	if guarded == nil {
 		return nil
 	}
-	return model.DiscoverVia(netguard.Transport())
+	return model.DiscoverVia(guarded.Transport)
 }
 
 // buildProvider builds the provider client for endpoint name through

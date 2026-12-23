@@ -60,6 +60,29 @@ func TestOfflineHTTPClient(t *testing.T) {
 	}
 }
 
+// TestOfflineHTTPClientIsSharedAcrossBuilds: with offline on, every call gets the
+// same client, and so the same transport and pool (a new one per provider build
+// orphaned its idle connections); with offline off, every call is nil.
+func TestOfflineHTTPClientIsSharedAcrossBuilds(t *testing.T) {
+	on := testAppWithConfig(t, guardCfg(true), newCollector(-1))
+	t.Cleanup(on.Close)
+	c1, c2 := on.offlineHTTPClient(), on.offlineHTTPClient()
+	if c1 == nil || c1 != c2 {
+		t.Fatalf("offline on: clients %p and %p, want the same non-nil client", c1, c2)
+	}
+	if c1.Transport != c2.Transport {
+		t.Error("offline on: the two clients have different transports")
+	}
+
+	off := testAppWithConfig(t, guardCfg(false), newCollector(-1))
+	t.Cleanup(off.Close)
+	for i := 0; i < 2; i++ {
+		if c := off.offlineHTTPClient(); c != nil {
+			t.Errorf("offline off, call %d: client = %+v, want nil", i+1, c)
+		}
+	}
+}
+
 // TestDefaultProviderBuilderOfflineUsesTheGuardedClient: through the real builder,
 // each adapter's client is guarded when offline is on. The endpoint's base_url is
 // a non-loopback address (config.MayCallEndpoint, the first line, is not in this
@@ -114,10 +137,10 @@ func TestDefaultProviderBuilderOfflineOffSetsNoClient(t *testing.T) {
 // model.Discover); with it on, a fetch whose request is refused at connect for a
 // non-loopback address, and whose error holds no key.
 func TestDiscoveryFetch(t *testing.T) {
-	if f := discoveryFetch(false); f != nil {
+	if f := discoveryFetch(nil); f != nil {
 		t.Error("offline off: fetch is not nil")
 	}
-	f := discoveryFetch(true)
+	f := discoveryFetch(newGuardedClient(true))
 	if f == nil {
 		t.Fatal("offline on: fetch is nil")
 	}
