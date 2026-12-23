@@ -317,6 +317,16 @@ is, so the warning says `start needs --model naming an allowed endpoint` and nam
 setting. To start without `--model`, point that setting at an allowed endpoint. A
 fail on a role wins over this warning.
 
+With offline mode on, a request can also fail at connect with
+`offline: refusing to connect to <address> (not a loopback address)`. It appears in
+a turn error, in `kirsch models` as `discovery failed: ...` and in the `/model`
+notice. It means the `base_url` passed the check on its text, but the name resolved
+to an address that is not on this machine, so Kirsch refused to connect and sent
+nothing. The usual cause is a `localhost` line in `/etc/hosts` or a resolver that
+maps the name to another host. Fix the mapping, or write `127.0.0.1` or `[::1]` in
+`base_url`. Offline mode never uses a proxy, so `HTTP_PROXY` and `HTTPS_PROXY` do
+not apply to it.
+
 See [Offline mode](configuration.md#offline-mode). With a config that did not load
 the line reads `skipped: config did not load`.
 

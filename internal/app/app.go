@@ -852,7 +852,7 @@ func New(ws *workspace.Workspace, cfg config.Config, log *telemetry.Logger) *App
 		rootCancel:       cancel,
 		approvals:        make(map[int64]*approval),
 		catalog:          model.Embedded(),
-		discovery:        model.NewDiscoveryCache(nil),
+		discovery:        model.NewDiscoveryCache(discoveryFetch(cfg.Provider.Offline)),
 		loadProjectCtxFn: prompt.LoadProjectContext,
 		conv:             &agent.Conversation{},
 		touchedFilesSeen: make(map[string]bool),
@@ -2872,6 +2872,7 @@ func (a *App) defaultProviderBuilder(endpoint string, ep config.EndpointConfig, 
 		MaxAttempts:   l.ProviderRetryAttempts,
 		IdleTimeout:   time.Duration(l.ProviderRequestTimeoutSeconds) * time.Second,
 		Logger:        log,
+		HTTPClient:    a.offlineHTTPClient(), // nil with offline off: the adapters' own client
 	})
 }
 

@@ -264,13 +264,19 @@ will start with one; see [Troubleshooting](troubleshooting.md). `kirsch doctor
 --offline` shows the line as if the flag were given. While offline mode is on, the
 status bar shows the word `offline`.
 
+Offline mode also guards the connection itself. Kirsch's model requests and model
+discovery (`/model` and `kirsch models`) use no proxy, so `HTTP_PROXY`, `HTTPS_PROXY`
+and `ALL_PROXY` are ignored. They also refuse to connect to any address that is not
+loopback (`127.0.0.0/8` or `::1`). The check is made on the address the name
+resolves to, just before the connection, so a name that the system turns into a
+non-loopback address (an `/etc/hosts` line that maps `localhost` to a remote host,
+for example) is refused and nothing is sent. The error reads `offline: refusing to
+connect to <address> (not a loopback address)`; see
+[Troubleshooting](troubleshooting.md#offline). Kirsch still accepts `localhost` only
+in lowercase.
+
 Limits of offline mode:
 
-- **The name `localhost` is looked up by the system.** When the connection is made,
-  the system resolver turns `localhost` into an address. If `localhost` maps to a
-  non-loopback address on your machine, a request can leave it. Write the address
-  itself, `127.0.0.1` or `[::1]`, to avoid the lookup. Kirsch accepts `localhost`
-  only in lowercase, because a proxy setting treats `LOCALHOST` as a remote host.
 - **It covers Kirsch's own calls only.** A command you approve through
   `run_command` runs as you do, and it can still use the network.
 

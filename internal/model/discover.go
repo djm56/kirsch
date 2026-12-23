@@ -91,15 +91,34 @@ func Discover(ctx context.Context, baseURL, key string) ([]string, error) {
 // contains key. The package is a leaf, so the caller passes the base URL and
 // the resolved key in; it does no config lookup and sends nothing else.
 func DiscoverWithTimeout(ctx context.Context, baseURL, key string, timeout time.Duration) ([]string, error) {
-	ids, err := discover(ctx, baseURL, key, timeout)
+	return discoverWith(ctx, baseURL, key, timeout, nil)
+}
+
+// DiscoverVia returns a DiscoveryFetch that is Discover over the transport rt
+// instead of the default one. Offline mode passes a transport that uses no proxy
+// and refuses a non-loopback address (internal/netguard); this package is a leaf
+// and so takes the transport and does not build it. Every other rule of
+// DiscoverWithTimeout holds: DiscoverTimeout, no redirect, status 200 only, the
+// body cap, and a key that is never in an error. A nil rt is the default
+// transport, as in Discover.
+func DiscoverVia(rt http.RoundTripper) DiscoveryFetch {
+	return func(ctx context.Context, baseURL, key string) ([]string, error) {
+		return discoverWith(ctx, baseURL, key, DiscoverTimeout, rt)
+	}
+}
+
+// discoverWith is DiscoverWithTimeout over rt (nil: the default transport), with
+// the key scrubbed from any error.
+func discoverWith(ctx context.Context, baseURL, key string, timeout time.Duration, rt http.RoundTripper) ([]string, error) {
+	ids, err := discover(ctx, baseURL, key, timeout, rt)
 	if err != nil {
 		return nil, redact(err, key)
 	}
 	return ids, nil
 }
 
-// discover is DiscoverWithTimeout before the key is scrubbed from its error.
-func discover(ctx context.Context, baseURL, key string, timeout time.Duration) ([]string, error) {
+// discover is discoverWith before the key is scrubbed from its error.
+func discover(ctx context.Context, baseURL, key string, timeout time.Duration, rt http.RoundTripper) ([]string, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -113,7 +132,8 @@ func discover(ctx context.Context, baseURL, key string, timeout time.Duration) (
 	}
 
 	client := &http.Client{
-		Timeout: timeout,
+		Transport: rt, // nil: http.DefaultTransport
+		Timeout:   timeout,
 		// Return the 3xx itself instead of following it.
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}

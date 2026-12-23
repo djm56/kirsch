@@ -27,8 +27,11 @@ package app
 
 import (
 	"fmt"
+	"net/http"
 
 	"github.com/djm56/kirsch/internal/config"
+	"github.com/djm56/kirsch/internal/model"
+	"github.com/djm56/kirsch/internal/netguard"
 	"github.com/djm56/kirsch/internal/provider"
 )
 
@@ -48,6 +51,31 @@ func OfflineRefusal(what, name string) error {
 // mayCall is config.MayCallEndpoint with the App's offline setting.
 func (a *App) mayCall(ep config.EndpointConfig) bool {
 	return config.MayCallEndpoint(a.cfg.Provider.Offline, ep)
+}
+
+// offlineHTTPClient returns the HTTP client the provider adapters must send with:
+// with offline on, a client whose transport uses no proxy and refuses to connect
+// to any address that is not loopback (netguard.Transport, the second line behind
+// config.MayCallEndpoint: it also catches a name that resolves elsewhere); with
+// offline off, nil, so each adapter makes the client it always has. a.cfg is not
+// written after New, so the answer does not change during a run. The adapters copy
+// the client and set their own redirect refusal on the copy.
+func (a *App) offlineHTTPClient() *http.Client {
+	if !a.cfg.Provider.Offline {
+		return nil
+	}
+	return &http.Client{Transport: netguard.Transport()}
+}
+
+// discoveryFetch returns the fetch the App's DiscoveryCache is built with: with
+// offline on, model discovery over the guarded transport (same rules as
+// offlineHTTPClient, redirect refusal, timeout and key redaction kept); with
+// offline off, nil, which NewDiscoveryCache reads as model.Discover.
+func discoveryFetch(offline bool) model.DiscoveryFetch {
+	if !offline {
+		return nil
+	}
+	return model.DiscoverVia(netguard.Transport())
 }
 
 // buildProvider builds the provider client for endpoint name through

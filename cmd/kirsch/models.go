@@ -12,6 +12,7 @@ import (
 
 	"github.com/djm56/kirsch/internal/config"
 	"github.com/djm56/kirsch/internal/model"
+	"github.com/djm56/kirsch/internal/netguard"
 )
 
 // modelRow is one line of `kirsch models`: a configured endpoint, the catalog
@@ -111,11 +112,22 @@ func modelRows(cfg config.Config, cat *model.Catalog, found map[string][]string)
 	return rows, nil
 }
 
+// offlineFetch returns the discovery request discoverEndpoints uses in offline
+// mode: model.Discover over the guarded transport (no proxy, and a refusal to
+// connect to any address that is not loopback, which also covers a name that
+// resolves elsewhere). It is the second line behind config.MayCallEndpoint, which
+// discoverEndpoints applies to the base_url first. It is a variable so a test can
+// see that offline mode asks for it and offline off does not.
+var offlineFetch = func() model.DiscoveryFetch {
+	return model.DiscoverVia(netguard.Transport())
+}
+
 // discoverEndpoints asks each endpoint with Discover set for its model ids and
 // returns them by endpoint name. It never fails: an endpoint that needs a key
 // and has none is skipped, and a failed request is dropped, each with one line
 // to stderr naming the endpoint and the reason, never a key. Endpoints go in
-// name order, so the lines do. The request is model.Discover's: 2 s, no redirect.
+// name order, so the lines do. The request is model.Discover's: 2 s, no redirect;
+// with offline on it goes over the guarded transport (offlineFetch).
 // Ids that model.ValidDiscoveredID refuses are left out, with one stderr line per
 // endpoint that sent any (skippedIDsLine), as /model leaves them out.
 func discoverEndpoints(ctx context.Context, stderr io.Writer, cfg config.Config, getenv func(string) string) map[string][]string {
@@ -129,6 +141,10 @@ func discoverEndpoints(ctx context.Context, stderr io.Writer, cfg config.Config,
 	}
 	sort.Strings(names)
 
+	var fetch model.DiscoveryFetch = model.Discover
+	if cfg.Provider.Offline {
+		fetch = offlineFetch()
+	}
 	found := make(map[string][]string)
 	for _, name := range names {
 		ep := cfg.Provider.Endpoints[name]
@@ -138,7 +154,7 @@ func discoverEndpoints(ctx context.Context, stderr io.Writer, cfg config.Config,
 				name, ep.APIKeyEnv, ep.APIKeyEnv)
 			continue
 		}
-		ids, err := model.Discover(ctx, ep.BaseURL, key)
+		ids, err := fetch(ctx, ep.BaseURL, key)
 		if err != nil {
 			_, _ = fmt.Fprint(stderr, discoveryFailedLine(name, err))
 			continue
