@@ -638,6 +638,7 @@ var fencedCallers = map[string][]string{
 	"App.RunTurn":               {"gen"},
 	"App.flushStore":            {"gen"},
 	"App.recordCompactionUsage": {"gen"},
+	"App.recordQuotaCall":       {"gen"}, // the quota gauge refresh after a call is recorded (m7-d9)
 	"App.fallbackHook":          {"gen"},
 	"App.ManualCompact":         {"gen"},
 	"App.askApproval":           {"turnGen()"},

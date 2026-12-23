@@ -182,15 +182,18 @@ func TestQuotaPrune(t *testing.T) {
 		}
 	})
 
-	t.Run("future first line triggers a rewrite that drops future lines", func(t *testing.T) {
+	t.Run("future first line triggers a rewrite that keeps future lines", func(t *testing.T) {
 		root := t.TempDir()
-		// Stamped 3 days ahead (a clock that was wrong): past the one-day slack, so
-		// the file is pruned and the line is dropped; a line ahead by less than the
-		// slack, later in the file, is kept.
-		body := line(now.Add(3*24*time.Hour), "future") + line(now.Add(-time.Hour), "keep") +
-			line(now.Add(12*time.Hour), "near")
+		// Stamped 3 days ahead (a wrong clock): past the one-day slack, so the
+		// file is rewritten, but no line is removed for being in the future. The
+		// old line is the only one dropped.
+		body := line(now.Add(3*24*time.Hour), "future") + line(now.Add(-40*24*time.Hour), "old") +
+			line(now.Add(-time.Hour), "keep") + line(now.Add(12*time.Hour), "near")
 		if err := os.WriteFile(QuotaPath(root), []byte(body), 0o600); err != nil {
 			t.Fatal(err)
+		}
+		if !quotaNeedsPrune(QuotaPath(root), now) {
+			t.Fatal("quotaNeedsPrune = false for a first line 3 days ahead")
 		}
 		if err := AppendQuota(root, QuotaEntry{Time: now, Endpoint: "new", Input: 1}, now); err != nil {
 			t.Fatal(err)
@@ -200,8 +203,47 @@ func TestQuotaPrune(t *testing.T) {
 		for _, e := range got {
 			names = append(names, e.Endpoint)
 		}
-		if strings.Join(names, ",") != "keep,near,new" {
-			t.Errorf("after prune = %v, want keep,near,new", names)
+		if strings.Join(names, ",") != "future,keep,near,new" {
+			t.Errorf("after prune = %v, want future,keep,near,new", names)
+		}
+		// The first line is still in the future, so the next append rewrites again,
+		// to the same lines: the cost named in quotaNeedsPrune.
+		if !quotaNeedsPrune(QuotaPath(root), now) {
+			t.Error("quotaNeedsPrune = false after the rewrite; the first line is still ahead")
+		}
+	})
+
+	t.Run("clock behind every line: the prune keeps every line", func(t *testing.T) {
+		root := t.TempDir()
+		// A clock running more than a day slow: now is behind all three lines. Every
+		// line is in the future, and none may be deleted.
+		slow := now.Add(-3 * 24 * time.Hour)
+		body := line(now.Add(-time.Hour), "a") + line(now.Add(-30*time.Minute), "b") +
+			line(now, "c")
+		if err := os.WriteFile(QuotaPath(root), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if !quotaNeedsPrune(QuotaPath(root), slow) {
+			t.Fatal("quotaNeedsPrune = false when now is 3 days behind the first line")
+		}
+		if err := AppendQuota(root, QuotaEntry{Time: slow, Endpoint: "d", Input: 1}, slow); err != nil {
+			t.Fatal(err)
+		}
+		got, _ := ReadQuota(root, time.Time{})
+		var names []string
+		for _, e := range got {
+			names = append(names, e.Endpoint)
+		}
+		if strings.Join(names, ",") != "a,b,c,d" {
+			t.Errorf("after prune = %v, want a,b,c,d (nothing deleted)", names)
+		}
+		// pruneQuota directly: the same result with no append.
+		if err := pruneQuota(QuotaPath(root), slow); err != nil {
+			t.Fatal(err)
+		}
+		got, _ = ReadQuota(root, time.Time{})
+		if len(got) != 4 {
+			t.Errorf("pruneQuota left %d lines, want 4", len(got))
 		}
 	})
 

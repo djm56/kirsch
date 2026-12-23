@@ -162,7 +162,7 @@ const (
 // Quota unit names, the values of provider.<name>.quota.unit.
 const (
 	QuotaUnitTokens   = "tokens"   // input + output + cache read + cache write
-	QuotaUnitRequests = "requests" // model calls, compaction included
+	QuotaUnitRequests = "requests" // model calls that completed and reported usage, compaction summaries included
 )
 
 // Quota is one [[provider.<name>.quota]] entry: a cap of Limit Unit per Window.

@@ -694,6 +694,9 @@ func (a *App) sendAgentChange(before string) {
 	msgs := []tea.Msg{a.agentChangedMsg()}
 	if after := a.mainEndpoint(); after != before {
 		msgs = append(msgs, a.modelChangedMsg(after), a.onboardingRefreshMsg(after))
+		// The TUI clears the quota gauge on ModelChangedMsg; the new endpoint's
+		// follows when it has a quota.
+		msgs = append(msgs, a.quotaGaugeMsgsNow()...)
 	}
 	a.sendAsyncSequenceFenced(a.currentGen(), msgs)
 }

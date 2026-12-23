@@ -105,7 +105,10 @@ func acquireQuotaLock(root string) (*Lock, error) {
 // (or cannot be parsed) the file is rewritten without the lines older than
 // quotaKeep and without any line that cannot be parsed, through a temporary file
 // and a rename so a reader never sees half a file. That is one short read per
-// append and at most about one rewrite a day.
+// append and at most about one rewrite a day. A line stamped in the future is
+// never removed; a first line stamped more than a day ahead does start a rewrite,
+// which then removes nothing for it, so such a file is rewritten on every append
+// until the clock catches up (see quotaNeedsPrune).
 func AppendQuota(root string, e QuotaEntry, now time.Time) error {
 	lock, err := acquireQuotaLock(root)
 	if err != nil {
@@ -143,9 +146,14 @@ func AppendQuota(root string, e QuotaEntry, now time.Time) error {
 
 // quotaNeedsPrune reports whether the ledger at path should be rewritten: its
 // first line is older than quotaKeep+quotaPruneSlack before now, is stamped more
-// than quotaPruneSlack after now (a clock that was ahead when it was written;
-// without this the file would grow unpruned until wall time caught up), or is not
-// a parseable entry. A missing or empty file needs none.
+// than quotaPruneSlack after now (a clock that was ahead when it was written, or
+// is behind now), or is not a parseable entry. A missing or empty file needs none.
+//
+// The future-first-line trigger has a cost: pruneQuota never deletes a line for
+// being in the future, so a file whose first line is stamped ahead is rewritten, to
+// the same lines, on every append until the clock reaches that line. The rewrite is
+// one small file and the append is already under the lock; the price of this is
+// that a wrong clock cannot wipe the log.
 func quotaNeedsPrune(path string, now time.Time) bool {
 	f, err := os.Open(path) // #nosec G304 -- fixed basename under the state root
 	if err != nil {
@@ -168,22 +176,17 @@ func quotaNeedsPrune(path string, now time.Time) bool {
 }
 
 // pruneQuota rewrites the ledger at path keeping the parseable entries not older
-// than quotaKeep before now and not stamped more than quotaPruneSlack after now.
-// A line stamped further ahead than that is a clock error and is dropped: kept, it
-// would trigger a rewrite on every append until wall time passed it. (The sums
-// already leave a line stamped after now out of every window.) A line stamped
-// ahead by less than the slack is kept. The caller holds the ledger lock.
+// than quotaKeep before now. It removes nothing for being in the future: a line
+// stamped after now is a clock that was ahead when it was written, or is behind
+// now, and either way deleting it could wipe real entries (a clock that runs more
+// than a day slow would put every line in the future). The sums already leave a
+// line stamped after now out of every window. The price is that while the first
+// line is stamped ahead (see quotaNeedsPrune) each append rewrites the file, to
+// the same lines, until the clock reaches it. The caller holds the ledger lock.
 func pruneQuota(path string, now time.Time) error {
-	all, err := readQuotaFile(path, now.Add(-quotaKeep))
+	entries, err := readQuotaFile(path, now.Add(-quotaKeep))
 	if err != nil {
 		return err
-	}
-	latest := now.Add(quotaPruneSlack)
-	entries := all[:0:0]
-	for _, e := range all {
-		if !e.Time.After(latest) {
-			entries = append(entries, e)
-		}
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(path), "quota.jsonl.tmp-*") // 0600
 	if err != nil {
@@ -284,7 +287,8 @@ func QuotaWindowStart(window string, now time.Time, loc *time.Location) (time.Ti
 type QuotaSum struct {
 	// Tokens is input + output + cache read + cache write, as the API reported.
 	Tokens int64
-	// Requests is the number of model calls, compaction summaries included.
+	// Requests is the number of model calls that completed and reported usage,
+	// compaction summaries included.
 	Requests int64
 }
 

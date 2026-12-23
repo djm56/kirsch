@@ -8,16 +8,17 @@ import (
 
 // Status is the status bar's data. ui-spec §2.3.
 type Status struct {
-	Endpoint        string   // endpoint name, e.g. "anthropic"; the status bar shows "Endpoint/Model" when it is set
-	Agent           string   // active agent profile's name; empty for none, and then the status bar shows no agent
-	Patches         string   // patch level in force: "ask", "edits", "files" or "all"; the status bar shows it only when it is not "ask"
-	Model           string   // e.g. "claude-sonnet-5-5"
-	Family          string   // precomputed for the truncation ladder; derived from Model if empty
-	Tokens          int      // last call's total tokens; shown only while no session totals exist (SessionTokens* all zero)
-	EstimatedTokens int      // chars/4 estimate for the pending request; 0 when no turn is active
-	ContextWindow   int      // model max context in tokens; 0 means unknown
-	Warnings        []string // persistent conditions, never transient errors
-	Offline         bool     // offline mode is on; the status bar shows the word "offline" on every rung, after the patches
+	Endpoint        string     // endpoint name, e.g. "anthropic"; the status bar shows "Endpoint/Model" when it is set
+	Agent           string     // active agent profile's name; empty for none, and then the status bar shows no agent
+	Patches         string     // patch level in force: "ask", "edits", "files" or "all"; the status bar shows it only when it is not "ask"
+	Model           string     // e.g. "claude-sonnet-5-5"
+	Family          string     // precomputed for the truncation ladder; derived from Model if empty
+	Tokens          int        // last call's total tokens; shown only while no session totals exist (SessionTokens* all zero)
+	EstimatedTokens int        // chars/4 estimate for the pending request; 0 when no turn is active
+	ContextWindow   int        // model max context in tokens; 0 means unknown
+	Warnings        []string   // persistent conditions, never transient errors
+	Offline         bool       // offline mode is on; the status bar shows the word "offline" on every rung, after the patches
+	Quota           QuotaGauge // the main endpoint's fullest quota; drawn on the right, after the warnings, at every width (m7-d9)
 
 	// Session totals from the status bar's perspective (wide layout).
 	SessionTokensIn     int
@@ -60,6 +61,10 @@ const outputReserve = 4096
 //
 // Warnings are never dropped: at narrow widths they are the entire reason the
 // bar exists. ui-spec §2.3.
+//
+// Status.Quota, the quota gauge (m7-d9), is the last item of the right segment,
+// after the warnings and the context figure, and is never dropped either: at every
+// width the left ladder gives way to it. See quotaGauge for its text and styles.
 func (m Model) statusRow(lay Layout) string {
 	dot := " " + m.gly.Bullet + " "
 
@@ -91,6 +96,17 @@ func (m Model) statusRow(lay Layout) string {
 		} else {
 			rightPlain = budgetPlain
 			rightStyled = m.sty.Warning(budgetPlain)
+		}
+	}
+	// The quota gauge is last on the right, so it is never dropped and the left
+	// segment gives way to it, as it does for a warning.
+	if gaugePlain, gaugeStyled := m.quotaGauge(); gaugePlain != "" {
+		if rightPlain != "" {
+			rightPlain += "  " + gaugePlain
+			rightStyled += "  " + gaugeStyled
+		} else {
+			rightPlain = gaugePlain
+			rightStyled = gaugeStyled
 		}
 	}
 
@@ -234,6 +250,46 @@ func (m Model) statusRow(lay Layout) string {
 		gap = 1
 	}
 	return chosen.styled + strings.Repeat(" ", gap) + rightStyled
+}
+
+// Thresholds of the quota gauge's styles, in whole percent: the warning style
+// from quotaWarnPercent and the error style from quotaOverPercent.
+const (
+	quotaWarnPercent = 80
+	quotaOverPercent = 100
+	// quotaShownMax caps the percent drawn, so a runaway figure cannot widen a
+	// segment that is never dropped.
+	quotaShownMax = 999
+)
+
+// quotaGauge returns the gauge's plain and styled text, or two empty strings when
+// no gauge is shown. The text is "quota 7d 82%"; at 100% or more it is "over quota
+// 7d 112%", so the state reads with colour off as well. The style is muted below
+// 80%, the warning style from 80% and the error style from 100%. A percent above
+// 999 is drawn "999%+". The width is the same in every style (ui-spec §12).
+func (m Model) quotaGauge() (plain, styled string) {
+	q := m.status.Quota
+	if !q.Show {
+		return "", ""
+	}
+	pct := q.Percent
+	if pct < 0 {
+		pct = 0
+	}
+	shown := fmt.Sprintf("%d%%", pct)
+	if pct > quotaShownMax {
+		shown = fmt.Sprintf("%d%%+", quotaShownMax)
+	}
+	switch {
+	case pct >= quotaOverPercent:
+		plain = fmt.Sprintf("over quota %s %s", q.Window, shown)
+		return plain, m.sty.Error(plain)
+	case pct >= quotaWarnPercent:
+		plain = fmt.Sprintf("quota %s %s", q.Window, shown)
+		return plain, m.sty.Warning(plain)
+	}
+	plain = fmt.Sprintf("quota %s %s", q.Window, shown)
+	return plain, m.sty.Muted(plain)
 }
 
 // stateVerb returns the status word and whether it animates.

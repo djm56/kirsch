@@ -1775,7 +1775,8 @@ func (a *App) installSession(store *session.Store, layout *session.Layout, sessi
 // It also seeds the session totals from the log's usage events
 // (session.LoadUsageTotals), prices the summed tokens at the current model, and
 // sends a SessionUsageMsg after the transcript. On a load error the totals stay
-// zero and the zero-total message is still sent.
+// zero and the zero-total message is still sent. When the main endpoint has a
+// quota, a QuotaGaugeMsg follows, read from the quota ledger.
 //
 // If the workspace has no recorded session, it returns session.ErrNoSession so
 // the caller can fall back to a fresh session. After Close it returns
@@ -1911,6 +1912,9 @@ func (a *App) ResumeLastSession() error {
 		a.sessionTokensRead, a.sessionTokensWrite,
 		a.sessionCostUSD, a.lookupModel(modelID),
 	))
+	// The quota gauge for the endpoint now in use, after any ModelChangedMsg above
+	// (which clears it). storeMu is held, so the layout's root is passed in.
+	msgs = append(msgs, a.quotaGaugeMsgs(layout.Root)...)
 	a.sendAsyncSequence(msgs)
 	return nil
 }
@@ -2430,7 +2434,12 @@ func (a *App) setMain(name, modelID string) error {
 	}
 	// opMu is held, so NewSession cannot bump the generation under us: the
 	// message is fenced to the generation read here.
-	a.sendAsyncSequenceFenced(a.currentGen(), []tea.Msg{a.modelChangedMsg(name), a.onboardingRefreshMsg(name)})
+	// The quota gauge follows the model change: the TUI clears the old endpoint's
+	// on ModelChangedMsg, and the new endpoint's is sent when it has a quota. This
+	// reads the quota ledger once, on the caller's goroutine, as /status does.
+	msgs := []tea.Msg{a.modelChangedMsg(name), a.onboardingRefreshMsg(name)}
+	msgs = append(msgs, a.quotaGaugeMsgsNow()...)
+	a.sendAsyncSequenceFenced(a.currentGen(), msgs)
 	return nil
 }
 
@@ -2549,7 +2558,15 @@ func (a *App) ActiveModelInfo() tui.Status {
 		return tui.Status{Offline: a.cfg.Provider.Offline}
 	}
 	info := a.lookupModel(ep.Model)
-	return tui.Status{Endpoint: epName, Model: info.ID, ContextWindow: info.ContextWindow, Agent: a.agentName(), Patches: a.patchLevelStatus(), Offline: a.cfg.Provider.Offline}
+	st := tui.Status{Endpoint: epName, Model: info.ID, ContextWindow: info.ContextWindow, Agent: a.agentName(), Patches: a.patchLevelStatus(), Offline: a.cfg.Provider.Offline}
+	// The quota gauge at start, from the ledger (one read, only when the endpoint
+	// has a quota); later changes arrive as QuotaGaugeMsg.
+	if root, ok := a.quotaRoot(); ok {
+		if g, relevant := a.quotaGaugeFor(root); relevant {
+			st.Quota = g
+		}
+	}
+	return st
 }
 
 // StatusInfo returns the plain facts the /status command needs. It never
@@ -2631,6 +2648,7 @@ func (a *App) StatusInfo(getenv func(string) string) tui.StatusInfoMsg {
 		TokensOut:          tokensOut,
 		TokensCache:        tokensCache,
 		CacheWaste:         cacheWaste,
+		Quota:              a.quotaStatusLine(),
 		CompactionPercent:  compactionPct,
 		ActiveGrants:       grantsCount,
 		Budget:             budget,
@@ -3339,7 +3357,7 @@ func (a *App) RunTurn(ag *agent.Agent, conv *agent.Conversation, userText string
 			// Record before the switch: the summary call is billed whether or
 			// not the compaction was applied.
 			a.recordCompactionUsage(gen, comp, answeredModel(target.model, target.modelID))
-			a.recordCompactionQuota(comp, target)
+			a.recordCompactionQuota(gen, comp, target)
 			switch {
 			case errors.Is(err, context.Canceled):
 				// Cancelled: runCompaction returned before touching conv or
@@ -3418,7 +3436,7 @@ func (a *App) RunTurn(ag *agent.Agent, conv *agent.Conversation, userText string
 			// against the endpoint that served it: main, or the fallback when
 			// main failed.
 			if ev.Type == agent.EventUsage && ev.Usage != nil {
-				a.recordQuotaCall(*ev.Usage, answeredEndpoint(ag.Model, mainName))
+				a.recordQuotaCall(gen, *ev.Usage, answeredEndpoint(ag.Model, mainName))
 			}
 		}
 
@@ -3492,12 +3510,13 @@ func (a *App) recordCompactionUsage(gen uint64, comp *session.Compaction, modelI
 // or main's fallback when main failed and the fallback answered. Like
 // recordCompactionUsage it records whenever the call reported usage, whether or not
 // the compaction was applied, and records nothing for a nil comp or an all-zero
-// Usage.
-func (a *App) recordCompactionQuota(comp *session.Compaction, target compactTarget) {
+// Usage. The status bar's quota gauge is refreshed after it, as recordQuotaCall
+// does, fenced to gen.
+func (a *App) recordCompactionQuota(gen uint64, comp *session.Compaction, target compactTarget) {
 	if comp == nil || !comp.Usage.Nonzero() {
 		return
 	}
-	a.recordQuotaCall(comp.Usage, answeredEndpoint(target.model, target.endpoint))
+	a.recordQuotaCall(gen, comp.Usage, answeredEndpoint(target.model, target.endpoint))
 }
 
 // buildSessionUsageMsg builds a SessionUsageMsg from the current session totals.
@@ -4449,7 +4468,12 @@ func answeredEndpoint(m agent.Model, configured string) string {
 // (see recordCompactionQuota). A write that fails is logged at Warn and dropped;
 // the turn is not affected. With no layout (no state root) or no endpoint name
 // nothing is written: an entry that no endpoint owns counts toward no quota.
-func (a *App) recordQuotaCall(usage agent.Usage, endpoint string) {
+//
+// After the append it refreshes the status bar's quota gauge (see quotaGaugeMsgs),
+// as a message fenced to gen. That is one read of the ledger per recorded call, on
+// the same goroutine and only when the main endpoint has a quota; the render path
+// never reads the ledger.
+func (a *App) recordQuotaCall(gen uint64, usage agent.Usage, endpoint string) {
 	if endpoint == "" {
 		return
 	}
@@ -4471,6 +4495,144 @@ func (a *App) recordQuotaCall(usage agent.Usage, endpoint string) {
 	if err != nil {
 		a.log.Warn("quota ledger update failed", "error", err)
 	}
+	if msgs := a.quotaGaugeMsgs(layout.Root); len(msgs) > 0 {
+		a.sendAsyncSequenceFenced(gen, msgs)
+	}
+}
+
+// quotaUse is one quota of the main endpoint with what the endpoint has used in
+// its window.
+type quotaUse struct {
+	quota config.Quota
+	used  int64 // in the quota's unit
+	pct   int   // session.QuotaPercent(used, quota.Limit)
+}
+
+// mainQuotaUse reads the quota ledger under root once and returns the main
+// endpoint's quotas, in config order, each with its use now. It returns nil and no
+// error, without reading the file, when the main endpoint has no quota. A ledger
+// read error is returned as it is. It takes no storeMu, so ResumeLastSession can
+// call it.
+func (a *App) mainQuotaUse(root string) ([]quotaUse, error) {
+	endpoint := a.mainEndpoint()
+	qs := a.cfg.Provider.QuotasFor(endpoint)
+	if len(qs) == 0 {
+		return nil, nil
+	}
+	now := time.Now()
+	// Read only as far back as the earliest window starts.
+	since := now
+	for _, q := range qs {
+		start, err := session.QuotaWindowStart(q.Window, now, time.Local)
+		if err != nil {
+			return nil, err
+		}
+		if start.Before(since) {
+			since = start
+		}
+	}
+	entries, err := session.ReadQuota(root, since)
+	if err != nil {
+		return nil, err
+	}
+	uses := make([]quotaUse, 0, len(qs))
+	for _, q := range qs {
+		sum, err := session.SumQuota(entries, endpoint, q.Window, now, time.Local)
+		if err != nil {
+			return nil, err
+		}
+		used := sum.Of(q.Unit)
+		uses = append(uses, quotaUse{quota: q, used: used, pct: session.QuotaPercent(used, q.Limit)})
+	}
+	return uses, nil
+}
+
+// quotaGaugeFor builds the status bar's quota gauge for the main endpoint: the
+// fullest of its quotas (the highest percent; the first in config order on a tie).
+// relevant is false when the main endpoint has no quota, in which case nothing need
+// be sent. A ledger read error is logged at Warn and gives a hidden gauge with
+// relevant true, so a stale figure is replaced rather than left up. It never
+// blocks a request.
+func (a *App) quotaGaugeFor(root string) (g tui.QuotaGauge, relevant bool) {
+	uses, err := a.mainQuotaUse(root)
+	if err != nil {
+		a.log.Warn("quota gauge: cannot read the quota ledger", "error", err)
+		return tui.QuotaGauge{}, true
+	}
+	if len(uses) == 0 {
+		return tui.QuotaGauge{}, false
+	}
+	best := uses[0]
+	for _, u := range uses[1:] {
+		if u.pct > best.pct {
+			best = u
+		}
+	}
+	return tui.QuotaGauge{Show: true, Window: best.quota.Window, Percent: best.pct}, true
+}
+
+// quotaGaugeMsgs is the QuotaGaugeMsg to send for the main endpoint, as a slice:
+// empty when the main endpoint has no quota, so a session with no quota sends
+// nothing. root is the state root the ledger is under.
+func (a *App) quotaGaugeMsgs(root string) []tea.Msg {
+	g, relevant := a.quotaGaugeFor(root)
+	if !relevant {
+		return nil
+	}
+	return []tea.Msg{tui.QuotaGaugeMsg{Gauge: g}}
+}
+
+// quotaRoot returns the state root the quota ledger is under: the session layout's
+// root once a session exists, otherwise the one derived from the config. ok is
+// false when neither can be found. It takes storeMu, so a caller that holds it
+// passes its own layout's root to quotaGaugeMsgs instead.
+func (a *App) quotaRoot() (root string, ok bool) {
+	a.storeMu.Lock()
+	layout := a.layout
+	a.storeMu.Unlock()
+	if layout != nil {
+		return layout.Root, true
+	}
+	root, err := a.stateRoot()
+	if err != nil {
+		return "", false
+	}
+	return root, true
+}
+
+// quotaGaugeMsgsNow is quotaGaugeMsgs for the state root quotaRoot finds.
+func (a *App) quotaGaugeMsgsNow() []tea.Msg {
+	root, ok := a.quotaRoot()
+	if !ok {
+		return nil
+	}
+	return a.quotaGaugeMsgs(root)
+}
+
+// quotaStatusLine is the quota part of /status: for each quota of the main
+// endpoint, in config order, "<window> <used> of <limit> <unit> (<percent>%)", with
+// " over quota" added at 100% or more, joined by "; ". It is empty when the main
+// endpoint has no quota, or when the ledger cannot be read (logged at Warn), which
+// omits the part. It reads the ledger once.
+func (a *App) quotaStatusLine() string {
+	root, ok := a.quotaRoot()
+	if !ok {
+		return ""
+	}
+	uses, err := a.mainQuotaUse(root)
+	if err != nil {
+		a.log.Warn("/status: cannot read the quota ledger", "error", err)
+		return ""
+	}
+	parts := make([]string, 0, len(uses))
+	for _, u := range uses {
+		p := fmt.Sprintf("%s %d of %d %s (%d%%)", u.quota.Window, u.used, u.quota.Limit, u.quota.Unit, u.pct)
+		if u.pct >= 100 {
+			p += " over quota"
+		}
+		parts = append(parts, p)
+	}
+	return strings.Join(parts, "; ")
 }
 
 // attachFallback sets pm's fallback to the first usable [models].fallback entry
@@ -4658,7 +4820,7 @@ func (a *App) ManualCompact(getenv func(string) string) tui.ManualCompactMsg {
 	// Record before classifying the outcome: the summary call is billed whether
 	// or not the compaction was applied.
 	a.recordCompactionUsage(gen, comp, answeredModel(target.model, target.modelID))
-	a.recordCompactionQuota(comp, target)
+	a.recordCompactionQuota(gen, comp, target)
 	a.flushStore(gen, store)
 
 	switch {

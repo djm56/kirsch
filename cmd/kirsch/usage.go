@@ -24,7 +24,7 @@ var usageWindows = []string{session.QuotaWindow5h, session.QuotaWindow7d, sessio
 //
 // An endpoint is listed when the ledger holds a call for it or the config sets a
 // quota for it, in name order. Each row is one window: the tokens (input + output
-// + cache read + cache write) and the requests (model calls, compaction included)
+// + cache read + cache write) and the requests (model calls that completed and reported usage, compaction summaries included)
 // in it, and, for each quota the endpoint has on that window, the limit, the
 // percent used, and "over quota" at 100% or more. The month window starts at local
 // midnight on the 1st (loc); now and loc are parameters so a test can fix them.

@@ -1,0 +1,311 @@
+package app
+
+// Tests for the m7-d9 quota gauge and the quota part of /status.
+//
+// Entry points, so each name can be read against what it really calls:
+//   - The turn tests call App.Submit (through hookEnv.submit) and read what the
+//     turn sent: a QuotaGaugeMsg after the call was recorded in the ledger.
+//   - The /model test calls App.SetMainEndpoint and feeds everything the app sent
+//     into a real tui.Model, so the status bar's text is what is checked.
+//   - The resume test calls App.ResumeLastSession, as cmd/kirsch/main.go does.
+//   - The start-up test calls App.ActiveModelInfo, the value tui.New is given.
+//   - The /status tests call App.StatusInfo, what the /status command reads.
+
+import (
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/djm56/kirsch/internal/config"
+	"github.com/djm56/kirsch/internal/session"
+	"github.com/djm56/kirsch/internal/tui"
+)
+
+// gaugeQuotas is two quotas on one endpoint: the first, a 5-hour token cap, is
+// the emptier after a hookUsage1 call (1800 of 10000 tokens, 18%); the second, a
+// weekly cap of 4 requests, is the fuller (1 of 4, 25%). The gauge must show the
+// second, which is not the first in config order.
+var gaugeQuotas = []config.Quota{
+	{Window: config.QuotaWindow5h, Unit: config.QuotaUnitTokens, Limit: 10000},
+	{Window: config.QuotaWindow7d, Unit: config.QuotaUnitRequests, Limit: 4},
+}
+
+// quotaGauges returns every QuotaGaugeMsg among msgs, in order.
+func quotaGauges(msgs []any) []tui.QuotaGaugeMsg {
+	var out []tui.QuotaGaugeMsg
+	for _, m := range msgs {
+		if g, ok := m.(tui.QuotaGaugeMsg); ok {
+			out = append(out, g)
+		}
+	}
+	return out
+}
+
+// seedLedger appends n calls for endpoint, each of tokens tokens (all input), made
+// just now, to the quota ledger under the state root of a's config.
+func seedLedger(t *testing.T, a *App, endpoint string, n int, tokens int64) {
+	t.Helper()
+	root, err := a.stateRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	for i := 0; i < n; i++ {
+		if err := session.AppendQuota(root, session.QuotaEntry{Time: now, Endpoint: endpoint, Input: tokens}, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// TestQuotaGaugeAfterRecordedCall: entry point App.Submit. With two quotas on
+// main, the gauge sent after the call is the fullest one (the 7-day request cap at
+// 25%), not the first in config order (the 5-hour token cap at 18%).
+func TestQuotaGaugeAfterRecordedCall(t *testing.T) {
+	h := newHookEnv(t, &seqProvider{steps: []*scriptProvider{answerStep("ok", hookUsage1)}}, &seqProvider{})
+	h.a.cfg.Provider.Quotas = map[string][]config.Quota{"main": gaugeQuotas}
+
+	msgs := h.submit()
+
+	gs := quotaGauges(msgs)
+	if len(gs) != 1 {
+		t.Fatalf("QuotaGaugeMsg count = %d, want 1: %#v", len(gs), msgs)
+	}
+	if want := (tui.QuotaGauge{Show: true, Window: "7d", Percent: 25}); gs[0].Gauge != want {
+		t.Errorf("gauge = %+v, want %+v", gs[0].Gauge, want)
+	}
+	// The gauge is sent after the call's own usage messages.
+	gi := firstMsgIndex(msgs, func(m any) bool { _, ok := m.(tui.QuotaGaugeMsg); return ok })
+	si := firstMsgIndex(msgs, func(m any) bool { _, ok := m.(tui.SessionUsageMsg); return ok })
+	if si < 0 || gi < si {
+		t.Errorf("QuotaGaugeMsg at %d, SessionUsageMsg at %d; want the gauge after the usage", gi, si)
+	}
+}
+
+// TestQuotaGaugeTokenUnitAndOver: entry point App.Submit. A token quota counts
+// input + output + cache read + cache write (1800 for hookUsage1) over earlier
+// calls in the ledger, and passes 100%.
+func TestQuotaGaugeTokenUnitAndOver(t *testing.T) {
+	h := newHookEnv(t, &seqProvider{steps: []*scriptProvider{answerStep("ok", hookUsage1)}}, &seqProvider{})
+	h.a.cfg.Provider.Quotas = map[string][]config.Quota{"main": {{Window: config.QuotaWindow5h, Unit: config.QuotaUnitTokens, Limit: 2000}}}
+	seedLedger(t, h.a, "main", 1, 400) // 400 + 1800 = 2200 of 2000
+
+	msgs := h.submit()
+
+	gs := quotaGauges(msgs)
+	if len(gs) != 1 {
+		t.Fatalf("QuotaGaugeMsg count = %d, want 1: %#v", len(gs), msgs)
+	}
+	if want := (tui.QuotaGauge{Show: true, Window: "5h", Percent: 110}); gs[0].Gauge != want {
+		t.Errorf("gauge = %+v, want %+v", gs[0].Gauge, want)
+	}
+}
+
+// TestQuotaGaugeAbsentWithoutQuota: entry point App.Submit. With no quota on main
+// a turn sends no QuotaGaugeMsg, and a quota on another endpoint does not count.
+func TestQuotaGaugeAbsentWithoutQuota(t *testing.T) {
+	h := newHookEnv(t, &seqProvider{steps: []*scriptProvider{answerStep("ok", hookUsage1)}}, &seqProvider{})
+	h.a.cfg.Provider.Quotas = map[string][]config.Quota{"fb": gaugeQuotas}
+
+	msgs := h.submit()
+
+	if gs := quotaGauges(msgs); len(gs) != 0 {
+		t.Errorf("QuotaGaugeMsg sent with no quota on main: %#v", gs)
+	}
+	if got := h.a.quotaStatusLine(); got != "" {
+		t.Errorf("quotaStatusLine = %q, want empty", got)
+	}
+}
+
+// TestQuotaGaugeCompaction: entry point App.Submit with a compaction. The summary
+// call is recorded in the ledger and refreshes the gauge too: two gauges arrive,
+// one after the summary call and one after the turn, and the second counts both.
+func TestQuotaGaugeCompaction(t *testing.T) {
+	r := newRoleEnv(t, "", map[string]*seqProvider{"main": summaryThenTurn(), "cmp": idleProvider(), "alt": idleProvider()})
+	r.a.cfg.Provider.Quotas = map[string][]config.Quota{"main": {{Window: config.QuotaWindow7d, Unit: config.QuotaUnitRequests, Limit: 4}}}
+	r.seed(8, compactionThreshold+2500)
+
+	msgs := r.submit()
+
+	gs := quotaGauges(msgs)
+	if len(gs) != 2 {
+		t.Fatalf("QuotaGaugeMsg count = %d, want 2 (summary, then turn): %#v", len(gs), gs)
+	}
+	if gs[0].Gauge.Percent != 25 || gs[1].Gauge.Percent != 50 {
+		t.Errorf("gauge percents = %d then %d, want 25 then 50", gs[0].Gauge.Percent, gs[1].Gauge.Percent)
+	}
+}
+
+// TestQuotaGaugeFollowsModelChange: entry point App.SetMainEndpoint, with the
+// messages fed into a real tui.Model. The gauge shows on main, goes with a switch
+// to fb (no quota), and is back from the ledger on a switch to main.
+func TestQuotaGaugeFollowsModelChange(t *testing.T) {
+	h := newHookEnv(t, &seqProvider{steps: []*scriptProvider{answerStep("ok", hookUsage1)}}, &seqProvider{})
+	h.a.cfg.Provider.Quotas = map[string][]config.Quota{"main": gaugeQuotas}
+	h.a.SetGetenv(getenvKey)
+	h.submit()
+
+	m, n := frameWith(newFrameModel(), h.c.snapshot(), 0)
+	if !strings.Contains(m.View(), "quota 7d 25%") {
+		t.Fatalf("no gauge on main after the call:\n%s", m.View())
+	}
+
+	if err := h.a.SetMainEndpoint("fb"); err != nil {
+		t.Fatalf("SetMainEndpoint(fb): %v", err)
+	}
+	waitForMsgAfter[tui.ModelChangedMsg](t, h.c, n-1, 2*time.Second)
+	after := h.c.snapshot()[n:]
+	if gs := quotaGauges(after); len(gs) != 0 {
+		t.Errorf("QuotaGaugeMsg sent for fb, which has no quota: %#v", gs)
+	}
+	m, n = frameWith(m, h.c.snapshot(), n)
+	if strings.Contains(m.View(), "quota") {
+		t.Errorf("gauge still shown on fb:\n%s", m.View())
+	}
+
+	if err := h.a.SetMainEndpoint("main"); err != nil {
+		t.Fatalf("SetMainEndpoint(main): %v", err)
+	}
+	waitForMsgAfter[tui.QuotaGaugeMsg](t, h.c, n-1, 2*time.Second)
+	m, _ = frameWith(m, h.c.snapshot(), n)
+	if !strings.Contains(m.View(), "quota 7d 25%") {
+		t.Errorf("gauge not back on main:\n%s", m.View())
+	}
+}
+
+// TestQuotaGaugeAtStart: entry point App.ActiveModelInfo, the Status the TUI is
+// built with. The ledger holds one call, so a quota of 4 requests reads 25%; with
+// no quota the field is the zero value.
+func TestQuotaGaugeAtStart(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Provider.Default = "anthropic"
+	cfg.Session.StorageDir = t.TempDir() + "/sessions"
+	cfg.Provider.Quotas = map[string][]config.Quota{"anthropic": {{Window: config.QuotaWindow7d, Unit: config.QuotaUnitRequests, Limit: 4}}}
+	a := testAppWithConfig(t, cfg, newCollector(-1))
+	t.Cleanup(a.Close)
+	seedLedger(t, a, "anthropic", 1, 10)
+
+	if got, want := a.ActiveModelInfo().Quota, (tui.QuotaGauge{Show: true, Window: "7d", Percent: 25}); got != want {
+		t.Errorf("Status.Quota = %+v, want %+v", got, want)
+	}
+
+	a.cfg.Provider.Quotas = nil
+	if got := a.ActiveModelInfo().Quota; got != (tui.QuotaGauge{}) {
+		t.Errorf("Status.Quota with no quota = %+v, want the zero value", got)
+	}
+}
+
+// TestQuotaGaugeOnResume: entry point App.ResumeLastSession. After the session
+// is restored a QuotaGaugeMsg follows the totals, read from the ledger; with no
+// quota none is sent.
+func TestQuotaGaugeOnResume(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		quotas map[string][]config.Quota
+		want   int // QuotaGaugeMsg count
+	}{
+		{"quota", map[string][]config.Quota{"anthropic": {{Window: config.QuotaWindow7d, Unit: config.QuotaUnitRequests, Limit: 4}}}, 1},
+		{"no quota", nil, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, c := resumeApp(t, t.TempDir())
+			a.cfg.Provider.Quotas = tc.quotas
+			writeUsageLog(t, a, resumeUsageEvents, nil)
+			seedLedger(t, a, "anthropic", 3, 10)
+
+			if err := a.ResumeLastSession(); err != nil {
+				t.Fatalf("ResumeLastSession: %v", err)
+			}
+
+			// The messages arrive through the outbox; the usage message is the last
+			// one the resume sends before the gauge, so wait for it first.
+			sessionUsage(t, c, 1)
+			if tc.want == 1 {
+				waitForMsgAfter[tui.QuotaGaugeMsg](t, c, -1, 2*time.Second)
+			}
+			gs := quotaGauges(c.snapshot())
+			if len(gs) != tc.want {
+				t.Fatalf("QuotaGaugeMsg count = %d, want %d: %#v", len(gs), tc.want, c.snapshot())
+			}
+			if tc.want == 1 {
+				if want := (tui.QuotaGauge{Show: true, Window: "7d", Percent: 75}); gs[0].Gauge != want {
+					t.Errorf("gauge = %+v, want %+v", gs[0].Gauge, want)
+				}
+			}
+		})
+	}
+}
+
+// TestQuotaGaugeLedgerReadError: entry point App.quotaGaugeFor. A ledger that
+// cannot be read (its path is a directory) hides the gauge, still reports the
+// endpoint as one with a quota so a stale figure is replaced, and logs at Warn.
+func TestQuotaGaugeLedgerReadError(t *testing.T) {
+	h := newHookEnv(t, &seqProvider{}, &seqProvider{})
+	h.a.cfg.Provider.Quotas = map[string][]config.Quota{"main": gaugeQuotas}
+	root, err := h.a.stateRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(session.QuotaPath(root), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	g, relevant := h.a.quotaGaugeFor(root)
+
+	if g.Show || !relevant {
+		t.Errorf("quotaGaugeFor = %+v, relevant %v; want hidden and relevant", g, relevant)
+	}
+	if lines := linesOf(readJSONLines(t, h.debugLog), "level", "WARN"); len(lines) != 1 {
+		t.Errorf("Warn log lines = %d, want 1", len(lines))
+	}
+	if got := h.a.quotaStatusLine(); got != "" {
+		t.Errorf("quotaStatusLine on a read error = %q, want empty", got)
+	}
+}
+
+// TestStatusInfoQuotaPart: entry point App.StatusInfo. Each quota of the main
+// endpoint is worded as window, used of limit, unit and percent, in config order,
+// with "over quota" at 100% or more; the part is empty with no quota.
+func TestStatusInfoQuotaPart(t *testing.T) {
+	h := newHookEnv(t, &seqProvider{}, &seqProvider{})
+	h.a.cfg.Provider.Quotas = map[string][]config.Quota{"main": {
+		{Window: config.QuotaWindow5h, Unit: config.QuotaUnitTokens, Limit: 1000},
+		{Window: config.QuotaWindowMonth, Unit: config.QuotaUnitRequests, Limit: 10},
+		{Window: config.QuotaWindow7d, Unit: config.QuotaUnitRequests, Limit: 2},
+	}}
+	seedLedger(t, h.a, "main", 2, 600) // 1200 tokens, 2 requests
+	seedLedger(t, h.a, "fb", 5, 600)   // another endpoint's calls are not counted
+
+	got := h.a.StatusInfo(getenvKey).Quota
+
+	want := "5h 1200 of 1000 tokens (120%) over quota; month 2 of 10 requests (20%); 7d 2 of 2 requests (100%) over quota"
+	if got != want {
+		t.Errorf("StatusInfo.Quota =\n %q\nwant\n %q", got, want)
+	}
+
+	h.a.cfg.Provider.Quotas = nil
+	if got := h.a.StatusInfo(getenvKey).Quota; got != "" {
+		t.Errorf("StatusInfo.Quota with no quota = %q, want empty", got)
+	}
+}
+
+// TestRecordQuotaCallNeverBlocksOnQuota: entry point App.recordQuotaCall. A quota
+// that is already passed changes nothing about the call: it is recorded, and the
+// turn completes with no error and no refusal.
+func TestRecordQuotaCallNeverBlocksOnQuota(t *testing.T) {
+	h := newHookEnv(t, &seqProvider{steps: []*scriptProvider{answerStep("ok", hookUsage1)}}, &seqProvider{})
+	h.a.cfg.Provider.Quotas = map[string][]config.Quota{"main": {{Window: config.QuotaWindow5h, Unit: config.QuotaUnitRequests, Limit: 1}}}
+	seedLedger(t, h.a, "main", 5, 1)
+
+	msgs := h.submit()
+
+	if !findMsgType[tui.TurnCompleteMsg](msgs) || findMsgType[tui.TurnErrorMsg](msgs) {
+		t.Fatalf("turn did not complete cleanly over quota: %#v", msgs)
+	}
+	if got := len(ledgerOf(t, h.a.layout.Root)); got != 6 {
+		t.Errorf("ledger entries = %d, want 6 (5 seeded and the call)", got)
+	}
+	if gs := quotaGauges(msgs); len(gs) != 1 || gs[0].Gauge.Percent != 600 {
+		t.Errorf("gauge = %#v, want one at 600%%", gs)
+	}
+}
