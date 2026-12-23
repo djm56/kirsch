@@ -46,22 +46,25 @@ type OfflineSetting struct {
 }
 
 // OfflineSettings lists, in check order, every setting offline mode reads:
-// modelFlag (--model) when it is not empty, the configured main ([models].main,
-// else [provider].default), [models].compact, [models].quick, then each
-// [models].fallback entry. The configured main is listed whatever modelFlag says,
-// because /agent none or a /reload can later put it back in effect. A setting that
-// is not set is listed with an empty Endpoint; FirstOfflineRefusal skips it.
+// modelFlag (--model) when it is not empty; otherwise, only when modelFlag is
+// empty, the configured main ([models].main, else [provider].default); then
+// [models].compact, [models].quick and each [models].fallback entry. With a
+// --model given the configured main is not listed: the --model endpoint stays the
+// main for the whole run (see CheckOffline in internal/app), so a remote
+// configured main never comes into effect. A setting that is not set is listed
+// with an empty Endpoint; FirstOfflineRefusal skips it.
 func OfflineSettings(cfg Config, modelFlag string) []OfflineSetting {
 	var out []OfflineSetting
 	if modelFlag != "" {
 		out = append(out, OfflineSetting{"--model", modelFlag})
-	}
-	what := "[provider].default"
-	if cfg.Models.Main != "" {
-		what = "[models].main"
+	} else {
+		what := "[provider].default"
+		if cfg.Models.Main != "" {
+			what = "[models].main"
+		}
+		out = append(out, OfflineSetting{what, cfg.MainEndpoint()})
 	}
 	out = append(out,
-		OfflineSetting{what, cfg.MainEndpoint()},
 		OfflineSetting{"[models].compact", cfg.Models.Compact},
 		OfflineSetting{"[models].quick", cfg.Models.Quick},
 	)

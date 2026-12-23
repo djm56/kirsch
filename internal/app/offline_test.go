@@ -5,6 +5,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/djm56/kirsch/internal/config"
 	"github.com/djm56/kirsch/internal/provider"
@@ -114,26 +115,31 @@ func TestCheckOfflineMixedCaseLocalhost(t *testing.T) {
 	}
 }
 
-// TestCheckOfflineConfiguredMain: entry point CheckOffline. The configured main
-// ([models].main, else [provider].default) is checked whatever --model or an
-// agent profile puts in effect, because /agent none or a /reload can bring it
-// back. Each refusal is labelled by the setting it reads. Offline off starts.
+// TestCheckOfflineConfiguredMain: entry point CheckOffline. With no --model the
+// configured main ([models].main, else [provider].default) is checked, and each
+// refusal is labelled by the setting it reads. With a loopback --model it is not
+// checked (D-m7-d6-model-flag-suffices: the flag's endpoint stays the main, see
+// TestOfflineModelFlagKeepsMain). A quick profile does not change that. Offline
+// off starts.
 func TestCheckOfflineConfiguredMain(t *testing.T) {
-	t.Run("loopback --model hides remote [models].main", func(t *testing.T) {
+	t.Run("loopback --model starts with remote [models].main", func(t *testing.T) {
 		cfg := offlineConfig(true)
 		cfg.Models.Main = "far"
 		a, b := newOfflineApp(t, cfg)
 		if err := a.SetStartupMainEndpoint("loc2"); err != nil {
 			t.Fatalf("SetStartupMainEndpoint(loc2) = %v", err)
 		}
-		err := a.CheckOffline()
-		if err == nil || !strings.Contains(err.Error(), "[models].main") || !strings.Contains(err.Error(), `"far"`) {
-			t.Fatalf("CheckOffline = %v, want a refusal naming [models].main and far", err)
-		}
-		if strings.Contains(err.Error(), "--model") {
-			t.Errorf("error %q is labelled from what is in effect (--model)", err)
+		if err := a.CheckOffline(); err != nil {
+			t.Errorf("CheckOffline = %v, want nil", err)
 		}
 		b.noRequests(t)
+
+		// Without --model the same config is refused, naming the setting.
+		bare, _ := newOfflineApp(t, cfg)
+		err := bare.CheckOffline()
+		if err == nil || !strings.Contains(err.Error(), "[models].main") || !strings.Contains(err.Error(), `"far"`) {
+			t.Errorf("no --model: CheckOffline = %v, want a refusal naming [models].main and far", err)
+		}
 
 		cfg.Provider.Offline = false
 		off, _ := newOfflineApp(t, cfg)
@@ -144,16 +150,43 @@ func TestCheckOfflineConfiguredMain(t *testing.T) {
 			t.Errorf("offline off: CheckOffline = %v, want nil", err)
 		}
 	})
-	t.Run("loopback --model hides remote [provider].default", func(t *testing.T) {
+	t.Run("loopback --model starts with remote [provider].default", func(t *testing.T) {
 		cfg := offlineConfig(true)
 		cfg.Provider.Default = "far"
 		a, _ := newOfflineApp(t, cfg)
 		if err := a.SetStartupMainEndpoint("loc2"); err != nil {
 			t.Fatalf("SetStartupMainEndpoint(loc2) = %v", err)
 		}
-		err := a.CheckOffline()
+		if err := a.CheckOffline(); err != nil {
+			t.Errorf("CheckOffline = %v, want nil", err)
+		}
+		bare, _ := newOfflineApp(t, cfg)
+		err := bare.CheckOffline()
 		if err == nil || !strings.Contains(err.Error(), "[provider].default") {
-			t.Fatalf("CheckOffline = %v, want a refusal naming [provider].default", err)
+			t.Errorf("no --model: CheckOffline = %v, want a refusal naming [provider].default", err)
+		}
+	})
+	t.Run("loopback --model with a remote role is still refused", func(t *testing.T) {
+		for _, tc := range []struct {
+			role string
+			set  func(*config.Config)
+		}{
+			{"[models].compact", func(c *config.Config) { c.Models.Compact = "far" }},
+			{"[models].quick", func(c *config.Config) { c.Models.Quick = "far" }},
+			{"[models].fallback", func(c *config.Config) { c.Models.Fallback = []string{"loc2", "far"} }},
+		} {
+			cfg := offlineConfig(true)
+			cfg.Provider.Default = "far"
+			tc.set(&cfg)
+			a, b := newOfflineApp(t, cfg)
+			if err := a.SetStartupMainEndpoint("loc2"); err != nil {
+				t.Fatalf("SetStartupMainEndpoint(loc2) = %v", err)
+			}
+			err := a.CheckOffline()
+			if err == nil || !strings.Contains(err.Error(), tc.role) || !strings.Contains(err.Error(), `"far"`) {
+				t.Errorf("%s: CheckOffline = %v, want a refusal naming it and far", tc.role, err)
+			}
+			b.noRequests(t)
 		}
 	})
 	t.Run("quick profile hides remote default", func(t *testing.T) {
@@ -247,9 +280,10 @@ func TestCheckOfflineRoles(t *testing.T) {
 
 // TestOfflineModelFlag: entry point SetStartupMainEndpoint (what --model calls). A
 // remote endpoint is refused with an error naming --model and the endpoint, and
-// the override stays unset. A loopback endpoint is accepted, but a remote
-// [provider].default is still refused by CheckOffline, since the configured main
-// can come back into effect. With offline off the remote endpoint is accepted.
+// the override stays unset. A loopback endpoint is accepted, and then a remote
+// [provider].default no longer stops the start (CheckOffline returns nil), while
+// a remote default with no --model is still refused. With offline off the remote
+// endpoint is accepted.
 func TestOfflineModelFlag(t *testing.T) {
 	cfg := offlineConfig(true)
 	cfg.Provider.Default = "far"
@@ -274,8 +308,8 @@ func TestOfflineModelFlag(t *testing.T) {
 	if err := a.SetStartupMainEndpoint("loc2"); err != nil {
 		t.Fatalf("SetStartupMainEndpoint(loc2) = %v", err)
 	}
-	if err := a.CheckOffline(); err == nil || !strings.Contains(err.Error(), "[provider].default") {
-		t.Errorf("CheckOffline with a loopback --model and a remote default = %v, want a refusal naming [provider].default", err)
+	if err := a.CheckOffline(); err != nil {
+		t.Errorf("CheckOffline with a loopback --model and a remote default = %v, want nil", err)
 	}
 	b.noRequests(t)
 
@@ -587,4 +621,114 @@ func TestOfflineBuildProviderRefusal(t *testing.T) {
 	if _, err := a.buildProvider("loc", a.cfg.Provider.Endpoints["loc"], ""); !errors.Is(err, boom) {
 		t.Errorf("buildProvider(loc) = %v, want the builder's error", err)
 	}
+}
+
+// TestOfflineModelFlagKeepsMain: entry points SetStartupMainEndpoint (--model),
+// SetAgent ("none" included), LoadProfiles (/reload), NewSession (/new),
+// ResumeLastSession and Submit. This is the safety half of
+// D-m7-d6-model-flag-suffices: the config's main is remote ([provider].default
+// "far") and --model names the loopback "loc2", which CheckOffline accepts. After
+// each path that could bring the configured main back, the main is still loc2,
+// the main role's provider is built for loc2 only, and the builder is never asked
+// for far. The quick profile and quick role ("loc") are there so a profile that
+// moved the main would be seen as loc, not loc2.
+func TestOfflineModelFlagKeepsMain(t *testing.T) {
+	files := map[string]string{
+		"r-quick": profileFile("q.", "role: quick"),
+		"plain":   profileFile("Plain.", "policy: default"),
+	}
+	newEnv := func(t *testing.T) (*agentEnv, *builderLog) {
+		t.Helper()
+		cfg := offlineConfig(true)
+		cfg.Provider.Default = "far"
+		cfg.Models.Quick = "loc"
+		e, warns := newAgentEnv(t, cfg, 0, files)
+		if len(warns) != 0 {
+			t.Fatalf("profile warnings: %v", warns)
+		}
+		b := newBuilderLog()
+		e.providerBuilder = b.build
+		if err := e.SetStartupMainEndpoint("loc2"); err != nil {
+			t.Fatalf("SetStartupMainEndpoint(loc2) = %v", err)
+		}
+		if err := e.CheckOffline(); err != nil {
+			t.Fatalf("CheckOffline = %v, want nil", err)
+		}
+		return e, b
+	}
+	// stillLoc2 fails unless the main is loc2 and the main role's provider is built
+	// for loc2 alone.
+	stillLoc2 := func(t *testing.T, e *agentEnv, b *builderLog, stage string) {
+		t.Helper()
+		if got := e.mainEndpoint(); got != "loc2" {
+			t.Errorf("%s: main endpoint = %q, want loc2", stage, got)
+		}
+		if m := e.GetActiveModel(offlineKeys); m == nil {
+			t.Errorf("%s: GetActiveModel = nil, want a model on loc2", stage)
+		}
+		for _, name := range b.built() {
+			if name != "loc2" {
+				t.Errorf("%s: a provider was built for %q, want loc2 only", stage, name)
+			}
+		}
+	}
+
+	t.Run("start", func(t *testing.T) {
+		e, b := newEnv(t)
+		stillLoc2(t, e, b, "start")
+	})
+	t.Run("agent none", func(t *testing.T) {
+		e, b := newEnv(t)
+		agentMustSet(t, e.App, "r-quick")
+		stillLoc2(t, e, b, "with the quick profile")
+		agentMustSet(t, e.App, "none")
+		stillLoc2(t, e, b, "after /agent none")
+	})
+	t.Run("reload", func(t *testing.T) {
+		e, b := newEnv(t)
+		agentMustSet(t, e.App, "r-quick")
+		e.put("extra", profileFile("x.", "policy: default"))
+		if warns := e.LoadProfiles(); len(warns) != 0 {
+			t.Fatalf("LoadProfiles warnings: %v", warns)
+		}
+		stillLoc2(t, e, b, "after /reload")
+	})
+	t.Run("new session", func(t *testing.T) {
+		e, b := newEnv(t)
+		if err := e.StartNewSession(); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.NewSession(offlineKeys); err != nil {
+			t.Fatal(err)
+		}
+		stillLoc2(t, e, b, "after /new")
+	})
+	t.Run("resume with a log that names a remote endpoint", func(t *testing.T) {
+		e, b := newEnv(t)
+		writeModelLog(t, e.App, [2]string{"far", "far-model"})
+		if err := e.ResumeLastSession(); err != nil {
+			t.Fatalf("ResumeLastSession: %v", err)
+		}
+		stillLoc2(t, e, b, "after resume")
+	})
+	t.Run("a main request goes to the loopback endpoint only", func(t *testing.T) {
+		cfg := offlineConfig(true)
+		cfg.Provider.Default = "far"
+		c := newCollector(5) // Budget, Delta, Usage, SessionUsage, Complete
+		a := testAppWithConfig(t, cfg, c)
+		defer a.Close()
+		b := &builderLog{fake: provider.NewFake(provider.Turn{Text: "h"})}
+		a.providerBuilder = b.build
+		if err := a.SetStartupMainEndpoint("loc2"); err != nil {
+			t.Fatal(err)
+		}
+		a.Submit("hello", offlineKeys)
+		c.wait(t, 2*time.Second)
+		if got := strings.Join(b.built(), ","); got != "loc2" {
+			t.Errorf("provider built for %q, want loc2 only", got)
+		}
+		if reqs := b.fake.Requests(); len(reqs) != 1 || reqs[0].Model != "loc2-model" {
+			t.Errorf("requests = %+v, want one for loc2-model", reqs)
+		}
+	})
 }

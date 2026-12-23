@@ -236,10 +236,15 @@ func resolvedResults(out Outcome, o Options) []Result {
 // it on it lists every configured endpoint by name, the ones config.MayCallEndpoint
 // allows and the ones it refuses ("none" for an empty list), both in name order.
 // It is a fail, with "; start refused: <setting> names "<endpoint>"" appended,
-// when a setting offline mode reads names a refused endpoint (the first, per
-// config.FirstOfflineRefusal), because kirsch would refuse to start. --model is
-// not a doctor flag, so only the configured settings are read. With no loaded
-// config it is a skipped warn, like the other lines that read the config.
+// when [models].compact, [models].quick or a [models].fallback entry names a
+// refused endpoint (the first, in config.OfflineSettings order), because kirsch
+// would refuse to start whatever --model says. It is a warn, with "; start needs
+// --model naming an allowed endpoint: <setting> names "<endpoint>"" appended, when
+// the only refusal is the configured main ([models].main, else
+// [provider].default): kirsch starts with --model naming an allowed endpoint
+// (D-m7-d6-model-flag-suffices) and doctor has no --model flag, so it cannot say
+// the start works. A fail wins over the warn. With no loaded config it is a
+// skipped warn, like the other lines that read the config.
 //
 // It judges base_url text only: no endpoint is contacted and no name is resolved.
 func offlineResult(out Outcome, o Options) Result {
@@ -271,8 +276,24 @@ func offlineResult(out Outcome, o Options) Result {
 		return strings.Join(l, ", ")
 	}
 	detail := "on; allowed: " + list(allowed) + "; refused: " + list(refused)
-	if s, bad := config.FirstOfflineRefusal(cfg, ""); bad {
+	// OfflineSettings with no --model lists the configured main first. The roles
+	// (compact, quick, fallback) are judged before it, so a refused role is a fail
+	// even when the main is refused too; the main alone is only a warn.
+	var mainRefused *config.OfflineSetting
+	for i, s := range config.OfflineSettings(cfg, "") {
+		ep, ok := cfg.Provider.Endpoints[s.Endpoint]
+		if !ok || config.MayCallEndpoint(true, ep) {
+			continue
+		}
+		if i == 0 {
+			s := s
+			mainRefused = &s
+			continue
+		}
 		return Result{StatusFail, checkOffline, fmt.Sprintf("%s; start refused: %s names %q", detail, s.What, s.Endpoint)}
+	}
+	if mainRefused != nil {
+		return Result{StatusWarn, checkOffline, fmt.Sprintf("%s; start needs --model naming an allowed endpoint: %s names %q", detail, mainRefused.What, mainRefused.Endpoint)}
 	}
 	return Result{StatusOK, checkOffline, detail}
 }

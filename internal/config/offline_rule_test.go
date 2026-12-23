@@ -103,9 +103,10 @@ func offlineTestConfig(offline bool) Config {
 	}}
 }
 
-// TestOfflineSettingsOrder: entry point OfflineSettings. The list holds --model
-// first when given, then the configured main labelled by where it came from, then
-// compact, quick and each fallback.
+// TestOfflineSettingsOrder: entry point OfflineSettings. With --model given the
+// list holds --model first and no configured main (D-m7-d6-model-flag-suffices),
+// then compact, quick and each fallback. With no --model it holds the configured
+// main first, labelled by where it came from.
 func TestOfflineSettingsOrder(t *testing.T) {
 	cfg := offlineTestConfig(true)
 	cfg.Models.Compact = "loc"
@@ -113,7 +114,6 @@ func TestOfflineSettingsOrder(t *testing.T) {
 	got := OfflineSettings(cfg, "far")
 	want := []OfflineSetting{
 		{"--model", "far"},
-		{"[provider].default", "loc"},
 		{"[models].compact", "loc"},
 		{"[models].quick", ""},
 		{"[models].fallback", "far"},
@@ -128,9 +128,37 @@ func TestOfflineSettingsOrder(t *testing.T) {
 		}
 	}
 
+	got = OfflineSettings(cfg, "")
+	if got[0] != (OfflineSetting{"[provider].default", "loc"}) || len(got) != len(want) {
+		t.Errorf("settings with no --model = %v, want the configured main first", got)
+	}
+
 	cfg.Models.Main = "far"
 	if got := OfflineSettings(cfg, ""); got[0] != (OfflineSetting{"[models].main", "far"}) {
 		t.Errorf("first setting with [models].main set and no --model = %v", got[0])
+	}
+}
+
+// TestOfflineModelFlagSkipsConfiguredMain: entry point FirstOfflineRefusal. With
+// a remote configured main and a loopback --model the main is not refused; with
+// no --model it is; a remote compact still is, with --model given; a remote
+// --model is refused as itself.
+func TestOfflineModelFlagSkipsConfiguredMain(t *testing.T) {
+	cfg := offlineTestConfig(true)
+	cfg.Provider.Default = "far"
+	if s, bad := FirstOfflineRefusal(cfg, "loc"); bad {
+		t.Errorf("--model loc with a remote configured main refused %v", s)
+	}
+	if s, bad := FirstOfflineRefusal(cfg, ""); !bad || s != (OfflineSetting{"[provider].default", "far"}) {
+		t.Errorf("no --model refusal = %v, %v, want [provider].default far", s, bad)
+	}
+	cfg.Models.Compact = "far"
+	if s, bad := FirstOfflineRefusal(cfg, "loc"); !bad || s.What != "[models].compact" {
+		t.Errorf("--model loc with a remote compact = %v, %v, want [models].compact", s, bad)
+	}
+	cfg.Models.Compact = ""
+	if s, bad := FirstOfflineRefusal(cfg, "far"); !bad || s.What != "--model" {
+		t.Errorf("--model far = %v, %v, want --model", s, bad)
 	}
 }
 

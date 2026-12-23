@@ -2,6 +2,7 @@ package provider
 
 import (
 	"fmt"
+	"net/http"
 	"slices"
 	"strings"
 	"sync"
@@ -51,6 +52,7 @@ type BuildOptions struct {
 	MaxAttempts   int           // provider.retry_attempts
 	IdleTimeout   time.Duration // provider.request_timeout_seconds
 	Logger        any           // the app's *telemetry.Logger, or nil
+	HTTPClient    *http.Client  // the client both adapters send requests with (offline mode: the guarded one); nil: the adapter makes its own
 }
 
 // Builder constructs a Provider for one wire format.

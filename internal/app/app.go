@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
@@ -676,6 +677,12 @@ type App struct {
 	// cache. New sets it; tests swap it for one with a fake fetch.
 	discovery *model.DiscoveryCache
 
+	// guardedClient is the one HTTP client every provider build and the discovery
+	// cache send with when offline is on (newGuardedClient); nil with offline off.
+	// New sets it and nothing assigns it after, so one connection pool serves the
+	// whole run and Close can drop its idle connections.
+	guardedClient *http.Client
+
 	// modelInfo resolves the capability figures Submit budgets against.
 	// Production uses a closure over a.catalog that reads it at call time, so
 	// SetCatalog changes what it returns. Tests replace it so a model with a
@@ -843,6 +850,7 @@ type providerBuilder func(endpoint string, ep config.EndpointConfig, key, versio
 // touches the root.
 func New(ws *workspace.Workspace, cfg config.Config, log *telemetry.Logger) *App {
 	ctx, cancel := context.WithCancel(context.Background())
+	guarded := newGuardedClient(cfg.Provider.Offline)
 	a := &App{
 		ws:               ws,
 		cfg:              cfg,
@@ -852,7 +860,8 @@ func New(ws *workspace.Workspace, cfg config.Config, log *telemetry.Logger) *App
 		rootCancel:       cancel,
 		approvals:        make(map[int64]*approval),
 		catalog:          model.Embedded(),
-		discovery:        model.NewDiscoveryCache(nil),
+		guardedClient:    guarded,
+		discovery:        model.NewDiscoveryCache(discoveryFetch(guarded)),
 		loadProjectCtxFn: prompt.LoadProjectContext,
 		conv:             &agent.Conversation{},
 		touchedFilesSeen: make(map[string]bool),
@@ -1283,6 +1292,12 @@ func (a *App) Close() {
 	if a.lock != nil {
 		_ = a.lock.Release()
 		a.lock = nil
+	}
+
+	// Drop the keep-alive connections of the offline client's pool (nil with
+	// offline off, where the adapters' own clients are not ours to close).
+	if a.guardedClient != nil {
+		a.guardedClient.CloseIdleConnections()
 	}
 
 	_ = a.log.Close()
@@ -2872,6 +2887,7 @@ func (a *App) defaultProviderBuilder(endpoint string, ep config.EndpointConfig, 
 		MaxAttempts:   l.ProviderRetryAttempts,
 		IdleTimeout:   time.Duration(l.ProviderRequestTimeoutSeconds) * time.Second,
 		Logger:        log,
+		HTTPClient:    a.offlineHTTPClient(), // nil with offline off: the adapters' own client
 	})
 }
 

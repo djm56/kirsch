@@ -3,6 +3,7 @@ package model
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -497,5 +498,57 @@ func TestDiscoveredInfo(t *testing.T) {
 		if !got.Known || got.Pricing != want.Pricing || got.ContextWindow != want.ContextWindow {
 			t.Errorf("catalog id, loopback=%v: info = %+v, want the catalog row %+v", loopback, got, want)
 		}
+	}
+}
+
+// roundTripFunc is an http.RoundTripper made from a function.
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// TestDiscoverViaUsesTheTransport: the request goes through the transport given,
+// with the same URL and bearer header Discover sends, and its answer is parsed.
+func TestDiscoverViaUsesTheTransport(t *testing.T) {
+	var gotURL, gotAuth string
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		gotURL, gotAuth = r.URL.String(), r.Header.Get("Authorization")
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(`{"data":[{"id":"a"},{"id":"b"}]}`)),
+			Header:     http.Header{},
+			Request:    r,
+		}, nil
+	})
+	ids, err := DiscoverVia(rt)(context.Background(), "http://127.0.0.1:1/v1", "k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(ids, []string{"a", "b"}) {
+		t.Errorf("ids = %v", ids)
+	}
+	if gotURL != "http://127.0.0.1:1/v1/models" || gotAuth != "Bearer k" {
+		t.Errorf("transport saw %q with auth %q", gotURL, gotAuth)
+	}
+}
+
+// TestDiscoverViaKeepsTheRules: over a custom transport a redirect is still
+// refused (the transport's 302 is returned, not followed) and a key in a
+// transport error is still redacted.
+func TestDiscoverViaKeepsTheRules(t *testing.T) {
+	redirect := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		h := http.Header{}
+		h.Set("Location", "http://127.0.0.1:2/elsewhere")
+		return &http.Response{StatusCode: http.StatusFound, Body: http.NoBody, Header: h, Request: r}, nil
+	})
+	if _, err := DiscoverVia(redirect)(context.Background(), "http://127.0.0.1:1/v1", ""); err == nil || !strings.Contains(err.Error(), "redirect refused") {
+		t.Errorf("redirect: err = %v, want the redirect refusal", err)
+	}
+
+	leaky := roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("dial failed for sk-secret-key")
+	})
+	_, err := DiscoverVia(leaky)(context.Background(), "http://127.0.0.1:1/v1", "sk-secret-key")
+	if err == nil || strings.Contains(err.Error(), "sk-secret-key") || !strings.Contains(err.Error(), "[redacted]") {
+		t.Errorf("err = %v, want the key redacted", err)
 	}
 }

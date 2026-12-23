@@ -54,6 +54,7 @@ func buildAnthropicMessages(o provider.BuildOptions) (provider.Provider, error) 
 		Version:       o.Version,
 		SessionID:     o.SessionID,
 		Log:           logOf(o),
+		HTTPClient:    o.HTTPClient,
 	})
 }
 
@@ -73,5 +74,6 @@ func buildOpenAIChat(o provider.BuildOptions) (provider.Provider, error) {
 		SessionID:   o.SessionID,
 		Log:         logOf(o),
 		IdleTimeout: o.IdleTimeout,
+		HTTPClient:  o.HTTPClient,
 	})
 }
