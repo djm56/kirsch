@@ -1134,8 +1134,11 @@ func (a *App) StartSession(getenv func(string) string) {
 // there is one. The section is added here, on every read, and never stored in
 // systemDynamic, so a switch of profile replaces it instead of adding a second
 // and none leaves only the base prompt. It goes in the dynamic block because it
-// differs per profile: in the static block a switch would change the bytes a
-// prompt cache shares across repositories.
+// differs per profile: in the static block a switch would change the static
+// block's bytes, which are otherwise identical in every repository. This keeps
+// the system bytes stable; it does not by itself keep the whole cache prefix
+// stable, because the tool definitions (the profile's tool list and
+// tools.max_command_timeout_seconds) come before the system text in the prefix.
 func (a *App) promptBlocks() (static, dynamic string) {
 	a.promptMu.Lock()
 	static, dynamic = a.systemStatic, a.systemDynamic

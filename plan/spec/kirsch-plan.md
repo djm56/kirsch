@@ -343,7 +343,7 @@ The system prompt lives in two versioned files (`internal/agent/prompt/system_st
 5. **Environment block** — workspace root, detected project type, branch, dirty state, OS, and which optional tools are present (`rg` or not).
 6. **Project context** (§6.2), fenced and explicitly labelled as untrusted project-supplied guidance. Omitted when there is none.
 
-With prompt caching on, both system blocks are marked for caching, so a cache can share the static block across repositories and every turn after the first in a session reads both from cache. The Anthropic encoder writes the marker on each system block that is marked, and nowhere else, so a request holds two breakpoints, within the API's limit of four. The `openai-chat` encoder joins the blocks, static first, into one system message and sends no marker.
+With prompt caching on, both system blocks are marked for caching, so the static block's bytes are identical in every repository. A cache hit across repositories also needs the same model and the same tool definitions, and two things change the tools: the active profile's tool list and `tools.max_command_timeout_seconds`. A later turn in a session reads both blocks from cache when the model and the tools are unchanged, the request falls within the cache's time to live, and the prefix is above the minimum cacheable length. The Anthropic encoder writes the marker on each system block that is marked, and nowhere else, so a request holds two breakpoints, within the API's limit of four. The `openai-chat` encoder joins the blocks, static first, into one system message and sends no marker.
 
 ### 6.2 Project context injection
 
@@ -351,7 +351,7 @@ On session start, Kirsch loads the first existing file from `[context].project_f
 
 - Capped at `max_project_context_bytes` (default 32KB); over the cap, truncate at a line boundary and mark it truncated.
 - Subject to workspace containment **and** the path denylist (amendment 77). A project file may set `project_files` (§5), so an exemption from the denylist would let a repository inject `.env` into the system prompt.
-- Fenced and labelled untrusted, per §6.1 rule 4.
+- Fenced and labelled untrusted, per §6.1 rule 3.
 - Read once per session. Re-read on `/new`, never mid-session.
 - `/status` reports which file was loaded and its size.
 
