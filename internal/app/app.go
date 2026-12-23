@@ -572,11 +572,33 @@ type App struct {
 	quotaQueueHook func()
 	// gaugeMu makes "main moved, and its clear was queued" one step against "main is
 	// still this endpoint, and its gauge was queued" (sendQuotaGaugeAsync). The three
-	// places that move main (setMain, SetAgent and the profile reload) hold it from
-	// the change to the queueing of their ModelChangedMsg. It is not opMu: a switch
-	// only tries opMu, so a goroutine holding it would make /model answer "busy", and
-	// compaction and NewSession hold it for long. Held only for in-memory work and
-	// the outbox append, which never blocks. Lock order: gaugeMu before mu.
+	// places that move main while the TUI is running (setMain, SetAgent and the
+	// profile reload, LoadProfiles) hold it from the change to the queueing of their
+	// ModelChangedMsg. It is not opMu: a switch only tries opMu, so a goroutine
+	// holding it would make /model answer "busy", and compaction and NewSession hold
+	// it for long.
+	//
+	// What runs while it is held is not all in-memory work, and some of it can wait:
+	//   - the session-store writes RecordModelChanged (setMain) and recordAgentChange
+	//     (SetAgent, LoadProfiles), which post a line on the store's channel, a send
+	//     that can block when the writer is behind (session.Store.postLine);
+	//   - clearGrantsIfAny -> ClearGrants -> flushStore (SetAgent, LoadProfiles),
+	//     which is an fsync;
+	//   - the append to the outbox, which does not block.
+	// A switch is rare and on the user's say-so, so a wait there delays only another
+	// switch and the one gauge goroutine, which take gaugeMu too. Nothing that a turn
+	// or the TUI's drawing needs waits on it.
+	//
+	// Two paths move main without it: ResumeLastSession (restoreMainChoice,
+	// restoreAgentChoice) and SetStartupAgent. Both are called from start-up
+	// (cmd/kirsch/main.go), before the TUI takes input, when no switch has run and so
+	// no gauge goroutine exists. The resume reads its own gauge in line, not on a
+	// goroutine, and queues it after its own ModelChangedMsg, so there is no stale
+	// read for it to race.
+	//
+	// Lock order: opMu (a switch only tries it) before gaugeMu, and gaugeMu before mu
+	// and storeMu. No path takes gaugeMu while holding mu or storeMu, so there is no
+	// cycle.
 	gaugeMu sync.Mutex
 	// out is the queue every message for the TUI goes through, in the order it
 	// was enqueued (see outbox).
@@ -2484,7 +2506,10 @@ func (a *App) setMain(name, modelID string) error {
 // switch) may call it. The caller queues its ModelChangedMsg first: the outbox is
 // in order, so the gauge, queued after the read, arrives after the clear.
 //
-// endpoint is the main endpoint the caller switched to, or is on. If main has
+// endpoint is the main endpoint the caller switched to, or is on. The quotas and
+// the use are read for endpoint itself, never for whatever main is when the read
+// starts, so the figures in the gauge always belong to endpoint (main may have gone
+// B, C, B again before the goroutine ran). If main has
 // changed by the time the read is done, the gauge is dropped: the later switch
 // queues its own clear, and this one would show the wrong endpoint's figure after
 // it. The check and the queueing are made under gaugeMu, which every switch holds
@@ -2497,7 +2522,7 @@ func (a *App) setMain(name, modelID string) error {
 // A main endpoint with no quota sends nothing (see quotaGaugeMsgs).
 func (a *App) sendQuotaGaugeAsync(gen uint64, endpoint string) {
 	go func() {
-		msgs := a.quotaGaugeMsgsNow()
+		msgs := a.quotaGaugeMsgsNow(endpoint)
 		if len(msgs) == 0 {
 			return
 		}
@@ -4584,7 +4609,14 @@ type quotaUse struct {
 // read error is returned as it is. It takes no storeMu, so ResumeLastSession can
 // call it.
 func (a *App) mainQuotaUse(root string) ([]quotaUse, error) {
-	endpoint := a.mainEndpoint()
+	return a.quotaUseFor(root, a.mainEndpoint())
+}
+
+// quotaUseFor is mainQuotaUse for a named endpoint: the quotas configured for
+// endpoint, in config order, each with that endpoint's use now. It does not look at
+// which endpoint is main, so a caller that read main earlier gets the figures for
+// the endpoint it meant, not for whatever main is by the time the read starts.
+func (a *App) quotaUseFor(root, endpoint string) ([]quotaUse, error) {
 	qs := a.cfg.Provider.QuotasFor(endpoint)
 	if len(qs) == 0 {
 		return nil, nil
@@ -4630,7 +4662,13 @@ func (a *App) mainQuotaUse(root string) ([]quotaUse, error) {
 // relevant true, so a stale figure is replaced rather than left up. It never
 // blocks a request.
 func (a *App) quotaGaugeFor(root string) (g tui.QuotaGauge, relevant bool) {
-	uses, err := a.mainQuotaUse(root)
+	return a.quotaGaugeForEndpoint(root, a.mainEndpoint())
+}
+
+// quotaGaugeForEndpoint is quotaGaugeFor for a named endpoint, with the same
+// results. It reads the quotas and the use of endpoint, whatever main is.
+func (a *App) quotaGaugeForEndpoint(root, endpoint string) (g tui.QuotaGauge, relevant bool) {
+	uses, err := a.quotaUseFor(root, endpoint)
 	if err != nil {
 		a.log.Warn("quota gauge: cannot read the quota ledger", "error", err)
 		return tui.QuotaGauge{}, true
@@ -4651,7 +4689,13 @@ func (a *App) quotaGaugeFor(root string) (g tui.QuotaGauge, relevant bool) {
 // empty when the main endpoint has no quota, so a session with no quota sends
 // nothing. root is the state root the ledger is under.
 func (a *App) quotaGaugeMsgs(root string) []tea.Msg {
-	g, relevant := a.quotaGaugeFor(root)
+	return a.quotaGaugeMsgsForEndpoint(root, a.mainEndpoint())
+}
+
+// quotaGaugeMsgsForEndpoint is quotaGaugeMsgs for a named endpoint: empty when
+// endpoint has no quota.
+func (a *App) quotaGaugeMsgsForEndpoint(root, endpoint string) []tea.Msg {
+	g, relevant := a.quotaGaugeForEndpoint(root, endpoint)
 	if !relevant {
 		return nil
 	}
@@ -4676,13 +4720,14 @@ func (a *App) quotaRoot() (root string, ok bool) {
 	return root, true
 }
 
-// quotaGaugeMsgsNow is quotaGaugeMsgs for the state root quotaRoot finds.
-func (a *App) quotaGaugeMsgsNow() []tea.Msg {
+// quotaGaugeMsgsNow is quotaGaugeMsgsForEndpoint for the state root quotaRoot
+// finds.
+func (a *App) quotaGaugeMsgsNow(endpoint string) []tea.Msg {
 	root, ok := a.quotaRoot()
 	if !ok {
 		return nil
 	}
-	return a.quotaGaugeMsgs(root)
+	return a.quotaGaugeMsgsForEndpoint(root, endpoint)
 }
 
 // quotaStatusLine is the quota part of /status: for each quota of the main

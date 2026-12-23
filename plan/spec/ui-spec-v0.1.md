@@ -210,8 +210,11 @@ right  [⚠ warnings] [quota <window> <percent>%]
   and from 100% `error`; a percent above 999 reads `999%+`. It is drawn whole and
   never cut. It is on the right with the warnings, so the left segment narrows to
   make room, which makes the token count, grants and agent segments go sooner than
-  they would without it. When even the narrowest left rung does not fit beside the
-  whole right segment, the warnings outrank the gauge. The first of these that
+  they would without it. The `context N% full` figure is not a warning and is never
+  drawn cut: when no left rung fits beside the right segment it is dropped whole
+  first, before the gauge or a warning gives way (`TestStatusBarContextFigureYieldsWholeOrAbsent`).
+  When even the narrowest left rung does not fit beside the
+  rest of the right segment, the warnings outrank the gauge. The first of these that
   fits is used: the full gauge and the whole warnings part; the short gauge,
   `q 82%` (`over 112%` from 100%), and the whole warnings part; the short gauge and
   the warnings part cut with `⋯`, which needs `⋯` and one more cell; and last no

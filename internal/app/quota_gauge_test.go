@@ -12,12 +12,14 @@ package app
 //   - The /status tests call App.StatusInfo, what the /status command reads.
 
 import (
+	"fmt"
 	"os"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/djm56/kirsch/internal/agent"
 	"github.com/djm56/kirsch/internal/config"
 	"github.com/djm56/kirsch/internal/session"
 	"github.com/djm56/kirsch/internal/tui"
@@ -327,6 +329,169 @@ func TestQuotaGaugeStaleReadAfterSwitchToEndpointWithoutQuota(t *testing.T) {
 	if strings.Contains(m.View(), "quota") {
 		t.Errorf("a gauge for main is on the bar after the switch back to fb, which has no quota:\n%s", m.View())
 	}
+}
+
+// settleAfterClears waits until count ModelChangedMsgs have arrived after index n
+// of c's messages, and then a short while more so that a stale gauge, if the code
+// queues one, reaches the collector before the frame is judged.
+func settleAfterClears(t *testing.T, c *collector, n, count int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		clears := 0
+		for _, msg := range c.snapshot()[n:] {
+			if _, ok := msg.(tui.ModelChangedMsg); ok {
+				clears++
+			}
+		}
+		if clears >= count {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("want %d ModelChangedMsgs after the first frame, got %d", count, clears)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(100 * time.Millisecond)
+}
+
+// TestQuotaGaugeReadIsForItsEndpointNotForMain: entry points
+// App.sendQuotaGaugeAsync (called directly, so the read can start while main is
+// elsewhere) and App.SetMainEndpoint, with the messages fed into a real tui.Model.
+// Main is "main" (a quota at 25%) and "fb" has none. A gauge read for "fb" starts
+// while main is still "main", and is held there (quotaReadHook); main then moves to
+// "fb"; released, the read passes the "main is still this endpoint" check. It must
+// have read fb's quotas, which are none, and send nothing: the figure of "main"
+// must not land on fb's bar after fb's clear. This is the B, C, B case: a read begun
+// under another main that is main again by the time it queues.
+func TestQuotaGaugeReadIsForItsEndpointNotForMain(t *testing.T) {
+	h := newHookEnv(t, &seqProvider{steps: []*scriptProvider{answerStep("ok", hookUsage1)}}, &seqProvider{})
+	h.a.cfg.Provider.Quotas = map[string][]config.Quota{"main": gaugeQuotas}
+	h.a.SetGetenv(getenvKey)
+	h.submit()
+	m, n := frameWith(newFrameModel(), h.c.snapshot(), 0)
+	if !strings.Contains(m.View(), "quota 7d 25%") {
+		t.Fatalf("setup: no gauge on main:\n%s", m.View())
+	}
+	if msgs := h.a.quotaGaugeMsgsNow("fb"); len(msgs) != 0 {
+		t.Fatalf("quotaGaugeMsgsNow(fb) = %#v while main is main, want nothing: fb has no quota", msgs)
+	}
+
+	hook, entered, release := holdHook(t)
+	h.a.quotaReadHook = hook
+	h.a.sendQuotaGaugeAsync(h.a.currentGen(), "fb")
+	// A read for fb that is for fb reaches no ledger and never calls the hook, so
+	// this wait ends by timeout when the code is right; it only lets a read that
+	// is for main (the old behaviour) get as far as the hook before main moves.
+	select {
+	case <-entered:
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	if err := h.a.SetMainEndpoint("fb"); err != nil {
+		t.Fatalf("SetMainEndpoint(fb): %v", err)
+	}
+	release()
+	settleAfterClears(t, h.c, n, 1)
+	m, _ = frameWith(m, h.c.snapshot(), n)
+	if strings.Contains(m.View(), "quota") {
+		t.Errorf("the gauge of main is on the bar after the switch to fb, which has no quota:\n%s", m.View())
+	}
+}
+
+// staleGaugeEnv is an agentEnv with a quota on "quickep" (one ledger call, 25%) and
+// the profile "r-quick" (role quick, [models].quick = quickep) in use, so main is
+// "quickep". "dflt", the configured main, has no quota. The returned frame model has
+// seen everything so far, n is the index of the first message it has not seen, and
+// hold is the hook that stops the gauge goroutine at the queueing step (see
+// quotaQueueHook), already installed. The gauge goroutine for quickep, started by
+// the switch to r-quick, is held there with gaugeMu.
+func staleGaugeEnv(t *testing.T) (e *agentEnv, m tui.Model, n int, release func()) {
+	t.Helper()
+	e, _ = newAgentEnv(t, quickConfig(), 0, map[string]string{
+		"r-quick": profileFile("q.", "role: quick"),
+	})
+	e.cfg.Provider.Quotas = map[string][]config.Quota{"quickep": gaugeQuotas}
+	seedLedger(t, e.App, "quickep", 1, 10)
+	m, n = frameWith(newFrameModel(), e.c.snapshot(), 0)
+
+	hook, entered, release := holdHook(t)
+	e.quotaQueueHook = hook
+	agentMustSet(t, e.App, "r-quick")
+	if got := e.mainEndpoint(); got != "quickep" {
+		t.Fatalf("setup: main is %q after the switch to r-quick, want quickep", got)
+	}
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the gauge goroutine never reached the queueing step")
+	}
+	return e, m, n, release
+}
+
+// checkNoStaleGauge runs move (a change of main from quickep to dflt) while the
+// gauge goroutine for quickep is held at its queueing step, releases it, and
+// checks the bar ends with no gauge: dflt has no quota, so nothing follows to
+// correct a stale quickep gauge queued after dflt's clear. With gaugeMu held by the
+// switch the move waits for the goroutine, so it may not return until release;
+// either way the outcome must be the same.
+func checkNoStaleGauge(t *testing.T, e *agentEnv, m tui.Model, n int, release func(), move func() error) {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() { done <- move() }()
+	var moveErr error
+	returned := false
+	select {
+	case moveErr = <-done:
+		returned = true
+	case <-time.After(200 * time.Millisecond):
+	}
+	release()
+	if !returned {
+		select {
+		case moveErr = <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("the move did not return after the hold was released")
+		}
+	}
+	if moveErr != nil {
+		t.Fatalf("move: %v", moveErr)
+	}
+	if got := e.mainEndpoint(); got != "dflt" {
+		t.Fatalf("main is %q after the move, want dflt", got)
+	}
+	// Two clears: the one for quickep (the switch to r-quick) and the one for dflt.
+	settleAfterClears(t, e.c, n, 2)
+	m, _ = frameWith(m, e.c.snapshot(), n)
+	if strings.Contains(m.View(), "quota") {
+		t.Errorf("a gauge for quickep is on the bar after main moved to dflt, which has no quota:\n%s", m.View())
+	}
+}
+
+// TestQuotaGaugeStaleReadDuringSetAgent: entry points App.SetAgent, with the
+// messages fed into a real tui.Model. A gauge for quickep, read while main was
+// quickep, is held at its queueing step (quotaQueueHook) while SetAgent("none")
+// moves main to dflt, which has no quota. Without the lock SetAgent holds across
+// the change of profile and the queueing of its clear, the stale gauge would land
+// after dflt's clear and stay.
+func TestQuotaGaugeStaleReadDuringSetAgent(t *testing.T) {
+	e, m, n, release := staleGaugeEnv(t)
+	checkNoStaleGauge(t, e, m, n, release, func() error { return e.SetAgent(agent.NoneName) })
+}
+
+// TestQuotaGaugeStaleReadDuringLoadProfiles: entry point App.LoadProfiles, with the
+// messages fed into a real tui.Model. The same as the SetAgent test, but main moves
+// because the profile in use, r-quick, is edited to role main and the reload
+// applies it: the main endpoint goes from quickep back to dflt.
+func TestQuotaGaugeStaleReadDuringLoadProfiles(t *testing.T) {
+	e, m, n, release := staleGaugeEnv(t)
+	e.put("r-quick", profileFile("q.", "role: main"))
+	checkNoStaleGauge(t, e, m, n, release, func() error {
+		if warns := e.LoadProfiles(); len(warns) != 0 {
+			return fmt.Errorf("LoadProfiles warnings: %q", warns)
+		}
+		return nil
+	})
 }
 
 // TestQuotaGaugeAfterNewSessionDuringRead: entry points App.SetMainEndpoint and

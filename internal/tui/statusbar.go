@@ -64,7 +64,10 @@ const outputReserve = 4096
 //
 // Status.Quota, the quota gauge (m7-d9), is the last item of the right segment,
 // after the warnings and the context figure. The left ladder gives way to it first.
-// When even the narrowest left rung does not fit beside it, the warnings outrank
+// The context figure is not a warning: when no left rung fits beside the right
+// segment it is dropped whole first, and never drawn cut, and the rung is picked
+// again without it. Then, when even the narrowest left rung does not fit beside the
+// rest, the warnings outrank
 // the gauge: the full gauge and the whole warnings part, else the short gauge
 // ("q 82%") and the whole warnings part, else the short gauge and the warnings part
 // cut with the truncation glyph, else no gauge and the warnings part cut with the
@@ -231,21 +234,32 @@ func (m Model) statusRow(lay Layout) string {
 		})
 	}
 
-	// Pick the first left rung that fits beside the whole right segment.
-	leftBudget := lay.ContentW - cellWidth(rightPlain)
-	if rightPlain != "" {
-		leftBudget-- // at least one space between segments
-	}
-	chosen := candidates[len(candidates)-1]
-	fits := false
-	for _, c := range candidates {
-		if cellWidth(c.plain) <= leftBudget {
-			chosen, fits = c, true
-			break
+	// pick returns the first left rung that fits beside the whole right segment, and
+	// whether one does; with none, the narrowest rung.
+	pick := func() (variant, bool) {
+		leftBudget := lay.ContentW - cellWidth(rightPlain)
+		if rightPlain != "" {
+			leftBudget-- // at least one space between segments
 		}
+		for _, c := range candidates {
+			if cellWidth(c.plain) <= leftBudget {
+				return c, true
+			}
+		}
+		return candidates[len(candidates)-1], false
+	}
+	chosen, fits := pick()
+
+	// The context figure is not a warning and is never drawn cut. When no rung fits
+	// beside the right segment it is dropped whole, before anything else gives way,
+	// and the rung is picked again without it: a wider rung may now fit.
+	if !fits && budgetPlain != "" {
+		restPlain, restStyled = warnPlain, warn
+		rightPlain, rightStyled = joinRight(restPlain, restStyled, gaugePlain, gaugeStyled)
+		chosen, fits = pick()
 	}
 
-	// No rung fits beside the right segment, so the narrowest one is used, and the
+	// Still no rung fits beside the right segment, so the narrowest one is used, and the
 	// row would be wider than the bar. View cuts every row from its end, and the
 	// gauge is the end of the row, so a cut would take the gauge or part of its
 	// number. So the right segment is made to fit the narrowest rung instead, and

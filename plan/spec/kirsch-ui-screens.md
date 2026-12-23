@@ -1103,8 +1103,9 @@ status+composer     unchanged, still live                    muted       248  #a
   `over quota 7d 112%`. It is `muted` below 80%, `warning` from 80% and `error` from 100%, and
   the words carry the state with colour off, so every screen here, which sets no quota, is
   unchanged. It is on the right like a warning and is never drawn cut: the left segment narrows
-  to make room, and then a warning outranks the gauge, since from 40 columns a warning is
-  never removed. The first that fits is used: the full gauge and the whole warning; the short
+  to make room. The `context N% full` figure is not a warning and is never drawn cut: when the
+  row does not fit it is dropped whole first. Then a warning outranks the gauge, since from 40
+  columns a warning is never removed. The first that fits is used: the full gauge and the whole warning; the short
   gauge (`q 82%`, `over 112%`) and the whole warning; the short gauge and the warning cut with
   `⋯`; and last no gauge, with the warning cut with `⋯`. The test draws the whole frame at widths 30 to 200, with and without a 32-cell warning
   (`TestStatusBarQuotaGaugeNarrowWidths`). `/status` adds a `quota` part, one entry

@@ -163,6 +163,64 @@ func TestStatusBarQuotaGaugeNarrowWidths(t *testing.T) {
 	}
 }
 
+// TestStatusBarContextFigureYieldsWholeOrAbsent: entry point Model.View, the drawn
+// frame, at every terminal width from 200 down to 40, with a context figure
+// ("context 42% full") and the gauge, with and without a 32-cell warning. The
+// context figure is not a warning: it is drawn whole or not at all, never cut, and
+// it is the first thing to go when the row does not fit. The warning (when there is
+// one) is always on the bar and the gauge is whole or absent, as in
+// TestStatusBarQuotaGaugeNarrowWidths. At 200 columns everything fits, so the
+// context figure is there, which shows the drop is not unconditional.
+func TestStatusBarContextFigureYieldsWholeOrAbsent(t *testing.T) {
+	const (
+		warning = "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww" // 32 cells
+		context = "context 42% full"
+		full    = "quota 7d 82%"
+		short   = "q 82%"
+	)
+	for _, warn := range []bool{false, true} {
+		for tw := 200; tw >= 40; tw-- {
+			m := gaugeModel(false, QuotaGauge{Show: true, Window: "7d", Percent: 82})
+			m.status.ContextWindow = outputReserve + 1000
+			m.status.EstimatedTokens = 420
+			if warn {
+				m.status.Warnings = []string{warning}
+			}
+			m = drive(m, tea.WindowSizeMsg{Width: tw, Height: 24})
+			name := fmt.Sprintf("warn=%v TermW %d", warn, tw)
+
+			var row string
+			for _, ln := range strings.Split(stripEscapes(m.View()), "\n") {
+				if strings.Contains(ln, " idle") {
+					row = strings.TrimRight(ln, " ")
+				}
+			}
+			if row == "" {
+				t.Fatalf("%s: no status row in the frame", name)
+			}
+			if strings.Contains(row, "context") && !strings.Contains(row, context) {
+				t.Fatalf("%s: drawn row %q has a cut context figure", name, row)
+			}
+			if tw == 200 && !strings.Contains(row, context) {
+				t.Fatalf("%s: drawn row %q lacks the context figure although everything fits", name, row)
+			}
+			whole := strings.HasSuffix(row, full) || strings.HasSuffix(row, short)
+			if !whole && (strings.Contains(row, "quota") || strings.Contains(row, "q ")) {
+				t.Fatalf("%s: drawn row %q has a cut gauge", name, row)
+			}
+			if warn && !strings.Contains(row, m.gly.Warn) {
+				t.Fatalf("%s: drawn row %q has lost the warning", name, row)
+			}
+			if !warn && !whole {
+				t.Fatalf("%s: drawn row %q does not end with the gauge, whole", name, row)
+			}
+			if lay := m.layout(); cellWidth(m.statusRow(lay)) > lay.ContentW {
+				t.Fatalf("%s: statusRow is %d cells, the bar is %d", name, cellWidth(m.statusRow(lay)), lay.ContentW)
+			}
+		}
+	}
+}
+
 // TestStatusBarQuotaGaugeWarningOutranksGauge: entry point Model.statusRow. At a
 // width where the narrowest left rung plus a long warning plus the full gauge would
 // be wider than the bar, the warning outranks the gauge: first the gauge takes its
