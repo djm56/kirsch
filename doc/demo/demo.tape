@@ -2,8 +2,8 @@
 # The model likes to check its work with go version, go build or which go.
 # setup.sh allows those in the demo repo, so the patch is the only approval
 # card, and the tape waits for "view diff", which only a patch card shows.
-# Esc a few seconds after "patch applied" ends anything still running; on an
-# idle prompt it only clears the composer.
+# A few seconds after "patch applied" the tape force-quits Kirsch off camera,
+# so whatever the model does next can't change the recording.
 #
 # Render from the repository root (needs vhs, ttyd and Go; setup.sh builds the
 # latest release tag, or KIRSCH_DEMO_REF, into /tmp/kirsch-demo-bin):
@@ -62,15 +62,20 @@ Sleep 3s
 # Approve this once. (Not Esc: on a pending card it cancels the turn.)
 Type "y"
 
-# Let the patch land, then stop the turn whatever the model is doing next.
+# Let the patch land and show it for a moment, then leave Kirsch off camera,
+# whatever the model is doing next: Ctrl+C twice within a second force-quits
+# in any state (Esc doesn't, if the status line is idle between tool rounds).
 Wait+Screen@60s /patch applied/
-Sleep 5s
-Escape
+Sleep 4s
+Hide
+Ctrl+C
+Sleep 200ms
+Ctrl+C
 Sleep 2s
-
-Type "/quit"
+Type "clear"
 Enter
-Sleep 2s
+Sleep 500ms
+Show
 
 Type "go run . --name Donovan"
 Sleep 400ms
