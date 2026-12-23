@@ -15,7 +15,7 @@ It works inside a Git repository, where it can:
 
 **Current release:** [v0.2.1](https://github.com/djm56/kirsch/releases/tag/v0.2.1), 22 December 2026. MIT licensed, for macOS and Linux. User documentation: [maidens.co.za/kirsch/docs](https://maidens.co.za/kirsch/docs/).
 
-![Kirsch start screen showing the KIRSCH title, version line, provider notice and the typing line with its placeholder text](doc/images/start-screen.png)
+![Kirsch demo: asked to add a --name flag to a small Go program, Kirsch reads the files and proposes a patch, the patch is approved with y, and the program then greets Donovan by name](doc/images/demo.gif)
 
 *The start screen (screenshot from the v0.1.0 build).*
 
