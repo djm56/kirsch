@@ -10,8 +10,8 @@
 # shell before running vhs. It is never written in this file and never typed
 # on screen. `kirsch doctor` says whether it is found.
 # The demo runs in /tmp/kirsch-demo (doc/demo/setup.sh), so no home path shows.
-# Model replies take a variable time: if a frame cuts off early, raise the
-# Sleep after the request. Check every frame before publishing: no key, no
+# The tape waits for the approval card and for the turn to end, so a slow
+# model only makes the recording longer. Check every frame before publishing: no key, no
 # home path, no leftover text from an earlier screen.
 
 Output doc/images/demo.gif
@@ -49,12 +49,17 @@ Type "Add a --name flag so it greets someone by name. Keep the default greeting.
 Sleep 600ms
 Enter
 
-# Kirsch reads the file and proposes a patch; the approval card waits.
-Sleep 25s
+# Kirsch reads the file and proposes a patch. Wait until the approval card is
+# on screen: a key typed before it is lost, and a stray key releases the card.
+Wait+Screen@120s /\[y\] approve/
+Sleep 3s
 
 # Approve this once. (Not Esc: on a pending card it cancels the turn.)
 Type "y"
-Sleep 12s
+
+# Wait for the turn to finish before quitting.
+Wait+Screen@120s / idle /
+Sleep 3s
 
 Type "/quit"
 Enter
