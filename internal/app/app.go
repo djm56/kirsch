@@ -707,12 +707,16 @@ type App struct {
 	// for every turn; the chosen context file and size are kept for /status.
 	// architecture.md §5 and kirsch-plan.md §6.2.
 	//
-	// promptMu protects systemPrompt, contextFile, contextSize and
+	// promptMu protects systemStatic, systemDynamic, contextFile, contextSize and
 	// promptLoaded. StartSession and NewSession write them under it;
-	// production reads go through promptState and contextState.
+	// production reads go through promptBlocks, promptState and contextState.
+	//
+	// The system prompt is two blocks (m7-d7): systemStatic holds nothing per
+	// repository, systemDynamic holds the environment and the project context.
 	promptMu         sync.Mutex
 	promptLoaded     bool
-	systemPrompt     string
+	systemStatic     string
+	systemDynamic    string
 	contextFile      string
 	contextSize      int
 	loadProjectCtxFn func(candidates []string, maxBytes int, engine prompt.Engine) (string, string, int, []string, error)
@@ -1125,19 +1129,32 @@ func (a *App) StartSession(getenv func(string) string) {
 	a.loadAndStoreSessionPrompt(getenv)
 }
 
-// promptState returns the session system prompt under promptMu, followed by the
-// active agent profile's section when there is one. The section is added here,
-// on every read, and never stored in systemPrompt, so a switch of profile
-// replaces it instead of adding a second and none leaves only the base prompt.
-func (a *App) promptState() string {
+// promptBlocks returns the two system blocks under promptMu: the static block,
+// and the dynamic block followed by the active agent profile's section when
+// there is one. The section is added here, on every read, and never stored in
+// systemDynamic, so a switch of profile replaces it instead of adding a second
+// and none leaves only the base prompt. It goes in the dynamic block because it
+// differs per profile: in the static block a switch would change the bytes a
+// prompt cache shares across repositories.
+func (a *App) promptBlocks() (static, dynamic string) {
 	a.promptMu.Lock()
-	base := a.systemPrompt
+	static, dynamic = a.systemStatic, a.systemDynamic
 	a.promptMu.Unlock()
-	p, ok := a.activeProfile()
-	if !ok {
-		return base
+	if p, ok := a.activeProfile(); ok {
+		dynamic = strings.TrimRight(dynamic, "\n") + "\n\n" + p.PromptSection()
 	}
-	return strings.TrimRight(base, "\n") + "\n\n" + p.PromptSection()
+	return static, dynamic
+}
+
+// promptState returns the whole session system prompt as one string, the two
+// blocks of promptBlocks joined by a blank line. The token estimate reads it so
+// that both blocks count.
+func (a *App) promptState() string {
+	static, dynamic := a.promptBlocks()
+	if dynamic == "" {
+		return static
+	}
+	return static + "\n\n" + dynamic
 }
 
 // contextState returns the loaded project-context file and its size under
@@ -1172,7 +1189,8 @@ func (a *App) loadAndStoreSessionPrompt(getenv func(string) string) {
 		HasRG:         a.hasRG(),
 	}
 
-	a.systemPrompt = prompt.Assemble(env, content)
+	a.systemStatic = prompt.Static()
+	a.systemDynamic = prompt.Dynamic(env, content)
 	a.contextFile = chosen
 	a.contextSize = size
 	a.promptLoaded = true
@@ -2789,12 +2807,14 @@ func (a *App) Submit(userText string, getenv func(string) string) {
 
 	info := a.modelInfo(ep.Model)
 
+	sysStatic, sysDynamic := a.promptBlocks()
 	ag := &agent.Agent{
-		Model:     pm,
-		MaxTokens: info.MaxOutput,
-		System:    a.promptState(),
-		Recorder:  store,
-		Limits:    a.turnLimits(),
+		Model:         pm,
+		MaxTokens:     info.MaxOutput,
+		System:        sysStatic,
+		SystemDynamic: sysDynamic,
+		Recorder:      store,
+		Limits:        a.turnLimits(),
 	}
 
 	// The tool specs are part of the request size, so attach the executor before

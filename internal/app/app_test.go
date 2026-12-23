@@ -2480,8 +2480,11 @@ func TestStartSessionLoadsProjectContextOnce(t *testing.T) {
 	if a.contextSize != 42 {
 		t.Errorf("contextSize = %d, want 42", a.contextSize)
 	}
-	if !strings.Contains(a.systemPrompt, "PROJECT CONTEXT MARKER") {
-		t.Errorf("systemPrompt does not contain project context marker")
+	if !strings.Contains(a.systemDynamic, "PROJECT CONTEXT MARKER") {
+		t.Errorf("systemDynamic does not contain project context marker")
+	}
+	if strings.Contains(a.systemStatic, "PROJECT CONTEXT MARKER") {
+		t.Errorf("systemStatic contains the project context marker")
 	}
 }
 
@@ -2536,15 +2539,21 @@ func TestSubmitCarriesAssembledSystemPrompt(t *testing.T) {
 	if len(reqs) != 1 {
 		t.Fatalf("provider received %d requests, want 1", len(reqs))
 	}
-	if len(reqs[0].System) == 0 {
-		t.Fatal("provider request has no system blocks")
+	if len(reqs[0].System) != 2 {
+		t.Fatalf("provider request has %d system blocks, want 2 (static, dynamic)", len(reqs[0].System))
 	}
-	sys := reqs[0].System[0].Text
-	if !strings.Contains(sys, "SYSTEM PROMPT MARKER") {
-		t.Errorf("system prompt missing project context marker")
+	static, dynamic := reqs[0].System[0].Text, reqs[0].System[1].Text
+	if !strings.Contains(static, "## 1. Role and constraints") {
+		t.Errorf("first system block is not the static block:\n%s", static)
 	}
-	if !strings.Contains(sys, "Workspace root") {
-		t.Errorf("system prompt missing workspace root env block")
+	if !strings.Contains(dynamic, "SYSTEM PROMPT MARKER") {
+		t.Errorf("dynamic system block missing project context marker")
+	}
+	if !strings.Contains(dynamic, "Workspace root") {
+		t.Errorf("dynamic system block missing workspace root env block")
+	}
+	if strings.Contains(static, "SYSTEM PROMPT MARKER") || strings.Contains(static, "Workspace root") {
+		t.Errorf("static system block holds per-repo text:\n%s", static)
 	}
 }
 

@@ -218,10 +218,13 @@ type Request struct {
 	Tools []ToolSpec
 	// MaxTokens is the maximum output tokens.
 	MaxTokens int
-	// System is the system prompt text. The agent package does not import
-	// provider, so this is a plain string; the app adapter maps it to
-	// provider.SystemBlock slices.
+	// System is the first system block: the static part of the system prompt.
+	// The agent package does not import provider, so this is a plain string; the
+	// app adapter maps it to provider.SystemBlock slices.
 	System string
+	// SystemDynamic is the second system block: the per-repository and
+	// per-profile part of the system prompt. Empty means no second block.
+	SystemDynamic string
 }
 
 // EventType identifies the type of stream event.
@@ -448,11 +451,15 @@ type Agent struct {
 	Recorder Recorder
 	// MaxTokens is the maximum output tokens for requests.
 	MaxTokens int
-	// System is the system prompt sent with every model request. It is set at
-	// construction and treated as stable for the life of the session, which
-	// keeps the prompt cache friendly. The plan requires the prompt on every
-	// request; storing it on the Agent is a spec-silent design choice.
+	// System is the static part of the system prompt sent with every model
+	// request. It is set at construction and treated as stable for the life of the
+	// session, which keeps the prompt cache friendly. The plan requires the prompt
+	// on every request; storing it on the Agent is a spec-silent design choice.
 	System string
+	// SystemDynamic is the per-repository and per-profile part of the system
+	// prompt, sent after System as a second block. Set at construction, stable
+	// for the turn. Empty means no second block.
+	SystemDynamic string
 	// Limits are the turn limits. Nil means the built-in defaults; a non-nil value
 	// is used as given, with TurnLimits' rules for unset fields.
 	Limits *TurnLimits
@@ -540,10 +547,11 @@ func (a *Agent) Turn(ctx context.Context, conv *Conversation, userText string, e
 		}
 
 		req := Request{
-			Messages:  copyMessages(conv.Messages),
-			Tools:     a.Tools.Describe(),
-			MaxTokens: a.MaxTokens,
-			System:    a.System,
+			Messages:      copyMessages(conv.Messages),
+			Tools:         a.Tools.Describe(),
+			MaxTokens:     a.MaxTokens,
+			System:        a.System,
+			SystemDynamic: a.SystemDynamic,
 		}
 
 		assistant, err := a.streamAssistant(ctx, req, emit)

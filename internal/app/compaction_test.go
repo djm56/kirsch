@@ -121,7 +121,7 @@ func (e *compactionEnv) seed(turns, targetTokens int) {
 		e.t.Fatalf("ensureStore: %v", err)
 	}
 	tools := &toolExecutor{app: e.a}
-	overhead := estimateTokens(e.a.systemPrompt, "", &agent.Conversation{}, tools)
+	overhead := estimateTokens(e.a.promptState(), "", &agent.Conversation{}, tools)
 	chars := ((targetTokens-overhead)*4 - len(compactionUserText)) / (2 * turns)
 	if chars < 16 {
 		e.t.Fatalf("target %d tokens leaves %d chars per message (overhead %d)", targetTokens, chars, overhead)
@@ -984,7 +984,7 @@ func captureStdStreams(t *testing.T, fn func()) (stdout, stderr string) {
 }
 
 // TestSystemPromptSurvivesCompaction verifies that the system prompt in the
-// turn request after compaction still contains "## 6. Final-report format" and
+// turn request after compaction still contains "## 4. Final-report format" and
 // the enforcement wording. It also verifies that the compaction is performed,
 // that the summary request uses a different system prompt without final-report
 // format enforcement, and that the turn request's system prompt equals a
@@ -1036,7 +1036,7 @@ func TestSystemPromptSurvivesCompaction(t *testing.T) {
 	}
 
 	// Summary request should lack "Final-report format" (it summarizes, not enforces).
-	if strings.Contains(summarySystemText, "## 6. Final-report format") {
+	if strings.Contains(summarySystemText, "## 4. Final-report format") {
 		t.Error("system prompt survival: summary request should not contain final-report format section")
 	}
 	// Summary request should have no tools.
@@ -1046,14 +1046,17 @@ func TestSystemPromptSurvivesCompaction(t *testing.T) {
 
 	// Request 1 is the turn request.
 	turnReq := reqs[1]
-	turnSystemText := ""
+	turnBlocks := []string{}
 	for _, sb := range turnReq.System {
-		turnSystemText += sb.Text
+		turnBlocks = append(turnBlocks, sb.Text)
 	}
+	// promptState joins the two blocks with a blank line, as the openai-chat
+	// encoder does.
+	turnSystemText := strings.Join(turnBlocks, "\n\n")
 
 	// Turn request must have final-report format section and enforcement wording.
 	requiredPhrases := []string{
-		"## 6. Final-report format",
+		"## 4. Final-report format",
 		"MUST end with a final report",
 	}
 	for _, phrase := range requiredPhrases {
@@ -1063,15 +1066,15 @@ func TestSystemPromptSurvivesCompaction(t *testing.T) {
 	}
 
 	// The System the turn request carried equals the pre-submit baseline. This
-	// guards the copy handed to the agent (ag.System, set once at the start of
-	// the turn).
+	// guards the copy handed to the agent (ag.System and ag.SystemDynamic, set
+	// once at the start of the turn).
 	if turnSystemText != baseline {
 		t.Errorf("system prompt survival: turn request system prompt differs from pre-compaction baseline")
 	}
-	// The App's own prompt state is unchanged after compaction. ag.System is
-	// copied once before compaction runs, so a post-compaction overwrite of
-	// a.systemPrompt cannot show up in the request above; this assertion covers
-	// that field directly.
+	// The App's own prompt state is unchanged after compaction. The agent's
+	// blocks are copied once before compaction runs, so a post-compaction
+	// overwrite of a.systemStatic or a.systemDynamic cannot show up in the
+	// request above; this assertion covers those fields directly.
 	if got := e.a.promptState(); got != baseline {
 		t.Errorf("system prompt survival: App prompt state changed across compaction")
 	}

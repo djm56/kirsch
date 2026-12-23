@@ -1,6 +1,7 @@
 package anthropic
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -133,6 +134,61 @@ func TestEncodeMatchesProbeCache(t *testing.T) {
 	off := encode(t, req, EncodeOptions{PromptCaching: false})
 	if _, ok := off["system"].([]any)[0].(map[string]any)["cache_control"]; ok {
 		t.Fatal("cache_control sent with prompt_caching off")
+	}
+}
+
+// TestEncodeTwoSystemBlocksCacheBreakpoints (m7-d7): the static and the dynamic
+// system block are two "system" entries in order. With prompt caching on, each
+// carries cache_control and the request holds exactly two breakpoints, within the
+// API's limit of four; with it off, the request holds none.
+func TestEncodeTwoSystemBlocksCacheBreakpoints(t *testing.T) {
+	req := provider.Request{
+		Model: "minimax-m3", MaxTokens: 256,
+		System: []provider.SystemBlock{
+			{Text: "STATIC", Cache: true},
+			{Text: "DYNAMIC", Cache: true},
+		},
+		Messages: []provider.Message{userText("Hello, world.")},
+	}
+
+	// breakpoints counts the cache_control keys anywhere in the encoded request:
+	// the encoder is the only place that writes them, so the raw count is the
+	// number the API sees.
+	breakpoints := func(opts EncodeOptions) int {
+		body, err := EncodeRequest(req, opts)
+		if err != nil {
+			t.Fatalf("EncodeRequest: %v", err)
+		}
+		return bytes.Count(body, []byte(`"cache_control"`))
+	}
+
+	on := encode(t, req, EncodeOptions{PromptCaching: true})
+	system, ok := on["system"].([]any)
+	if !ok || len(system) != 2 {
+		t.Fatalf("system = %v, want two entries", on["system"])
+	}
+	for i, want := range []string{"STATIC", "DYNAMIC"} {
+		entry := system[i].(map[string]any)
+		if entry["text"] != want {
+			t.Errorf("system[%d].text = %v, want %q", i, entry["text"], want)
+		}
+		cc, _ := entry["cache_control"].(map[string]any)
+		if cc["type"] != "ephemeral" {
+			t.Errorf("system[%d] cache_control = %v, want ephemeral", i, entry["cache_control"])
+		}
+	}
+	const apiLimit = 4
+	if n := breakpoints(EncodeOptions{PromptCaching: true}); n != 2 || n > apiLimit {
+		t.Errorf("%d cache breakpoints with caching on, want 2 (API limit %d)", n, apiLimit)
+	}
+
+	off := encode(t, req, EncodeOptions{PromptCaching: false})
+	offSystem, ok := off["system"].([]any)
+	if !ok || len(offSystem) != 2 {
+		t.Fatalf("caching off: system = %v, want two entries", off["system"])
+	}
+	if n := breakpoints(EncodeOptions{PromptCaching: false}); n != 0 {
+		t.Errorf("%d cache breakpoints with caching off, want 0", n)
 	}
 }
 

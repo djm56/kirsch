@@ -139,10 +139,14 @@ func buildRequest(req agent.Request, modelID string, compat model.Compat, prompt
 		Compat:    providerCompat(compat),
 	}
 
+	// The static block comes first and the dynamic block second, each marked for
+	// caching when prompt caching is on, so a cache prefix up to the first block
+	// is the same in every repository. An empty block is never sent.
 	if req.System != "" {
-		preq.System = []provider.SystemBlock{
-			{Text: req.System, Cache: promptCaching},
-		}
+		preq.System = append(preq.System, provider.SystemBlock{Text: req.System, Cache: promptCaching})
+	}
+	if req.SystemDynamic != "" {
+		preq.System = append(preq.System, provider.SystemBlock{Text: req.SystemDynamic, Cache: promptCaching})
 	}
 
 	if len(req.Tools) > 0 {
