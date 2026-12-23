@@ -19,6 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Development builds report `0.2.2-dev`.** A build with no release stamp now reports `0.2.2-dev`, the version after v0.2.1. A build from a release tag is unchanged.
 - **Thinking blocks in a session carry an `origin` field.** A thinking block from an `openai-chat` endpoint is saved with `origin` set to its api; a block from a Messages endpoint is saved as before. The session format version stays 1. An older Kirsch build that reads a session saved by this version ignores `origin`, so after a downgrade, thinking from an `openai-chat` endpoint can be sent to an `anthropic-messages` endpoint.
 
+### Fixed
+
+- **`go install` works again.** `go install github.com/djm56/kirsch/cmd/kirsch@<version>` failed for every release since v0.1.5, and `@latest` quietly installed a build from 29 October, because a file at the repository root had an em dash in its name and Go refuses to package a module that contains one. The file is renamed with a plain hyphen. The fix reaches `go install` with the next release.
+
 ## [0.2.1] — 2026-12-22
 
 ### Added
