@@ -702,9 +702,9 @@ after the token totals and before the budget part:
 
 | Part | Meaning |
 |---|---|
-| `cache waste $1.80 (2 turns)` | Two calls wrote cache again, and the extra cost, at the model's cache write price minus its cache read price (never below $0.00), was $1.80. |
-| `cache waste 400 tokens (1 turn)` | The same figure for a flat-rate or unknown-cost model, which has no price, so it is shown as the tokens written again. |
-| `cache waste $0.00 (0 turns)` | The cache is in use and nothing has been written again. |
+| `cache waste $1.80 (2 calls)` | Two calls wrote cache again, and the extra cost, at the model's cache write price minus its cache read price (never below $0.00), was $1.80. |
+| `cache waste 400 tokens (1 call)` | The same figure for a flat-rate or unknown-cost model, which has no price, so it is shown as the tokens written again. |
+| `cache waste $0.00 (0 calls)` | The cache is in use and nothing has been written again. |
 
 How it is counted:
 
@@ -724,10 +724,10 @@ How it is counted:
     project context, or to the environment facts it holds.
 - The cost is never below $0.00. A model whose cache write price is at or below
   its read price, such as `minimax-m3`, adds $0.00 for each rewrite, never a
-  negative figure. The rewrite still counts in the tokens and in `(n turns)`.
-- `(n turns)` counts model calls, not messages you sent. A turn that uses tools
+  negative figure. The rewrite still counts in the tokens and in `(n calls)`.
+- `(n calls)` counts model calls, not messages you sent. A turn that uses tools
   makes several calls, and each call that wrote cache again counts. One call
-  reads `(1 turn)`.
+  reads `(1 call)`.
 - A compaction's summary request uses a different system prompt, so the cache it
   writes is not counted as waste. Kirsch marks that call in the session log
   (`"compaction": true` on the usage event). A log written by an earlier Kirsch
@@ -738,9 +738,11 @@ How it is counted:
   instead of dollars whenever the current model is flat-rate or its cost is
   unknown.
 - `/new` starts the figure again.
-- The part is not shown when the session has no cache tokens at all: before the
-  first call, on an endpoint with no cache (`api = "openai-chat"`), or with
-  `prompt_caching` off.
+- The part is not shown when your own turns (the main model's calls, not a
+  compaction's summary request) have no cache tokens: before the first call, on
+  an endpoint with no cache (`api = "openai-chat"`), with `prompt_caching` off,
+  or when only a compaction cached. An old log's compaction calls cannot be told
+  from turns, so on resume they count as turns.
 
 ---
 

@@ -64,7 +64,7 @@ func TestLoadUsageTotalsSumsUsageEvents(t *testing.T) {
 	// write, and the second writes nothing.
 	want := UsageTotals{
 		InputTokens: 3500, OutputTokens: 550, CacheReadTokens: 40, CacheWriteTokens: 12,
-		TurnCalls: 3, CacheWasteTokens: 5, CacheWasteCalls: 1,
+		TurnCalls: 3, CacheWasteTokens: 5, CacheWasteCalls: 1, TurnCacheTokens: 52,
 	}
 	if got != want {
 		t.Errorf("totals = %+v, want %+v", got, want)
@@ -104,6 +104,11 @@ func TestLoadUsageTotalsCacheWaste(t *testing.T) {
 		t.Errorf("turn calls %d, waste tokens %d, waste calls %d; want 5, 23, 2",
 			got.TurnCalls, got.CacheWasteTokens, got.CacheWasteCalls)
 	}
+	// Turn cache tokens: 100 + 100 + (100+20) + 120 + (120+3) = 563; the two
+	// compaction writes (1500) are not in it.
+	if got.TurnCacheTokens != 563 {
+		t.Errorf("TurnCacheTokens = %d, want 563 (compaction cache tokens excluded)", got.TurnCacheTokens)
+	}
 	if got.CacheWriteTokens != 1623 {
 		t.Errorf("CacheWriteTokens = %d, want 1623 (compaction writes stay in the sum)", got.CacheWriteTokens)
 	}
@@ -124,7 +129,7 @@ func TestLoadUsageTotalsOldLogWithoutCompactionMark(t *testing.T) {
 	}
 	want := UsageTotals{
 		InputTokens: 20, OutputTokens: 10, CacheWriteTokens: 48,
-		TurnCalls: 2, CacheWasteTokens: 8, CacheWasteCalls: 1,
+		TurnCalls: 2, CacheWasteTokens: 8, CacheWasteCalls: 1, TurnCacheTokens: 48,
 	}
 	if got != want {
 		t.Errorf("totals = %+v, want %+v", got, want)

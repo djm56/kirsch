@@ -68,16 +68,16 @@ func TestCacheWasteThreeTurnsThenUnchangedFourth(t *testing.T) {
 	)
 
 	e.ask("one")
-	if got, want := e.cacheWaste(), "$0.00 (0 turns)"; got != want {
+	if got, want := e.cacheWaste(), "$0.00 (0 calls)"; got != want {
 		t.Errorf("after the first turn cache waste = %q, want %q (the first write is not waste)", got, want)
 	}
 	e.ask("two")
-	if got, want := e.cacheWaste(), "$1.20 (1 turn)"; got != want {
+	if got, want := e.cacheWaste(), "$1.20 (1 call)"; got != want {
 		t.Errorf("after the second turn cache waste = %q, want %q", got, want)
 	}
 	e.ask("three")
 	three := e.cacheWaste()
-	if want := "$1.80 (2 turns)"; three != want {
+	if want := "$1.80 (2 calls)"; three != want {
 		t.Errorf("after the third turn cache waste = %q, want %q", three, want)
 	}
 	if got := wasteUSD(750_000); got < 1.79999 || got > 1.80001 {
@@ -106,11 +106,11 @@ func TestCacheWasteCountsEachCallOfAToolLoop(t *testing.T) {
 	)
 
 	e.ask("first")
-	if got, want := e.cacheWaste(), "$1.20 (1 turn)"; got != want {
+	if got, want := e.cacheWaste(), "$1.20 (1 call)"; got != want {
 		t.Errorf("after a two-call turn cache waste = %q, want %q", got, want)
 	}
 	e.ask("second")
-	if got, want := e.cacheWaste(), "$1.92 (3 turns)"; got != want {
+	if got, want := e.cacheWaste(), "$1.92 (3 calls)"; got != want {
 		t.Errorf("after a three-call turn cache waste = %q, want %q (n counts calls)", got, want)
 	}
 	if n := len(e.fake.Requests()); n != 5 {
@@ -134,11 +134,11 @@ func TestCacheWasteIgnoresCompactionSummaryCalls(t *testing.T) {
 		t.Fatalf("ManualCompact outcome = %#v, want applied", msg)
 	}
 	e.ask("two")
-	if got, want := e.cacheWaste(), "$0.00 (0 turns)"; got != want {
+	if got, want := e.cacheWaste(), "$0.00 (0 calls)"; got != want {
 		t.Errorf("after a compaction that wrote cache, cache waste = %q, want %q", got, want)
 	}
 	e.ask("three")
-	if got, want := e.cacheWaste(), "$0.24 (1 turn)"; got != want {
+	if got, want := e.cacheWaste(), "$0.24 (1 call)"; got != want {
 		t.Errorf("after one real rewrite, cache waste = %q, want %q", got, want)
 	}
 
@@ -173,7 +173,7 @@ func TestCacheWasteSummaryBeforeFirstTurnIsNotTheFirstCall(t *testing.T) {
 	if n := len(e.fake.Requests()); n != 2 {
 		t.Fatalf("provider requests = %d, want 2 (summary, turn)", n)
 	}
-	if got, want := e.cacheWaste(), "$0.00 (0 turns)"; got != want {
+	if got, want := e.cacheWaste(), "$0.00 (0 calls)"; got != want {
 		t.Errorf("cache waste = %q, want %q (the first turn call's write is not waste)", got, want)
 	}
 }
@@ -193,7 +193,7 @@ func TestCacheWasteStatusLineWording(t *testing.T) {
 		a.cfg.Provider.Endpoints[a.cfg.Provider.Default] = ep
 		a.recordUsageCall(first, "flat-test-model", false)
 		a.recordUsageCall(later, "flat-test-model", false)
-		if got, want := info().CacheWaste, "400 tokens (1 turn)"; got != want {
+		if got, want := info().CacheWaste, "400 tokens (1 call)"; got != want {
 			t.Errorf("cache waste = %q, want %q", got, want)
 		}
 	})
@@ -205,7 +205,7 @@ func TestCacheWasteStatusLineWording(t *testing.T) {
 		a.recordUsageCall(first, "no-such-model", false)
 		a.recordUsageCall(later, "no-such-model", false)
 		a.recordUsageCall(later, "no-such-model", false)
-		if got, want := info().CacheWaste, "800 tokens (2 turns)"; got != want {
+		if got, want := info().CacheWaste, "800 tokens (2 calls)"; got != want {
 			t.Errorf("cache waste = %q, want %q", got, want)
 		}
 	})
@@ -247,10 +247,10 @@ func TestCacheWasteCostIsFlooredAtZero(t *testing.T) {
 		wantCost    float64
 		wantStatus  string
 	}{
-		{"write below read", "0.5", "0", 0, "$0.00 (2 turns)"},
-		{"write equal to read", "0.5", "0.5", 0, "$0.00 (2 turns)"},
+		{"write below read", "0.5", "0", 0, "$0.00 (2 calls)"},
+		{"write equal to read", "0.5", "0.5", 0, "$0.00 (2 calls)"},
 		// Control: 1000000 tokens at (2.5 - 0.5) USD per million.
-		{"write above read, control", "0.5", "2.5", 2.0, "$2.00 (2 turns)"},
+		{"write above read, control", "0.5", "2.5", 2.0, "$2.00 (2 calls)"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -296,7 +296,7 @@ func TestCacheWasteResumeFloorsAtZero(t *testing.T) {
 	if err := a.ResumeLastSession(); err != nil {
 		t.Fatalf("ResumeLastSession: %v", err)
 	}
-	if got, want := a.StatusInfo(getenvKey).CacheWaste, "$0.00 (2 turns)"; got != want {
+	if got, want := a.StatusInfo(getenvKey).CacheWaste, "$0.00 (2 calls)"; got != want {
 		t.Errorf("resumed cache waste = %q, want %q", got, want)
 	}
 }
@@ -309,7 +309,7 @@ type wasteCall struct {
 }
 
 // wasteCalls is a session history with two compaction calls and two rewrites:
-// 500000 + 250000 tokens, which is $1.80 over 2 turns.
+// 500000 + 250000 tokens, which is $1.80 over 2 calls.
 var wasteCalls = []wasteCall{
 	{agent.Usage{CacheWriteTokens: 700_000}, true},
 	{agent.Usage{CacheWriteTokens: 1_000_000}, false},
@@ -365,8 +365,8 @@ func TestCacheWasteResumeRebuildsTheLiveFigure(t *testing.T) {
 		live.recordUsageCall(c.u, sonnetID, c.compaction)
 	}
 	want := live.StatusInfo(getenvKey).CacheWaste
-	if want != "$1.80 (2 turns)" {
-		t.Fatalf("control: live cache waste = %q, want %q", want, "$1.80 (2 turns)")
+	if want != "$1.80 (2 calls)" {
+		t.Fatalf("control: live cache waste = %q, want %q", want, "$1.80 (2 calls)")
 	}
 
 	a, _ := resumeApp(t, t.TempDir())
@@ -380,7 +380,7 @@ func TestCacheWasteResumeRebuildsTheLiveFigure(t *testing.T) {
 
 	// The next call is not taken for the session's first: it counts.
 	a.recordUsageCall(agent.Usage{CacheReadTokens: 1_750_000, CacheWriteTokens: 100_000}, sonnetID, false)
-	if got, want := a.StatusInfo(getenvKey).CacheWaste, "$2.04 (3 turns)"; got != want {
+	if got, want := a.StatusInfo(getenvKey).CacheWaste, "$2.04 (3 calls)"; got != want {
 		t.Errorf("after one more rewrite cache waste = %q, want %q", got, want)
 	}
 }
@@ -394,11 +394,11 @@ func TestCacheWasteResumeEdges(t *testing.T) {
 		if err := a.ResumeLastSession(); err != nil {
 			t.Fatal(err)
 		}
-		if got, want := a.StatusInfo(getenvKey).CacheWaste, "$0.00 (0 turns)"; got != want {
+		if got, want := a.StatusInfo(getenvKey).CacheWaste, "$0.00 (0 calls)"; got != want {
 			t.Errorf("resumed cache waste = %q, want %q", got, want)
 		}
 		a.recordUsageCall(agent.Usage{CacheWriteTokens: 100_000}, sonnetID, false)
-		if got, want := a.StatusInfo(getenvKey).CacheWaste, "$0.24 (1 turn)"; got != want {
+		if got, want := a.StatusInfo(getenvKey).CacheWaste, "$0.24 (1 call)"; got != want {
 			t.Errorf("cache waste after the next write = %q, want %q", got, want)
 		}
 	})
@@ -409,8 +409,64 @@ func TestCacheWasteResumeEdges(t *testing.T) {
 			t.Fatal(err)
 		}
 		a.recordUsageCall(agent.Usage{CacheWriteTokens: 100_000}, sonnetID, false)
-		if got, want := a.StatusInfo(getenvKey).CacheWaste, "$0.00 (0 turns)"; got != want {
+		if got, want := a.StatusInfo(getenvKey).CacheWaste, "$0.00 (0 calls)"; got != want {
 			t.Errorf("cache waste after the first write = %q, want %q", got, want)
+		}
+	})
+}
+
+// TestCacheWasteHideRuleUsesTurnCallCacheOnly: the line is shown only when the
+// main role's turn calls (not compaction summaries) read or write cache
+// (D-m7-d8-main-only-hide). A summary's cache tokens alone hide it; a turn call
+// that only reads cache shows "$0.00 (0 calls)". The live path and the resume
+// path give the same answers.
+func TestCacheWasteHideRuleUsesTurnCallCacheOnly(t *testing.T) {
+	compactionOnly := []wasteCall{
+		{agent.Usage{CacheWriteTokens: 700_000}, true},
+		{agent.Usage{InputTokens: 500, OutputTokens: 50}, false}, // a turn call with no cache tokens
+		{agent.Usage{CacheReadTokens: 100_000, CacheWriteTokens: 300_000}, true},
+	}
+	turnRead := []wasteCall{
+		{agent.Usage{CacheWriteTokens: 700_000}, true},
+		{agent.Usage{CacheReadTokens: 1_000}, false}, // a turn call that only reads: no waste
+	}
+
+	t.Run("live, only compaction calls cache", func(t *testing.T) {
+		a, _ := resumeApp(t, t.TempDir())
+		for _, c := range compactionOnly {
+			a.recordUsageCall(c.u, sonnetID, c.compaction)
+		}
+		if got := a.StatusInfo(getenvKey).CacheWaste; got != "" {
+			t.Errorf("cache waste = %q, want it omitted (only compaction calls cached)", got)
+		}
+	})
+	t.Run("live, a turn call reads cache", func(t *testing.T) {
+		a, _ := resumeApp(t, t.TempDir())
+		for _, c := range turnRead {
+			a.recordUsageCall(c.u, sonnetID, c.compaction)
+		}
+		if got, want := a.StatusInfo(getenvKey).CacheWaste, "$0.00 (0 calls)"; got != want {
+			t.Errorf("cache waste = %q, want %q", got, want)
+		}
+	})
+	t.Run("resume, only compaction calls cache", func(t *testing.T) {
+		a, _ := resumeApp(t, t.TempDir())
+		writeWasteLog(t, a, compactionOnly)
+		if err := a.ResumeLastSession(); err != nil {
+			t.Fatalf("ResumeLastSession: %v", err)
+		}
+		if got := a.StatusInfo(getenvKey).CacheWaste; got != "" {
+			t.Errorf("resumed cache waste = %q, want it omitted (only compaction calls cached)", got)
+		}
+	})
+	t.Run("resume, a turn call reads cache", func(t *testing.T) {
+		a, _ := resumeApp(t, t.TempDir())
+		writeWasteLog(t, a, turnRead)
+		if err := a.ResumeLastSession(); err != nil {
+			t.Fatalf("ResumeLastSession: %v", err)
+		}
+		if got, want := a.StatusInfo(getenvKey).CacheWaste, "$0.00 (0 calls)"; got != want {
+			t.Errorf("resumed cache waste = %q, want %q", got, want)
 		}
 	})
 }
@@ -422,8 +478,8 @@ func TestCacheWasteResetsOnNewSession(t *testing.T) {
 	for _, c := range wasteCalls {
 		e.a.recordUsageCall(c.u, sonnetID, c.compaction)
 	}
-	if got := e.cacheWaste(); got != "$1.80 (2 turns)" {
-		t.Fatalf("control: cache waste = %q, want %q", got, "$1.80 (2 turns)")
+	if got := e.cacheWaste(); got != "$1.80 (2 calls)" {
+		t.Fatalf("control: cache waste = %q, want %q", got, "$1.80 (2 calls)")
 	}
 	if err := e.a.NewSession(getenvKey); err != nil {
 		t.Fatalf("NewSession: %v", err)
@@ -432,7 +488,7 @@ func TestCacheWasteResetsOnNewSession(t *testing.T) {
 		t.Errorf("after /new cache waste = %q, want it omitted", got)
 	}
 	e.a.recordUsageCall(agent.Usage{CacheWriteTokens: 1_000_000}, sonnetID, false)
-	if got, want := e.cacheWaste(), "$0.00 (0 turns)"; got != want {
+	if got, want := e.cacheWaste(), "$0.00 (0 calls)"; got != want {
 		t.Errorf("after /new the first write gave %q, want %q", got, want)
 	}
 }

@@ -768,11 +768,15 @@ type App struct {
 	// compaction summary's call is not one), sessionWasteTokens and
 	// sessionWasteCalls sum the later calls that wrote cache, and sessionWasteUSD
 	// prices each at its own model's write-minus-read rate; a flat or unknown
-	// model adds tokens but no dollars. Protected by storeMu.
-	sessionTurnCalls   int64
-	sessionWasteTokens int64
-	sessionWasteCalls  int64
-	sessionWasteUSD    float64
+	// model adds tokens but no dollars. sessionTurnCacheTokens is the cache read
+	// plus write of the turn calls only; /status shows the line only when it is
+	// above zero, so a compaction summary's cache tokens alone do not show it
+	// (D-m7-d8-main-only-hide). Protected by storeMu.
+	sessionTurnCalls       int64
+	sessionTurnCacheTokens int64
+	sessionWasteTokens     int64
+	sessionWasteCalls      int64
+	sessionWasteUSD        float64
 	// currentSessionID tracks the ID of the current session for /status display.
 	// Protected by storeMu.
 	currentSessionID string
@@ -1879,6 +1883,7 @@ func (a *App) ResumeLastSession() error {
 		// on from the log's turn calls, so the next call is not taken for the
 		// session's first.
 		a.sessionTurnCalls = totals.TurnCalls
+		a.sessionTurnCacheTokens = totals.TurnCacheTokens
 		a.sessionWasteTokens = totals.CacheWasteTokens
 		a.sessionWasteCalls = totals.CacheWasteCalls
 		a.sessionWasteUSD = cacheWasteCost(a.lookupModel(modelID), totals.CacheWasteTokens)
@@ -2590,7 +2595,7 @@ func (a *App) StatusInfo(getenv func(string) string) tui.StatusInfoMsg {
 	// Priced as recordUsage and the resume price (lookupModel), not as the budget
 	// line's modelInfo, so the dollars and the pricing kind agree.
 	cacheWaste := cacheWasteStatusLine(a.lookupModel(ep.Model).Pricing,
-		a.sessionTokensRead+a.sessionTokensWrite,
+		a.sessionTurnCacheTokens,
 		a.sessionWasteTokens, a.sessionWasteCalls, a.sessionWasteUSD)
 	compactionPct := -1
 	// A window no larger than outputReserve has no budget to measure against;
@@ -3551,30 +3556,32 @@ func cacheWasteCost(modelInfo model.ModelInfo, tokens int64) float64 {
 }
 
 // cacheWasteStatusLine is the cache-waste part of /status, worded for the TUI as
-// "$0.03 (3 turns)", or for a flat or unknown model, which has no price, as
-// "1200 tokens (3 turns)". n counts the model calls that wrote cache after the
-// session's first, so "turns" here is model calls; a tool loop's calls each
-// count. cacheTokens is the session's cache read plus write: with none, the
-// endpoint caches nothing (openai-chat, prompt_caching off, or no call yet) and
-// the part is empty, which omits it.
+// "$0.03 (3 calls)", or for a flat or unknown model, which has no price, as
+// "1200 tokens (3 calls)". n counts the model calls that wrote cache after the
+// session's first; a tool loop's calls each count. cacheTokens is the cache read
+// plus write of the main role's turn calls only, not of compaction summaries:
+// with none, the endpoint caches nothing for the turns (openai-chat,
+// prompt_caching off, no turn call yet, or only a compaction cached) and the
+// part is empty, which omits it.
 func cacheWasteStatusLine(pricing model.Pricing, cacheTokens, wasteTokens, wasteCalls int64, wasteUSD float64) string {
 	if cacheTokens <= 0 && wasteTokens <= 0 {
 		return ""
 	}
-	turns := fmt.Sprintf("(%d turns)", wasteCalls)
+	calls := fmt.Sprintf("(%d calls)", wasteCalls)
 	if wasteCalls == 1 {
-		turns = "(1 turn)"
+		calls = "(1 call)"
 	}
 	if pricing == model.PricingPerToken {
-		return fmt.Sprintf("$%.2f %s", wasteUSD, turns)
+		return fmt.Sprintf("$%.2f %s", wasteUSD, calls)
 	}
-	return fmt.Sprintf("%d tokens %s", wasteTokens, turns)
+	return fmt.Sprintf("%d tokens %s", wasteTokens, calls)
 }
 
 // resetCacheWasteLocked zeroes the session's cache-waste figures, for a new
 // session or the start of a resume. The caller holds storeMu.
 func (a *App) resetCacheWasteLocked() {
 	a.sessionTurnCalls = 0
+	a.sessionTurnCacheTokens = 0
 	a.sessionWasteTokens = 0
 	a.sessionWasteCalls = 0
 	a.sessionWasteUSD = 0
@@ -3616,6 +3623,7 @@ func (a *App) recordUsageCall(usage agent.Usage, modelID string, compaction bool
 			a.sessionWasteUSD += cacheWasteCost(modelInfo, int64(usage.CacheWriteTokens))
 		}
 		a.sessionTurnCalls++
+		a.sessionTurnCacheTokens += int64(usage.CacheReadTokens) + int64(usage.CacheWriteTokens)
 	}
 	a.storeMu.Unlock()
 
