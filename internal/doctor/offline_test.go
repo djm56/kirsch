@@ -92,19 +92,20 @@ func TestOfflineLineEmptyList(t *testing.T) {
 	}
 }
 
-// TestOfflineLineRefusedRoleFails: entry point Run. With offline on, a role that
-// names a refused endpoint makes the line a fail that names the setting and the
-// endpoint, because kirsch would refuse to start. The first setting in
-// config.OfflineSettings order is the one named. With offline off the same config
-// is ok.
+// TestOfflineLineRefusedRoleFails: entry point Run. With offline on, a compact,
+// quick or fallback role that names a refused endpoint makes the line a fail that
+// names the setting and the endpoint, because kirsch would refuse to start whatever
+// --model says. The first setting in config.OfflineSettings order is the one
+// named, and a refused configured main alongside does not hide it (a fail wins over
+// the warn). With offline off the same config is ok.
 func TestOfflineLineRefusedRoleFails(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		body string
 		want string
 	}{
-		{"built-in default", "", `start refused: [provider].default names "` + defaultEndpoint() + `"`},
-		{"main", locFarConfig("", "[models]\nmain = \"far\"\n"), `start refused: [models].main names "far"`},
+		{"compact with a remote built-in default", "[models]\ncompact = \"" + defaultEndpoint() + "\"\n", `start refused: [models].compact names "` + defaultEndpoint() + `"`},
+		{"quick with a remote main", locFarConfig("", "[models]\nmain = \"far\"\nquick = \"far\"\n"), `start refused: [models].quick names "far"`},
 		{"compact", locFarConfig("", "[models]\ncompact = \"far\"\n"), `start refused: [models].compact names "far"`},
 		{"quick", locFarConfig("", "[models]\nquick = \"far\"\n"), `start refused: [models].quick names "far"`},
 		{"fallback", locFarConfig("", "[models]\nfallback = [\"far\"]\n"), `start refused: [models].fallback names "far"`},
@@ -126,9 +127,48 @@ func TestOfflineLineRefusedRoleFails(t *testing.T) {
 // doctor itself fail (exit status), and the line is printed in the report grammar.
 func TestOfflineLineFailsDoctor(t *testing.T) {
 	chdirOutsideRepo(t)
-	out := Run(Options{LookPath: lookWithout(), Offline: true})
+	path := filepath.Join(t.TempDir(), "config.toml")
+	writeFile(t, path, locFarConfig("", "[models]\ncompact = \"far\"\n"))
+	out := Run(Options{LookPath: lookWithout(), GlobalConfigPath: path, Offline: true})
 	if !Failed(out.Results) {
-		t.Error("doctor passed with --offline and a remote built-in default")
+		t.Error("doctor passed with --offline and a remote compact")
+	}
+	if text := reportText(t, find(out.Results, "offline")); !lineGrammar.MatchString(strings.Split(text, "\n")[1]) {
+		t.Errorf("offline line %q does not match the report grammar", text)
+	}
+}
+
+// TestOfflineLineMainOnlyWarns: entry point Run. With offline on and the configured
+// main as the only refusal, the line is a warn saying start needs --model naming an
+// allowed endpoint (D-m7-d6-doctor-model-flag), naming the setting that holds the
+// main: [provider].default for the built-in default, [models].main when that key is
+// set. The line is in the report grammar. A refused
+// compact, quick or fallback next to it makes the line a fail instead.
+func TestOfflineLineMainOnlyWarns(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+		want string
+	}{
+		{"built-in default", "", `start needs --model naming an allowed endpoint: [provider].default names "` + defaultEndpoint() + `"`},
+		{"main", locFarConfig("", "[models]\nmain = \"far\"\n"), `start needs --model naming an allowed endpoint: [models].main names "far"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := offlineLine(t, tc.body, true)
+			if got.Status != StatusWarn || !strings.HasSuffix(got.Detail, "; "+tc.want) || !strings.HasPrefix(got.Detail, "on; allowed: ") {
+				t.Errorf("offline line = %+v, want a warn ending %q", got, tc.want)
+			}
+			if off := offlineLine(t, tc.body, false); off.Status != StatusOK || off.Detail != "off" {
+				t.Errorf("offline off: line = %+v, want {ok off}", off)
+			}
+		})
+	}
+
+	chdirOutsideRepo(t)
+	out := Run(Options{LookPath: lookWithout(), Offline: true})
+	// Other lines can fail here (no repository, no tools); only the offline line is judged.
+	if got := one(t, out.Results, "offline"); got.Status != StatusWarn {
+		t.Errorf("offline line = %+v, want a warn", got)
 	}
 	if text := reportText(t, find(out.Results, "offline")); !lineGrammar.MatchString(strings.Split(text, "\n")[1]) {
 		t.Errorf("offline line %q does not match the report grammar", text)

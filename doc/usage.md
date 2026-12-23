@@ -60,8 +60,9 @@ does and how it interacts with `--model`.
 cannot turn it off. A start with a remote main, compact, quick or fallback endpoint,
 or a remote `--model` or `--agent`, stops with an error that names the setting and
 the endpoint, and `/model` leaves remote endpoints out. The built-in default
-endpoint is remote, so offline mode needs a loopback endpoint set as main, and
-`--model` alone is not enough. [Offline mode](configuration.md#offline-mode) has an
+endpoint is remote, so offline mode needs a loopback endpoint set as main, or
+`--model` naming one (`kirsch --offline --model local`); with `--model` given the
+configured main is not checked and never comes into use. [Offline mode](configuration.md#offline-mode) has an
 example and the limits. The status bar shows `offline` while it is on.
 
 `kirsch trust` records that you trust this workspace's project files: its

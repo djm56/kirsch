@@ -955,8 +955,9 @@ func TestRunDoctorPassesOptions(t *testing.T) {
 
 // TestRunDoctorOfflineFlag: entry point run with `doctor --offline`. The flag
 // reaches doctor.Options.Offline (and is false without it), and the real probes
-// then report the offline line: with the built-in remote default, a fail that names
-// [provider].default, which makes doctor return errDoctorFailed.
+// then report the offline line: with the built-in remote default as the only
+// refusal, a warn that says start needs --model naming an allowed endpoint and names
+// [provider].default (doctor has no --model flag, D-m7-d6-doctor-model-flag).
 func TestRunDoctorOfflineFlag(t *testing.T) {
 	orig := doctorProbes
 	t.Cleanup(func() { doctorProbes = orig })
@@ -982,12 +983,12 @@ func TestRunDoctorOfflineFlag(t *testing.T) {
 	}
 
 	doctorProbes = orig
-	stdout, _, err := doctorRun(t, "--offline")
-	if !errors.Is(err, errDoctorFailed) {
-		t.Errorf("doctor --offline with the built-in default = %v, want errDoctorFailed", err)
+	stdout, _, _ := doctorRun(t, "--offline")
+	if !strings.Contains(stdout, "warn  offline: on; allowed: none; refused: ") || !strings.Contains(stdout, "start needs --model naming an allowed endpoint: [provider].default names") {
+		t.Errorf("doctor --offline stdout lacks the warning offline line:\n%s", stdout)
 	}
-	if !strings.Contains(stdout, "fail  offline: on; allowed: none; refused: ") || !strings.Contains(stdout, "start refused: [provider].default names") {
-		t.Errorf("doctor --offline stdout lacks the failing offline line:\n%s", stdout)
+	if strings.Contains(stdout, "fail  offline:") {
+		t.Errorf("doctor --offline reported a failing offline line:\n%s", stdout)
 	}
 }
 

@@ -10,8 +10,10 @@ package app
 //
 // The rules, in the order a run meets them:
 //   - CheckOffline refuses to start when a setting names a remote endpoint
-//     (--model, the configured main, [models].compact, [models].quick, each
-//     [models].fallback).
+//     (--model, or the configured main when --model is not given;
+//     [models].compact, [models].quick, each [models].fallback). A --model
+//     endpoint stays the main for the whole run, so the configured main is not
+//     checked when --model is given (see CheckOffline).
 //   - SetStartupMainEndpoint (--model), the agent profile checks and the resume
 //     restores refuse a remote endpoint the same way.
 //   - /model leaves remote endpoints out (ModelChoices, DiscoverChoices) and
@@ -61,13 +63,18 @@ func (a *App) buildProvider(name string, ep config.EndpointConfig, key string) (
 
 // CheckOffline is the start check. With offline off it returns nil. With it on
 // it returns an error for the first setting, in this order, that names an
-// endpoint offline mode refuses: --model when set, the configured main
-// ([models].main, else [provider].default), [models].compact, [models].quick,
-// then each [models].fallback entry. The configured main is checked whatever
-// --model or an agent profile says, because /agent none or a /reload can later
-// put it back in effect. Each check is labelled by the setting it reads, not by
-// what is in effect. The error names the setting and the endpoint. A name the config does not hold is
-// skipped; cfg.Validate reports it. Call it after SetStartupMainEndpoint and
+// endpoint offline mode refuses: --model when set; otherwise the configured main
+// ([models].main, else [provider].default); then [models].compact,
+// [models].quick and each [models].fallback entry. With --model given the
+// configured main is not checked, because it can never come into effect: the
+// --model override (mainOverride, set by SetStartupMainEndpoint) is never
+// cleared, endpointFor returns the override before anything else (so /agent none,
+// a /reload of profiles and NewSession leave the main where it is), a resume keeps
+// the flag (restoreMainChoice does not read the log's model_changed event), and
+// buildProvider refuses a remote endpoint as the last guard. Each check is
+// labelled by the setting it reads, not by what is in effect. The error names the
+// setting and the endpoint. A name the config does not hold is skipped;
+// cfg.Validate reports it. Call it after SetStartupMainEndpoint and
 // SetStartupAgent and before the TUI starts, so a refusal stops the start with
 // no request sent.
 func (a *App) CheckOffline() error {
