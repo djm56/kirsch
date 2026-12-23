@@ -343,7 +343,7 @@ The system prompt lives in two versioned files (`internal/agent/prompt/system_st
 5. **Environment block** — workspace root, detected project type, branch, dirty state, OS, and which optional tools are present (`rg` or not).
 6. **Project context** (§6.2), fenced and explicitly labelled as untrusted project-supplied guidance. Omitted when there is none.
 
-With prompt caching on, both system blocks are marked for caching, so the static block's bytes are identical in every repository. A cache hit across repositories also needs the same model and the same tool definitions, and two things change the tools: the active profile's tool list and `tools.max_command_timeout_seconds`. A later turn in a session reads both blocks from cache when the model and the tools are unchanged, the request falls within the cache's time to live, and the prefix is above the minimum cacheable length. The Anthropic encoder writes the marker on each system block that is marked, and nowhere else, so a request holds two breakpoints, within the API's limit of four. The `openai-chat` encoder joins the blocks, static first, into one system message and sends no marker.
+The static block's bytes are identical in every repository because `prompt.Static()` takes no input. With prompt caching on, both system blocks are marked for caching, and that is what lets the sameness give cache hits across repositories. A cache hit across repositories also needs the same model and the same tool definitions, and two things change the tools: the active profile's tool list and `tools.max_command_timeout_seconds`. A later turn in a session reads both blocks from cache when the model and the tools are unchanged, the request falls within the cache's time to live, and the prefix is above the minimum cacheable length. The Anthropic encoder writes the marker on each system block that is marked, and nowhere else, so a request holds two breakpoints, within the API's limit of four. The `openai-chat` encoder joins the blocks, static first, into one system message and sends no marker.
 
 ### 6.2 Project context injection
 
@@ -406,6 +406,8 @@ One event per line, append-only, schema versioned:
 {"v":1,"type":"usage","input_tokens":1234,"output_tokens":567,"cache_read":8900,"cache_write":0}
 {"v":1,"type":"turn.completed","status":"success"}
 ```
+
+**Compaction mark on `usage` (m7-d8).** `compaction` is an optional boolean on a `usage` event. It is `true` for the call of a compaction summary and omitted otherwise (a turn's call). Resume and `LoadUsageTotals` use it to keep a summary's cache write out of the cache-waste count; a log without it loads, with every call counted as a turn's. The event version `v` stays 1: older readers ignore the field.
 
 **Omitted when empty.** `signature` and `origin` (on `assistant.thinking`), `tool_calls`, `stop_reason` and `max_tokens` (on `assistant.message`) and `tool.completed`'s `content` are omitted when empty. `turn.completed.status` is `success`, `cancelled` or `error`: `internal/session/store.go` documents these values, and `internal/app/app.go` sets each of them.
 
@@ -511,7 +513,7 @@ Tasks:
 - Messages-format streaming client for the configured endpoint (ADR 0008), with retry: 3 retries (4 requests) with exponential back-off on 5xx/network; a usage-limit 429 surfaced as a lockout, otherwise `Retry-After` on 429 (exponential back-off when the header is absent); immediate clear failure on 401/403 (onboarding message) and 400 (log full request — bug); a 3xx is an error, never followed.
 - Agent state machine: user task → build request → stream → tool calls (policy check → approval → execute → result to model) → final answer / cancellation / error / max-turn guard (default 25 tool rounds).
 - **Multiple tool calls in one assistant message** are executed **sequentially, in the order returned**. A rejection or error short-circuits the remainder; every short-circuited call returns a `cancelled` error whose text says it was not run because an earlier call in the message failed and names that call's error kind (amendment 112 (13)), so that *every* requested call gets a result — the API rejects a message that answers only some of them. A cancelled turn is not an earlier call failing: when the turn's context ends before a call starts, while one runs or while a loop approval is asked, that call and every later one get the bare text `cancelled`, except in one race (amendment 112 (13)).
-- System prompt assembled per §6.1 from an embedded, reviewable `system.md`; project context injection per §6.2.
+- System prompt assembled per §6.1 from the embedded, reviewable `system_static.md` and `system_dynamic.md` (amended, m7-d7); project context injection per §6.2.
 - Assistant text streams into transcript; structured tool calls render as cards; errors render as distinct cards.
 - `provider.Fake` with scripted turns for deterministic agent tests.
 - API key from env only; first-run onboarding screen when key missing or not in a Git repo.

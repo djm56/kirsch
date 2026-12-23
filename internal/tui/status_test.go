@@ -211,6 +211,38 @@ func TestStatusCommandRendersBudgetLine(t *testing.T) {
 	}
 }
 
+// TestStatusCommandRendersCacheWasteLine (m7-d8): entry point runSlash("status").
+// The cache waste part is drawn as "cache waste <text>" with the app's wording
+// unchanged, in dollars and in tokens, and is left out when the field is empty.
+func TestStatusCommandRendersCacheWasteLine(t *testing.T) {
+	render := func(waste string) string {
+		m := New(Options{Version: "0.1.0", Caps: Caps{Colour: false, Unicode: true}, Status: Status{Model: "claude-sonnet-5-5"}})
+		m.StatusInfo = func() StatusInfoMsg {
+			return StatusInfoMsg{Endpoint: "anthropic", CacheWaste: waste, CompactionPercent: -1}
+		}
+		out, _ := m.runSlash("status", "", Layout{TermW: 160, ContentW: 156, Pad: 2, H: 30, ShowTranscript: true, TranscriptH: 20})
+		return flatten(strings.Join(out.(Model).plainLines, "\n"))
+	}
+	for _, tc := range []struct{ waste, want string }{
+		{"$1.80 (2 turns)", "cache waste $1.80 (2 turns)"},
+		{"400 tokens (1 turn)", "cache waste 400 tokens (1 turn)"},
+	} {
+		if text := render(tc.waste); !strings.Contains(text, tc.want) {
+			t.Errorf("/status output lacks %q:\n%s", tc.want, text)
+		}
+	}
+
+	// Omission check: the rows above show the part when the field is set, and
+	// the endpoint check shows the line itself was rendered.
+	text := render("")
+	if strings.Contains(text, "cache waste") {
+		t.Errorf("/status output has a cache waste part for an empty field:\n%s", text)
+	}
+	if !strings.Contains(text, "endpoint anthropic") {
+		t.Errorf("/status output lacks the endpoint segment, so the omission check proves nothing:\n%s", text)
+	}
+}
+
 // TestStatusCommandNamesCompactEndpoint (amendment 109 (8)): entry point
 // Model.runSlash("status"). The compact part reads "compact <endpoint>/<model>"
 // when the endpoint is usable and "compact <name> not usable; main used" when

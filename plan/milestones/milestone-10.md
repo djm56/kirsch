@@ -32,7 +32,7 @@ Kirsch works while you are away and shows what it did: proposed patches queue in
 | m10-d2 | `kirsch review` | m10-d1 | `internal/tui/inbox.go` (new mode, ui-spec amendment, goldens); `cmd/kirsch/review.go` | 1 | Approve (normal checkpoint), reject, skip, edit-in-`$EDITOR`-then-approve; each decision recorded; stale items only reject or re-run |
 | m10-d3 | Second-opinion line | m6-d2, m10-d1, O41 | `internal/model/opinion.go` + tests; `[review] second_opinion` (default false) | 2 | Before an approval card or inbox item, the `quick` role gives one line (≤ 120 chars) shown dimmed; timeout or error shows nothing and never blocks |
 | m10-d4 | Session fork | O42 | `internal/session/fork.go` + tests; `/fork`, `/branches`; resume picks a branch; `fork` header | 2 | A child file names parent id and event index; pre-fork events read from the parent, never copied; compaction of a child never touches the parent |
-| m10-d5 | Skills folder | — | `internal/agent/prompt/skills.go` + tests; `.kirsch/skills/*/SKILL.md`, `~/.config/kirsch/skills/`; `system.md` | 3 | Names and descriptions in a prompt section after the cache breakpoint; bodies read with `read_file` on demand; frontmatter errors are warnings; a skill cannot change policy |
+| m10-d5 | Skills folder | — | `internal/agent/prompt/skills.go` + tests; `.kirsch/skills/*/SKILL.md`, `~/.config/kirsch/skills/`; `system_dynamic.md` | 3 | Names and descriptions in a prompt section after the second (dynamic) block's cache breakpoint; bodies read with `read_file` on demand; frontmatter errors are warnings; a skill cannot change policy |
 | m10-d6 | `kirsch replay` | — | `internal/session/replay.go` + tests; fake provider plays recorded streams | 3 | Replays a session's provider events against real tools in a temp copy at the base commit with the session's policy; reports divergence in tool results or patches |
 | m10-d7 | Nightly task set | m10-d6, m8-d2 | `scripts/nightly.sh`, `testdata/tasks/*.toml` (8–10 tasks on a Go repo and a WordPress plugin) | 4 | Runs each task with `kirsch run --shadow --json`, exports sessions, writes a summary table (pass, patches, cost, duration) Bishop can read; operator-triggered first, then cron on the Mac Mini |
 | m10-d8 | Docs | all | `doc/review.md`, `doc/sessions.md`, `doc/skills.md`, `doc/usage.md`, `CHANGELOG.md` | 4 | The overnight recipe run once end-to-end by the operator |
@@ -53,7 +53,7 @@ Session search, inbox web UI, automatic approval of inbox items, MCP.
 
 | ID | Needed by | Question | Default |
 | --- | --- | --- | --- |
-| O41 | m10-d3 | Second-opinion prompt ownership | Embedded `internal/model/opinion.md`, like `system.md` |
+| O41 | m10-d3 | Second-opinion prompt ownership | Embedded `internal/model/opinion.md`, like `system_static.md` and `system_dynamic.md` |
 | O42 | m10-d4 | Fork storage | Separate file per branch, parent read-through |
 
 ## Documentation

@@ -170,13 +170,19 @@ type turnCompletedEvent struct {
 	Status string `json:"status"`
 }
 
-// usageEvent records token usage for a turn.
+// usageEvent records token usage for one model call.
 type usageEvent struct {
 	baseEvent
 	InputTokens  int `json:"input_tokens"`
 	OutputTokens int `json:"output_tokens"`
 	CacheRead    int `json:"cache_read"`
 	CacheWrite   int `json:"cache_write"`
+	// Compaction is true when the call was a compaction summary, not a turn's
+	// model call. A summary call sends a different system prompt, so the cache it
+	// writes is not a rewrite of the turns' cache; LoadUsageTotals keeps it out of
+	// the cache-waste count. Absent (false) in a log written before m7-d8, so an
+	// old log loads with every call counted as a turn's.
+	Compaction bool `json:"compaction,omitempty"`
 }
 
 // approvalScopeGrantedEvent records a session-scope approval grant.
@@ -377,14 +383,16 @@ func marshalTurnCompleted(status string) ([]byte, error) {
 	})
 }
 
-// marshalUsage returns a JSONL line for a usage event.
-func marshalUsage(u agent.Usage) ([]byte, error) {
+// marshalUsage returns a JSONL line for a usage event. compaction marks the
+// call as a compaction summary's.
+func marshalUsage(u agent.Usage, compaction bool) ([]byte, error) {
 	return marshalLine(usageEvent{
 		baseEvent:    baseEvent{Version: eventVersion, Type: eventTypeUsage},
 		InputTokens:  u.InputTokens,
 		OutputTokens: u.OutputTokens,
 		CacheRead:    u.CacheReadTokens,
 		CacheWrite:   u.CacheWriteTokens,
+		Compaction:   compaction,
 	})
 }
 

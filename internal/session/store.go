@@ -211,7 +211,19 @@ func (s *Store) RecordTurnCompleted(status string) {
 // The JSONL event records input, output, cache read and cache write tokens.
 // Aggregate usage is updated separately via AddUsage in the app wiring layer.
 func (s *Store) RecordUsage(u agent.Usage) {
-	line, err := marshalUsage(u)
+	s.recordUsage(u, false)
+}
+
+// RecordCompactionUsage writes a usage event for a compaction summary call. It
+// is RecordUsage plus a "compaction" mark on the event, so LoadUsageTotals can
+// keep the summary's cache write out of the cache-waste count.
+func (s *Store) RecordCompactionUsage(u agent.Usage) {
+	s.recordUsage(u, true)
+}
+
+// recordUsage writes one usage event; compaction marks it as a summary call's.
+func (s *Store) recordUsage(u agent.Usage, compaction bool) {
+	line, err := marshalUsage(u, compaction)
 	if err != nil {
 		s.report(err)
 		return
