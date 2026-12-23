@@ -191,7 +191,7 @@ the band relocates it rather than removing it.
 ### 2.3 Status bar
 
 ```
-left   <endpoint>/<model> [· agent <name>] [· offline] · <state> · <tokens> [· <n grants>]
+left   <endpoint>/<model> [· agent <name>] [· patches <level>] [· offline] · <state> · <tokens> [· <n grants>]
 right  [⚠ warnings]
 ```
 
