@@ -19,6 +19,16 @@ type UsageTotals struct {
 	CacheReadTokens int64
 	// CacheWriteTokens is the sum of every usage event's cache_write.
 	CacheWriteTokens int64
+	// TurnCalls is the number of usage events that are a turn's model call, not a
+	// compaction summary's. The first of them is the session's first call.
+	TurnCalls int64
+	// CacheWasteTokens is the sum of cache_write over the turn calls after the
+	// first: cached-prefix tokens written again where they could have been read.
+	// A compaction summary's cache write is never in it.
+	CacheWasteTokens int64
+	// CacheWasteCalls is the number of turn calls after the first whose
+	// cache_write is above zero.
+	CacheWasteCalls int64
 }
 
 // LoadUsageTotals reads the JSONL session log at path and returns the sum of
@@ -27,7 +37,10 @@ type UsageTotals struct {
 //
 // A usage event records the tokens of one model call, a turn or a compaction
 // summary, and carries no model id or price, so the sum is tokens only; the
-// caller prices it.
+// caller prices it. Events a compaction summary wrote carry a "compaction" mark
+// and are in the four token sums but not in TurnCalls or the cache-waste
+// figures. A log written before the mark existed has none, so its compaction
+// calls count as turn calls.
 //
 // A torn or invalid JSON line, or a usage event whose fields do not decode, is
 // treated as the end of the log, matching LoadGrants and the repair-on-load
@@ -68,6 +81,17 @@ func LoadUsageTotals(path string) (UsageTotals, error) {
 		total.OutputTokens += int64(ev.OutputTokens)
 		total.CacheReadTokens += int64(ev.CacheRead)
 		total.CacheWriteTokens += int64(ev.CacheWrite)
+
+		if ev.Compaction {
+			continue
+		}
+		// The session's first turn call writes the cache for the first time;
+		// that is not waste. Every later turn call that writes is.
+		if total.TurnCalls > 0 && ev.CacheWrite > 0 {
+			total.CacheWasteTokens += int64(ev.CacheWrite)
+			total.CacheWasteCalls++
+		}
+		total.TurnCalls++
 	}
 	if err := scanner.Err(); err != nil {
 		return UsageTotals{}, fmt.Errorf("read session log: %w", err)

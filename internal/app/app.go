@@ -763,6 +763,16 @@ type App struct {
 	// model, the same per-call figure usage.json accumulates. A flat or unknown
 	// model adds nothing. Protected by storeMu.
 	sessionCostUSD float64
+	// Cache waste (m7-d8): cached-prefix tokens written again on a turn call after
+	// the session's first. sessionTurnCalls counts the turn calls so far (a
+	// compaction summary's call is not one), sessionWasteTokens and
+	// sessionWasteCalls sum the later calls that wrote cache, and sessionWasteUSD
+	// prices each at its own model's write-minus-read rate; a flat or unknown
+	// model adds tokens but no dollars. Protected by storeMu.
+	sessionTurnCalls   int64
+	sessionWasteTokens int64
+	sessionWasteCalls  int64
+	sessionWasteUSD    float64
 	// currentSessionID tracks the ID of the current session for /status display.
 	// Protected by storeMu.
 	currentSessionID string
@@ -1367,6 +1377,7 @@ func (a *App) ensureStore() (*session.Store, *session.Layout, error) {
 	a.sessionTokensRead = 0
 	a.sessionTokensWrite = 0
 	a.sessionCostUSD = 0
+	a.resetCacheWasteLocked()
 	return store, layout, nil
 }
 
@@ -1716,6 +1727,7 @@ func (a *App) installSession(store *session.Store, layout *session.Layout, sessi
 	a.sessionTokensRead = 0
 	a.sessionTokensWrite = 0
 	a.sessionCostUSD = 0
+	a.resetCacheWasteLocked()
 	a.lastEstimatedTokens = 0
 	a.lastContextWindow = 0
 	// Lock order storeMu, then abandonMu. Taking abandonMu before letting go of
@@ -1842,6 +1854,7 @@ func (a *App) ResumeLastSession() error {
 	a.sessionTokensRead = 0
 	a.sessionTokensWrite = 0
 	a.sessionCostUSD = 0
+	a.resetCacheWasteLocked()
 	_, mainEP, _ := a.mainEndpointConfig() // its Model is the session's model override when one is set
 	modelID := mainEP.Model
 	if totals, err := session.LoadUsageTotals(path); err != nil {
@@ -1861,6 +1874,14 @@ func (a *App) ResumeLastSession() error {
 		); ok {
 			a.sessionCostUSD = cost
 		}
+		// Cache waste is rebuilt the same way: the log's waste tokens priced once
+		// at the current model (write minus read rate), and the live count carries
+		// on from the log's turn calls, so the next call is not taken for the
+		// session's first.
+		a.sessionTurnCalls = totals.TurnCalls
+		a.sessionWasteTokens = totals.CacheWasteTokens
+		a.sessionWasteCalls = totals.CacheWasteCalls
+		a.sessionWasteUSD = cacheWasteCost(a.lookupModel(modelID), totals.CacheWasteTokens)
 	}
 
 	items := a.transcriptToItems(transcript)
@@ -2566,6 +2587,11 @@ func (a *App) StatusInfo(getenv func(string) string) tui.StatusInfoMsg {
 	tokensOut := int(a.sessionTokensOut)
 	tokensCache := int(a.sessionTokensRead + a.sessionTokensWrite)
 	spentUSD := a.sessionCostUSD
+	// Priced as recordUsage and the resume price (lookupModel), not as the budget
+	// line's modelInfo, so the dollars and the pricing kind agree.
+	cacheWaste := cacheWasteStatusLine(a.lookupModel(ep.Model).Pricing,
+		a.sessionTokensRead+a.sessionTokensWrite,
+		a.sessionWasteTokens, a.sessionWasteCalls, a.sessionWasteUSD)
 	compactionPct := -1
 	// A window no larger than outputReserve has no budget to measure against;
 	// compactPercent would report 0%, which reads as "nothing used".
@@ -2599,6 +2625,7 @@ func (a *App) StatusInfo(getenv func(string) string) tui.StatusInfoMsg {
 		TokensIn:           tokensIn,
 		TokensOut:          tokensOut,
 		TokensCache:        tokensCache,
+		CacheWaste:         cacheWaste,
 		CompactionPercent:  compactionPct,
 		ActiveGrants:       grantsCount,
 		Budget:             budget,
@@ -3439,7 +3466,7 @@ func (a *App) recordCompactionUsage(gen uint64, comp *session.Compaction, modelI
 	if comp == nil || !comp.Usage.Nonzero() {
 		return
 	}
-	a.recordUsage(comp.Usage, modelID)
+	a.recordUsageCall(comp.Usage, modelID, true)
 	a.sendAsyncSequenceFenced(gen, []tea.Msg{a.buildSessionUsageMsg(modelID)})
 }
 
@@ -3495,7 +3522,62 @@ func sessionUsageMsgFor(in, out, read, write int64, cost float64, modelInfo mode
 // A failed usage.json update is logged at Warn and dropped. So is the move of a
 // corrupt usage.json: session.AddUsage reports it through its first return
 // value, because that package must not write to the terminal.
+//
+// This is the turn-call form: the call also feeds the cache-waste figure.
+// recordCompactionUsage records a summary call with recordUsageCall instead.
 func (a *App) recordUsage(usage agent.Usage, modelID string) {
+	a.recordUsageCall(usage, modelID, false)
+}
+
+// cacheWasteCost prices tokens of re-written cache at modelInfo: tokens × (cache
+// write price − cache read price) / 1e6. A flat or unknown model has no price,
+// so it returns 0.
+func cacheWasteCost(modelInfo model.ModelInfo, tokens int64) float64 {
+	if modelInfo.Pricing != model.PricingPerToken {
+		return 0
+	}
+	return float64(tokens) * (modelInfo.CacheWritePerMTok - modelInfo.CacheReadPerMTok) / 1e6
+}
+
+// cacheWasteStatusLine is the cache-waste part of /status, worded for the TUI as
+// "$0.03 (3 turns)", or for a flat or unknown model, which has no price, as
+// "1200 tokens (3 turns)". n counts the model calls that wrote cache after the
+// session's first, so "turns" here is model calls; a tool loop's calls each
+// count. cacheTokens is the session's cache read plus write: with none, the
+// endpoint caches nothing (openai-chat, prompt_caching off, or no call yet) and
+// the part is empty, which omits it.
+func cacheWasteStatusLine(pricing model.Pricing, cacheTokens, wasteTokens, wasteCalls int64, wasteUSD float64) string {
+	if cacheTokens <= 0 && wasteTokens <= 0 {
+		return ""
+	}
+	turns := fmt.Sprintf("(%d turns)", wasteCalls)
+	if wasteCalls == 1 {
+		turns = "(1 turn)"
+	}
+	if pricing == model.PricingPerToken {
+		return fmt.Sprintf("$%.2f %s", wasteUSD, turns)
+	}
+	return fmt.Sprintf("%d tokens %s", wasteTokens, turns)
+}
+
+// resetCacheWasteLocked zeroes the session's cache-waste figures, for a new
+// session or the start of a resume. The caller holds storeMu.
+func (a *App) resetCacheWasteLocked() {
+	a.sessionTurnCalls = 0
+	a.sessionWasteTokens = 0
+	a.sessionWasteCalls = 0
+	a.sessionWasteUSD = 0
+}
+
+// recordUsageCall is recordUsage with compaction saying whether the call was a
+// compaction summary. A summary's usage event is marked in the session log, and
+// the call is neither the session's first call nor cache waste: it sends a
+// different system prompt, so the cache it writes is not a rewrite of the turns'.
+//
+// A turn call after the session's first that writes cache (cache_write above
+// zero) is waste: those tokens were written again where they could have been
+// read. The first turn call's write is the cache's first write, never waste.
+func (a *App) recordUsageCall(usage agent.Usage, modelID string, compaction bool) {
 	modelInfo := a.lookupModel(modelID)
 	costUSD, costOK := modelInfo.Cost(
 		int64(usage.InputTokens),
@@ -3514,10 +3596,22 @@ func (a *App) recordUsage(usage agent.Usage, modelID string) {
 	if costOK {
 		a.sessionCostUSD += costUSD
 	}
+	if !compaction {
+		if a.sessionTurnCalls > 0 && usage.CacheWriteTokens > 0 {
+			a.sessionWasteTokens += int64(usage.CacheWriteTokens)
+			a.sessionWasteCalls++
+			a.sessionWasteUSD += cacheWasteCost(modelInfo, int64(usage.CacheWriteTokens))
+		}
+		a.sessionTurnCalls++
+	}
 	a.storeMu.Unlock()
 
 	if store != nil {
-		store.RecordUsage(usage)
+		if compaction {
+			store.RecordCompactionUsage(usage)
+		} else {
+			store.RecordUsage(usage)
+		}
 	}
 	if layout != nil {
 		recovered, err := session.AddUsage(

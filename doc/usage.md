@@ -692,6 +692,44 @@ turn that started under the cap can end above it.
 [Troubleshooting](troubleshooting.md#kirsch-says-the-budget-cap-is-reached)
 says what to do when the notice appears.
 
+### Cache waste in `/status`
+
+With prompt caching on, a model call after the session's first should read the
+cached start of its request, not write it again. When it writes it again, you pay
+the write price for tokens that could have cost the (lower) read price. `/status`
+shows what that has cost in this session, after the token totals and before the
+budget part:
+
+| Part | Meaning |
+|---|---|
+| `cache waste $1.80 (2 turns)` | Two calls wrote cache again, and the extra cost, at the model's cache write price minus its cache read price, was $1.80. |
+| `cache waste 400 tokens (1 turn)` | The same figure for a flat-rate or unknown-cost model, which has no price, so it is shown as the tokens written again. |
+| `cache waste $0.00 (0 turns)` | The cache is in use and nothing has been written again. |
+
+How it is counted:
+
+- The figure comes from the usage the API reports, with nothing estimated: a
+  call's cache write tokens, after the session's first model call, are waste.
+  The first call's write is the cache's first write, so it is never waste. An
+  unchanged turn that only reads the cache adds nothing.
+- `(n turns)` counts model calls, not messages you sent. A turn that uses tools
+  makes several calls, and each call that wrote cache again counts. One call
+  reads `(1 turn)`.
+- A compaction's summary request uses a different system prompt, so the cache it
+  writes is not counted as waste. Kirsch marks that call in the session log
+  (`"compaction": true` on the usage event). A log written by an earlier Kirsch
+  has no mark, so a compaction in it counts as a call.
+- Each call is priced at the model that answered it. After `kirsch resume`, the
+  tokens written again are read back from the session log and priced once, at the
+  model in use at resume, as the session's cost already is. The line shows tokens
+  instead of dollars whenever the current model is flat-rate or its cost is
+  unknown.
+- Changing model with `/model` makes the new model write the cache again, so the
+  first call after a switch counts. `/new` starts the figure again.
+- The part is not shown when the session has no cache tokens at all: before the
+  first call, on an endpoint with no cache (`api = "openai-chat"`), or with
+  `prompt_caching` off.
+
 ---
 
 ## Switching model mid-session
@@ -810,7 +848,7 @@ not complete either, because `/agent` and `/approvals` share it.
 | Command | What it does |
 |---|---|
 | `/help` | The help overlay |
-| `/status` | A notice summarising the session — for example the model, endpoint, the agent profile in use when there is one, branch, dirty count, token totals, the compact endpoint and model, and compaction level. When the project has files covered by `kirsch trust`, it also shows the [project files part](#project-trust-in-status) |
+| `/status` | A notice summarising the session — for example the model, endpoint, the agent profile in use when there is one, branch, dirty count, token totals, [cache waste](#cache-waste-in-status), the compact endpoint and model, and compaction level. When the project has files covered by `kirsch trust`, it also shows the [project files part](#project-trust-in-status) |
 | `/diff` | The unstaged working-tree diff, in a modal |
 | `/files` | A notice listing the files changed by approved patches this session. A resumed session starts this list empty and does not rebuild it from the earlier transcript |
 | `/approvals` | Lists active session grants, and offers to clear them |
