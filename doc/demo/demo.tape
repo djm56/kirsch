@@ -1,6 +1,6 @@
 # Kirsch demo: start, ask for a small change, approve the patch, run it.
-# The request says not to run anything, so there is exactly one approval card;
-# a command card (go vet, go run) would block the wait for the idle line.
+# setup.sh denies go commands in the demo repo, so there is exactly one
+# approval card (the patch); a command the model tries is refused by policy.
 #
 # Render from the repository root (needs vhs, ttyd and Go; setup.sh builds the
 # latest release tag, or KIRSCH_DEMO_REF, into /tmp/kirsch-demo-bin):
@@ -47,7 +47,7 @@ Sleep 400ms
 Enter
 Sleep 4s
 
-Type "Add a --name flag so it greets someone by name. Keep the default greeting. Only edit main.go; I will run it myself."
+Type "Add a --name flag so it greets someone by name. Keep the default greeting."
 Sleep 600ms
 Enter
 
@@ -59,7 +59,10 @@ Sleep 3s
 # Approve this once. (Not Esc: on a pending card it cancels the turn.)
 Type "y"
 
-# Wait for the turn to finish before quitting.
+# Wait for the patch to land, give the model time to finish its reply, then
+# wait for the idle line (which also shows briefly between tool rounds).
+Wait+Screen@60s /patch applied/
+Sleep 10s
 Wait+Screen@120s / idle /
 Sleep 3s
 

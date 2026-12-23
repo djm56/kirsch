@@ -37,5 +37,13 @@ func main() {
 	fmt.Println("Hello, world")
 }
 GO
+# Refuse go commands in the demo, so the model's "let me verify it builds"
+# is denied by policy instead of opening a second approval card the tape
+# can't predict. A project deny list tightens, so it needs no trust.
+mkdir -p .kirsch
+cat > .kirsch/config.toml <<'TOML'
+[policy]
+deny = ["go *", "gofmt *"]
+TOML
 git add -A
 git commit -q -m "Hello, world"
