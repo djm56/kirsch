@@ -12,12 +12,14 @@ Kirsch is an open-source, **terminal-native coding agent written in Go**. It wor
 
 ## Quick start
 
+Download a release archive from the [releases page](https://github.com/djm56/kirsch/releases). On Linux (Intel or AMD):
+
 ```bash
-go install github.com/djm56/kirsch/cmd/kirsch@latest
-kirsch doctor
+curl -fL https://github.com/djm56/kirsch/releases/download/v0.2.1/kirsch_0.2.1_linux_amd64.tar.gz | tar -xz kirsch
+./kirsch doctor
 ```
 
-Or download a release archive from the [releases page](https://github.com/djm56/kirsch/releases). The [install page](https://maidens.co.za/kirsch/docs/install/) has the full walkthrough including checksum verification.
+The [install page](https://maidens.co.za/kirsch/docs/install/) has the other platforms and the checksum check. `go install` doesn't work for v0.2.1 or earlier; it works again from the next release.
 
 ## What it does
 

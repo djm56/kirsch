@@ -128,40 +128,27 @@ kirsch 0.1.1
 
 ## Install with `go install`
 
-`go install` builds Kirsch from its source on the module proxy. You need Go
-1.26.12 or later, the version named in the module's `go` line. Run `go version`
-to see what you have. If your Go is older, recent Go releases fetch the
-required toolchain automatically. They do this unless `GOTOOLCHAIN` is set to
-`local`.
+`go install` does not work for the current release. Every release from v0.1.5
+to v0.2.1 has a file in the repository whose name Go's module proxy refuses to
+package, so the command fails for those tags:
 
-Install the latest version:
-
-```bash
-go install github.com/djm56/kirsch/cmd/kirsch@latest
+```text
+go: github.com/djm56/kirsch/cmd/kirsch@v0.2.1: create zip: ... malformed file path ...
 ```
 
-Or install one release, by tag:
+`go install github.com/djm56/kirsch/cmd/kirsch@latest` does not fail, but it
+installs a build from 29 October 2026, older than v0.1.0. Don't use it.
 
-```bash
-go install github.com/djm56/kirsch/cmd/kirsch@v0.2.1
-```
-
-The binary goes to `$(go env GOBIN)` when `GOBIN` is set. Otherwise it goes to
-`$(go env GOPATH)/bin`. Make sure that folder is on your `PATH`.
-
-The version text depends on what you built from:
-
-| You installed | `kirsch --version` prints |
-|---|---|
-| A release tag, such as `@v0.1.5`, or `@latest`, which is the newest release | The tag without its leading `v`, such as `kirsch 0.1.5` |
-| Anything else, such as a branch (`@main`) or a commit | A development version ending in `-dev`, such as `kirsch 0.2.2-dev` |
-
-Go records a commit as a pseudo-version, which is not a release tag, so a
-commit build prints the development version, such as `kirsch 0.2.2-dev`.
+The file is renamed on `main` (#30), so `go install` works again from the next
+release. Until then, install from a [release archive](#install-from-a-release-archive),
+or [build from source](#build-from-source).
 
 ## Build from source
 
-Build from a clone of the repository. You need Go, as above, and `git`.
+Build from a clone of the repository. You need `git`, and Go 1.26.12 or later,
+the version named in the module's `go` line. Run `go version` to see what you
+have. If your Go is older, recent Go releases fetch the required toolchain
+automatically, unless `GOTOOLCHAIN` is set to `local`.
 
 ```bash
 git clone https://github.com/djm56/kirsch.git

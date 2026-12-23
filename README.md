@@ -21,7 +21,7 @@ It works inside a Git repository, where it can:
 
 ## Install
 
-> **v0.1.0 is the first release.** [`doc/install.md`](doc/install.md) covers installing from a release archive on the [releases page](https://github.com/djm56/kirsch/releases), installing with `go install github.com/djm56/kirsch/cmd/kirsch@v0.2.1`, and building from a clone. v0.2.1 is the current release; upgrade from any earlier version. See [`CHANGELOG.md`](CHANGELOG.md) for what changed in each release. The user documentation is at **[maidens.co.za/kirsch/docs/](https://maidens.co.za/kirsch/docs/)**.
+> **v0.1.0 is the first release.** [`doc/install.md`](doc/install.md) covers installing from a release archive on the [releases page](https://github.com/djm56/kirsch/releases), and building from a clone. `go install` doesn't work for v0.2.1 or earlier; it works again from the next release. v0.2.1 is the current release; upgrade from any earlier version. See [`CHANGELOG.md`](CHANGELOG.md) for what changed in each release. The user documentation is at **[maidens.co.za/kirsch/docs/](https://maidens.co.za/kirsch/docs/)**.
 
 These are the commands for building from a clone, from the *Build from source* section of [`doc/install.md`](doc/install.md):
 
