@@ -94,8 +94,8 @@ fi
 ```
 
 Expected: no `STOP` line on a first run. If `STOP` shows, the folder is left from an
-earlier run: use it as it is (step 21 puts it back to its committed state), or, if you
-want a fresh copy, check the path and delete that one folder yourself, then run the block
+earlier run: use it, after the check at the start of m7-d11 step 4 has shown it at its
+committed state (step 21 puts it back again), or, if you want a fresh copy, check the path and delete that one folder yourself, then run the block
 again. This file never deletes it for you.
 
 **Sessions start fresh.** Started plainly, Kirsch resumes the last session for the folder
@@ -404,7 +404,24 @@ the network off before going on.
 
 - [ ] m7-d11 step 3: the curl check failed with a non-zero exit, so the Mac is offline.
 
-**m7-d11 step 4 — Start offline.** Run:
+**m7-d11 step 4 — Start offline.** First check that the practice repository is at its
+committed state, so that steps 5 to 9 start from a known one (a folder left by an earlier
+run may not be):
+
+```bash
+git -C ~/kirsch-m6-test/gorepo status --short
+```
+
+If it prints nothing, go on. If it prints anything, that is left over from an earlier run.
+Run the next line, which throws away uncommitted changes in that one practice folder and
+nowhere else, then run the check again; it must print nothing:
+
+```bash
+git -C ~/kirsch-m6-test/gorepo restore .
+```
+
+An untracked file (marked `??`) is not removed by `restore`; delete such a file by hand.
+Then run:
 
 ```bash
 cd ~/kirsch-m6-test/gorepo && "$KIRSCH_BIN" --offline --new
@@ -414,7 +431,7 @@ Expected: the screen opens with no error. The status bar shows the word `offline
 is never dropped, however narrow the terminal. No error card and no notice mentions the
 network.
 
-- [ ] m7-d11 step 4: Kirsch started with `--offline`, and the status bar shows `offline`.
+- [ ] m7-d11 step 4: `git status --short` printed nothing before the start, Kirsch started with `--offline`, and the status bar shows `offline`.
 
 **m7-d11 step 5 — Read.** Type, and press Enter:
 
@@ -614,7 +631,10 @@ cap, use it. Use a wide Terminal window: on a narrow status bar the gauge shrink
 
 The ledger already holds the calls of earlier steps, and the `opencode-chat` endpoint of
 the recipe steps wrote to it. So this box uses an endpoint name used nowhere else,
-`opencode-gauge`, and compares figures from before and after. Run twice, it still holds.
+`opencode-gauge`, and compares figures from before and after. The `5h` and `7d` windows
+roll: on a second run, calls from the first run can age out of them between step 15 and
+step 17. So the `month` row is checked exactly, and the `5h` and `7d` rows by what always
+holds (see step 17).
 
 **m7-d11 step 15 — The gauge appears.** Run:
 
@@ -645,7 +665,14 @@ cd ~/kirsch-m6-test/repo && "$KIRSCH_BIN" usage
 Expected: a table with three rows for `opencode-gauge` (WINDOW `5h`, `7d`, `month`); the
 `7d` QUOTA cell reads `100000 tokens (<N>%)`, the others `-`. On a first run the TOKENS
 and REQUESTS cells are 0, and `<N>` is 0. Other endpoints from earlier steps may have rows
-too; ignore them. Write down the `7d` TOKENS figure: `before ____`.
+too; ignore them. Write down the TOKENS and REQUESTS figures of all three rows (on a
+first run, all 0):
+
+```text
+5h    tokens ____ requests ____
+7d    tokens ____ requests ____   (this TOKENS figure is `before` in step 16)
+month tokens ____ requests ____
+```
 
 Then start a fresh session:
 
@@ -657,7 +684,7 @@ Expected: before you type anything, the right of the status bar shows the gauge
 `quota 7d <N>%`, with `<N>` the same percent as in the QUOTA cell above (`0` on a first
 run).
 
-- [ ] m7-d11 step 15: `kirsch usage` listed `opencode-gauge` with the 7d quota, the `7d` TOKENS figure is written down, and the status bar shows `quota 7d <N>%` with the same percent at start.
+- [ ] m7-d11 step 15: `kirsch usage` listed `opencode-gauge` with the 7d quota, the TOKENS and REQUESTS figures of the `5h`, `7d` and `month` rows are written down, and the status bar shows `quota 7d <N>%` with the same percent at start.
 
 **m7-d11 step 16 — The gauge moves, and `/status` has a `quota` part.** Send these two
 messages, one at a time, waiting for each reply:
@@ -694,12 +721,19 @@ Expected: a table with the header `ENDPOINT  WINDOW  TOKENS  REQUESTS  QUOTA`. I
 every endpoint in the ledger; read the three rows for `opencode-gauge`, with WINDOW
 `5h`, `7d` and `month`.
 
-- The `7d` TOKENS cell equals the `<used>` figure from step 16. The `5h` and `month`
-  cells each rose, compared with step 15, by the session total (in + out + cache); on a
-  first run `before` is 0, so all three equal `<used>`. If the Mac clock crossed into a
-  new calendar month during the run, the `month` row alone may differ.
-- REQUESTS rose by the number of model calls in the session: at least 2, and more when a
-  reply took a tool round. It has no counterpart in `/status`.
+- The session total is in + out + cache from step 16. Compare each row with the figure
+  you wrote down in step 15:
+  - `month` TOKENS rose by exactly the session total. If the Mac clock crossed into a new
+    calendar month during the run, this row alone may differ.
+  - `5h` and `7d` TOKENS rose by at most the session total, and by at least the session
+    total minus what aged out. Both windows roll, so on a second run calls from the first
+    run can leave them between step 15 and now; a rise smaller than the session total is
+    then correct. On a first run nothing can age out, so the rise is exactly the session
+    total and all three rows equal `<used>`. The `7d` cell equals `<used>` from step 16 in
+    that case, and on a second run it equals `<used>` unless calls aged out of it.
+- REQUESTS rose by the number of model calls in the session on the `month` row (at least
+  2, and more when a reply took a tool round); on the `5h` and `7d` rows by at most that
+  number, for the same reason. It has no counterpart in `/status`.
 - The QUOTA cell is `-` on the `5h` and `month` rows, and on the `7d` row it reads
   `100000 tokens (<N>%)` with the same percent as the gauge.
 - Below the table, a line starting `Lifetime, all endpoints (usage.json): <N> tokens
@@ -707,7 +741,7 @@ every endpoint in the ledger; read the three rows for `opencode-gauge`, with WIN
   every endpoint and every session in the test data folder, so it is not compared with
   `<used>`; it only has to print.
 
-- [ ] m7-d11 step 17: the `7d` row shows TOKENS equal to `<used>`, the `5h` and `month` rows rose by the session total, the `7d` QUOTA cell reads `100000 tokens (<N>%)`, and the lifetime line printed.
+- [ ] m7-d11 step 17: the `month` row rose by exactly the session total, the `5h` and `7d` rows by at most it (exactly it on a first run, when the `7d` row equals `<used>`), the `7d` QUOTA cell reads `100000 tokens (<N>%)`, and the lifetime line printed.
 
 ---
 
