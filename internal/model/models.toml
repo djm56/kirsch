@@ -123,8 +123,8 @@ source = "https://opencode.ai/data/minimax/minimax-m3.md (read 2026-12-15)"
 # figure, rather than 524288: a request asks the endpoint for this many output
 # tokens, and a smaller figure is the safer default. The list serves this model
 # on the chat-completions API only (recommended_api "chat-completions"; no
-# Messages API entry), which kirsch does not speak yet. Unverified until the
-# operator tests it.
+# Messages API entry), so kirsch reaches it through an openai-chat endpoint
+# (m7-d2, m7-d3). Unverified until the operator tests it.
 [[model]]
 id = "minimax-m3.1-flash"
 context_window = 1000000
