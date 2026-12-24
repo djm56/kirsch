@@ -81,3 +81,29 @@ tool use is newer than ADR 0008's verification, and which requests it needs has
 not been confirmed, so `strict_tools` is not sent: a named assumption, not a
 fact about the API. The Messages API requires `max_tokens`, so `max_tokens_field`
 has nothing to choose.
+
+## Addendum — 2026-12-24 (m7-d10, mission 2026-12-24-kirsch-m7-d10-docs)
+
+This addendum records how decision 3 was built. The original text is kept as
+written; where the two disagree, this addendum governs. Its change record is
+amendment 121 in `plan/spec/kirsch-plan.md` §11.
+
+**Decision 3, thinking from Chat-format servers.** The decision says reasoning
+arrives as `reasoning_content` or inside `<think>` tags. The decoder
+(`internal/provider/openaichat/decode.go`, `applyDelta` and `settleLead`) reads it
+this way:
+
+- Reasoning text is read from `reasoning_content`, then from `reasoning`. The
+  second field is the one vLLM documents; no recording in `testdata` shows it, so
+  it is read from that documentation alone. When a delta carries both,
+  `reasoning_content` wins and `reasoning` is ignored, so the text is not doubled.
+- A `<think>` tag is recognised only at the start of the reply: after at most 256
+  bytes of space, tab, carriage return or line feed. Past that many bytes of
+  leading whitespace, or after any other character, `<think>` is plain text, and so
+  is a `</think>` with no opening tag. The tag and the whitespace before it are not
+  shown.
+- Thinking is never sent back. The encoder (`internal/provider/openaichat/encode.go`,
+  `EncodeRequest`) drops thinking blocks whole, and a message left with only
+  thinking is omitted. Thinking made by an `openai-chat` endpoint is also not sent
+  to a Messages endpoint, for example after `/model`, a fallback or a resume
+  (`withoutForeignThinking`, `internal/app/provider_model.go`).
