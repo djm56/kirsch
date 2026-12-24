@@ -95,8 +95,9 @@ fi
 
 Expected: no `STOP` line on a first run. If `STOP` shows, the folder is left from an
 earlier run: use it, after the check at the start of m7-d11 step 4 has shown it at its
-committed state (step 21 puts it back again), or, if you want a fresh copy, check the path and delete that one folder yourself, then run the block
-again. This file never deletes it for you.
+committed state (step 21 puts it back again), or, if you want a fresh copy, check the
+path and delete that one folder yourself, then run the block again. This file never
+deletes it for you.
 
 **Sessions start fresh.** Started plainly, Kirsch resumes the last session for the folder
 it runs in, and a resumed session brings its earlier token totals with it. So every step
@@ -413,15 +414,22 @@ git -C ~/kirsch-m6-test/gorepo status --short
 ```
 
 If it prints nothing, go on. If it prints anything, that is left over from an earlier run.
-Run the next line, which throws away uncommitted changes in that one practice folder and
-nowhere else, then run the check again; it must print nothing:
+Run the next line, which discards staged and unstaged changes to tracked files in that
+one practice folder and nowhere else, then run the check again; it must print nothing:
 
 ```bash
-git -C ~/kirsch-m6-test/gorepo restore .
+git -C ~/kirsch-m6-test/gorepo restore --staged --worktree .
 ```
 
 An untracked file (marked `??`) is not removed by `restore`; delete such a file by hand.
-Then run:
+`restore` needs Git 2.23 or later; check with `git --version` and write the version down.
+Then check that the folder is at the setup's commit:
+
+```bash
+git -C ~/kirsch-m6-test/gorepo log --oneline -1
+```
+
+Expected: one line ending `Initial commit`. Then run:
 
 ```bash
 cd ~/kirsch-m6-test/gorepo && "$KIRSCH_BIN" --offline --new
@@ -699,17 +707,19 @@ Then type `/status` and press Enter. Write down the three figures you read:
 
 Expected:
 
-- The gauge reads `quota 7d <N>%`, at or above the percent it showed at start. While
-  `<N>` is below 80 it is muted, not coloured.
+- The gauge reads `quota 7d <N>%`, at or above the percent it showed at start on a
+  first run; on a second run it can read slightly lower, because earlier calls can age out
+  of the 7d window. While `<N>` is below 80 it is muted, not coloured.
 - `/status` has a `quota` part of the form `quota 7d <used> of 100000 tokens (<N>%)`.
-  `<used>` equals `before` (step 15) plus the three `tokens` figures added together,
+  `<used>` is at most `before` (step 15) plus the three `tokens` figures added together,
   in + out + cache (the tokens figures count this session only, because of `--new`), and
-  `<N>` is the gauge's percent. On a first run `before` is 0, so `<used>` equals in + out +
-  cache.
+  exactly that on a first run; on a second run it can be lower, because calls from the
+  first run may have aged out of the 7d window since step 15. `<N>` is the gauge's
+  percent. On a first run `before` is 0, so `<used>` equals in + out + cache.
 
 Write down `<used>`. Then type `/quit`.
 
-- [ ] m7-d11 step 16: the gauge shows the same percent as the `/status` `quota` part, and `<used>` equals `before` plus in + out + cache from the same notice.
+- [ ] m7-d11 step 16: the gauge shows the same percent as the `/status` `quota` part, and `<used>` is at most `before` plus in + out + cache from the same notice (exactly that on a first run).
 
 **m7-d11 step 17 — `kirsch usage` matches.** Run:
 
@@ -725,10 +735,9 @@ every endpoint in the ledger; read the three rows for `opencode-gauge`, with WIN
   you wrote down in step 15:
   - `month` TOKENS rose by exactly the session total. If the Mac clock crossed into a new
     calendar month during the run, this row alone may differ.
-  - `5h` and `7d` TOKENS rose by at most the session total, and by at least the session
-    total minus what aged out. Both windows roll, so on a second run calls from the first
-    run can leave them between step 15 and now; a rise smaller than the session total is
-    then correct. On a first run nothing can age out, so the rise is exactly the session
+  - `5h` and `7d` TOKENS rose by at most the session total. Both windows roll, so on a
+    second run calls from the first run can leave them between step 15 and now; a rise
+    smaller than the session total is then correct. On a first run nothing can age out, so the rise is exactly the session
     total and all three rows equal `<used>`. The `7d` cell equals `<used>` from step 16 in
     that case, and on a second run it equals `<used>` unless calls aged out of it.
 - REQUESTS rose by the number of model calls in the session on the `month` row (at least
@@ -833,7 +842,7 @@ configured roles.
 **m7-d11 step 21 — Work a task.** Run:
 
 ```bash
-cd ~/kirsch-m6-test/gorepo && git checkout -q -- . && git clean -n
+cd ~/kirsch-m6-test/gorepo && git restore --staged --worktree . && git clean -n
 cd ~/kirsch-m6-test/gorepo && "$KIRSCH_BIN" --offline --new
 ```
 
