@@ -50,8 +50,12 @@ Usage: [Using Kirsch](usage.md#the-screen) and [Keys](usage.md#keys).
 ## Providers
 
 The agent loop does not know which model it talks to. It calls a provider. The
-provider's job is to send the request in the Anthropic Messages format and to stream
-the reply back as neutral events ([ADR 0003](../plan/adr/0003-provider-abstraction.md)).
+provider's job is to send the request and to stream the reply back as neutral events
+([ADR 0003](../plan/adr/0003-provider-abstraction.md)). Kirsch has two adapters for
+the wire format, and each endpoint chooses one with its `api` setting:
+`anthropic-messages` (the Anthropic Messages format) or `openai-chat` (Chat
+Completions). See [ADR 0011](../plan/adr/0011-wire-format-adapters.md) and
+[Providers and models](providers.md).
 
 An endpoint is configuration, not code. You name the endpoint you use, and its
 `base_url`, key variable and model ([ADR 0008](../plan/adr/0008-provider-endpoints.md)).
