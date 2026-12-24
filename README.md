@@ -13,7 +13,7 @@ It works inside a Git repository, where it can:
 
 **First user:** a solo developer working on real projects (WordPress/PHP, Go).
 
-**Current release:** [v0.2.1](https://github.com/djm56/kirsch/releases/tag/v0.2.1), 22 December 2026. MIT licensed, for macOS and Linux. User documentation: [maidens.co.za/kirsch/docs](https://maidens.co.za/kirsch/docs/).
+**Current release:** [v0.3.0](https://github.com/djm56/kirsch/releases/tag/v0.3.0), 24 December 2026. MIT licensed, for macOS and Linux. User documentation: [maidens.co.za/kirsch/docs](https://maidens.co.za/kirsch/docs/).
 
 ![Kirsch demo: asked to add a --name flag to a small Go program, Kirsch reads the files and proposes a patch, the patch is approved with y, and the program then greets Donovan by name](doc/images/demo.gif)
 
@@ -21,7 +21,7 @@ It works inside a Git repository, where it can:
 
 ## Install
 
-> **v0.1.0 is the first release.** [`doc/install.md`](doc/install.md) covers installing from a release archive on the [releases page](https://github.com/djm56/kirsch/releases), and building from a clone. `go install` doesn't work for v0.2.1 or earlier; it works again from the next release. v0.2.1 is the current release; upgrade from any earlier version. See [`CHANGELOG.md`](CHANGELOG.md) for what changed in each release. The user documentation is at **[maidens.co.za/kirsch/docs/](https://maidens.co.za/kirsch/docs/)**.
+> **v0.1.0 is the first release.** [`doc/install.md`](doc/install.md) covers installing from a release archive on the [releases page](https://github.com/djm56/kirsch/releases), and building from a clone. `go install` doesn't work for v0.2.1 or earlier; it works again from v0.3.0. v0.3.0 is the current release; upgrade from any earlier version. See [`CHANGELOG.md`](CHANGELOG.md) for what changed in each release. The user documentation is at **[maidens.co.za/kirsch/docs/](https://maidens.co.za/kirsch/docs/)**.
 
 These are the commands for building from a clone, from the *Build from source* section of [`doc/install.md`](doc/install.md):
 
@@ -116,14 +116,14 @@ or someone using it?* Building → `plan/`. Using → `doc/`.
 
 ## Progress
 
-> **Status: v0.1.0 is the first release. v0.2.1 is the current release (released 2026-12-22, a patch release: the path check reads a relative word against the command's folder, `kirsch trust` warns about a project `policy.deny` that is not a list of strings, plus docs; see [`CHANGELOG.md`](CHANGELOG.md)). See the [v0.2.1 release page](https://github.com/djm56/kirsch/releases/tag/v0.2.1). v0.2.0 added a model catalog with a model for each role, retries and a fallback endpoint, project trust, command deny rules and patch approval levels; see the [v0.2.0 release page](https://github.com/djm56/kirsch/releases/tag/v0.2.0). While `plan/` remains, the items carried after the release are in plan/PROGRESS.md.** Kirsch runs real model turns against a repository: it reads, lists, searches and diffs the workspace through its tools, proposes small reviewable patches (by default every patch waits for your approval; at `policy.patch_approval` `edits` or above, a patch the level covers applies with no approval card, see [Patch approval levels](doc/configuration.md#patch-approval-levels)), and runs commands under a policy (built-in allowlist, session-scoped grants, or explicit approval — shells always ask). Every turn is recorded to a durable local JSONL session log, and `kirsch resume` (or auto-resume on launch) restores the transcript and session-scoped grants. A second instance in the same workspace is detected and degraded gracefully (fresh start, status-bar warning, grants disabled). Long conversations are compacted to stay within the context window, and `/compact` does so on demand. The slash commands work on real session state, the status bar shows session token and cost totals, and the system prompt asks the agent to end each task that took actions with a final-task report. The authoritative build spec is [`plan/spec/kirsch-plan.md`](plan/spec/kirsch-plan.md); progress is tracked in [`plan/PROGRESS.md`](plan/PROGRESS.md).
+> **Status: v0.1.0 is the first release. v0.3.0 is the current release (released 2026-12-24: a second wire format with `openai-chat` endpoints, local endpoints and discovery, offline mode, cache hygiene and the cache-waste line, and the quota gauge and `kirsch usage`; see [`CHANGELOG.md`](CHANGELOG.md)). See the [v0.3.0 release page](https://github.com/djm56/kirsch/releases/tag/v0.3.0). v0.2.1 was a patch release (2026-12-22: the path check reads a relative word against the command's folder, `kirsch trust` warns about a project `policy.deny` that is not a list of strings, plus docs); see the [v0.2.1 release page](https://github.com/djm56/kirsch/releases/tag/v0.2.1). v0.2.0 added a model catalog with a model for each role, retries and a fallback endpoint, project trust, command deny rules and patch approval levels; see the [v0.2.0 release page](https://github.com/djm56/kirsch/releases/tag/v0.2.0). While `plan/` remains, the items carried after the release are in plan/PROGRESS.md.** Kirsch runs real model turns against a repository: it reads, lists, searches and diffs the workspace through its tools, proposes small reviewable patches (by default every patch waits for your approval; at `policy.patch_approval` `edits` or above, a patch the level covers applies with no approval card, see [Patch approval levels](doc/configuration.md#patch-approval-levels)), and runs commands under a policy (built-in allowlist, session-scoped grants, or explicit approval — shells always ask). Every turn is recorded to a durable local JSONL session log, and `kirsch resume` (or auto-resume on launch) restores the transcript and session-scoped grants. A second instance in the same workspace is detected and degraded gracefully (fresh start, status-bar warning, grants disabled). Long conversations are compacted to stay within the context window, and `/compact` does so on demand. The slash commands work on real session state, the status bar shows session token and cost totals, and the system prompt asks the agent to end each task that took actions with a final-task report. The authoritative build spec is [`plan/spec/kirsch-plan.md`](plan/spec/kirsch-plan.md); progress is tracked in [`plan/PROGRESS.md`](plan/PROGRESS.md).
 >
 > Developer path, from a clone of the repository (for a built binary, see [Install](#install)):
 > ```
 > go run ./cmd/kirsch
 > ```
 
-Milestone 4 (the real task loop + sessions) was operator-accepted on 2026-10-23 and tagged `m4`. Milestone 5 (polish and release) ended with the `v0.1.0` tag on 2026-11-17. v0.1.1, v0.1.2 and v0.1.5 followed (v0.1.5 on 2026-11-24), then v0.2.0 (2026-12-17) and v0.2.1 (2026-12-22), which is the current release. While `plan/` remains, live status and the items carried after the release are in [`plan/PROGRESS.md`](plan/PROGRESS.md).
+Milestone 4 (the real task loop + sessions) was operator-accepted on 2026-10-23 and tagged `m4`. Milestone 5 (polish and release) ended with the `v0.1.0` tag on 2026-11-17. v0.1.1, v0.1.2 and v0.1.5 followed (v0.1.5 on 2026-11-24), then v0.2.0 (2026-12-17), v0.2.1 (2026-12-22) and v0.3.0 (2026-12-24), which is the current release. While `plan/` remains, live status and the items carried after the release are in [`plan/PROGRESS.md`](plan/PROGRESS.md).
 
 ## What works today
 
@@ -160,7 +160,7 @@ covers SSH material: `.ssh/**` and the private-key files `id_rsa`, `id_dsa`,
 pages under [`doc/wiki/`](doc/wiki/Configuration.md), which carry the same
 note. A build before v0.2.0 ignores them. The changes made after v0.2.0 are in
 v0.2.1, listed under `[0.2.1]` in [`CHANGELOG.md`](CHANGELOG.md). Changes made
-after v0.2.1 are listed under `[Unreleased]`.
+after v0.2.1 are in v0.3.0, listed under `[0.3.0]`.
 
 When a conversation outgrows the context budget, Kirsch compacts it: the
 original task and the most recent turns are kept verbatim, and the turns
@@ -177,9 +177,8 @@ The command table in [`doc/usage.md`](doc/usage.md) lists the rest.
 
 `kirsch usage` prints what each endpoint has used over the last 5 hours, 7 days
 and month, against any quota you set; see
-[Checking your quota](doc/usage.md#checking-your-quota). It is not in v0.2.1: it
-comes in the next release and is listed under `[Unreleased]` in
-[`CHANGELOG.md`](CHANGELOG.md).
+[Checking your quota](doc/usage.md#checking-your-quota). It was added in v0.3.0
+and is listed under `[0.3.0]` in [`CHANGELOG.md`](CHANGELOG.md).
 
 ## Verifying it
 

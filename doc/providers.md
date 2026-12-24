@@ -15,8 +15,8 @@ Kirsch speaks two wire formats. Each endpoint picks one with its `api` key:
 
 - **`anthropic-messages`** is the Anthropic Messages format. It is the default, and
   the two built-in endpoints use it.
-- **`openai-chat`** is OpenAI Chat Completions, which LM Studio, Ollama and many
-  gateways serve.
+- **`openai-chat`** is OpenAI Chat Completions, which LM Studio, Ollama (not yet
+  checked against a live server; see below) and many gateways serve.
 
 The choice is made per endpoint, so one config can hold endpoints of both formats.
 The decision is in [ADR 0011](../plan/adr/0011-wire-format-adapters.md). What each

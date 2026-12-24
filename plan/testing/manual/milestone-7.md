@@ -94,7 +94,7 @@ fi
 ```
 
 Expected: no `STOP` line on a first run. If `STOP` shows, the folder is left from an
-earlier run: use it, after the check at the start of m7-d11 step 4 has shown it at its
+earlier run: use it, after the checks at the start of m7-d11 step 4 has shown it at its
 committed state (step 21 puts it back again), or, if you want a fresh copy, check the
 path and delete that one folder yourself, then run the block again. This file never
 deletes it for you.
@@ -416,7 +416,8 @@ git --version
 ```
 
 Write the version here: ______ (it must be 2.23 or later; if it is older, stop and update
-Git before going on).
+Git before going on). Wi-Fi is off by now, so if it is older, turn Wi-Fi back on, update
+Git, then redo step 3 (including its curl check) before you come back to this step.
 
 Second, check the practice repository for changes:
 
@@ -442,8 +443,11 @@ git -C ~/kirsch-m6-test/gorepo log --oneline -1
 ```
 
 Expected: one line ending `Initial commit`. If it shows anything else, the folder is not
-the one Setup made: check the path, delete that one folder yourself, and run the Setup
-block again. This file never deletes it for you. Then run:
+the one Setup made: check the path, delete that one folder yourself, then go to the Kirsch
+folder (`cd <kirsch folder>` first: the block's `cp -R testdata/...` path is relative, and
+you are in `~/kirsch-m6-test/repo` now) and run the practice-repository block from Setup
+again (the `if [ -e ~/kirsch-m6-test/gorepo ]` block). Then repeat the three checks of this
+step. This file never deletes the folder for you. When all three pass, run:
 
 ```bash
 cd ~/kirsch-m6-test/gorepo && "$KIRSCH_BIN" --offline --new
@@ -751,9 +755,10 @@ every endpoint in the ledger; read the three rows for `opencode-gauge`, with WIN
     calendar month during the run, this row alone may differ.
   - `5h` and `7d` TOKENS rose by at most the session total. Both windows roll, so on a
     second run calls from the first run can leave them between step 15 and now; a rise
-    smaller than the session total is then correct. On a first run nothing can age out, so the rise is exactly the session
-    total and all three rows equal `<used>`. The `7d` cell equals `<used>` from step 16 in
-    that case, and on a second run it equals `<used>` unless calls aged out of it.
+    smaller than the session total is then correct. On a first run nothing can age out,
+    so the rise is exactly the session total and all three rows equal `<used>`. The `7d`
+    cell equals `<used>` from step 16 in that case, and on a second run it equals
+    `<used>` unless calls aged out of it.
 - REQUESTS rose by the number of model calls in the session on the `month` row (at least
   2, and more when a reply took a tool round); on the `5h` and `7d` rows by at most that
   number, for the same reason. It has no counterpart in `/status`.
@@ -1000,20 +1005,26 @@ The release workflow fails a tag whose commit is not on `main`
 not make the release-preparation change; step 28 only confirms it is merged.
 
 **m7-d11 step 28 — The release preparation is merged.** Not done by this checklist: it is
-a change the crew prepares and the operator merges, and it is a gate before the tag. Today
-`package.json` reads `0.2.2-dev`, `CHANGELOG.md` has only `[Unreleased]`, and
-`doc/wiki/Home.md` still describes v0.2.1 and pins the v0.2.1 download. Check on `main`
-that:
+a change the crew prepares and the operator merges, and it is a gate before the tag. The
+release version comes from the tag: `.goreleaser.yaml` stamps it into the binary. So
+`package.json` and the dev version in `cmd/kirsch/main.go` (`devVersion`) are not set to
+`0.3.0`; they keep a `-dev` value, and are raised to `0.3.1-dev` after the tag, as they
+were after v0.2.1. Check on `main` that:
 
-- `package.json` reads `0.3.0`;
 - `CHANGELOG.md` has a `[0.3.0]` section;
-- `doc/wiki/Home.md` names v0.3.0 and pins the v0.3.0 download.
+- `doc/wiki/Home.md` names v0.3.0 and pins the v0.3.0 download;
+- `package.json` and `devVersion` in `cmd/kirsch/main.go` still read a `-dev` value;
+- the release date matches the day you tag. It is written as a past fact in five
+  places: the `[0.3.0]` heading in `CHANGELOG.md` (`2026-12-24`), `README.md` line 16
+  (`24 December 2026`), `README.md` line 119 (`released 2026-12-24`), `README.md`
+  line 126 (`v0.3.0 (2026-12-24)`) and `doc/wiki/Home.md` line 5 (`24 December 2026`).
 
-Expected: all three hold on `origin/main` after `git fetch origin` (open each file on
+Expected: all four hold on `origin/main` after `git fetch origin` (open each file on
 `origin/main`, for example `git show origin/main:package.json`). If any does not, stop:
-the tag waits until the change is merged.
+the tag waits until the change is merged. If the tag day is not 24 December 2026, the
+five dates are corrected in a small change merged to `main` before the tag.
 
-- [ ] m7-d11 step 28: the release-prep change is merged to `main`: version `0.3.0`, a `[0.3.0]` CHANGELOG section, and the wiki Home page for v0.3.0.
+- [ ] m7-d11 step 28: the release-prep change is merged to `main`: a `[0.3.0]` CHANGELOG section, the wiki Home page for v0.3.0, and `package.json` and `devVersion` still at a `-dev` value (the tag supplies the release version), and the release date in the CHANGELOG `[0.3.0]` heading, README.md lines 16, 119 and 126 and doc/wiki/Home.md line 5 matches the day of the tag.
 
 **m7-d11 step 29 — The commit is on `main` and CI is green.** Run:
 

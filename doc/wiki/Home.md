@@ -2,7 +2,7 @@
 
 Kirsch is an open-source, **terminal-native coding agent written in Go**. It works inside a Git repository, investigates your code, proposes small reviewable patches, and runs commands under a policy you control. By default every patch waits for your approval and nothing is written without it; you can choose a patch approval level to change that, and the default stays `ask`.
 
-**Current release:** v0.2.1 (22 December 2026) — a patch release on v0.2.0: the path check reads a relative word against the folder the command runs in, `kirsch trust` warns about a project `policy.deny` that is not a list of strings, plus documentation. v0.2.0 (17 December 2026) added more than one model (a model catalog, roles for each job, and `/model`), retries with a fallback endpoint, patch approval levels, command deny rules and wildcards, and project trust. See the [changelog](https://github.com/djm56/kirsch/blob/main/CHANGELOG.md), the [v0.2.1 release page](https://github.com/djm56/kirsch/releases/tag/v0.2.1) and the [v0.2.0 release page](https://github.com/djm56/kirsch/releases/tag/v0.2.0).
+**Current release:** v0.3.0 (24 December 2026) — adds a second wire format (`openai-chat` endpoints, such as LM Studio; Ollama is supported from its documentation and not yet checked against a live server), local endpoints with `auth = "none"` and model discovery, offline mode, cache hygiene with a cache-waste line in `/status`, and a quota gauge with `kirsch usage`. v0.2.1 (22 December 2026) was a patch release on v0.2.0: the path check reads a relative word against the folder the command runs in, `kirsch trust` warns about a project `policy.deny` that is not a list of strings, plus documentation. v0.2.0 (17 December 2026) added more than one model (a model catalog, roles for each job, and `/model`), retries with a fallback endpoint, patch approval levels, command deny rules and wildcards, and project trust. See the [changelog](https://github.com/djm56/kirsch/blob/main/CHANGELOG.md), the [v0.3.0 release page](https://github.com/djm56/kirsch/releases/tag/v0.3.0), the [v0.2.1 release page](https://github.com/djm56/kirsch/releases/tag/v0.2.1) and the [v0.2.0 release page](https://github.com/djm56/kirsch/releases/tag/v0.2.0).
 
 ## Links
 
@@ -15,11 +15,11 @@ Kirsch is an open-source, **terminal-native coding agent written in Go**. It wor
 Download a release archive from the [releases page](https://github.com/djm56/kirsch/releases). On Linux (Intel or AMD):
 
 ```bash
-curl -fL https://github.com/djm56/kirsch/releases/download/v0.2.1/kirsch_0.2.1_linux_amd64.tar.gz | tar -xz kirsch
+curl -fL https://github.com/djm56/kirsch/releases/download/v0.3.0/kirsch_0.3.0_linux_amd64.tar.gz | tar -xz kirsch
 ./kirsch doctor
 ```
 
-The [install page](https://maidens.co.za/kirsch/docs/install/) has the other platforms and the checksum check. `go install` doesn't work for v0.2.1 or earlier; it works again from the next release.
+The [install page](https://maidens.co.za/kirsch/docs/install/) has the other platforms and the checksum check. `go install` doesn't work for v0.2.1 or earlier; it works again from v0.3.0.
 
 ## What it does
 
@@ -30,7 +30,7 @@ The [install page](https://maidens.co.za/kirsch/docs/install/) has the other pla
 - Compacts long conversations to stay within the model's context window
 - Shows session token counts and cost in the status bar
 - Checks the install with `kirsch doctor`
-- Shows what each endpoint has used against its quota with `kirsch usage`: not in v0.2.1, it comes in the next release (see [Checking your quota](https://maidens.co.za/kirsch/docs/usage/#checking-your-quota))
+- Shows what each endpoint has used against its quota with `kirsch usage`: added in v0.3.0 (see [Checking your quota](https://maidens.co.za/kirsch/docs/usage/#checking-your-quota))
 
 ## This wiki
 
@@ -44,4 +44,4 @@ The [install page](https://maidens.co.za/kirsch/docs/install/) has the other pla
 | [Contributing](Contributing) | How to contribute, PR process, code standards |
 | [Release process](Release-process) | How to tag and publish a release |
 
-The three configuration pages describe v0.2.1: v0.2.0 plus the path-check change, which is marked "in v0.2.1". Each page carries a version note saying what a v0.1.5 build does with the newer keys.
+The three configuration pages describe v0.2.1: v0.2.0 plus the path-check change, which is marked "in v0.2.1". They do not cover the keys added in v0.3.0 (`api`, `auth = "none"`, `discover`, `[model.compat]`, `offline` and the quota tables); those are in the [user documentation](https://maidens.co.za/kirsch/docs/). Each page carries a version note saying what a v0.1.5 build does with the newer keys.

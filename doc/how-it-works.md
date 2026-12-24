@@ -20,7 +20,7 @@ user guide that covers it.
 | App | `internal/app` | Wires the parts together and routes messages between them. It holds no rule about what Kirsch may do |
 | Terminal UI | `internal/tui` | Draws the screen and turns key presses into requests. It never calls a model or a tool itself |
 | Agent loop | `internal/agent` | Runs a turn: builds the request, runs the tool rounds and stops at the limits |
-| Providers | `internal/provider`, `internal/provider/anthropic` | Sends requests to a model endpoint and streams the reply back |
+| Providers | `internal/provider`, `internal/provider/anthropic`, `internal/provider/openaichat` | Sends requests to a model endpoint and streams the reply back |
 | Tools | `internal/tool` | The file, search, git and command tools the model may call |
 | Workspace | `internal/workspace` | Finds the repository root and decides which paths may be read or changed |
 | Policy | `internal/policy` | Decides whether a command or a change runs, asks, or is refused |
@@ -190,10 +190,6 @@ Usage: [Starting it](usage.md#starting-it) and
 
 ## Planned, not available
 
-- **A second wire format** (OpenAI Chat Completions) is planned for a later milestone
-  under [ADR 0011](../plan/adr/0011-wire-format-adapters.md), which is accepted. The
-  Chat-format adapter is not built yet; it arrives in Milestone 7 (v0.3.0). Kirsch
-  cannot use such a server today.
 - **An execution seam** that would let the terminal run on one machine and the
   repository on another is planned under
   [ADR 0012](../plan/adr/0012-execution-seam.md). It is proposed and not yet accepted.
