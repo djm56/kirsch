@@ -30,6 +30,7 @@ The [install page](https://maidens.co.za/kirsch/docs/install/) has the other pla
 - Compacts long conversations to stay within the model's context window
 - Shows session token counts and cost in the status bar
 - Checks the install with `kirsch doctor`
+- Shows what each endpoint has used against its quota with `kirsch usage`: not in v0.2.1, it comes in the next release (see [Checking your quota](https://maidens.co.za/kirsch/docs/usage/#checking-your-quota))
 
 ## This wiki
 

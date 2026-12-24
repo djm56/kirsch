@@ -801,11 +801,25 @@ never sends a prompt.
 `api = "anthropic-messages"`, the default. An endpoint with `api = "openai-chat"`
 makes one attempt and does not retry: a rate limit, a timeout, a server error or
 a dropped connection ends the request at once, with no `provider retry` debug
-line. For such an endpoint the card's text reads `rate limited` for a `429`,
-`service unavailable (HTTP <status>)` for a server error, and `request failed`
-for a timeout or a dropped connection, each followed by the provider's own
-message where it sent one. See
-[The Chat Completions request](providers.md#the-chat-completions-request).
+line. For such an endpoint the card's text depends on the failure:
+
+- A `429` reads `rate limited`, and a server error reads
+  `service unavailable (HTTP <status>)`. Each is followed by the provider's own
+  message where it sent one. Any other status without its own text, such as
+  `408`, reads `HTTP <status>`, also followed by the provider's message where it
+  sent one.
+- A failure before any response headers arrive, such as a refused or dropped
+  connection or a stall, reads `request failed:` followed by the transport's
+  error or `no data from the provider for N s`.
+- A stall after the headers arrive, including before the first event of a `2xx`
+  event-stream reply, reads `provider stream read: no data from the provider for
+  N s`. On a non-2xx reply, a stall while Kirsch reads the error body leaves the
+  status text from the first bullet. On a `2xx` reply with a JSON content type,
+  the card reads `expected an event stream, got application/json`.
+- A connection dropped partway through the body of a `2xx` reply shows the
+  decoder's or transport's own error text.
+
+See [The Chat Completions request](providers.md#the-chat-completions-request).
 
 On an `anthropic-messages` endpoint, when the provider is busy, rate-limits you,
 or does not answer in time, Kirsch sends the request again. It sends at most three requests
