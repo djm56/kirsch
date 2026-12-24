@@ -407,29 +407,43 @@ the network off before going on.
 
 **m7-d11 step 4 — Start offline.** First check that the practice repository is at its
 committed state, so that steps 5 to 9 start from a known one (a folder left by an earlier
-run may not be):
+run may not be). Everyone runs the three checks below, in this order.
+
+First, check the Git version. The restore line below and step 21 need Git 2.23 or later:
+
+```bash
+git --version
+```
+
+Write the version here: ______ (it must be 2.23 or later; if it is older, stop and update
+Git before going on).
+
+Second, check the practice repository for changes:
 
 ```bash
 git -C ~/kirsch-m6-test/gorepo status --short
 ```
 
-If it prints nothing, go on. If it prints anything, that is left over from an earlier run.
-Run the next line, which discards staged and unstaged changes to tracked files in that
-one practice folder and nowhere else, then run the check again; it must print nothing:
+If it prints nothing, go to the third check. If it prints anything, that is left over from
+an earlier run. Run the next line, which discards staged and unstaged changes to tracked
+files in that one practice folder and nowhere else, then run the status check again; it
+must print nothing:
 
 ```bash
 git -C ~/kirsch-m6-test/gorepo restore --staged --worktree .
 ```
 
 An untracked file (marked `??`) is not removed by `restore`; delete such a file by hand.
-`restore` needs Git 2.23 or later; check with `git --version` and write the version down.
-Then check that the folder is at the setup's commit:
+
+Third, check that the folder is at the setup's commit:
 
 ```bash
 git -C ~/kirsch-m6-test/gorepo log --oneline -1
 ```
 
-Expected: one line ending `Initial commit`. Then run:
+Expected: one line ending `Initial commit`. If it shows anything else, the folder is not
+the one Setup made: check the path, delete that one folder yourself, and run the Setup
+block again. This file never deletes it for you. Then run:
 
 ```bash
 cd ~/kirsch-m6-test/gorepo && "$KIRSCH_BIN" --offline --new
@@ -439,7 +453,7 @@ Expected: the screen opens with no error. The status bar shows the word `offline
 is never dropped, however narrow the terminal. No error card and no notice mentions the
 network.
 
-- [ ] m7-d11 step 4: `git status --short` printed nothing before the start, Kirsch started with `--offline`, and the status bar shows `offline`.
+- [ ] m7-d11 step 4: `git --version` was recorded at 2.23 or later, `git status --short` printed nothing, `git log --oneline -1` ended `Initial commit`, Kirsch started with `--offline`, and the status bar shows `offline`.
 
 **m7-d11 step 5 — Read.** Type, and press Enter:
 
