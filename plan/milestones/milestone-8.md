@@ -16,13 +16,15 @@
 
 Kirsch can be driven by a program: `kirsch run` executes one task without a TUI, streams session events as JSON lines, applies a written approval policy, can run in shadow mode that applies nothing, can commit what it was allowed to change, and can undo. After M8 Bishop runs a task end-to-end through Kirsch and the reviewer receives the exported session.
 
+Milestone 8 and Milestone 8.5 (Hooks, [`milestone-8.5-hooks.md`](milestone-8.5-hooks.md)) release together as `v0.4.0` (operator decision, 2026-12-24). Hooks are not built here: m8-d7 moved to M8.5.
+
 ## Waits on
 
-`v0.2.0` (M7 optional; if present, `--offline` works in `run`); O36–O38.
+`v0.2.0` (M7 optional; if present, `--offline` works in `run`); O37–O38. O36 is answered (see Operator decisions).
 
 ## Build order
 
-`internal/session` (export, checkpoint) → `internal/policy` (file) → `internal/hook` → `internal/tool` (`git_commit`) → `internal/app` (headless) → `cmd/kirsch` → `doc/`.
+`internal/session` (export, checkpoint) → `internal/policy` (file) → `internal/tool` (`git_commit`) → `internal/app` (headless) → `cmd/kirsch` → `doc/`. (`internal/hook` moved to M8.5 with m8-d7.)
 
 ## Deliverables
 
@@ -34,19 +36,19 @@ Kirsch can be driven by a program: `kirsch run` executes one task without a TUI,
 | m8-d4 | Shadow mode | m8-d2 | headless driver; `apply_patch` dry-run | 2 | `--shadow`: patches validated and recorded as `patch_proposed` with full diff, not applied; tree-modifying commands refused; report lists proposed patches |
 | m8-d5 | Worktree | — | `internal/workspace/worktree.go` + tests; `--worktree [name]` | 2 | Creates or reuses `.kirsch/worktrees/<name>` via `git worktree add`; the root becomes the worktree; the instance lock is per worktree; recorded in the session |
 | m8-d6 | Checkpoint and `/undo` | O38 | `internal/session/checkpoint.go` + tests; `apply_patch`; `/undo`; §7 | 2 | A checkpoint ref is recorded before each applied patch; `/undo` restores the last one and records `undo`; works after resume; refuses if the tree changed outside Kirsch |
-| m8-d7 | Hooks, two events | O36 | `internal/hook/` + tests; `[hooks] post_patch`, `stop`; `hook_ran` event | 3 | Each hook runs with event JSON on stdin, 30s timeout, output captured and shown dimmed; non-zero exit reported, never a veto; same containment and env rules as `run_command` |
+| m8-d7 | Hooks, two events (moved to M8.5) | O36 (answered) | Moved to Milestone 8.5 (`plan/milestones/milestone-8.5-hooks.md`, m85-d1 to m85-d11). The row is kept so the IDs stay stable | — | Not built in M8. The operator's hooks spec of 2026-12-24 replaces it: four events and `[[hooks]]` config in place of `post_patch`, `stop` and `[hooks]` |
 | m8-d8 | Verify-before-done nudge | — | `internal/agent/agent.go` + test; card | 3 | Text-only end after applied patches with no command since → a notice card offering the project test command; in `run` mode a `nudge` event only |
 | m8-d9 | `git_commit` tool | O37 | `internal/tool/git_commit.go` + tests; `commit` approval kind; `system_static.md` | 3 | Commits only files touched by approved patches this session; model proposes the message, user approves; trailers `Kirsch-Session:` and `Kirsch-Model:`; never stages outside the touched set; never pushes |
 | m8-d10 | Session export | — | `internal/session/export.go` + golden test; `kirsch session export --md`, `session list` | 3 | Markdown with task, models, files read, searches, patches (applied / rejected / proposed), commands with trimmed output, cost, final report |
 | m8-d11 | Docs | all | `doc/headless.md` (new), `doc/configuration.md`, `doc/usage.md`, `CHANGELOG.md` | 4 | Event schema section generated from the Go types by a `scripts/` script and checked by a test; a 30-line Bishop driver example |
-| m8-d12 | Acceptance and tag | all | repository | gate | Bishop walkthrough passes; tag `v0.4.0` |
+| m8-d12 | Acceptance and tag | all | repository | gate | Bishop walkthrough passes; tag `v0.4.0`, once, together with m85-d11 (M8.5) |
 
 ## Acceptance (operator)
 
 - [ ] `kirsch run --json --approve .kirsch/policy.toml --worktree t1 "add a test for X"` from a Bishop task; the harness parses the stream; exit 0.
 - [ ] Same with `--shadow`; tree unchanged; `kirsch session export --md` shows the proposed diff.
 - [ ] TUI: apply a patch, `/undo`; file restored; `git status` clean.
-- [ ] `post_patch` hook running `gofmt -l` shows output as a card.
+- [ ] The hook-on-patch check moved to Milestone 8.5 (`plan/milestones/milestone-8.5-hooks.md`, Acceptance). M8 and M8.5 are accepted together for `v0.4.0`.
 - [ ] `git_commit` after two patches; `git log -1` shows both trailers; no stray staged files.
 
 ## Not in this milestone
@@ -57,7 +59,7 @@ ACP, ssh or container executors, SDK, `pre_tool` veto hooks, fork.
 
 | ID | Needed by | Question | Default |
 | --- | --- | --- | --- |
-| O36 | m8-d7 | Hook events in v0.4 | `post_patch` and `stop` only |
+| O36 | m85-d1 (was m8-d7) | Hook events in v0.4 | **Answered by the operator's hooks spec (2026-12-24):** four events (`session_start`, `patch_applied`, `command_finished`, `session_end`) and `[[hooks]]` config, built as Milestone 8.5. Replaces the default, `post_patch` and `stop` only |
 | O37 | m8-d9 | Ship `git_commit` in v0.4? | Yes, approval-gated; policies need explicit `commit = "allow"` |
 | O38 | m8-d6 | Checkpoint mechanism | `git stash create` object + event; file copies when not a git tree |
 
