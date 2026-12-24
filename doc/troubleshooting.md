@@ -814,8 +814,12 @@ line. For such an endpoint the card's text depends on the failure:
 - A stall after the headers arrive, including before the first event of a `2xx`
   event-stream reply, reads `provider stream read: no data from the provider for
   N s`. On a non-2xx reply, a stall while Kirsch reads the error body leaves the
-  status text from the first bullet. On a `2xx` reply with a JSON content type,
-  the card reads `expected an event stream, got application/json`.
+  status text from the first bullet.
+- A `2xx` reply whose content type is `application/json` or any `+json` type is
+  not a stall: the server answered with one whole reply instead of a stream. The
+  card reads `expected an event stream, got <type>`, where `<type>` is the media
+  type the server sent. When the body holds a server message, the card ends
+  with `: server said "<message>"`.
 - A connection dropped partway through the body of a `2xx` reply shows the
   decoder's or transport's own error text.
 

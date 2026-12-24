@@ -6,7 +6,7 @@
 
 | Document | Covers | State |
 |---|---|---|
-| [`install.md`](install.md) | Install (release binary, build from source; `go install` waits for the next release), first-run setup, API key | Written |
+| [`install.md`](install.md) | Install (release binary, build from source; `go install` works from v0.3.0), first-run setup, API key | Written |
 | [`configuration.md`](configuration.md) | Every key in `config.toml`, its default, and what it does — global vs project precedence | Written |
 | [`providers.md`](providers.md) | Endpoints and both wire formats (Messages and Chat Completions), recipes for LM Studio, Ollama and a Chat-format gateway, offline mode, the model catalog, the `main`, `compact` and `quick` roles, `/model` switching, and the data-flow notice | Written |
 | [`usage.md`](usage.md) | Key bindings, slash commands, the approval model, sessions and resume | Written |

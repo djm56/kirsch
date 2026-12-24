@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] — 2026-12-24
+
 ### Added
 
 - **A second wire format: an `api` key and the `openai-chat` adapter.** An endpoint under `[provider.<name>]` may set `api = "anthropic-messages"` (the default, and what the built-in endpoints use) or `api = "openai-chat"`, which talks to a server that speaks OpenAI Chat Completions (ADR 0011), such as LM Studio, Ollama or a gateway. Kirsch posts a streamed request to `<base_url>/chat/completions` and reads the streamed reply: text, tool calls and token usage. The system prompt is sent as one system message. An `openai-chat` endpoint needs `auth = "bearer"` or `auth = "none"`; `x-api-key` stops start-up, because the key goes only in an `Authorization: Bearer` header. An `api` value Kirsch does not know also stops start-up. The adapter makes one attempt per request and does not retry, so `provider.retry_attempts` and the retry on a stalled request do not apply to it; `models.fallback` still applies, so a failed request there can go to the next endpoint. `thinking` and `prompt_caching` have no effect on an `openai-chat` endpoint, and Kirsch warns at start-up when `thinking` is anything but `off` or `prompt_caching` is `true` there. Reasoning the server sends (`reasoning_content`, `reasoning`, or a `<think>` block at the very start of the reply) is shown as a thinking card and is never sent back to any server; see [`doc/providers.md`](doc/providers.md) and [`doc/configuration.md`](doc/configuration.md). Milestone 7, m7-d2 and m7-d3.
@@ -29,7 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **`go install` works again.** `go install github.com/djm56/kirsch/cmd/kirsch@<version>` failed for every release since v0.1.5, and `@latest` quietly installed a build from 29 October, because a file at the repository root had an em dash in its name and Go refuses to package a module that contains one. The file is renamed with a plain hyphen. The fix reaches `go install` with the next release.
+- **`go install` works again.** `go install github.com/djm56/kirsch/cmd/kirsch@<version>` failed for every release since v0.1.5, and `@latest` quietly installed a build from 29 October, because a file at the repository root had an em dash in its name and Go refuses to package a module that contains one. The file is renamed with a plain hyphen. The fix reaches `go install` with this release, v0.3.0.
 
 ## [0.2.1] — 2026-12-22
 
@@ -509,7 +511,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `internal/patch`) and two through `cmd/kirsch-probe`. `go.mod` now reads
   `go 1.25.13`; CI follows it through `go-version-file`.
 
-[Unreleased]: https://github.com/djm56/kirsch/compare/v0.2.1...main
+[Unreleased]: https://github.com/djm56/kirsch/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/djm56/kirsch/releases/tag/v0.3.0
 [0.2.1]: https://github.com/djm56/kirsch/releases/tag/v0.2.1
 [0.2.0]: https://github.com/djm56/kirsch/releases/tag/v0.2.0
 [0.1.5]: https://github.com/djm56/kirsch/releases/tag/v0.1.5
