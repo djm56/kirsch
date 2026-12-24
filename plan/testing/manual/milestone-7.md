@@ -1013,13 +1013,18 @@ were after v0.2.1. Check on `main` that:
 
 - `CHANGELOG.md` has a `[0.3.0]` section;
 - `doc/wiki/Home.md` names v0.3.0 and pins the v0.3.0 download;
-- `package.json` and `devVersion` in `cmd/kirsch/main.go` still read a `-dev` value.
+- `package.json` and `devVersion` in `cmd/kirsch/main.go` still read a `-dev` value;
+- the release date matches the day you tag. It is written as a past fact in four
+  places: the `[0.3.0]` heading in `CHANGELOG.md` (`2026-12-24`), `README.md` line 16
+  (`24 December 2026`), `README.md` line 119 (`released 2026-12-24`) and
+  `doc/wiki/Home.md` line 5 (`24 December 2026`).
 
-Expected: all three hold on `origin/main` after `git fetch origin` (open each file on
+Expected: all four hold on `origin/main` after `git fetch origin` (open each file on
 `origin/main`, for example `git show origin/main:package.json`). If any does not, stop:
-the tag waits until the change is merged.
+the tag waits until the change is merged. If the tag day is not 24 December 2026, the
+four dates are corrected in a small change merged to `main` before the tag.
 
-- [ ] m7-d11 step 28: the release-prep change is merged to `main`: a `[0.3.0]` CHANGELOG section, the wiki Home page for v0.3.0, and `package.json` and `devVersion` still at a `-dev` value (the tag supplies the release version).
+- [ ] m7-d11 step 28: the release-prep change is merged to `main`: a `[0.3.0]` CHANGELOG section, the wiki Home page for v0.3.0, and `package.json` and `devVersion` still at a `-dev` value (the tag supplies the release version), and the release date in the CHANGELOG `[0.3.0]` heading, README.md lines 16 and 119 and doc/wiki/Home.md line 5 matches the day of the tag.
 
 **m7-d11 step 29 — The commit is on `main` and CI is green.** Run:
 

@@ -123,7 +123,7 @@ or someone using it?* Building → `plan/`. Using → `doc/`.
 > go run ./cmd/kirsch
 > ```
 
-Milestone 4 (the real task loop + sessions) was operator-accepted on 2026-10-23 and tagged `m4`. Milestone 5 (polish and release) ended with the `v0.1.0` tag on 2026-11-17. v0.1.1, v0.1.2 and v0.1.5 followed (v0.1.5 on 2026-11-24), then v0.2.0 (2026-12-17) and v0.2.1 (2026-12-22), which is the current release. While `plan/` remains, live status and the items carried after the release are in [`plan/PROGRESS.md`](plan/PROGRESS.md).
+Milestone 4 (the real task loop + sessions) was operator-accepted on 2026-10-23 and tagged `m4`. Milestone 5 (polish and release) ended with the `v0.1.0` tag on 2026-11-17. v0.1.1, v0.1.2 and v0.1.5 followed (v0.1.5 on 2026-11-24), then v0.2.0 (2026-12-17), v0.2.1 (2026-12-22) and v0.3.0 (2026-12-24), which is the current release. While `plan/` remains, live status and the items carried after the release are in [`plan/PROGRESS.md`](plan/PROGRESS.md).
 
 ## What works today
 
