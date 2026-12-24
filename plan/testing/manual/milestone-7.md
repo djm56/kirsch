@@ -94,7 +94,7 @@ fi
 ```
 
 Expected: no `STOP` line on a first run. If `STOP` shows, the folder is left from an
-earlier run: use it, after the checks at the start of m7-d11 step 4 has shown it at its
+earlier run: use it, after the checks at the start of m7-d11 step 4 have shown it at its
 committed state (step 21 puts it back again), or, if you want a fresh copy, check the
 path and delete that one folder yourself, then run the block again. This file never
 deletes it for you.
@@ -1058,7 +1058,7 @@ checksums file.
 
 - [ ] m7-d11 step 30: the tag `v0.3.0` is pushed, and the `Release` run succeeded.
 
-**m7-d11 step 31 — Publish the wiki.** `doc/wiki/Home.md` changed in the m7-d10 mission.
+**m7-d11 step 31 — Publish the wiki.** `doc/wiki/Home.md` changed in the m7-d10 mission and again in the v0.3.0 release prep.
 Publish the pages in `doc/wiki/` (`Home.md`, `Configuration.md`, `Command-approvals.md`,
 `Patch-approval.md`) to the GitHub wiki, as for v0.2.1.
 

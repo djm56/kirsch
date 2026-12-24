@@ -19,7 +19,7 @@ curl -fL https://github.com/djm56/kirsch/releases/download/v0.3.0/kirsch_0.3.0_l
 ./kirsch doctor
 ```
 
-The [install page](https://maidens.co.za/kirsch/docs/install/) has the other platforms and the checksum check. `go install` doesn't work for v0.2.1 or earlier; it works again from v0.3.0.
+The [install page](https://maidens.co.za/kirsch/docs/install/) has the other platforms and the checksum check. `go install` doesn't work for v0.2.1 or earlier; it works from v0.3.0, so name the version (`@v0.3.0`).
 
 ## What it does
 

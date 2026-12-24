@@ -129,8 +129,8 @@ kirsch 0.1.1
 ## Install with `go install`
 
 `go install` does not work for v0.2.1 or any earlier release back to v0.1.5.
-Every release from v0.1.5 to v0.2.1 has a file in the repository whose name Go's module proxy refuses to
-package, so the command fails for those tags:
+Every release from v0.1.5 to v0.2.1 has a file in the repository whose name
+Go's module proxy refuses to package, so the command fails for those tags:
 
 ```text
 go: github.com/djm56/kirsch/cmd/kirsch@v0.2.1: create zip: ... malformed file path ...
@@ -139,7 +139,13 @@ go: github.com/djm56/kirsch/cmd/kirsch@v0.2.1: create zip: ... malformed file pa
 `go install github.com/djm56/kirsch/cmd/kirsch@latest` does not fail, but it
 installs a build from 29 October 2026, older than v0.1.0. Don't use it.
 
-The file was renamed on `main` (#30), so `go install` works again from v0.3.0.
+The file was renamed on `main` (#30), so this works from v0.3.0. Name the
+version:
+
+```bash
+go install github.com/djm56/kirsch/cmd/kirsch@v0.3.0
+```
+
 For v0.2.1 or earlier, install from a [release archive](#install-from-a-release-archive),
 or [build from source](#build-from-source).
 
@@ -164,7 +170,7 @@ version into the binary:
   `v1.2.3` also stamps `1.2.3`.
 - `bash scripts/build.sh` with no argument stamps the version only when the
   checkout is exactly on a `v` release tag and has no uncommitted changes.
-  Otherwise the binary reports the development version, such as `kirsch 0.2.2-dev`.
+  Otherwise the binary reports the development version, such as `kirsch 0.3.1-dev`.
 
 ## Set up your API key
 
