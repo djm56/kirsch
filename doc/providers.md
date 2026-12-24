@@ -297,12 +297,16 @@ places:
 - `delta.reasoning`, the field vLLM documents. No recording shows it. When a chunk
   carries both fields, `reasoning_content` is used and the other is ignored.
 - A `<think>...</think>` block written into the reply text. Kirsch looks for this tag
-  only at the start of the reply: a `<think>` that comes first, after any leading
-  whitespace, opens a block, and `</think>` closes it. The tag text is never shown.
-  A `<think>` or `</think>` anywhere else is plain text, and so is a `</think>` with
-  no opening tag. Kirsch holds back the start of a reply only while it could still
-  turn out to be `<think>` split across chunks. If more than 256 bytes of whitespace
-  come before any other text, Kirsch stops waiting and shows that whitespace as text.
+  only at the start of the reply: a `<think>` that comes first opens a block, and
+  `</think>` closes it. Only space, tab, carriage return and line feed count as
+  leading whitespace, and at most 256 bytes of it may come before the `<think>`. Within
+  that, the whitespace and the tag text are never shown. A `<think>` after any other
+  character, or after more than 256 bytes of that whitespace, is plain text and its tag
+  is shown. A `<think>` or `</think>` anywhere else is plain text, and so is a
+  `</think>` with no opening tag. Kirsch holds back the start of a reply only while it
+  could still turn out to be `<think>` split across chunks. If more than 256 bytes of
+  whitespace come before any other text, Kirsch stops waiting and shows that whitespace
+  as text.
 
 Thinking is never sent back. When Kirsch builds the next request, it drops every
 thinking block from the conversation, text and all. Thinking made by an `openai-chat`
@@ -368,8 +372,11 @@ main = "lmstudio"
 
 Start LM Studio's local server and load a model first. `base_url` ends in `/v1`;
 Kirsch adds `/chat/completions`. Set `model` to the id LM Studio shows for the model
-you loaded. `http` is allowed here because `127.0.0.1` is on this machine (see
-[Offline mode](#offline-mode) for what counts as loopback).
+you loaded. `http` is allowed here because `127.0.0.1` is on this machine. An `http`
+`base_url` is accepted only on `localhost` (any case), an IPv4 address in the
+`127.x.x.x` range written in full, or `[::1]`; the `base_url` row in the
+[key reference](configuration.md#key-reference) has the full rule. Offline mode is
+stricter, see [Offline mode](#offline-mode).
 
 With `discover = true`, `kirsch models` and the `/model` picker list the ids the
 server reports, as described in [Discovered models](#discovered-models). LM Studio's
