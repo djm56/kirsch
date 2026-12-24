@@ -50,7 +50,8 @@ Covers: m7-d10, m7-d11.
 **Keys are never written to a file, and never pasted into a chat or into this document.**
 Enter each key in the Terminal you are testing in, when a step says to. `read -rs`
 reads it without showing it and without putting it in your shell history, and has the
-same effect as `export OPENCODE_API_KEY=...`:
+same effect as `export OPENCODE_API_KEY=...`. It prints no prompt: the Terminal waits
+with a blank line, so paste the key and press Enter (nothing is shown as you paste):
 
 ```bash
 read -rs OPENCODE_API_KEY && export OPENCODE_API_KEY
@@ -77,14 +78,35 @@ source scripts/m6-test-env.sh
 Expected: the last lines are `Ready.` and a summary naming the test folder, the test
 project, the settings file, the sessions folder and `kirsch: <kirsch folder>/bin/kirsch`.
 
-Then make a practice Go repository, used by the steps that read, patch and test code:
+Then make a practice Go repository, used by the steps that read, patch and test code.
+The block stops if `~/kirsch-m6-test/gorepo` already exists, because `cp -R` onto an
+existing folder would nest a second copy inside it:
 
 ```bash
-cp -R testdata/repo-go-module ~/kirsch-m6-test/gorepo
-git -C ~/kirsch-m6-test/gorepo init -q
-git -C ~/kirsch-m6-test/gorepo add .
-git -C ~/kirsch-m6-test/gorepo commit -q -m "Initial commit"
+if [ -e ~/kirsch-m6-test/gorepo ]; then
+  echo "STOP: ~/kirsch-m6-test/gorepo already exists; nothing was copied"
+else
+  cp -R testdata/repo-go-module ~/kirsch-m6-test/gorepo
+  git -C ~/kirsch-m6-test/gorepo init -q
+  git -C ~/kirsch-m6-test/gorepo add .
+  git -C ~/kirsch-m6-test/gorepo commit -q -m "Initial commit"
+fi
 ```
+
+Expected: no `STOP` line on a first run. If `STOP` shows, the folder is left from an
+earlier run: use it as it is (step 21 puts it back to its committed state), or, if you
+want a fresh copy, check the path and delete that one folder yourself, then run the block
+again. This file never deletes it for you.
+
+**Sessions start fresh.** Started plainly, Kirsch resumes the last session for the folder
+it runs in, and a resumed session brings its earlier token totals with it. So every step
+that reads token figures or counts turns starts with `--new`, and `resume` is used only
+where a step is about resuming.
+
+**The quota ledger is shared.** Every model call is recorded in the ledger
+(`quota.jsonl` in `~/kirsch-m6-test/data`) under its endpoint name, whether or not a quota
+is set, and the ledger is not per folder. Any step that reads quota figures therefore works
+from a before and an after figure.
 
 **Config files.** Every step that needs a config writes the whole file again, with
 `cat >`, so no step depends on what an earlier one left. Each file starts with the same
@@ -142,10 +164,11 @@ Expected:
 
 - [ ] m7-d10 step 1: the `lmstudio` row is in `kirsch models`, and the doctor `model` line names `endpoint lmstudio`.
 
-**m7-d10 step 2 — The recipe answers a turn.** Run:
+**m7-d10 step 2 — The recipe answers a turn.** Run (`--new` starts a fresh session, so
+the token figures below count this step only):
 
 ```bash
-cd ~/kirsch-m6-test/repo && "$KIRSCH_BIN"
+cd ~/kirsch-m6-test/repo && "$KIRSCH_BIN" --new
 ```
 
 Type `Say hello in one short sentence.` and press Enter. Then type `/status` and press
@@ -209,10 +232,11 @@ off in this recipe.
 
 - [ ] m7-d10 step 4: the `ollama` row is in `kirsch models`.
 
-**m7-d10 step 5 — The recipe answers a turn.** Run:
+**m7-d10 step 5 — The recipe answers a turn.** Run (`--new`, so the token counts are
+this step's alone):
 
 ```bash
-cd ~/kirsch-m6-test/repo && "$KIRSCH_BIN"
+cd ~/kirsch-m6-test/repo && "$KIRSCH_BIN" --new
 ```
 
 Type `Say hello in one short sentence.` and press Enter. Then `/status`, then `/quit`.
@@ -259,10 +283,11 @@ table and marked unverified, so `(unverified)` is correct.
 
 - [ ] m7-d10 step 6: the `opencode-chat` row reads `minimax-m3.1-flash`, `1000000`, `131072`, `per_token (unverified)`.
 
-**m7-d10 step 7 — The recipe answers a turn.** Run:
+**m7-d10 step 7 — The recipe answers a turn.** Run (`--new`, so the token counts are
+this step's alone):
 
 ```bash
-cd ~/kirsch-m6-test/repo && "$KIRSCH_BIN"
+cd ~/kirsch-m6-test/repo && "$KIRSCH_BIN" --new
 ```
 
 Type `Say hello in one short sentence.` and press Enter. Then `/status`, then `/quit`.
@@ -382,7 +407,7 @@ the network off before going on.
 **m7-d11 step 4 — Start offline.** Run:
 
 ```bash
-cd ~/kirsch-m6-test/gorepo && "$KIRSCH_BIN" --offline
+cd ~/kirsch-m6-test/gorepo && "$KIRSCH_BIN" --offline --new
 ```
 
 Expected: the screen opens with no error. The status bar shows the word `offline`; it
@@ -457,8 +482,8 @@ cd ~/kirsch-m6-test/gorepo && "$KIRSCH_BIN" resume --offline
 
 Expected: the `/status` notice names `endpoint local` and `base_url 127.0.0.1`. After
 `resume`, the earlier conversation is in the transcript (the read card, the patch card,
-your messages) and the status bar shows `offline` (text not confirmed in code: the
-wording of any resume notice). Send `Reply with the word ready.` and a reply arrives.
+your messages; text not confirmed in code: what the resumed transcript shows after a
+`/compact`, and the wording of any resume notice) and the status bar shows `offline`. Send `Reply with the word ready.` and a reply arrives.
 No message in the whole walk mentioned the network or a refused connection. Type
 `/quit`.
 
@@ -538,8 +563,11 @@ cat > ~/kirsch-m6-test/config/kirsch/config.toml <<'EOF'
 [session]
 storage_dir = "~/kirsch-m6-test/data"
 EOF
-cd ~/kirsch-m6-test/repo && "$KIRSCH_BIN" --model anthropic
+cd ~/kirsch-m6-test/repo && "$KIRSCH_BIN" --model anthropic --new
 ```
+
+`--new` matters here: on a resumed session the first Anthropic call would not be the
+session's first, and its cache write would be counted as waste.
 
 Send these three messages, one at a time, waiting for each reply:
 
@@ -580,7 +608,13 @@ The box: OpenCode Go weekly cap configured; gauge appears; `kirsch usage` matche
 session totals.
 
 The limit in the step is a number for the test. If you know your plan's real weekly
-cap, use it. Use a terminal at least 100 columns wide: a narrow bar drops the gauge.
+cap, use it. Use a wide Terminal window: on a narrow status bar the gauge shrinks to
+`q <N>%` and then drops (the width is not a fixed number in the code). If you see
+`q <N>%` instead of `quota 7d <N>%`, widen the window.
+
+The ledger already holds the calls of earlier steps, and the `opencode-chat` endpoint of
+the recipe steps wrote to it. So this box uses an endpoint name used nowhere else,
+`opencode-gauge`, and compares figures from before and after. Run twice, it still holds.
 
 **m7-d11 step 15 — The gauge appears.** Run:
 
@@ -590,28 +624,40 @@ cat > ~/kirsch-m6-test/config/kirsch/config.toml <<'EOF'
 [session]
 storage_dir = "~/kirsch-m6-test/data"
 
-[provider.opencode-chat]
+[provider.opencode-gauge]
 api = "openai-chat"
 base_url = "https://opencode.ai/inference/go/v1"
 auth = "bearer"
 api_key_env = "OPENCODE_API_KEY"
 model = "minimax-m3.1-flash"
 
-[[provider.opencode-chat.quota]]
+[[provider.opencode-gauge.quota]]
 window = "7d"
 unit = "tokens"
 limit = 100000
 
 [models]
-main = "opencode-chat"
+main = "opencode-gauge"
 EOF
-cd ~/kirsch-m6-test/repo && "$KIRSCH_BIN"
+cd ~/kirsch-m6-test/repo && "$KIRSCH_BIN" usage
+```
+
+Expected: a table with three rows for `opencode-gauge` (WINDOW `5h`, `7d`, `month`); the
+`7d` QUOTA cell reads `100000 tokens (<N>%)`, the others `-`. On a first run the TOKENS
+and REQUESTS cells are 0, and `<N>` is 0. Other endpoints from earlier steps may have rows
+too; ignore them. Write down the `7d` TOKENS figure: `before ____`.
+
+Then start a fresh session:
+
+```bash
+cd ~/kirsch-m6-test/repo && "$KIRSCH_BIN" --new
 ```
 
 Expected: before you type anything, the right of the status bar shows the gauge
-`quota 7d 0%`.
+`quota 7d <N>%`, with `<N>` the same percent as in the QUOTA cell above (`0` on a first
+run).
 
-- [ ] m7-d11 step 15: the status bar shows `quota 7d 0%` at start.
+- [ ] m7-d11 step 15: `kirsch usage` listed `opencode-gauge` with the 7d quota, the `7d` TOKENS figure is written down, and the status bar shows `quota 7d <N>%` with the same percent at start.
 
 **m7-d11 step 16 — The gauge moves, and `/status` has a `quota` part.** Send these two
 messages, one at a time, waiting for each reply:
@@ -626,14 +672,17 @@ Then type `/status` and press Enter. Write down the three figures you read:
 
 Expected:
 
-- The gauge now reads `quota 7d <N>%` with N above 0 and below 80 (muted, not coloured).
+- The gauge reads `quota 7d <N>%`, at or above the percent it showed at start. While
+  `<N>` is below 80 it is muted, not coloured.
 - `/status` has a `quota` part of the form `quota 7d <used> of 100000 tokens (<N>%)`.
-  `<used>` equals the three `tokens` figures added together, in + out + cache, and `<N>`
-  is the gauge's percent.
+  `<used>` equals `before` (step 15) plus the three `tokens` figures added together,
+  in + out + cache (the tokens figures count this session only, because of `--new`), and
+  `<N>` is the gauge's percent. On a first run `before` is 0, so `<used>` equals in + out +
+  cache.
 
-Then type `/quit`.
+Write down `<used>`. Then type `/quit`.
 
-- [ ] m7-d11 step 16: the gauge rose above 0%, and the `/status` `quota` part shows a `<used>` equal to in + out + cache from the same notice.
+- [ ] m7-d11 step 16: the gauge shows the same percent as the `/status` `quota` part, and `<used>` equals `before` plus in + out + cache from the same notice.
 
 **m7-d11 step 17 — `kirsch usage` matches.** Run:
 
@@ -641,21 +690,24 @@ Then type `/quit`.
 cd ~/kirsch-m6-test/repo && "$KIRSCH_BIN" usage
 ```
 
-Expected: a table with the header `ENDPOINT  WINDOW  TOKENS  REQUESTS  QUOTA` and three
-rows for `opencode-chat`, with WINDOW `5h`, `7d` and `month`.
+Expected: a table with the header `ENDPOINT  WINDOW  TOKENS  REQUESTS  QUOTA`. It lists
+every endpoint in the ledger; read the three rows for `opencode-gauge`, with WINDOW
+`5h`, `7d` and `month`.
 
-- All three TOKENS cells equal the `<used>` figure from step 16 (this test folder has
-  seen no other calls). If the Mac clock crossed into a new calendar month during the
-  run, the `month` row alone may differ.
-- REQUESTS is the number of model calls: at least 2, and more when a reply took a tool
-  round. It has no counterpart in `/status`.
+- The `7d` TOKENS cell equals the `<used>` figure from step 16. The `5h` and `month`
+  cells each rose, compared with step 15, by the session total (in + out + cache); on a
+  first run `before` is 0, so all three equal `<used>`. If the Mac clock crossed into a
+  new calendar month during the run, the `month` row alone may differ.
+- REQUESTS rose by the number of model calls in the session: at least 2, and more when a
+  reply took a tool round. It has no counterpart in `/status`.
 - The QUOTA cell is `-` on the `5h` and `month` rows, and on the `7d` row it reads
   `100000 tokens (<N>%)` with the same percent as the gauge.
 - Below the table, a line starting `Lifetime, all endpoints (usage.json): <N> tokens
-  (input <N>, output <N>, cache read <N>, cache write <N>), cost $<x.xxxx>`, whose first
-  figure again equals `<used>`.
+  (input <N>, output <N>, cache read <N>, cache write <N>), cost $<x.xxxx>`. It covers
+  every endpoint and every session in the test data folder, so it is not compared with
+  `<used>`; it only has to print.
 
-- [ ] m7-d11 step 17: the `5h` and `7d` rows show TOKENS equal to the session total, the `7d` QUOTA cell reads `100000 tokens (<N>%)`, and the lifetime line shows the same total.
+- [ ] m7-d11 step 17: the `7d` row shows TOKENS equal to `<used>`, the `5h` and `month` rows rose by the session total, the `7d` QUOTA cell reads `100000 tokens (<N>%)`, and the lifetime line printed.
 
 ---
 
@@ -699,14 +751,16 @@ model = "minimax-m3.1-flash"
 [models]
 main = "local"
 EOF
+unset OPENCODE_API_KEY ANTHROPIC_API_KEY
 curl -sS -m 5 -o /dev/null https://opencode.ai; echo "exit $?"
 curl -sS -m 5 -o /dev/null http://127.0.0.1:1234/v1/models; echo "exit $?"
 ```
 
-Replace the `qwen/qwen3.5-9b` id with the one you loaded, as before. Expected: the first
-curl fails (for example `Could not resolve host`, exit 6, 7 or 28) and the second prints
-`exit 0`: the machine is cut off from the outside, and LM Studio still answers on
-loopback. This config also holds the remote gateway endpoint, with a key not set.
+Replace the `qwen/qwen3.5-9b` id with the one you loaded, as before. The `unset` line
+clears the keys entered in boxes 4 and 5, so the gateway endpoint in this config has no
+key. Expected: the first curl fails (for example `Could not resolve host`, exit 6, 7 or
+28) and the second prints `exit 0`: the machine is cut off from the outside, and LM
+Studio still answers on loopback.
 
 - [ ] m7-d11 step 18: the cable is out and Wi-Fi is off, the first curl failed and the loopback curl printed `exit 0`.
 
@@ -734,20 +788,23 @@ Expected:
 cd ~/kirsch-m6-test/gorepo && "$KIRSCH_BIN" --offline --model opencode-chat; echo "exit $?"
 ```
 
-Expected: no screen opens, and the Terminal prints `kirsch: offline: --model names
-"opencode-chat", which offline mode refuses (base_url host must be "localhost" in
-lowercase or a loopback address)`, then `exit 1`.
+Expected: no screen opens, and the Terminal prints `kirsch: --model: offline: --model
+names "opencode-chat", which offline mode refuses (base_url host must be "localhost" in
+lowercase or a loopback address)`, then `exit 1`. The `--model:` prefix is there because
+the refusal comes from the `--model` check, which runs before the offline check of the
+configured roles.
 
-- [ ] m7-d11 step 20: `--offline --model opencode-chat` was refused with the line above and exit 1.
+- [ ] m7-d11 step 20: `--offline --model opencode-chat` was refused with the line above (starting `kirsch: --model: offline:`) and exit 1.
 
 **m7-d11 step 21 — Work a task.** Run:
 
 ```bash
 cd ~/kirsch-m6-test/gorepo && git checkout -q -- . && git clean -n
-cd ~/kirsch-m6-test/gorepo && "$KIRSCH_BIN" --offline
+cd ~/kirsch-m6-test/gorepo && "$KIRSCH_BIN" --offline --new
 ```
 
-The first line puts the practice repository back as it was committed, then lists
+`--new` starts a fresh session, so the session of box 2 is not resumed and the turn count
+below starts at zero. The first line puts the practice repository back as it was committed, then lists
 (without deleting) any untracked file left by the earlier box; delete such a file by
 hand if the list is not empty. Then, in Kirsch, send each message and wait for the reply:
 
@@ -831,11 +888,13 @@ cd ~/kirsch-m6-test/repo && "$KIRSCH_BIN" doctor
 
 Sourcing the script writes the base config again, so no `[models]` table or endpoint
 from an earlier step remains. Write down the commit id that `git rev-parse HEAD` prints:
-it is the commit the tag goes on.
+it is the commit the smoke is run on. The tag may go on a later commit that holds the
+release preparation (step 28); if it does, the smoke is run again on the tagged commit
+(step 29 says when), or you accept the earlier run in your Notes.
 
 Expected: `git status --short` lists nothing, or only files under `plan/testing/`. The
-`--version` line is `kirsch` followed by the build's version (text not confirmed in
-code: the string depends on how the binary was built). The doctor `model` line reads
+`--version` line is `kirsch <version>` (the format is in the code, `kirsch %s`; the
+version string depends on how the binary was built). The doctor `model` line reads
 `ok  model: endpoint opencode, model minimax-m3: context window 512000 tokens`.
 
 - [ ] m7-d11 step 25: the commit id is written down, the tree is clean, and the doctor `model` line names `endpoint opencode, model minimax-m3`.
@@ -858,10 +917,14 @@ with `No API key found.` and spends nothing. A failure prints each failed check 
 
 ```bash
 unset OPENCODE_API_KEY ANTHROPIC_API_KEY KIRSCH_OPENCODE_API_KEY KIRSCH_ANTHROPIC_API_KEY
-printenv OPENCODE_API_KEY ANTHROPIC_API_KEY; echo "exit $?"
+for v in OPENCODE_API_KEY ANTHROPIC_API_KEY KIRSCH_OPENCODE_API_KEY KIRSCH_ANTHROPIC_API_KEY; do
+  printenv "$v" > /dev/null && echo "$v is still set"
+done
+echo "check done"
 ```
 
-Expected: no key text, then `exit 1` (`printenv` exits 1 when a variable is not set).
+Expected: only `check done`. A line ending `is still set` names a variable that is
+still exported; no key value is ever printed.
 
 - [ ] m7-d11 step 27: no key variable is set in this Terminal.
 
@@ -876,13 +939,26 @@ workflow. Agents cannot push tags or publish the wiki; both are the operator's. 
 push the tag until every step above is ticked in your copy.
 
 The release workflow fails a tag whose commit is not on `main`
-(`.github/workflows/release.yml`, step "tagged commit is on main"). The version files
-(`package.json`, which reads `0.2.2-dev` today, and the `[Unreleased]` heading of
-`CHANGELOG.md`) are not checked by this checklist; Milestone 6's close did that in its
-own mission and PR (`plan/PROGRESS.md`), and the same is assumed here. Confirm they are
-done before step 29.
+(`.github/workflows/release.yml`, step "tagged commit is on main"). This checklist does
+not make the release-preparation change; step 28 only confirms it is merged.
 
-**m7-d11 step 28 — The commit is on `main` and CI is green.** Run:
+**m7-d11 step 28 — The release preparation is merged.** Not done by this checklist: it is
+a change the crew prepares and the operator merges, and it is a gate before the tag. Today
+`package.json` reads `0.2.2-dev`, `CHANGELOG.md` has only `[Unreleased]`, and
+`doc/wiki/Home.md` still describes v0.2.1 and pins the v0.2.1 download. Check on `main`
+that:
+
+- `package.json` reads `0.3.0`;
+- `CHANGELOG.md` has a `[0.3.0]` section;
+- `doc/wiki/Home.md` names v0.3.0 and pins the v0.3.0 download.
+
+Expected: all three hold on `origin/main` after `git fetch origin` (open each file on
+`origin/main`, for example `git show origin/main:package.json`). If any does not, stop:
+the tag waits until the change is merged.
+
+- [ ] m7-d11 step 28: the release-prep change is merged to `main`: version `0.3.0`, a `[0.3.0]` CHANGELOG section, and the wiki Home page for v0.3.0.
+
+**m7-d11 step 29 — The commit is on `main` and CI is green.** Run:
 
 ```bash
 cd <kirsch folder>
@@ -891,34 +967,36 @@ git rev-parse origin/main
 gh run list --branch main --limit 3
 ```
 
-Expected: `origin/main` is the commit id you wrote down in step 25, or a later commit that
-holds only version and tracker changes; if it is a later commit, write its id down and
-use it from here. The newest `CI` run for that commit shows `completed` and `success`.
+Expected: `origin/main` is the commit id you wrote down in step 25, or a later commit (the
+release preparation of step 28, or other merged changes). Write down the id of the commit
+the tag will go on. If it is not the commit of step 25, the live smoke (steps 25 and 26)
+has not run on it: run both again on that commit, or write in your Notes that you accept
+the earlier run. The newest `CI` run for that commit shows `completed` and `success`.
 
-- [ ] m7-d11 step 28: the tag commit is on `main`, and its CI run is green.
+- [ ] m7-d11 step 29: the tag commit is on `main`, its CI run is green, and the live smoke has run on it or the earlier run is accepted in the Notes.
 
-**m7-d11 step 29 — Tag `v0.3.0`.** ONE-WAY. Run, with the commit id you chose in step 28:
+**m7-d11 step 30 — Tag `v0.3.0`.** ONE-WAY. Run, with the commit id you chose in step 29:
 
 ```bash
 cd <kirsch folder>
 git tag -a v0.3.0 -m "Kirsch v0.3.0" <commit id>
 git push origin v0.3.0
-gh run list --workflow release --limit 1
+gh run list --workflow release.yml --limit 1
 ```
 
 Expected: the tag is pushed, and a `Release` run starts. When it finishes it shows
 `completed` and `success`, and `gh release view v0.3.0` lists the archives and the
 checksums file.
 
-- [ ] m7-d11 step 29: the tag `v0.3.0` is pushed, and the `Release` run succeeded.
+- [ ] m7-d11 step 30: the tag `v0.3.0` is pushed, and the `Release` run succeeded.
 
-**m7-d11 step 30 — Publish the wiki.** `doc/wiki/Home.md` changed in the m7-d10 mission.
+**m7-d11 step 31 — Publish the wiki.** `doc/wiki/Home.md` changed in the m7-d10 mission.
 Publish the pages in `doc/wiki/` (`Home.md`, `Configuration.md`, `Command-approvals.md`,
 `Patch-approval.md`) to the GitHub wiki, as for v0.2.1.
 
 Expected: the wiki's Home page names `v0.3.0` as the current version (text not confirmed
 in code: it is page text, so read the page).
 
-- [ ] m7-d11 step 30: the wiki is published, and its Home page names `v0.3.0`.
+- [ ] m7-d11 step 31: the wiki is published, and its Home page names `v0.3.0`.
 
 When this section is done, tell the crew, who record the close in `plan/PROGRESS.md`.
