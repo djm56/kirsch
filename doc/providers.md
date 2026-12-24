@@ -6,10 +6,10 @@ you switch models during a session.
 
 > **What this page covers.** Endpoints, the two wire formats and what each request
 > looks like, the model catalog, the three roles and the fallback list, `/model`
-> switching, recipes for LM Studio, Ollama and a Chat-format gateway, offline mode,
-> and the data-flow notice for each host. Every key is listed in
-> [Configuration](configuration.md#key-reference). This page does not repeat that
-> reference.
+> switching, recipes for LM Studio, Ollama (not yet checked against a live server)
+> and a Chat-format gateway, offline mode, and the data-flow notice for each host.
+> Every key is listed in [Configuration](configuration.md#key-reference). This page
+> does not repeat that reference.
 
 Kirsch speaks two wire formats. Each endpoint picks one with its `api` key:
 

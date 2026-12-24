@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Development builds report `0.3.1-dev`.** A build with no release stamp now reports `0.3.1-dev`, the version after v0.3.0. A build from a release tag is unchanged.
+
 ## [0.3.0] — 2026-12-24
 
 ### Added
