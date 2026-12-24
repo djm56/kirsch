@@ -198,10 +198,38 @@ type SessionUsageMsg struct {
 	ModelKnown bool
 }
 
+// QuotaGauge is the status bar's quota gauge (m7-d9): the fullest of the main
+// endpoint's quotas. internal/app computes it from the quota ledger and the
+// config; internal/tui only draws it, so it carries plain values. The zero value
+// is no gauge.
+//
+// The status bar draws it on the right, after any warnings: "quota 7d 82%", or
+// "over quota 7d 112%" at 100% or more. Percent below 80 is muted, 80 to 99 is the
+// warning style and 100 and above the error style; the words carry the state when
+// colour is off. When the full text cannot fit beside the narrowest left rung it is
+// the short form "q 82%" or "over 112%", and it is never drawn cut. It never blocks
+// a request.
+type QuotaGauge struct {
+	Show    bool   // false draws nothing: no quota on the main endpoint, or the ledger could not be read
+	Window  string // the fullest quota's window: "5h", "7d" or "month"
+	Percent int    // used as a whole percent of the limit, rounded down; can exceed 100
+}
+
+// QuotaGaugeMsg replaces the status bar's quota gauge. internal/app sends it after
+// each model call is recorded in the ledger, after a /model switch (or an agent
+// change that moves the main endpoint) and on resume, and only when the main
+// endpoint has a quota. The one after a /model switch or an agent change is read on
+// its own goroutine and queued behind the ModelChangedMsg. A ModelChangedMsg clears the gauge, so the one that follows
+// it is the new endpoint's.
+type QuotaGaugeMsg struct {
+	Gauge QuotaGauge
+}
+
 // ModelChangedMsg reports that the session now uses another main endpoint. The
 // status bar takes the endpoint name, the model id and the model's context
 // window from it, and derives the family from Model as New does. It carries
-// plain strings and an int so internal/tui imports no model package.
+// plain strings and an int so internal/tui imports no model package. It clears
+// the quota gauge, which belongs to the endpoint it replaces.
 type ModelChangedMsg struct {
 	Endpoint      string
 	Model         string
@@ -280,6 +308,7 @@ type StatusInfoMsg struct {
 	TokensOut          int    // cumulative output tokens for this session
 	TokensCache        int    // cumulative cache tokens (read + write) for this session
 	CacheWaste         string // the cache waste figure, already worded by the app ("$0.03 (3 calls)"); empty to omit it
+	Quota              string // the main endpoint's quotas, already worded by the app ("7d 2400000 of 10000000 tokens (24%)", joined by "; "); empty to omit it
 	CompactionPercent  int    // estimated budget consumption as a percentage, or -1 if not yet computed
 	ActiveGrants       int    // number of active session grants, or 0 if none
 	Budget             string // the budget line, already worded by the app; empty to omit it

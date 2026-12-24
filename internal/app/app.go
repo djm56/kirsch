@@ -559,6 +559,48 @@ type App struct {
 	// sendFn overrides delivery. Tests set it; production leaves it nil and
 	// goes through program.Send.
 	sendFn func(any)
+	// quotaReadHook, when set, is called by mainQuotaUse just before it reads the
+	// quota ledger. Tests set it to hold a read where it is, to show which goroutine
+	// made it; production leaves it nil. A test sets it before the read it means to
+	// hold starts, and does not change it while a read is running: it is read
+	// without a lock.
+	quotaReadHook func()
+	// quotaQueueHook, when set, is called by sendQuotaGaugeAsync's goroutine after
+	// it has checked that main is still the endpoint and before it queues the gauge,
+	// with gaugeMu held. Tests set it to hold that step open; production leaves it
+	// nil. The same rule as quotaReadHook applies to setting it.
+	quotaQueueHook func()
+	// gaugeMu makes "main moved, and its clear was queued" one step against "main is
+	// still this endpoint, and its gauge was queued" (sendQuotaGaugeAsync). The three
+	// places that move main while the TUI is running (setMain, SetAgent and the
+	// profile reload, LoadProfiles) hold it from the change to the queueing of their
+	// ModelChangedMsg. It is not opMu: a switch only tries opMu, so a goroutine
+	// holding it would make /model answer "busy", and compaction and NewSession hold
+	// it for long.
+	//
+	// What runs while it is held is not all in-memory work, and some of it can wait:
+	//   - the session-store writes RecordModelChanged (setMain) and recordAgentChange
+	//     (SetAgent, LoadProfiles), which post a line on the store's channel, a send
+	//     that can block when the writer is behind (session.Store.postLine);
+	//   - clearGrantsIfAny -> ClearGrants -> flushStore (SetAgent, LoadProfiles),
+	//     which is an fsync;
+	//   - the append to the outbox, which does not block.
+	// A switch is rare and on the user's say-so, so a wait there delays only another
+	// switch and the one gauge goroutine, which take gaugeMu too. Nothing that a turn
+	// or the TUI's drawing needs waits on it.
+	//
+	// Three paths move main without it: ResumeLastSession (restoreMainChoice,
+	// restoreAgentChoice), SetStartupAgent and SetStartupMainEndpoint (--model, called
+	// at cmd/kirsch/main.go:350). All are called from start-up (cmd/kirsch/main.go,
+	// before p.Run()), before the TUI takes input, when no switch has run and so
+	// no gauge goroutine exists. The resume reads its own gauge in line, not on a
+	// goroutine, and queues it after its own ModelChangedMsg, so there is no stale
+	// read for it to race.
+	//
+	// Lock order: opMu (a switch only tries it) before gaugeMu, and gaugeMu before mu
+	// and storeMu. No path takes gaugeMu while holding mu or storeMu, so there is no
+	// cycle.
+	gaugeMu sync.Mutex
 	// out is the queue every message for the TUI goes through, in the order it
 	// was enqueued (see outbox).
 	out outbox
@@ -1682,6 +1724,13 @@ func (a *App) NewSession(getenv func(string) string) error {
 	if a.patchLevel.Load() != levelBefore {
 		a.sendAsyncSequenceFenced(a.currentGen(), []tea.Msg{a.patchLevelChangedMsg()})
 	}
+	// A gauge read for the old session and still in flight is dropped by the fence
+	// above, and a ModelChangedMsg that was delivered before it may have cleared the
+	// bar. The ledger is shared by every session, so the main endpoint's gauge is
+	// the same in the new one: send it again, fenced to the new generation. It is
+	// read on its own goroutine, so /new does not wait on the ledger, and nothing is
+	// sent when main has no quota.
+	a.sendQuotaGaugeAsync(a.currentGen(), a.mainEndpoint())
 
 	// C52: a fresh provider session id, so the provider sees a new conversation.
 	// No race with a turn reading it: opMu is held and the old turn has finished.
@@ -1775,7 +1824,8 @@ func (a *App) installSession(store *session.Store, layout *session.Layout, sessi
 // It also seeds the session totals from the log's usage events
 // (session.LoadUsageTotals), prices the summed tokens at the current model, and
 // sends a SessionUsageMsg after the transcript. On a load error the totals stay
-// zero and the zero-total message is still sent.
+// zero and the zero-total message is still sent. When the main endpoint has a
+// quota, a QuotaGaugeMsg follows, read from the quota ledger.
 //
 // If the workspace has no recorded session, it returns session.ErrNoSession so
 // the caller can fall back to a fresh session. After Close it returns
@@ -1911,6 +1961,9 @@ func (a *App) ResumeLastSession() error {
 		a.sessionTokensRead, a.sessionTokensWrite,
 		a.sessionCostUSD, a.lookupModel(modelID),
 	))
+	// The quota gauge for the endpoint now in use, after any ModelChangedMsg above
+	// (which clears it). storeMu is held, so the layout's root is passed in.
+	msgs = append(msgs, a.quotaGaugeMsgs(layout.Root)...)
 	a.sendAsyncSequence(msgs)
 	return nil
 }
@@ -2409,6 +2462,13 @@ func (a *App) setMain(name, modelID string) error {
 		return nil
 	}
 
+	// gaugeMu is held from the change of main to the queueing of the clear below, so
+	// a quota read still in flight for the old endpoint (sendQuotaGaugeAsync) either
+	// queues its gauge before the clear, which then wipes it, or sees the new main
+	// and drops it. Nothing between the two can queue a stale gauge after the clear.
+	a.gaugeMu.Lock()
+	defer a.gaugeMu.Unlock()
+
 	a.mu.Lock()
 	if a.compacting || a.turnsLive > 0 {
 		a.mu.Unlock()
@@ -2430,8 +2490,53 @@ func (a *App) setMain(name, modelID string) error {
 	}
 	// opMu is held, so NewSession cannot bump the generation under us: the
 	// message is fenced to the generation read here.
-	a.sendAsyncSequenceFenced(a.currentGen(), []tea.Msg{a.modelChangedMsg(name), a.onboardingRefreshMsg(name)})
+	// The quota gauge follows the model change: the TUI clears the old endpoint's
+	// on ModelChangedMsg, and the new endpoint's is sent when it has a quota. The
+	// ledger is read on a goroutine of its own, not here: this runs on the TUI's
+	// update loop, and the read scans the whole file. The gauge is queued behind
+	// the messages below, so it arrives after the clear.
+	gen := a.currentGen()
+	a.sendAsyncSequenceFenced(gen, []tea.Msg{a.modelChangedMsg(name), a.onboardingRefreshMsg(name)})
+	a.sendQuotaGaugeAsync(gen, name)
 	return nil
+}
+
+// sendQuotaGaugeAsync reads the quota ledger on a new goroutine and queues the
+// resulting gauge, fenced to gen, for the status bar. It returns at once and never
+// blocks on the ledger, so a caller on the TUI's update loop (/model, an agent
+// switch) may call it. The caller queues its ModelChangedMsg first: the outbox is
+// in order, so the gauge, queued after the read, arrives after the clear.
+//
+// endpoint is the main endpoint the caller switched to, or is on. The quotas and
+// the use are read for endpoint itself, never for whatever main is when the read
+// starts, so the figures in the gauge always belong to endpoint (main may have gone
+// B, C, B again before the goroutine ran). If main has
+// changed by the time the read is done, the gauge is dropped: the later switch
+// queues its own clear, and this one would show the wrong endpoint's figure after
+// it. The check and the queueing are made under gaugeMu, which every switch holds
+// from the change of main to the queueing of its clear, so no switch falls between
+// them: the gauge is queued either before that switch's clear (which wipes it) or
+// not at all. The later switch's own call to this function then sends the right
+// gauge, or nothing when that endpoint has no quota, and then the clear leaves the
+// bar with no gauge, which is right.
+//
+// A main endpoint with no quota sends nothing (see quotaGaugeMsgs).
+func (a *App) sendQuotaGaugeAsync(gen uint64, endpoint string) {
+	go func() {
+		msgs := a.quotaGaugeMsgsNow(endpoint)
+		if len(msgs) == 0 {
+			return
+		}
+		a.gaugeMu.Lock()
+		defer a.gaugeMu.Unlock()
+		if a.mainEndpoint() != endpoint {
+			return
+		}
+		if a.quotaQueueHook != nil {
+			a.quotaQueueHook()
+		}
+		a.sendAsyncSequenceFenced(gen, msgs)
+	}()
 }
 
 // modelChangedMsg builds the status-bar update for endpoint name: the model it
@@ -2549,7 +2654,15 @@ func (a *App) ActiveModelInfo() tui.Status {
 		return tui.Status{Offline: a.cfg.Provider.Offline}
 	}
 	info := a.lookupModel(ep.Model)
-	return tui.Status{Endpoint: epName, Model: info.ID, ContextWindow: info.ContextWindow, Agent: a.agentName(), Patches: a.patchLevelStatus(), Offline: a.cfg.Provider.Offline}
+	st := tui.Status{Endpoint: epName, Model: info.ID, ContextWindow: info.ContextWindow, Agent: a.agentName(), Patches: a.patchLevelStatus(), Offline: a.cfg.Provider.Offline}
+	// The quota gauge at start, from the ledger (one read, only when the endpoint
+	// has a quota); later changes arrive as QuotaGaugeMsg.
+	if root, ok := a.quotaRoot(); ok {
+		if g, relevant := a.quotaGaugeFor(root); relevant {
+			st.Quota = g
+		}
+	}
+	return st
 }
 
 // StatusInfo returns the plain facts the /status command needs. It never
@@ -2631,6 +2744,7 @@ func (a *App) StatusInfo(getenv func(string) string) tui.StatusInfoMsg {
 		TokensOut:          tokensOut,
 		TokensCache:        tokensCache,
 		CacheWaste:         cacheWaste,
+		Quota:              a.quotaStatusLine(),
 		CompactionPercent:  compactionPct,
 		ActiveGrants:       grantsCount,
 		Budget:             budget,
@@ -3339,6 +3453,7 @@ func (a *App) RunTurn(ag *agent.Agent, conv *agent.Conversation, userText string
 			// Record before the switch: the summary call is billed whether or
 			// not the compaction was applied.
 			a.recordCompactionUsage(gen, comp, answeredModel(target.model, target.modelID))
+			a.recordCompactionQuota(gen, comp, target)
 			switch {
 			case errors.Is(err, context.Canceled):
 				// Cancelled: runCompaction returned before touching conv or
@@ -3404,10 +3519,21 @@ func (a *App) RunTurn(ag *agent.Agent, conv *agent.Conversation, userText string
 		}
 
 		var cutOff cutOffTracker
+		mainName := a.mainEndpoint()
 		emit := func(ev agent.Event) {
 			// One call per event: the event's messages enter the outbox
 			// together and in order, behind everything sent before them.
 			a.sendAsyncSequenceFenced(gen, a.turnEventMsgs(ev, &textBlock, &thinkingBlock, callIDs, answeredModel(ag.Model, compParams.modelID), &cutOff, ag.MaxTokens))
+			// The quota ledger comes after the event is queued, so the append
+			// does not hold up the usage display. It does run on this turn
+			// goroutine, after the call's stream has ended: under lock contention
+			// it can delay the turn's next step (a tool run, the next model
+			// request or the turn's end) by up to about 1s. The call is counted
+			// against the endpoint that served it: main, or the fallback when
+			// main failed.
+			if ev.Type == agent.EventUsage && ev.Usage != nil {
+				a.recordQuotaCall(gen, *ev.Usage, answeredEndpoint(ag.Model, mainName))
+			}
 		}
 
 		err := ag.Turn(ctx, conv, userText, emit)
@@ -3473,6 +3599,20 @@ func (a *App) recordCompactionUsage(gen uint64, comp *session.Compaction, modelI
 	}
 	a.recordUsageCall(comp.Usage, modelID, true)
 	a.sendAsyncSequenceFenced(gen, []tea.Msg{a.buildSessionUsageMsg(modelID)})
+}
+
+// recordCompactionQuota appends a compaction's summary call to the quota ledger,
+// under the endpoint that served it: target.endpoint, the compact endpoint or main,
+// or main's fallback when main failed and the fallback answered. Like
+// recordCompactionUsage it records whenever the call reported usage, whether or not
+// the compaction was applied, and records nothing for a nil comp or an all-zero
+// Usage. The status bar's quota gauge is refreshed after it, as recordQuotaCall
+// does, fenced to gen.
+func (a *App) recordCompactionQuota(gen uint64, comp *session.Compaction, target compactTarget) {
+	if comp == nil || !comp.Usage.Nonzero() {
+		return
+	}
+	a.recordQuotaCall(gen, comp.Usage, answeredEndpoint(target.model, target.endpoint))
 }
 
 // buildSessionUsageMsg builds a SessionUsageMsg from the current session totals.
@@ -4118,6 +4258,7 @@ func (a *App) ResolveToolApproval(id int64, decision policy.Decision) {
 type compactTarget struct {
 	model     agent.Model // the model that takes the summary request
 	modelID   string      // its configured model id, for the catalog and pricing
+	endpoint  string      // the endpoint model was built for, for the quota ledger; main's name when it is main
 	maxTokens int         // the output cap of the summary request
 	// notice is the transcript notice to send before the summary request, or
 	// empty. It is set only when the compact endpoint was passed over for main.
@@ -4265,6 +4406,7 @@ func (a *App) resolveCompaction(getenv func(string) string, mainModel agent.Mode
 		maxTokens: min(a.modelInfo(mainID).MaxOutput, outputReserve),
 	}
 	name, main := a.compactEndpoint()
+	onMain.endpoint = main
 	if name == main {
 		return onMain
 	}
@@ -4286,7 +4428,7 @@ func (a *App) resolveCompaction(getenv func(string) string, mainModel agent.Mode
 		onMain.notice = fmt.Sprintf("compaction does not fit %s; compacting on %s", name, main)
 		return onMain
 	}
-	return compactTarget{model: pm, modelID: ep.Model, maxTokens: maxTokens}
+	return compactTarget{model: pm, modelID: ep.Model, endpoint: name, maxTokens: maxTokens}
 }
 
 // runCompaction summarises the middle of conv.Messages with one model call,
@@ -4392,6 +4534,227 @@ func answeredModel(m agent.Model, configured string) string {
 		return am.AnsweredModel()
 	}
 	return configured
+}
+
+// answeredEndpoint returns the name of the endpoint that served m's latest call,
+// for the quota ledger: m's AnsweredEndpoint when it has one and it is not empty,
+// so a call the fallback answered counts against the fallback, and configured
+// otherwise (a model that is not a providerModel, such as a test double).
+func answeredEndpoint(m agent.Model, configured string) string {
+	if am, ok := m.(interface{ AnsweredEndpoint() string }); ok {
+		if name := am.AnsweredEndpoint(); name != "" {
+			return name
+		}
+	}
+	return configured
+}
+
+// recordQuotaCall appends one model call to the quota ledger under endpoint, the
+// endpoint that actually served it. It runs on the turn goroutine after the call's
+// stream has ended and its usage event is queued. It never refuses or cancels a
+// request, but under lock contention the lock wait of session.AppendQuota (about
+// 1s, beside the same wait for usage.json) can delay the turn's next step: a tool
+// run, the next model request, or the turn's end.
+//
+// Every call that completed and reported usage is recorded whether or not a quota
+// is configured, so `kirsch usage` shows history from the first call. A call that
+// failed or was cancelled, or whose stream sent no usage event, is not recorded.
+// A usage event whose payload is all zeros is still recorded for a turn call (as
+// one request with no tokens); a compaction summary with all-zero usage is not
+// (see recordCompactionQuota). A write that fails is logged at Warn and dropped;
+// the turn is not affected. With no layout (no state root) or no endpoint name
+// nothing is written: an entry that no endpoint owns counts toward no quota.
+//
+// After the append it refreshes the status bar's quota gauge (see quotaGaugeMsgs),
+// as a message fenced to gen. That is one read of the ledger per recorded call, on
+// the same goroutine and only when the main endpoint has a quota; the render path
+// never reads the ledger.
+func (a *App) recordQuotaCall(gen uint64, usage agent.Usage, endpoint string) {
+	if endpoint == "" {
+		return
+	}
+	a.storeMu.Lock()
+	layout := a.layout
+	a.storeMu.Unlock()
+	if layout == nil {
+		return
+	}
+	now := time.Now().UTC()
+	err := session.AppendQuota(layout.Root, session.QuotaEntry{
+		Time:       now,
+		Endpoint:   endpoint,
+		Input:      int64(usage.InputTokens),
+		Output:     int64(usage.OutputTokens),
+		CacheRead:  int64(usage.CacheReadTokens),
+		CacheWrite: int64(usage.CacheWriteTokens),
+	}, now)
+	if err != nil {
+		a.log.Warn("quota ledger update failed", "error", err)
+	}
+	if msgs := a.quotaGaugeMsgs(layout.Root); len(msgs) > 0 {
+		a.sendAsyncSequenceFenced(gen, msgs)
+	}
+}
+
+// quotaUse is one quota of the main endpoint with what the endpoint has used in
+// its window.
+type quotaUse struct {
+	quota config.Quota
+	used  int64 // in the quota's unit
+	pct   int   // session.QuotaPercent(used, quota.Limit)
+}
+
+// mainQuotaUse reads the quota ledger under root once and returns the main
+// endpoint's quotas, in config order, each with its use now. It returns nil and no
+// error, without reading the file, when the main endpoint has no quota. A ledger
+// read error is returned as it is. It takes no storeMu, so ResumeLastSession can
+// call it.
+func (a *App) mainQuotaUse(root string) ([]quotaUse, error) {
+	return a.quotaUseFor(root, a.mainEndpoint())
+}
+
+// quotaUseFor is mainQuotaUse for a named endpoint: the quotas configured for
+// endpoint, in config order, each with that endpoint's use now. It does not look at
+// which endpoint is main, so a caller that read main earlier gets the figures for
+// the endpoint it meant, not for whatever main is by the time the read starts.
+func (a *App) quotaUseFor(root, endpoint string) ([]quotaUse, error) {
+	qs := a.cfg.Provider.QuotasFor(endpoint)
+	if len(qs) == 0 {
+		return nil, nil
+	}
+	now := time.Now()
+	// Entries older than the earliest window start are skipped without being fully
+	// decoded; every line of the file is still scanned (see session.readQuotaFile),
+	// so the cost grows with the size of the ledger, which the prune bounds to about
+	// a month of calls, not with the calls inside the windows.
+	since := now
+	for _, q := range qs {
+		start, err := session.QuotaWindowStart(q.Window, now, time.Local)
+		if err != nil {
+			return nil, err
+		}
+		if start.Before(since) {
+			since = start
+		}
+	}
+	if a.quotaReadHook != nil {
+		a.quotaReadHook()
+	}
+	entries, err := session.ReadQuota(root, since)
+	if err != nil {
+		return nil, err
+	}
+	uses := make([]quotaUse, 0, len(qs))
+	for _, q := range qs {
+		sum, err := session.SumQuota(entries, endpoint, q.Window, now, time.Local)
+		if err != nil {
+			return nil, err
+		}
+		used := sum.Of(q.Unit)
+		uses = append(uses, quotaUse{quota: q, used: used, pct: session.QuotaPercent(used, q.Limit)})
+	}
+	return uses, nil
+}
+
+// quotaGaugeFor builds the status bar's quota gauge for the main endpoint: the
+// fullest of its quotas (the highest percent; the first in config order on a tie).
+// relevant is false when the main endpoint has no quota, in which case nothing need
+// be sent. A ledger read error is logged at Warn and gives a hidden gauge with
+// relevant true, so a stale figure is replaced rather than left up. It never
+// blocks a request.
+func (a *App) quotaGaugeFor(root string) (g tui.QuotaGauge, relevant bool) {
+	return a.quotaGaugeForEndpoint(root, a.mainEndpoint())
+}
+
+// quotaGaugeForEndpoint is quotaGaugeFor for a named endpoint, with the same
+// results. It reads the quotas and the use of endpoint, whatever main is.
+func (a *App) quotaGaugeForEndpoint(root, endpoint string) (g tui.QuotaGauge, relevant bool) {
+	uses, err := a.quotaUseFor(root, endpoint)
+	if err != nil {
+		a.log.Warn("quota gauge: cannot read the quota ledger", "error", err)
+		return tui.QuotaGauge{}, true
+	}
+	if len(uses) == 0 {
+		return tui.QuotaGauge{}, false
+	}
+	best := uses[0]
+	for _, u := range uses[1:] {
+		if u.pct > best.pct {
+			best = u
+		}
+	}
+	return tui.QuotaGauge{Show: true, Window: best.quota.Window, Percent: best.pct}, true
+}
+
+// quotaGaugeMsgs is the QuotaGaugeMsg to send for the main endpoint, as a slice:
+// empty when the main endpoint has no quota, so a session with no quota sends
+// nothing. root is the state root the ledger is under.
+func (a *App) quotaGaugeMsgs(root string) []tea.Msg {
+	return a.quotaGaugeMsgsForEndpoint(root, a.mainEndpoint())
+}
+
+// quotaGaugeMsgsForEndpoint is quotaGaugeMsgs for a named endpoint: empty when
+// endpoint has no quota.
+func (a *App) quotaGaugeMsgsForEndpoint(root, endpoint string) []tea.Msg {
+	g, relevant := a.quotaGaugeForEndpoint(root, endpoint)
+	if !relevant {
+		return nil
+	}
+	return []tea.Msg{tui.QuotaGaugeMsg{Gauge: g}}
+}
+
+// quotaRoot returns the state root the quota ledger is under: the session layout's
+// root once a session exists, otherwise the one derived from the config. ok is
+// false when neither can be found. It takes storeMu, so a caller that holds it
+// passes its own layout's root to quotaGaugeMsgs instead.
+func (a *App) quotaRoot() (root string, ok bool) {
+	a.storeMu.Lock()
+	layout := a.layout
+	a.storeMu.Unlock()
+	if layout != nil {
+		return layout.Root, true
+	}
+	root, err := a.stateRoot()
+	if err != nil {
+		return "", false
+	}
+	return root, true
+}
+
+// quotaGaugeMsgsNow is quotaGaugeMsgsForEndpoint for the state root quotaRoot
+// finds.
+func (a *App) quotaGaugeMsgsNow(endpoint string) []tea.Msg {
+	root, ok := a.quotaRoot()
+	if !ok {
+		return nil
+	}
+	return a.quotaGaugeMsgsForEndpoint(root, endpoint)
+}
+
+// quotaStatusLine is the quota part of /status: for each quota of the main
+// endpoint, in config order, "<window> <used> of <limit> <unit> (<percent>%)", with
+// " over quota" added at 100% or more, joined by "; ". It is empty when the main
+// endpoint has no quota, or when the ledger cannot be read (logged at Warn), which
+// omits the part. It reads the ledger once.
+func (a *App) quotaStatusLine() string {
+	root, ok := a.quotaRoot()
+	if !ok {
+		return ""
+	}
+	uses, err := a.mainQuotaUse(root)
+	if err != nil {
+		a.log.Warn("/status: cannot read the quota ledger", "error", err)
+		return ""
+	}
+	parts := make([]string, 0, len(uses))
+	for _, u := range uses {
+		p := fmt.Sprintf("%s %d of %d %s (%d%%)", u.quota.Window, u.used, u.quota.Limit, u.quota.Unit, u.pct)
+		if u.pct >= 100 {
+			p += " over quota"
+		}
+		parts = append(parts, p)
+	}
+	return strings.Join(parts, "; ")
 }
 
 // attachFallback sets pm's fallback to the first usable [models].fallback entry
@@ -4579,6 +4942,7 @@ func (a *App) ManualCompact(getenv func(string) string) tui.ManualCompactMsg {
 	// Record before classifying the outcome: the summary call is billed whether
 	// or not the compaction was applied.
 	a.recordCompactionUsage(gen, comp, answeredModel(target.model, target.modelID))
+	a.recordCompactionQuota(gen, comp, target)
 	a.flushStore(gen, store)
 
 	switch {

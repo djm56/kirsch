@@ -192,7 +192,7 @@ the band relocates it rather than removing it.
 
 ```
 left   <endpoint>/<model> [· agent <name>] [· patches <level>] [· offline] · <state> · <tokens> [· <n grants>]
-right  [⚠ warnings]
+right  [⚠ warnings] [quota <window> <percent>%]
 ```
 
 - **Agent** is the active agent profile's name (m6-d13, amendment 112), shown as
@@ -202,6 +202,36 @@ right  [⚠ warnings]
   same word in UTF-8 and ASCII; only the bullet that joins it differs. It is a
   persistent condition like a warning, so no truncation step drops it: it stays on
   every rung, the family-only and bare-spinner ones included.
+- **Quota gauge** (m7-d9) is the last item of the right segment, after the warnings:
+  `quota 7d 82%`, the window and the percent used of the fullest of the main
+  endpoint's quotas. It is absent when the main endpoint has no quota, so every
+  other bar is unchanged, with one exception: the `context N% full` figure rule below
+  applies to every narrow bar, with or without a quota. From 100% it reads `over quota 7d 112%`, so the state is
+  in the words with colour off (§13). Below 80% it is `muted`, from 80% `warning`
+  and from 100% `error`; a percent above 999 reads `999%+`. It is drawn whole and
+  never cut. It is on the right with the warnings, so the left segment narrows to
+  make room, which makes the token count, grants and agent segments go sooner than
+  they would without it. The `context N% full` figure is not a warning and is never
+  drawn cut: when no left rung fits beside the right segment it is dropped whole
+  first, before the gauge or a warning gives way. This is on every narrow bar, with
+  a quota gauge or without one, so a bar with no quota that used to show the figure
+  cut at the row's end now shows it whole or not at all
+  (`TestStatusBarContextFigureYieldsWholeOrAbsent`,
+  `TestStatusBarContextFigureYieldsWholeOrAbsentWithoutQuota`).
+  When even the narrowest left rung does not fit beside the
+  rest of the right segment, the warnings outrank the gauge. The first of these that
+  fits is used: the full gauge and the whole warnings part; the short gauge,
+  `q 82%` (`over 112%` from 100%), and the whole warnings part; the short gauge and
+  the warnings part cut with `⋯`, which needs `⋯` and one more cell; and last no
+  gauge, with the warnings part cut with `⋯` to all the room. The narrowest rung,
+  with the state and `offline`, is never given up.
+  `TestStatusBarQuotaGaugeNarrowWidths` checks
+  the drawn frame at widths 30 to 200. It only shows a figure: no request
+  is ever blocked by a quota. internal/app computes it and sends it as a
+  `QuotaGaugeMsg` after each model call is recorded, after `/model` or an agent
+  change that moves main, and on resume; a `ModelChangedMsg` clears it. The render
+  path never reads the ledger, and neither does the key handler: after `/model` the
+  read runs on its own goroutine and the gauge is queued behind the clear.
 
 - **State** is `idle`, or a spinner plus a verb: `thinking`, `running go test`,
   `applying patch`, `compacting`, `cancelling`.
@@ -223,9 +253,10 @@ dropped the verb before shortening the model would draw the same rows. The
 wider session-total forms (`in X out Y cache R/W`, with or without the cost)
 come before the session sum and are not checked by it. The token count is only
 present at 80 columns and wider (§2.2), so below 80 the order starts at the
-grants indicator. **Warnings are never
-dropped**; at narrow widths they are the entire reason the bar exists. **`offline`
-is never dropped either** (`TestStatusBarOfflineIsNeverDropped`).
+grants indicator. **From 40 columns up a
+warning is always on the bar**, cut with `⋯` when it must be; at narrow widths
+warnings are the entire reason the bar exists. With a quota gauge showing, the
+gauge gives way to the warning, as above. **`offline` is never dropped either** (`TestStatusBarOfflineIsNeverDropped`).
 
 ### 2.4 Scroll and pinning
 
@@ -872,7 +903,7 @@ trimmed, unparsed, except for `/copy` (below).
 | Command | Behaviour |
 |---|---|
 | `/help` | Help overlay |
-| `/status` | Notice: model, branch, dirty file count, session id, tokens (in/out/cache), compact endpoint/model or `compact <name> not usable; main used` (m6-d10, amendment 109 (8)), compaction %, project-context file loaded, active grants; with an agent profile in use it also carries `agent <name>`, after the `endpoint <name>` part and before the `base_url <host>` part (m6-d13, amendment 112; `TestAgentChangedMsgShowsInStatusBarAndStatus`) |
+| `/status` | Notice: model, branch, dirty file count, session id, tokens (in/out/cache), compact endpoint/model or `compact <name> not usable; main used` (m6-d10, amendment 109 (8)), compaction %, project-context file loaded, active grants; when the main endpoint has a quota (m7-d9), a `quota` part after `cache waste` and before `budget`, one entry per quota as `<window> <used> of <limit> <unit> (<percent>%)` joined by `; `, with `over quota` after an entry at 100% or more (`TestStatusCommandRendersQuotaPart`); with an agent profile in use it also carries `agent <name>`, after the `endpoint <name>` part and before the `base_url <host>` part (m6-d13, amendment 112; `TestAgentChangedMsgShowsInStatusBarAndStatus`) |
 | `/diff` | Diff modal on the working tree (`git diff`) (corrected, amendment 102) |
 | `/files` | Notice listing files touched this session |
 | `/approvals` | Notice listing active session grants; offers to clear (confirm prompt) |
@@ -1249,8 +1280,8 @@ together or they drift.
 | `dim` | 245 | `#8a8a8a` | 4.8:1 | Placeholders, suggestions, decoration |
 | `accent` | 117 | `#87d7ff` | 10.5:1 | Header, card glyphs, selection gutter, focus |
 | `success` | 120 | `#87ff87` | 13.2:1 | `✓`, diff additions |
-| `error` | 203 | `#ff5f5f` | 5.6:1 | `✗`, diff deletions, error borders |
-| `warning` | 215 | `#ffaf5f` | 9.2:1 | `⋯` truncation, status-bar warnings |
+| `error` | 203 | `#ff5f5f` | 5.6:1 | `✗`, diff deletions, error borders, the status-bar quota gauge from 100% |
+| `warning` | 215 | `#ffaf5f` | 9.2:1 | `⋯` truncation, status-bar warnings, the status-bar quota gauge from 80% |
 | `hunk` | 123 | `#87ffff` | 14.1:1 | Diff `@@` headers |
 | `border` | 244 | `#808080` | 4.2:1 | Card and modal borders, separators |
 | `borderFocus` | 117 | `#87d7ff` | 10.5:1 | Focused modal border |

@@ -96,6 +96,18 @@ type ProviderConfig struct {
 	// because a repository must not choose where a turn goes. A flag can only
 	// turn it on.
 	Offline bool
+	// Quotas maps an endpoint name to its [[provider.<name>.quota]] list (m7-d9),
+	// in file order. It sits here and not on EndpointConfig so that EndpointConfig
+	// stays a comparable value. An endpoint with no quota has no entry. Kirsch only
+	// shows quotas (the status bar gauge, /status, kirsch usage); it never refuses a
+	// request because one is reached. Global only: a project file's quota is ignored
+	// with a warning. Read it through QuotasFor.
+	Quotas map[string][]Quota
+}
+
+// QuotasFor returns the quotas of endpoint name, in file order, or nil.
+func (p ProviderConfig) QuotasFor(name string) []Quota {
+	return p.Quotas[name]
 }
 
 // ModelsConfig holds the [models] table: an endpoint name per role (ADR 0010).
@@ -138,6 +150,107 @@ type EndpointConfig struct {
 	PromptCaching bool
 	Thinking      string // off | low | medium | high
 	Discover      bool   // list the endpoint's models from GET /v1/models; openai-chat only
+}
+
+// Quota window names, the values of provider.<name>.quota.window.
+const (
+	QuotaWindow5h    = "5h"    // rolling five hours
+	QuotaWindow7d    = "7d"    // rolling seven days
+	QuotaWindowMonth = "month" // the calendar month, from local midnight on the 1st
+)
+
+// Quota unit names, the values of provider.<name>.quota.unit.
+const (
+	QuotaUnitTokens   = "tokens"   // input + output + cache read + cache write
+	QuotaUnitRequests = "requests" // model calls that completed and reported usage, compaction summaries included
+)
+
+// Quota is one [[provider.<name>.quota]] entry: a cap of Limit Unit per Window.
+type Quota struct {
+	Window string // QuotaWindow5h, QuotaWindow7d or QuotaWindowMonth
+	Unit   string // QuotaUnitTokens or QuotaUnitRequests
+	Limit  int64  // the cap; always above zero once validated
+}
+
+// validateQuotas checks the quota list of endpoint name: every window and unit is
+// a known value, every limit is above zero, and no window and unit pair repeats.
+// It is used by the decoder (so a bad file fails to load) and by Validate (so a
+// hand-built Config is held to the same rule).
+func validateQuotas(name string, qs []Quota) error {
+	seen := make(map[Quota]bool, len(qs))
+	for i, q := range qs {
+		switch q.Window {
+		case QuotaWindow5h, QuotaWindow7d, QuotaWindowMonth:
+		default:
+			return fmt.Errorf("provider.%s.quota[%d].window = %q; want one of 5h, 7d, month", name, i, q.Window)
+		}
+		switch q.Unit {
+		case QuotaUnitTokens, QuotaUnitRequests:
+		default:
+			return fmt.Errorf("provider.%s.quota[%d].unit = %q; want tokens or requests", name, i, q.Unit)
+		}
+		if q.Limit <= 0 {
+			return fmt.Errorf("provider.%s.quota[%d].limit = %d; want a number above zero", name, i, q.Limit)
+		}
+		key := Quota{Window: q.Window, Unit: q.Unit}
+		if seen[key] {
+			return fmt.Errorf("provider.%s.quota[%d]; window %q and unit %q are set twice", name, i, q.Window, q.Unit)
+		}
+		seen[key] = true
+	}
+	return nil
+}
+
+// decodeQuotas turns the decoded value of provider.<name>.quota (an array of
+// tables) into a validated Quota list. A missing field, a value of the wrong
+// type or an unknown field is an error.
+func decodeQuotas(name string, val any) ([]Quota, error) {
+	var tables []map[string]any
+	switch v := val.(type) {
+	case []map[string]any:
+		tables = v
+	case []any:
+		for _, e := range v {
+			t, ok := e.(map[string]any)
+			if !ok {
+				return nil, fmt.Errorf("provider.%s.quota must be an array of tables ([[provider.%s.quota]])", name, name)
+			}
+			tables = append(tables, t)
+		}
+	default:
+		return nil, fmt.Errorf("provider.%s.quota must be an array of tables ([[provider.%s.quota]])", name, name)
+	}
+	out := make([]Quota, 0, len(tables))
+	for i, t := range tables {
+		var q Quota
+		for _, k := range slices.Sorted(maps.Keys(t)) {
+			switch k {
+			case "window", "unit":
+				s, ok := t[k].(string)
+				if !ok {
+					return nil, fmt.Errorf("provider.%s.quota[%d].%s must be a string", name, i, k)
+				}
+				if k == "window" {
+					q.Window = s
+				} else {
+					q.Unit = s
+				}
+			case "limit":
+				n, ok := t[k].(int64)
+				if !ok {
+					return nil, fmt.Errorf("provider.%s.quota[%d].limit must be a whole number", name, i)
+				}
+				q.Limit = n
+			default:
+				return nil, fmt.Errorf("provider.%s.quota[%d].%s is not a quota key; want window, unit or limit", name, i, k)
+			}
+		}
+		out = append(out, q)
+	}
+	if err := validateQuotas(name, out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // AuthNone is the Auth value for an endpoint that needs no API key: no key is
@@ -543,6 +656,16 @@ func (p *ProviderConfig) UnmarshalTOML(data any) error {
 				} else {
 					return fmt.Errorf("provider.%s.thinking must be a string", key)
 				}
+			case "quota":
+				// An array of tables; a later file's list replaces an earlier one.
+				qs, err := decodeQuotas(key, fval)
+				if err != nil {
+					return err
+				}
+				if p.Quotas == nil {
+					p.Quotas = make(map[string][]Quota)
+				}
+				p.Quotas[key] = qs
 			default:
 				// Unknown fields in endpoint
 				p.unknown = append(p.unknown, fmt.Sprintf("provider.%s.%s", key, fkey))
@@ -1463,6 +1586,10 @@ func (c Config) Validate() error {
 		// Validate BaseURL
 		if err := ValidateBaseURL(e.BaseURL); err != nil {
 			return fmt.Errorf("provider.%s.base_url: %w", name, err)
+		}
+
+		if err := validateQuotas(name, c.Provider.Quotas[name]); err != nil {
+			return err
 		}
 	}
 

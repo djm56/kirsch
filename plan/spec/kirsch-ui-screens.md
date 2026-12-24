@@ -656,8 +656,9 @@ NOTE                no token changes at any width — only which SPANS are emitt
                     Truncation never substitutes a colour.
 ```
 
-- Status-bar truncation order: tokens → grants → model family → bare spinner. Warnings
-  survive to the end. §2.2.
+- Status-bar truncation order: tokens → grants → model family → bare spinner. From 40
+  columns a warning is always on the bar, cut with `⋯` when it must be; a quota gauge
+  gives way to it, not the other way round. §2.2.
 - Below 40 cols the transcript hides; below 5 rows the header goes. Neither panics.
 - Long paths and commands ellipsize in the middle (`internal/…/store.go`), never wrap
   inside a card title.
@@ -1097,6 +1098,19 @@ status+composer     unchanged, still live                    muted       248  #a
   for the agent, the bar drops it before it shortens the model to its family
   (`TestStatusBarLadderKeepsModelWhenAgentDoesNotFit`; the agent's whole place in the
   truncation order is in ui-spec §2.3).
+- While the main endpoint has a quota (m7-d9) the right of the status bar, after any warnings,
+  reads `quota 7d 82%`: the window and the percent used of the fullest quota. From 100% it reads
+  `over quota 7d 112%`. It is `muted` below 80%, `warning` from 80% and `error` from 100%, and
+  the words carry the state with colour off, so every screen here, which sets no quota, is
+  unchanged. It is on the right like a warning and is never drawn cut: the left segment narrows
+  to make room. The `context N% full` figure is not a warning and is never drawn cut: when no
+  left rung fits beside the right segment it is dropped whole first (on every narrow bar, with or
+  without a quota). Then a warning outranks the gauge, since from 40
+  columns a warning is never removed. The first that fits is used: the full gauge and the whole warning; the short
+  gauge (`q 82%`, `over 112%`) and the whole warning; the short gauge and the warning cut with
+  `⋯`; and last no gauge, with the warning cut with `⋯`. The test draws the whole frame at widths 30 to 200, with and without a 32-cell warning
+  (`TestStatusBarQuotaGaugeNarrowWidths`). `/status` adds a `quota` part, one entry
+  per quota, with `over quota` at 100% or more (`TestStatusCommandRendersQuotaPart`).
 
 ---
 
@@ -1109,8 +1123,8 @@ status+composer     unchanged, still live                    muted       248  #a
 | `muted` | 248 | `#a8a8a8` | Metadata (paths, timings, counts), key bindings, status bar |
 | `dim` | 245 | `#8a8a8a` | Placeholders, suggestions, backgrounded cells, version footer, cursor |
 | `success` | 120 | `#87ff87` | `✓`, `[y]`, `[a]`, diff additions, grant confirmations |
-| `error` | 203 | `#ff5f5f` | `✗`, `[n]`, diff deletions, error card border and title |
-| `warning` | 215 | `#ffaf5f` | Dirty marker, `approval required`, cap marker, status-bar warnings |
+| `error` | 203 | `#ff5f5f` | `✗`, `[n]`, diff deletions, error card border and title, the status-bar quota gauge from 100% (`over quota`) |
+| `warning` | 215 | `#ffaf5f` | Dirty marker, `approval required`, cap marker, status-bar warnings, the status-bar quota gauge from 80% |
 | `hunk` | 123 | `#87ffff` | Diff `@@` hunk headers |
 | `border` | 244 | `#808080` | Unfocused borders, all separators |
 | `borderFocus` | 117 | `#87d7ff` | Focused modal border |

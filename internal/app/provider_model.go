@@ -49,6 +49,10 @@ type providerModel struct {
 	// the fallback's model once that call went to the fallback. Empty before the
 	// first call.
 	answered string
+	// answeredEndpoint is the endpoint that answered the latest Stream call:
+	// endpoint, or the fallback's once that call went to the fallback. Empty before
+	// the first call. It is set together with answered.
+	answeredEndpoint string
 }
 
 // fallbackTarget is the one endpoint a failed request is re-sent to.
@@ -91,11 +95,26 @@ func (pm *providerModel) Info() agent.ModelInfo {
 	}
 }
 
-// setAnswered records id as the model answering the current Stream call.
-func (pm *providerModel) setAnswered(id string) {
+// setAnswered records id as the model, and endpoint as the endpoint, answering the
+// current Stream call.
+func (pm *providerModel) setAnswered(id, endpoint string) {
 	pm.answeredMu.Lock()
 	pm.answered = id
+	pm.answeredEndpoint = endpoint
 	pm.answeredMu.Unlock()
+}
+
+// AnsweredEndpoint returns the name of the endpoint that answered the latest
+// Stream call: this adapter's endpoint, or the fallback's when that call was sent
+// to the fallback. The quota ledger counts the call against it. Before any call it
+// returns the adapter's own endpoint, which is empty for a hand-built adapter.
+func (pm *providerModel) AnsweredEndpoint() string {
+	pm.answeredMu.Lock()
+	defer pm.answeredMu.Unlock()
+	if pm.answeredEndpoint == "" {
+		return pm.endpoint
+	}
+	return pm.answeredEndpoint
 }
 
 // AnsweredModel returns the model id that answered the latest Stream call: the
@@ -193,7 +212,7 @@ func forwardEvents(origin string, onEvent func(agent.Event)) func(provider.Strea
 // streamWithFallback. Each call starts with AnsweredModel back at the configured
 // model.
 func (pm *providerModel) Stream(ctx context.Context, req agent.Request, onEvent func(agent.Event)) error {
-	pm.setAnswered(pm.model)
+	pm.setAnswered(pm.model, pm.endpoint)
 	// Filter a copy: req.Messages is the stored conversation and stays as it is.
 	// streamFallback is given the unfiltered req, and drops all thinking itself.
 	sendReq := req
@@ -330,7 +349,7 @@ func (pm *providerModel) streamFallback(ctx context.Context, req agent.Request, 
 	if limit := pm.cat().Lookup(fb.model).MaxOutput; limit > 0 && fpreq.MaxTokens > limit {
 		fpreq.MaxTokens = limit
 	}
-	pm.setAnswered(fb.model)
+	pm.setAnswered(fb.model, fb.endpoint)
 
 	info := FallbackInfo{From: pm.endpoint, To: fb.endpoint, Model: fb.model, Reason: reason}
 	notified := false

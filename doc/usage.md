@@ -746,6 +746,86 @@ How it is counted:
 
 ---
 
+## Checking your quota
+
+Some plans cap use per 5 hours, per week or per month. Kirsch keeps a ledger of
+every model call (`quota.jsonl` in the data folder, `~/.local/share/kirsch` by
+default): the time, the endpoint that served the call, and its four token counts.
+It records every call that completed and reported its usage, whether or not you
+set a quota. A call that failed, was cancelled, or whose stream sent no usage is
+not recorded. Old entries are cleared out about once a day, so the file holds a
+little over 32 days at most.
+
+`kirsch usage` prints, for each endpoint, what it used in the last 5 hours, the
+last 7 days and the calendar month (from local midnight on the 1st), in tokens
+(input, output, cache read and cache write) and in requests (model calls that
+completed and reported usage; a compaction summary counts when it reported usage,
+and one whose usage was all zeros is not counted). Where you set a quota with
+`[[provider.<name>.quota]]` (see [Configuration](configuration.md#provider)), the
+row also shows the limit and the percent used, and says `over quota` at 100% or
+more. Below the table is the lifetime total from `usage.json`. The command is read
+only: it starts no session and writes nothing.
+
+Requests are counted as the calls complete, so a call that failed or was
+cancelled adds nothing. Most providers bill completed calls, and the figure is
+advisory.
+
+### The quota gauge
+
+While the main endpoint has a quota, the right of the status bar, after any
+warnings, shows the fullest of its quotas: the one with the highest percent used.
+
+| Gauge | Meaning |
+|---|---|
+| `quota 7d 82%` | The fullest quota is the 7-day one, 82% used. |
+| `over quota month 112%` | A quota is at 100% or more. |
+
+It is muted below 80%, in the warning colour from 80% and in the error colour
+from 100%. With colour off the words `over quota` still tell you. It is never
+drawn cut. On a narrow terminal the left parts give way to it: the token
+count, the grants and the agent. The `context N% full` figure is not a warning and is
+never drawn cut: when no left part fits beside the right side of the row, it is
+dropped whole first, with or without a quota. When that is not enough, a warning comes before
+the gauge: from 40 columns a warning is never removed, and the gauge gives way
+instead. In this order, the first that fits is used: the full gauge and the whole
+warning; the short gauge (`q 82%`, or `over 112%` from 100%) and the whole warning;
+the short gauge and the warning shortened with the truncation mark (`⋯`, or `...`
+in ASCII), which needs the mark and one more column; and last, no gauge, with the
+warning taking all the room, shortened with the mark. The state and `offline` always
+stay. With no quota on the main endpoint, nothing is shown.
+
+The gauge follows the main endpoint: switching with `/model`, or with an agent that
+moves the main endpoint, shows the new endpoint's gauge, or none when it has no
+quota. It is worked out from the ledger when a session starts or resumes, after
+each model call is recorded and after `/model`; it is not re-read on a timer. A
+5-hour window that has run out reads the same until the next call, and a call that
+moves it past 80% or 100% shows straight away. If the ledger cannot be read, the
+gauge is hidden and the reason is logged.
+
+Each of those reads goes through the whole ledger file, which holds about 32 days
+of calls, so its cost grows with the file and not with the calls in the window
+(lines older than the earliest window are skipped without being fully decoded). It
+runs in one of three places:
+
+- After a recorded call, on the goroutine that runs the turn, beside the write to
+  the ledger.
+- After `/model` or an agent switch, on a goroutine of its own, so the screen does
+  not wait for it: the new endpoint's gauge appears when the read is done, just
+  after the status bar clears the old one.
+- For `/status`, in the screen's update loop, as the command runs. This one waits:
+  `/status` can pause for as long as the read takes.
+
+At start and on resume the read is made as Kirsch starts up, before any turn.
+
+`/status` adds a `quota` part with one entry for each quota of the main endpoint:
+the window, what has been used of the limit, the unit and the percent, with
+`over quota` at 100% or more. For example:
+`quota 5h 1200 of 1000 tokens (120%) over quota; 7d 12 of 40 requests (30%)`.
+
+A quota is only shown. Kirsch never refuses a request because one is reached.
+
+---
+
 ## Switching model mid-session
 
 How endpoints and roles fit together is in [Providers and models](providers.md#switching-model-during-a-session).
@@ -862,7 +942,7 @@ not complete either, because `/agent` and `/approvals` share it.
 | Command | What it does |
 |---|---|
 | `/help` | The help overlay |
-| `/status` | A notice summarising the session — for example the model, endpoint, the agent profile in use when there is one, branch, dirty count, token totals, [cache waste](#cache-waste-in-status), the compact endpoint and model, and compaction level. When the project has files covered by `kirsch trust`, it also shows the [project files part](#project-trust-in-status) |
+| `/status` | A notice summarising the session — for example the model, endpoint, the agent profile in use when there is one, branch, dirty count, token totals, [cache waste](#cache-waste-in-status), the [quota](#checking-your-quota) when the endpoint has one, the compact endpoint and model, and compaction level. When the project has files covered by `kirsch trust`, it also shows the [project files part](#project-trust-in-status) |
 | `/diff` | The unstaged working-tree diff, in a modal |
 | `/files` | A notice listing the files changed by approved patches this session. A resumed session starts this list empty and does not rebuild it from the earlier transcript |
 | `/approvals` | Lists active session grants, and offers to clear them |

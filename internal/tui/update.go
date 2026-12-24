@@ -532,6 +532,14 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.status.Family = deriveFamily(m.status.Model)
 		m.status.ContextWindow = msg.ContextWindow
 		m.status.EstimatedTokens = 0
+		// The gauge is the old endpoint's; internal/app sends the new one's next.
+		m.status.Quota = QuotaGauge{}
+		m.relayout(m.layout())
+		return m, nil
+
+	case QuotaGaugeMsg:
+		m.status.Quota = msg.Gauge
+		m.status.Quota.Window = SanitizeSingleLine(msg.Gauge.Window)
 		m.relayout(m.layout())
 		return m, nil
 
@@ -1820,6 +1828,12 @@ func (m Model) runSlash(cmd, args string, lay Layout) (tea.Model, tea.Cmd) {
 		// Cache waste: worded by the app, shown as given when it is not empty
 		if info.CacheWaste != "" {
 			parts = append(parts, "cache waste "+info.CacheWaste)
+		}
+
+		// Quota: worded by the app (each window, used of limit, unit and percent,
+		// with "over quota" at 100% or more), shown as given when it is not empty.
+		if info.Quota != "" {
+			parts = append(parts, "quota "+SanitizeSingleLine(info.Quota))
 		}
 
 		// Budget line: worded by the app, shown as given when it is not empty

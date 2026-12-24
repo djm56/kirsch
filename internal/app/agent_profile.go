@@ -401,6 +401,10 @@ func (a *App) LoadProfiles() []string {
 	// An edit of the profile in use is not a switch: only a profile that is gone
 	// or unusable is an agent_changed event.
 	switched := current != nil && next == nil
+	// gaugeMu is held from the change of profile to the queueing of the clear in
+	// sendAgentChange (see sendQuotaGaugeAsync).
+	a.gaugeMu.Lock()
+	defer a.gaugeMu.Unlock()
 	a.mu.Lock()
 	a.profile = next
 	a.mu.Unlock()
@@ -588,6 +592,11 @@ func (a *App) SetAgent(name string) error {
 		return err
 	}
 
+	// gaugeMu is held from the change of profile, which can move main, to the
+	// queueing of the clear in sendAgentChange (see sendQuotaGaugeAsync).
+	a.gaugeMu.Lock()
+	defer a.gaugeMu.Unlock()
+
 	a.mu.Lock()
 	if a.compacting || a.turnsLive > 0 {
 		a.mu.Unlock()
@@ -690,12 +699,23 @@ func (a *App) agentChangedMsg() tui.AgentChangedMsg {
 // sendAgentChange tells the TUI the profile changed, and the endpoint too when it
 // is not before. The messages are fenced to the generation read here, as
 // SetMainEndpoint's are.
+//
+// The TUI clears the quota gauge on ModelChangedMsg; the new endpoint's follows
+// when it has a quota. It is read on a goroutine of its own and queued behind the
+// clear (sendQuotaGaugeAsync), so this, which runs on the TUI's update loop, does
+// not read the ledger.
 func (a *App) sendAgentChange(before string) {
 	msgs := []tea.Msg{a.agentChangedMsg()}
-	if after := a.mainEndpoint(); after != before {
+	after := a.mainEndpoint()
+	changed := after != before
+	if changed {
 		msgs = append(msgs, a.modelChangedMsg(after), a.onboardingRefreshMsg(after))
 	}
-	a.sendAsyncSequenceFenced(a.currentGen(), msgs)
+	gen := a.currentGen()
+	a.sendAsyncSequenceFenced(gen, msgs)
+	if changed {
+		a.sendQuotaGaugeAsync(gen, after)
+	}
 }
 
 // restoreAgentChoice sets the profile from the last agent_changed event of the
