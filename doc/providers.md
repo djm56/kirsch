@@ -373,8 +373,8 @@ main = "lmstudio"
 Start LM Studio's local server and load a model first. `base_url` ends in `/v1`;
 Kirsch adds `/chat/completions`. Set `model` to the id LM Studio shows for the model
 you loaded. `http` is allowed here because `127.0.0.1` is on this machine. An `http`
-`base_url` is accepted only on `localhost` (any case), an IPv4 address in the
-`127.x.x.x` range written in full, or `[::1]`; the `base_url` row in the
+`base_url` is accepted only on `localhost` (any case, no trailing dot), an IPv4
+address in the `127.x.x.x` range written in full, or `[::1]`; the `base_url` row in the
 [key reference](configuration.md#key-reference) has the full rule. Offline mode is
 stricter, see [Offline mode](#offline-mode).
 

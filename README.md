@@ -175,6 +175,12 @@ The slash commands work on your real session. For example, `/status`
 reports the session's state and `/diff` shows the unstaged diff in a modal.
 The command table in [`doc/usage.md`](doc/usage.md) lists the rest.
 
+`kirsch usage` prints what each endpoint has used over the last 5 hours, 7 days
+and month, against any quota you set; see
+[Checking your quota](doc/usage.md#checking-your-quota). It is not in v0.2.1: it
+comes in the next release and is listed under `[Unreleased]` in
+[`CHANGELOG.md`](CHANGELOG.md).
+
 ## Verifying it
 
 ```bash
