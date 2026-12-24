@@ -4,16 +4,24 @@ Kirsch sends model requests to a **provider endpoint**. This page explains what 
 endpoint is, how the model catalog works, which endpoint plays each role, and how
 you switch models during a session.
 
-> **What this page covers.** Endpoints, the model catalog, the three roles and the
-> fallback list, `/model` switching, and the data-flow notice for each host. Every
-> key is listed in [Configuration](configuration.md#key-reference). This page does
-> not repeat that reference.
+> **What this page covers.** Endpoints, the two wire formats and what each request
+> looks like, the model catalog, the three roles and the fallback list, `/model`
+> switching, recipes for LM Studio, Ollama and a Chat-format gateway, offline mode,
+> and the data-flow notice for each host. Every key is listed in
+> [Configuration](configuration.md#key-reference). This page does not repeat that
+> reference.
 
-Kirsch speaks one wire format: the **Anthropic Messages** format. Every endpoint
-Kirsch can use today must accept requests in that format. Other formats, such as
-OpenAI Chat Completions, are planned for a later milestone (see
-[ADR 0011](../plan/adr/0011-wire-format-adapters.md), which is accepted). The Chat-format
-adapter is not built yet and arrives in Milestone 7 (v0.3.0). They are not available.
+Kirsch speaks two wire formats. Each endpoint picks one with its `api` key:
+
+- **`anthropic-messages`** is the Anthropic Messages format. It is the default, and
+  the two built-in endpoints use it.
+- **`openai-chat`** is OpenAI Chat Completions, which LM Studio, Ollama and many
+  gateways serve.
+
+The choice is made per endpoint, so one config can hold endpoints of both formats.
+The decision is in [ADR 0011](../plan/adr/0011-wire-format-adapters.md). What each
+format sends is described in [The Messages request](#the-messages-request) and
+[The Chat Completions request](#the-chat-completions-request).
 
 ---
 
@@ -28,8 +36,9 @@ your global config.
 
 You can also define your own endpoint under a name of your choice. It must set
 `base_url`, `auth` and `model`, because nothing is inherited. It must also set
-`api_key_env`, unless `auth` is `none`. This example is a local server that needs
-no key:
+`api_key_env`, unless `auth` is `none`. `api` is optional and defaults to
+`anthropic-messages`. This example is a local server that needs no key and speaks
+the Messages format:
 
 ```toml
 # ~/.config/kirsch/config.toml
@@ -39,14 +48,23 @@ auth = "none"
 model = "my-model"
 ```
 
+Most local servers speak Chat Completions instead. See
+[Local servers and gateways](#local-servers-and-gateways) for those.
+
 An endpoint's fields are:
 
-- **`base_url`**: the address Kirsch sends requests to. Kirsch appends `/messages`
-  to it. The rules for the URL are in the
+- **`api`**: the wire format, `anthropic-messages` or `openai-chat`. See above.
+- **`base_url`**: the address Kirsch sends requests to. Kirsch appends a path to
+  it, and the path depends on `api`: `/messages` for `anthropic-messages` and
+  `/chat/completions` for `openai-chat`. The rules for the URL are in the
   [key reference](configuration.md#provider).
 - **`auth`**: `x-api-key` sends the key in an `x-api-key` header. `bearer` sends it
   as `Authorization: Bearer`. `none` sends no key and no auth header, and is
-  allowed for any `base_url` and `api`.
+  allowed for any `base_url` and `api`. An `openai-chat` endpoint cannot use
+  `x-api-key`: Kirsch refuses that at load and names the endpoint.
+- **`discover`**: `true` lets Kirsch ask the server which models it serves. It is
+  allowed only when `api` is `openai-chat`. See
+  [Discovered models](#discovered-models).
 - **`api_key_env`**: the name of the environment variable that holds the key. Keys
   are never read from a config file. Where Kirsch looks for the key is in
   [Secrets](configuration.md#secrets). It is required unless `auth` is `none`;
@@ -101,16 +119,22 @@ The catalog format, its keys and their validation are in
 [Configuration](configuration.md#the-model-catalog). The table of catalog rows
 for `kirsch models` is described in [Usage](usage.md#listing-your-models).
 
+### Discovered models
+
 An `openai-chat` endpoint with `discover = true` adds the models its server lists
 to that output. `kirsch models` asks the server (`GET <base_url>/models`, 2 second
-limit) and shows each id other than your configured `model` as a `(discovered)`
-row. If the catalog has the id, the row uses the catalog's figures. If it does not,
+limit, no redirect, HTTP 200 only) and shows each id other than your configured
+`model` as a `(discovered)` row. If the catalog has the id, the row uses the catalog's figures. If it does not,
 the row has the fallback figures above and its pricing is `flat` for a server on
 your own machine (a loopback `base_url`, such as LM Studio on `127.0.0.1`) and
 `unknown` for a remote one. If the server cannot be reached, Kirsch prints one
-line to stderr and still lists your configured rows. The `/model` picker lists the
-same discovered ids and switches the main role to the one you choose; see
-[Switching model mid-session](usage.md#switching-model-mid-session).
+line to stderr and still lists your configured rows. An endpoint that needs a key
+and has none is not asked, and gets one stderr line saying so. Ids that are too
+long (over 256 bytes) or hold a space or a control character are left out, with one
+stderr line that gives the count. The `/model` picker lists the same discovered ids
+and switches the main role to the one you choose; see
+[Switching model mid-session](usage.md#switching-model-mid-session). In
+[offline mode](#offline-mode) only loopback endpoints are asked.
 
 ---
 
@@ -192,7 +216,13 @@ Which server depends on the endpoint.
 - **An endpoint on an OpenCode host** sends them to OpenCode's gateway and to whoever
   hosts the chosen model, not to Anthropic. An endpoint is on an OpenCode host when
   it is named `opencode`, or when its `base_url` host is `opencode.ai` or a subdomain
-  of it, whatever its name.
+  of it, whatever its name and whatever its `api`.
+- **An endpoint on this machine** (a loopback `base_url`, such as LM Studio or Ollama
+  on `127.0.0.1`) sends them to the server on your own machine. Kirsch connects to
+  nothing else for that endpoint. What that server then does with them is up to
+  it. No notice is shown for it.
+- **Any other host** gets your prompts and file contents too. Kirsch shows no notice
+  for it. Check where that host sends them.
 
 For an OpenCode host, Kirsch shows this notice in `/status` and on the onboarding
 screen:
@@ -228,11 +258,274 @@ Thinking and prompt caching are set per endpoint: see
 
 ---
 
+## The Chat Completions request
+
+An endpoint with `api = "openai-chat"` gets a `POST` to `<base_url>/chat/completions`
+(a trailing `/` on `base_url` is dropped first). The body is a streaming request: it
+holds the model, the messages and the tools, `stream: true`, and
+`stream_options: {"include_usage": true}` so that the server sends its token counts.
+The output limit goes in `max_tokens`, or in `max_completion_tokens` when the model's
+`max_tokens_field` compat flag says so; never both.
+
+Kirsch sends these headers:
+
+- `Content-Type: application/json` and `Accept: text/event-stream`
+- `Authorization: Bearer <key>`, when the endpoint has a key. With `auth = "none"`
+  there is no key and no auth header. There is never an `x-api-key` header, and an
+  `openai-chat` endpoint with `auth = "x-api-key"` is refused when the config loads.
+- `User-Agent: kirsch/<version>`
+- `x-opencode-session`, on an OpenCode host only (see [Data flow](#data-flow))
+
+It sends no `anthropic-version` header.
+
+**Redirects.** Kirsch does not follow them. A 3xx response is an error that names
+the status and the new host, so your key is never sent to a host you did not
+configure. A 2xx reply whose content type is JSON and not an event stream is also an
+error: a server that ignored `stream: true` would otherwise answer with one whole
+completion.
+
+**One attempt.** The Chat Completions client makes one attempt for each request. A
+rate limit, a server error or a dropped connection fails the request at once, and
+`provider.retry_attempts` has no effect on it. The stall timeout,
+`provider.request_timeout_seconds`, does apply: see
+[Configuration](configuration.md#provider).
+
+**Reasoning.** Kirsch shows a model's reasoning as thinking. It reads it from three
+places:
+
+- `delta.reasoning_content`, which LM Studio and OpenCode Go send in their recordings.
+- `delta.reasoning`, the field vLLM documents. No recording shows it. When a chunk
+  carries both fields, `reasoning_content` is used and the other is ignored.
+- A `<think>...</think>` block written into the reply text. Kirsch looks for this tag
+  only at the start of the reply: a `<think>` that comes first, after any leading
+  whitespace, opens a block, and `</think>` closes it. The tag text is never shown.
+  A `<think>` or `</think>` anywhere else is plain text, and so is a `</think>` with
+  no opening tag. Kirsch holds back the start of a reply only while it could still
+  turn out to be `<think>` split across chunks. If more than 256 bytes of whitespace
+  come before any other text, Kirsch stops waiting and shows that whitespace as text.
+
+Thinking is never sent back. When Kirsch builds the next request, it drops every
+thinking block from the conversation, text and all. Thinking made by an `openai-chat`
+endpoint is also dropped if the conversation later moves to a Messages endpoint,
+because that format has no way to check it.
+
+**Usage.** The token counts come from the last usage object in the stream, which
+servers normally send in a final chunk after the finish reason. The stream is
+complete at `data: [DONE]`, or at the end of the connection when a finish reason has
+already arrived. A stream that ends with neither fails with `stream ended early`.
+`prompt_tokens` includes cached tokens, and Kirsch splits them out: the input count
+is `prompt_tokens` less `prompt_tokens_details.cached_tokens`, and the cached tokens
+count as cache reads. Chat Completions has no cache-write figure, so that count stays
+at 0.
+
+**Thinking and prompt caching are not sent.** The `thinking` and `prompt_caching`
+keys do nothing on an `openai-chat` endpoint: the request has no field for either,
+and the cache markers on the system blocks are left out. If you set `thinking` to
+anything but `off`, or `prompt_caching = true`, Kirsch starts and prints a warning
+for each. See [`provider.<name>.thinking`](configuration.md#provider) and
+[`provider.<name>.prompt_caching`](configuration.md#provider).
+
+**Compat flags.** Three flags in a model's catalog row change this request:
+`no_parallel_tools` (sends `parallel_tool_calls: false` when there are tools),
+`strict_tools` (sends `strict: true` on each tool) and `max_tokens_field`. The
+`between_tools` flag is for the Messages format and is ignored here. The values,
+their checks and the warning about `strict_tools` are in
+[Compat flags](configuration.md#compat-flags).
+
+---
+
+## Local servers and gateways
+
+These three recipes each define one `openai-chat` endpoint in your global config,
+`~/.config/kirsch/config.toml`, and make it the main role with `[models] main`.
+`kirsch --model <endpoint>` does the same for one run. Check what Kirsch loaded with
+`kirsch models` and `kirsch doctor`.
+
+Two things hold for all three:
+
+- **No key in the file.** `api_key_env` names an environment variable, and a key is
+  never read from a config file. See [Secrets](configuration.md#secrets).
+- **The recordings are not your setup.** Each recipe says what was recorded and
+  when. The recordings show what a server sent on that day, with that model. They do
+  not show that your server, your version or your model behaves the same. Kirsch's
+  stream decoder is tested against the recordings. No automated test loads these exact
+  config blocks, though tests load similar endpoints.
+
+### LM Studio
+
+```toml
+# ~/.config/kirsch/config.toml
+[provider.lmstudio]
+api = "openai-chat"
+base_url = "http://127.0.0.1:1234/v1"
+auth = "none"
+model = "qwen/qwen3.5-9b"
+discover = true
+
+[models]
+main = "lmstudio"
+```
+
+Start LM Studio's local server and load a model first. `base_url` ends in `/v1`;
+Kirsch adds `/chat/completions`. Set `model` to the id LM Studio shows for the model
+you loaded. `http` is allowed here because `127.0.0.1` is on this machine (see
+[Offline mode](#offline-mode) for what counts as loopback).
+
+With `discover = true`, `kirsch models` and the `/model` picker list the ids the
+server reports, as described in [Discovered models](#discovered-models). LM Studio's
+list in the recording held a text-embedding model beside the chat model, so a
+discovered row is not always one you can chat with.
+
+What was recorded: on 2026-12-22, from a live LM Studio server with
+`qwen/qwen3.5-9b`, Kirsch's probe tool made a plain text request, a tool call, a
+reasoning request and a request for an unknown model.
+
+- The reasoning arrived as `reasoning_content`, then the answer text.
+- Usage came in a final chunk, and each stream ended with `data: [DONE]`.
+- The tool call id was a bare number string, not a `call_` form.
+- **LM Studio returned HTTP 200 for a model id it does not have.** It answered
+  from the model that was loaded and named that model in the reply. So a wrong
+  `model` does not produce an error from LM Studio, and Kirsch cannot warn you: the
+  reply comes from whatever model is loaded.
+
+A model that is not in the catalog is treated with caution: a smaller context
+window, and an unknown cost. See [The model catalog](#the-model-catalog) for the
+figures, and add a row with `pricing = "flat"` and the real window to your
+`models.toml` to change that.
+
+### Ollama
+
+```toml
+# ~/.config/kirsch/config.toml
+[provider.ollama]
+api = "openai-chat"
+base_url = "http://127.0.0.1:11434/v1"
+auth = "none"
+model = "qwen3:8b"
+
+[models]
+main = "ollama"
+```
+
+Start Ollama and pull the model first, then set `model` to its name. Port `11434` is
+Ollama's default.
+
+**Kirsch has not been checked against a live Ollama server.** No Ollama server was
+available to record from, so the Ollama files in the repository are built by hand
+from Ollama's published documentation. They are partial: they have no reasoning, no
+usage in the final chunk, no finish reason and no `data: [DONE]`. They show only that
+Kirsch's decoder reads the shapes the documentation describes. Whether Ollama sends
+reasoning, token counts or a finish reason on this endpoint, and what its error for
+an unknown model looks like, is not confirmed. If a reply seems cut off or a count is
+missing, that may be why. `discover` is left off in this recipe for the same reason:
+Ollama's model list has not been checked either.
+
+### A Chat-format gateway: OpenCode Go
+
+```toml
+# ~/.config/kirsch/config.toml
+[provider.opencode-chat]
+api = "openai-chat"
+base_url = "https://opencode.ai/inference/go/v1"
+auth = "bearer"
+api_key_env = "OPENCODE_API_KEY"
+model = "minimax-m3.1-flash"
+
+[models]
+main = "opencode-chat"
+```
+
+`OPENCODE_API_KEY` is the variable the built-in `opencode` endpoint reads, so one key
+serves both. Kirsch also reads `KIRSCH_OPENCODE_API_KEY` first when it is set; see
+[Secrets](configuration.md#secrets). The gateway serves `minimax-m3.1-flash` on its
+Chat Completions path, not on the Messages path the built-in `opencode` endpoint
+uses. The catalog has a row for it, marked `unverified`.
+
+This host is on `opencode.ai`, so the data-flow rule for OpenCode applies whatever
+the endpoint is called. Kirsch sends `x-opencode-session` with each request, and it
+shows the notice in [Data flow](#data-flow) in `/status` and on the onboarding screen
+when this endpoint is the main role.
+
+What was recorded: on 2026-12-22, from the live gateway with `minimax-m3.1-flash`.
+Reasoning arrived as `reasoning_content` in two of the three successful streams, usage
+came in a final chunk with an empty `choices` list, and each stream ended with
+`data: [DONE]`. The request for an unknown model got HTTP 400 and a JSON body with an
+`error` object, not a stream.
+
+### What is and is not confirmed
+
+None of the three recipes has been run end to end yet. Each has been checked against
+the config code and the recordings above, and against nothing else.
+
+---
+
+## Offline mode
+
+Offline mode makes Kirsch call only endpoints on this machine. Turn it on with
+`provider.offline = true` in the global config file, or with `kirsch --offline` for
+one run. The flag can turn it on and never off. A project file cannot set it: its
+value is ignored with a warning. The key rows are in
+[Configuration](configuration.md#provider), the flag is in [Usage](usage.md#starting-it),
+and [Configuration](configuration.md#offline-mode) has a full example. This section
+says what it does.
+
+**Which endpoints count as on this machine.** An endpoint is allowed when its
+`base_url` host is the name `localhost` in lowercase, an IPv4 address in `127.0.0.0/8`
+or `::1`. `LOCALHOST` is refused even though it is the same machine, because Go's
+proxy handling exempts only the lowercase name, so a proxy could take a request sent
+to the other spelling. Kirsch judges the text of the URL. It resolves nothing for that
+check.
+
+**Where it refuses.**
+
+- **At start.** Kirsch stops, naming the setting and the endpoint, when `--model`
+  (or, without `--model`, the main: `[models].main`, else `[provider].default`),
+  `[models].compact`, `[models].quick` or a `[models].fallback` entry names a refused
+  endpoint. The built-in default endpoint is `opencode`, which is remote, so set the
+  main to a loopback endpoint or pass `--model`. With `--model` given, the configured
+  main is not checked, because the `--model` endpoint stays the main for the whole run.
+  The other roles are checked either way.
+- **`/model`.** The list leaves refused endpoints out, and asking for one by name is
+  refused.
+- **Discovery.** `kirsch models` and `/model` ask only allowed endpoints for their
+  models. A refused endpoint is skipped with no message, and `kirsch models` still
+  lists its configured row.
+- **Fallback and compaction.** These are checked at start, as above. As a second
+  safeguard, a refused fallback entry is skipped at run time, and a refused
+  `compact` endpoint is not used: the summary goes to the main endpoint instead.
+- **Resume and profiles.** A resumed session whose log names a refused endpoint does
+  not go back to it: Kirsch keeps the main and shows a notice. Switching to an agent
+  profile whose `quick` endpoint is refused is itself refused.
+- **Last guard.** Kirsch builds no provider client for a refused endpoint, so no
+  request can reach one by another path.
+
+**The network guard.** Behind the text check, Kirsch's own model requests and model
+discovery use a connection that never reads `HTTP_PROXY`, `HTTPS_PROXY` or
+`ALL_PROXY`, and that refuses to connect to any address that is not loopback. It
+checks the address the name resolves to, just before connecting, so a name that
+resolves to a remote host is refused and nothing is sent. The error reads
+`offline: refusing to connect to <address> (not a loopback address)`.
+
+**Where you see it.** The status bar shows the word `offline` while the mode is on,
+and never drops it when the bar is short. `kirsch doctor` prints an `offline` line
+that lists each endpoint as allowed or refused, makes no network call, and is a fail
+or a warning when the config would stop the start. `kirsch doctor --offline` shows
+that line as if the flag were given. The line's wording is in
+[Troubleshooting](troubleshooting.md#offline).
+
+**What it does not cover.** Offline mode covers Kirsch's own model calls and model
+discovery. A command you approve for `run_command` runs as you do and can still use
+the network.
+
+---
+
 ## Related
 
 - [Configuration](configuration.md): every key, the catalog format and the secrets rules.
-- [Usage](usage.md): `--model`, `/model`, compaction and fallback.
+- [Usage](usage.md): `--model`, `--offline`, `/model`, compaction and fallback.
 - [How it works](how-it-works.md): where the provider sits in the whole program.
+- [Troubleshooting](troubleshooting.md): the `offline` line of `kirsch doctor`.
 - The decisions behind this page: [ADR 0003](../plan/adr/0003-provider-abstraction.md),
-  [ADR 0008](../plan/adr/0008-provider-endpoints.md) and
-  [ADR 0010](../plan/adr/0010-model-catalog-and-roles.md).
+  [ADR 0008](../plan/adr/0008-provider-endpoints.md),
+  [ADR 0010](../plan/adr/0010-model-catalog-and-roles.md) and
+  [ADR 0011](../plan/adr/0011-wire-format-adapters.md).
