@@ -797,8 +797,18 @@ never sends a prompt.
 
 ### When the provider is busy or rate-limited
 
-**What happens.** When the provider is busy, rate-limits you, or does not
-answer in time, Kirsch sends the request again. It sends at most three requests
+**What happens.** This applies to an endpoint with
+`api = "anthropic-messages"`, the default. An endpoint with `api = "openai-chat"`
+makes one attempt and does not retry: a rate limit, a timeout, a server error or
+a dropped connection ends the request at once, with no `provider retry` debug
+line. For such an endpoint the card's text reads `rate limited` for a `429`,
+`service unavailable (HTTP <status>)` for a server error, and `request failed`
+for a timeout or a dropped connection, each followed by the provider's own
+message where it sent one. See
+[The Chat Completions request](providers.md#the-chat-completions-request).
+
+On an `anthropic-messages` endpoint, when the provider is busy, rate-limits you,
+or does not answer in time, Kirsch sends the request again. It sends at most three requests
 in all for one reply. It waits one second before the second request and four
 seconds before the third. If the provider sends a `Retry-After` header, Kirsch
 waits for the time that header gives instead. Kirsch honours a `Retry-After` of
@@ -838,7 +848,8 @@ the retries, run `grep 'provider retry'` on that file.
 ### When main fails and a fallback answers
 
 **What happens.** A request to the main endpoint can fail after Kirsch has
-retried it, as in the section above, or at once, as with a refused key. When
+retried it (on an `anthropic-messages` endpoint, as in the section above) or at
+once, as with a refused key or on an `openai-chat` endpoint. When
 `[models].fallback` names an endpoint whose API key is set (or that needs none),
 Kirsch then sends the same request once to the first such endpoint. It does not
 try a second one. This happens only when the failure comes before any reply text
