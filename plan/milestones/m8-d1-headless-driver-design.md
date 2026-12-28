@@ -1233,10 +1233,14 @@ judged yet, and puts them in front of that tool's next chunk:
   longest of (a) an incomplete UTF-8 sequence, one to three bytes that
   `utf8.FullRune` reports as not yet a whole rune (an invalid byte is a whole
   rune by that test and is never carried, so garbage does not wait for more);
-  (b) a final `\r`; (c) an escape sequence that has started but not ended: from
-  the last ESC, or the last U+009B, to the end, when that tail is a proper
+  (b) a `\r` that may start a CRLF pair: the longest suffix of at most 256 bytes
+  that is a `\r` followed by nothing but complete escape sequences and then
+  optionally one unfinished one (`Scrub` strips escapes before it joins CRLF, so
+  `\r`, an escape and `\n` scrub whole to one LF); (c) an escape sequence that has
+  started but not ended: the longest suffix of at most 256 bytes that is a proper
   prefix of one of the forms `clipboard.StripANSI` removes (OSC, CSI, 8-bit CSI,
-  two-byte escape, charset selection) and is at most 256 bytes long. A longer
+  two-byte escape, charset selection), starting at any ESC or U+009B in that
+  window. A longer
   unterminated escape is not carried; its ESC is replaced by `·` as before and
   nothing executable survives.
 - In `Send`, for a `CommandOutputChunk`, `jsonfe` joins the held bytes for that

@@ -285,33 +285,86 @@ func TestCarryLenSTEndedOSC(t *testing.T) {
 	}
 }
 
-// TestCarryLenTwoByteClass ties the second byte after ESC to ansiRe: for every
-// byte x, "ESC x" is carried exactly when it begins a longer form (OSC, CSI,
-// charset) and is not carried when StripANSI removes it as a two-byte escape or
-// matches nothing. A change to ansiRe's two-byte class fails here.
+// openerProbe derives, from clipboard.StripANSI alone, the set of bytes x for
+// which "ESC x" begins a form longer than two bytes. For several continuations
+// c it strips "ESC x c" and compares with the strip of c alone: a two-byte
+// escape removes exactly "ESC x" and leaves the same as c; a byte that matches
+// nothing leaves "ESC x" in place; a longer form consumes part of c, so it does
+// neither. The continuations avoid ESC except as the end of ST, and ST only
+// follows a body, so a later escape in c cannot pose as the one under test.
+func openerProbe() map[byte]bool {
+	conts := []string{"0;t\x07", "0;t\x1b\\", "1;2m", "B", "0;1 q"}
+	set := map[byte]bool{}
+	for x := byte(0x20); x <= 0x7e; x++ {
+		for _, c := range conts {
+			got := clipboard.StripANSI("\x1b" + string(rune(x)) + c)
+			if got != clipboard.StripANSI(c) && !strings.HasPrefix(got, "\x1b"+string(rune(x))) {
+				set[x] = true
+			}
+		}
+	}
+	return set
+}
+
+// TestCarryLenTwoByteClass ties the second byte after ESC to ansiRe. The set of
+// bytes that open a longer form is derived from StripANSI by openerProbe;
+// CarryLen("ESC x") must be 2 for exactly those x in 0x20-0x7e and 0 for the
+// rest. A longer form added to ansiRe under a byte now in its two-byte class
+// makes the derived set larger than CarryLen's and fails here. A byte removed
+// from the two-byte class is not caught, because StripANSI then leaves "ESC x"
+// whole and nothing would be left to carry. Outside that range, "ESC ESC" and
+// "ESC CR" are carried by one byte (the stray ESC; rule (b)) and every other
+// control byte is not carried.
 func TestCarryLenTwoByteClass(t *testing.T) {
-	for x := 0; x < 0x80; x++ {
+	derived := openerProbe()
+	for _, x := range []byte{'[', '(', ']'} {
+		if !derived[x] {
+			t.Errorf("probe did not find %q as an opener: the probe is broken or ansiRe changed", x)
+		}
+	}
+	for x := byte(0x20); x <= 0x7e; x++ {
+		if derived[x] {
+			t.Logf("opener derived from StripANSI: %q", x)
+		}
 		s := "\x1b" + string(rune(x))
-		stripped := clipboard.StripANSI(s) == ""
-		opens := x == '[' || x == '(' || x == ']'
 		want := 0
-		if opens {
+		if derived[x] {
 			want = 2
 		}
-		if x == 0x1b {
-			want = 1 // "ESC ESC": the first is a stray, the second starts a form
+		if got := CarryLen(s); got != want {
+			t.Errorf("CarryLen(ESC %#x) = %d, want %d (StripANSI opener: %v)", x, got, want, derived[x])
 		}
-		if x == '\r' {
-			want = 1 // rule (b): a final CR waits for a possible LF
-		}
-		if x == ']' && !stripped {
-			t.Errorf("ESC ] is no longer removed as a two-byte escape: revisit CarryLen")
-		}
-		if !opens && stripped && CarryLen(s) != 0 {
-			t.Errorf("CarryLen(ESC %#x) = %d, but StripANSI removes it whole", x, CarryLen(s))
+	}
+	for x := 0; x < 0x20; x++ {
+		s := "\x1b" + string(rune(x))
+		want := 0
+		if x == 0x1b || x == '\r' {
+			want = 1
 		}
 		if got := CarryLen(s); got != want {
 			t.Errorf("CarryLen(ESC %#x) = %d, want %d", x, got, want)
+		}
+	}
+}
+
+// TestCarryLenCRThenEscape covers rule (b) with escapes behind the CR.
+func TestCarryLenCRThenEscape(t *testing.T) {
+	cases := []struct {
+		in   string
+		want int
+	}{
+		{"a\r\x1b[K", 4},                           // CR then a whole CSI
+		{"a\r\x1b[K\x1b[0m", 8},                    // two whole escapes
+		{"a\r\x1b[K\x1b[", 6},                      // a whole escape, then an unfinished one
+		{"a\r\x1b]0;t\x07", 7},                     // OSC
+		{"a\r\x1b[Kb", 0},                          // text behind the escape: the CR is not before an LF
+		{"a\r\x1b[K\r", 1},                         // a second CR takes over
+		{"a\r\x1b[K\n", 0},                         // already joined
+		{"a\r" + strings.Repeat("\x1b[K", 100), 0}, // past the 256-byte window
+	}
+	for _, c := range cases {
+		if got := CarryLen(c.in); got != c.want {
+			t.Errorf("CarryLen(%q) = %d, want %d", c.in, got, c.want)
 		}
 	}
 }
@@ -409,6 +462,10 @@ func TestCarryThenScrubEqualsWholeScrub(t *testing.T) {
 		"a\u009b31mb",
 		"mixed \u00e9\x1b[1;2mx\r\ny\x1b]8;;http://e.example\x1b\\link\x1b]8;;\x1b\\",
 		"stray \x1b not a sequence",
+		"a\r\x1b[K\nb",
+		"a\r\x1b[K\x1b[0m\nb",
+		"a\r\x1b]0;t\x07\nb",
+		"a\r\x1b[K\r\x1b[K\nb",
 	}
 	for _, text := range texts {
 		for cut := 0; cut <= len(text); cut++ {

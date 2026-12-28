@@ -98,8 +98,8 @@ const ApprovalKindLoop = "loop"
 // wants to run a command or apply a patch, or the agent is repeating a call.
 // ID identifies the request and is what the answer refers to. ToolID is the
 // run it belongs to when it belongs to one, and zero otherwise. Kind is
-// "command", "patch" or ApprovalKindLoop. Description is the question in one
-// line, and Subject a short form of what is asked (for example "2 files
+// "command", "patch" or ApprovalKindLoop. Description is a short description
+// of what is asked (a command's may span more than one line), and Subject a short form of what is asked (for example "2 files
 // changed", or the start of a command line).
 //
 // Detail is further lines the app worked out for a person to read when they
@@ -199,24 +199,36 @@ type Budget struct {
 	ContextWindow   int `json:"context_window"`
 }
 
-// TurnComplete reports that a turn finished normally. It has no fields: the
-// reply and the tool runs were reported as they happened. It is the last event
-// of a turn that ended this way.
+// TurnComplete reports that the app is idle again after a request that ended
+// without an error or a cancel. It has no fields. It ends a turn that ran to
+// the end, the reply and the tool runs having been reported as they happened.
+// It also ends a request the app refused before any turn began, when the cost
+// cap is reached: a Notice then TurnComplete, and no turn started. It is the
+// last event of the turn or request that ended this way, except that a failure
+// to flush the session log can send an Error after it.
 type TurnComplete struct{}
 
-// TurnError reports that a turn ended because of a failure at the turn level.
-// Kind is a plain word such as "max_turns_exceeded" or "context_overflow",
-// Message says what happened in one line and Detail carries any further text.
-// It is the last event of a turn that ended this way.
+// TurnError reports that a request ended with a failure. Kind is a plain word
+// such as "max_turns_exceeded" or "context_overflow" for a turn that started
+// and failed, or "busy", "config", "auth", "session_store" or "provider" for a
+// request refused before any turn began. Message says what happened in one
+// line and Detail carries any further text. It is the last event of the turn or
+// request that ended this way, except that a failure to flush the session log
+// can send an Error after it. So it is not one per started turn: a consumer
+// counting turns must not count a TurnError whose Kind is one of the
+// refusal kinds.
 type TurnError struct {
 	Kind    string `json:"kind"`
 	Message string `json:"message"`
 	Detail  string `json:"detail"`
 }
 
-// TurnCancelled reports that a turn was cut short on request before it
-// finished. It has no fields and is the last event of a turn that ended this
-// way.
+// TurnCancelled reports that a request was cut short on request. It has no
+// fields. It ends a turn that was cancelled while it ran, or that stopped
+// because the user rejected a repeated call (a Notice comes first), and it
+// also ends a compaction that was cancelled before the turn began. It is the
+// last event of the turn or request that ended this way, except that a failure
+// to flush the session log can send an Error after it.
 type TurnCancelled struct{}
 
 // Compacting reports that the app is summarising the conversation to free

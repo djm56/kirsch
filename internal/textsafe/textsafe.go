@@ -196,7 +196,11 @@ func Scrub(s string) string {
 //	(a) an incomplete UTF-8 sequence of one to three bytes, that is, bytes
 //	    utf8.FullRune reports as not yet a whole rune. An invalid byte is a whole
 //	    rune by that test and is never carried, so garbage does not wait.
-//	(b) a final "\r", which may be the first half of a CRLF pair.
+//	(b) a "\r" that may be the first half of a CRLF pair: the longest suffix of
+//	    at most 256 bytes that is a "\r" followed by nothing but complete escape
+//	    sequences, and then optionally one unfinished escape. Scrub strips escapes
+//	    before it joins CRLF, so "\r", an escape and "\n" become one LF when
+//	    scrubbed whole; the "\r" must wait with the escapes behind it.
 //	(c) an escape sequence that has started and not ended: the longest suffix of
 //	    at most 256 bytes that is a proper prefix of one of the forms
 //	    clipboard.StripANSI removes (OSC, CSI, 8-bit CSI, two-byte escape,
@@ -208,17 +212,59 @@ func Scrub(s string) string {
 // ESC with "·" and nothing executable survives.
 //
 // Rule (c) restates, as a prefix test, the forms in clipboard's ansiRe, which
-// this package cannot share. A test ties the two together: a change to ansiRe
-// that CarryLen does not follow fails it.
+// this package cannot share. A test derives from clipboard.StripANSI which
+// bytes after ESC begin a form longer than two bytes and requires CarryLen to
+// treat exactly those as openers, so a new longer form that starts with a byte
+// now in the two-byte class fails it. The prefix tests for the forms themselves
+// are covered by the escape-prefix tables, not tied to ansiRe beyond that.
 func CarryLen(s string) int {
 	n := carryRune(s)
-	if strings.HasSuffix(s, "\r") && n == 0 {
-		n = 1
+	if c := carryCR(s); c > n {
+		n = c
 	}
 	if e := carryEscape(s); e > n {
 		n = e
 	}
 	return n
+}
+
+// carryCR is rule (b): the length of the longest suffix of s, at most
+// maxEscapeCarry bytes, that starts with "\r" and whose rest is complete escape
+// sequences only, optionally followed by one unfinished escape that runs to the
+// end of s. The earliest such "\r" wins, because it gives the longest suffix.
+//
+// The unfinished escape is tested on the raw tail, not on a stripped copy:
+// StripANSI would remove the "ESC ]" that opens an unfinished OSC as a two-byte
+// escape and hide it.
+func carryCR(s string) int {
+	from := len(s) - maxEscapeCarry
+	if from < 0 {
+		from = 0
+	}
+	for p := from; p < len(s); p++ {
+		if s[p] != '\r' {
+			continue
+		}
+		// q is where an unfinished escape would start, or the end of s.
+		for q := p + 1; q <= len(s); q++ {
+			if q < len(s) && !startsEscape(s, q) {
+				continue
+			}
+			if clipboard.StripANSI(s[p+1:q]) != "" {
+				break // text before q: no later q can make the rest escapes only
+			}
+			if q == len(s) || carryEscape(s[q:]) == len(s)-q {
+				return len(s) - p
+			}
+		}
+	}
+	return 0
+}
+
+// startsEscape reports whether an escape sequence can start at s[i]: an ESC, or
+// the two bytes of U+009B.
+func startsEscape(s string, i int) bool {
+	return s[i] == 0x1b || (s[i] == 0xc2 && i+1 < len(s) && s[i+1] == 0x9b)
 }
 
 // carryRune is rule (a): the length of a trailing incomplete UTF-8 sequence.
