@@ -1,6 +1,6 @@
 # m8-d1: Headless driver, seam design
 
-Status: design for review (revised after review 2b). No Go code is written by this
+Status: design for review (revised after review 2b; polished after review 2c). No Go code is written by this
 document. Step 3 of the mission implements it, as steps 3a and 3b (section 6).
 
 Done-when, from `milestone-8.md` (m8-d1):
@@ -165,6 +165,7 @@ once.** They go to a new leaf `internal/textsafe`, which exports:
 | `Sanitize`, `SanitizeLines`, `SanitizeSingleLine` | transcript.go:540, 561, 592 | tui (wrappers), `tui.Sanitize*` callers |
 | `MaxRenderedLineWidth` | styles.go:37 | tui (`styles.go` re-exports it) |
 | `Scrub(s string) string` | new, section 3.5 (named `Scrub`, not `Clean`, so it is not mistaken for `clipboard.Clean`) | `jsonfe` |
+| `CarryLen(s string) int` | new, section 3.5 ("Streamed output: incomplete tails are carried") | `jsonfe` |
 
 **Two predicates, on purpose (W-4).** `IsControl` is the TUI's set, and it stays
 exactly that: moving it changes no tui behaviour. `clipboard.Clean` is a different
@@ -669,7 +670,7 @@ the flush would be of discarded lines). The interactive path never sets
 `a.headless`, so `App.Close` is unchanged for the TUI. A test pins the warning.
 
 **Text flush.** The coalescing buffer (section 3.4) is flushed by `Close`, before
-it returns, as the last write. It is also flushed when an emitted event arrives
+it returns, as the last write (after any held tool-output tails, section 3.5). It is also flushed when an emitted event arrives
 or a text block changes, so a run that ends normally gets its last `text` line
 from the `turn_complete` flush and a run that ends by SIGINT gets it from `Close`.
 
@@ -681,10 +682,21 @@ most the rest of `ctx`, then `jsonfe.Close` at most its close limit (15s by
 default), and at most its close timeout (5s) when the consumer has stopped
 reading (section 3.3). A `Send` waiting on a full queue, which is the only place
 a drain can sit, is woken by `Close` instead of running out its 30s write
-timeout, so the old "30s + 5s" does not apply. The exit-130 path is reached in at
-most `ctx` + 15s, and in at most `ctx` + 5s against a consumer that has stopped;
-those are the numbers m8-d2 states. A `Send` cannot sit in `w.Write`, because
-only the writer goroutine calls it (section 3.3).
+timeout, so the old "30s + 5s" does not apply. A `Send` cannot sit in `w.Write`,
+because only the writer goroutine calls it (section 3.3).
+
+Two points, two bounds (W3, review 2c). The figures above bound
+**`CloseFrontend` returning**: at most `ctx` + 15s, and at most `ctx` + 5s against
+a consumer that has stopped. The driver then calls `App.Close`, which cancels the
+root context and waits for `inFlight` for up to `closeGrace`, 2s
+(app.go:1336-1344, 1384). On the SIGINT path `WaitTurns` may have ended with
+`ctx` while a cancelled turn was still unwinding, so that wait can run its full
+2s. **Exit 130 is therefore reached in at most `ctx` + 15s + 2s, and at most
+`ctx` + 5s + 2s against a stopped consumer**; with the suggested 2s `ctx`, 19s
+and 9s. m8-d2 states both pairs, and names which point each bounds. What follows
+the wait in `App.Close` (closing the session store) is file work with no timer
+of its own, and is not in either figure; it is the same work the TUI's exit does
+today.
 
 On this path the outbox discards what it holds, so `CloseFrontend` normally
 returns `ErrEventsDropped` (and `ErrDrainIncomplete` if `ctx` ran out). That is
@@ -784,7 +796,8 @@ under `-race`, and set the `inFlight` count with the same `Add`/`Done` calls
 ## 3. The JSON frontend
 
 Package `internal/jsonfe`. It imports `encoding/json`, `errors`, `fmt`, `io`,
-`reflect`, `sync`, `sync/atomic`, `time`, `internal/event` and
+`reflect`, `slices` (the ascending-`ID` order of section 3.5's `Close` flush),
+`sync`, `sync/atomic`, `time`, `internal/event` and
 `internal/textsafe`, and nothing else of ours.
 
 ```go
@@ -841,7 +854,7 @@ never writes (below), so that "not in `Types`" is always a decision on record. E
 | `text` | `event.AssistantText` (new) | `{block_id, text}`: see section 3.4 |
 | `tool_started` | `event.ToolStarted` | |
 | `tool_target` | `event.ToolTarget` | |
-| `tool_output` | `event.CommandOutputChunk` | |
+| `tool_output` | `event.CommandOutputChunk` | incomplete tails carried per `id`: section 3.5 |
 | `tool_completed` | `event.ToolCompleted` | `elapsed_ns` int |
 | `approval_requested` | `event.ApprovalRequested` | |
 | `approval_denied` | `event.ApprovalDenied` (new) | `{id, reason}`; written by `Decide` |
@@ -913,6 +926,19 @@ How it works:
   does, one `Write` per line, in order. Each line is encoded, given its `seq`
   and put on a queue under one mutex, so order and `seq` are fixed at enqueue
   time and a line is never split.
+- **The writer's three counters (W1, review 2c).** The writer takes a line off its
+  lane under the mutex and then calls `Write` **without** the mutex, so a line can
+  be on no lane and not yet written. Emptiness of the lanes therefore says
+  nothing about whether the last line is out. Three values, all read and written
+  under the mutex, carry the truth instead: `issued`, the highest `seq` handed
+  out (taken when a line is put on a lane); `written`, the number of lines whose
+  `Write` returned with no error; and `inWrite`, set when the writer takes a line
+  and cleared when that line's `Write` returns, either way. Because `seq` starts
+  at 1 and the writer stops at the first failed `Write`, `written` is also the
+  highest `seq` delivered, and the lines given a `seq` but not delivered are
+  exactly `issued - written`: those still on a lane, the one inside `Write`, and
+  the one whose `Write` failed. Close's cases and `ErrLinesLost` are defined on
+  these values below, not on the lanes.
 - **Two lanes, one `seq`.** The *data lane* is a bounded queue of 256 lines, the
   lane `Send` uses. The *control lane* is the lane for callers that must never
   wait: `Decide` puts its `approval_denied` line there, and the text flush that
@@ -971,10 +997,14 @@ How it works:
 - The latched error is **returned by `Close`**, as the first error only, joined
   with `ErrLinesLost` when `Close` turned lines away or left them unwritten.
 - `ErrLinesLost` (new) means lines `jsonfe` accepted, or was handed while
-  closing, that did not reach the writer: the lines still on the lanes when
-  `Close` stopped waiting, plus the `Send`s woken by `Close`. Its message carries
-  the count. The lines that were written are a prefix of the stream with no `seq`
-  gap, so a consumer sees where it stops.
+  closing, that were not delivered. The count is `issued - written` when `Close`
+  stopped waiting (the lines still on the lanes, **plus the line inside `Write`**,
+  plus a line whose `Write` failed), plus the `Send`s woken by `Close`, which
+  never got a `seq`. Its message carries the count. The lines that were written
+  are a prefix of the stream with no `seq` gap, so a consumer sees where it stops.
+  The count errs toward over-reporting in one case only: a `Write` that `Close`
+  gave up on can still complete after `Close` has returned, so that one line may
+  reach the consumer though it was counted. It is never under-counted.
 - `Frontend.Failed() <-chan struct{}` closes when the error is latched. The
   m8-d2 driver watches it and cancels the root context, which discards the rest
   of the outbox, then exits with an output-error code. (The exit code is m8-d2's
@@ -983,12 +1013,17 @@ How it works:
 - `Decide` never blocks on the writer or on a waiting `Send`: it takes the mutex
   (which a waiting `Send` has released), puts its lines on the control lane and
   returns `ApprovalDeny`. The answer does not depend on the write.
-- `Close` sets `closed`, wakes any waiting `Send`, flushes the text buffer as the
-  last line (section 3.4) on the control lane, so `Close` never waits for space,
-  signals the writer goroutine to drain what is queued,
+- `Close` sets `closed`, wakes any waiting `Send`, writes any held tool-output
+  tails (section 3.5) and then flushes the text buffer as the last line (section
+  3.4), both on the control lane, so `Close` never waits for space (a control lane
+  without room latches `ErrWriterStalled`, as for `Decide`), signals the writer
+  goroutine to drain what is queued,
   and waits. **The wait is progress-based within an overall bound (W-D).** It
   ends in one of three ways:
-  1. The lanes are empty: `Close` returns the latched error, if any, joined with
+  1. **Every `seq` handed out has had its `Write` return**: `written == issued`
+     and `inWrite` is false, checked together under the mutex (W1, review 2c).
+     Empty lanes are not enough, because the last line can still be inside
+     `Write`. `Close` returns the latched error, if any, joined with
      `ErrLinesLost` for any woken `Send`s, or nil.
   2. No line completed for one close timeout (default 5s): the consumer has
      stopped. `Close` latches `ErrWriterStalled` if nothing was latched yet.
@@ -997,10 +1032,16 @@ How it works:
      the honest limit: a run must end, and 15s covers a full data lane
      (256 lines) plus a flush at up to about 55ms a line. Below that rate,
      lines are lost.
+  If an error is already latched when `Close` begins, or is latched while it
+  waits, the writer writes nothing more, so `Close` does not wait for progress
+  that cannot come: it goes straight to the return of cases 2 and 3.
   In cases 2 and 3 it returns the latched error joined with `ErrLinesLost`
-  counting the lines still on the lanes, and abandons the writer goroutine,
-  which may be stuck inside `Write`. The process is about to exit, so the leak is
-  accepted and said so in the docblock. `Close` therefore cannot hang, and a
+  counting `issued - written` plus the woken `Send`s (the bullet above), sets
+  `abandoned` under the mutex, and abandons the writer goroutine, which may be
+  stuck inside `Write`. The writer checks `abandoned` under the mutex before it
+  takes each line, so after `Close` returns at most the one line already inside
+  `Write` can still reach the consumer. The process is about to exit, so the leak
+  is accepted and said so in the docblock. `Close` therefore cannot hang, and a
   line it gives up on is reported, never dropped silently. The first draft's
   fixed 5s, which turned a slow but live consumer into `ErrWriterStalled`, is
   gone.
@@ -1032,16 +1073,27 @@ Tests, all under `-race`:
    every `seq` in order with no gap. Fails if `Send` holds the mutex while it waits
    or if `Decide` uses the data lane.
 4. **A live consumer behind control-lane lines does not latch (W-C).** The writer
-   completes one line per token from the test, and the write timeout is 50ms.
+   completes one line per token from the test, and the write timeout is 100ms.
    With no tokens given: 40 `Send`s of `approval_requested` (data lane, `seq`
    1-40), then 40 `Decide`s for those IDs (control lane, `seq` 41-80). Give 40
    tokens: the writer writes `seq` 1-40 and the data lane is empty. Fill the data
-   lane with 256 more lines (`seq` 81-336) and start one more `Send`, which waits.
-   Now give one token every 20ms. The writer writes `seq` 41-80 first (the lower
-   head), so the waiting `Send` sees no space for about 800ms, 16 write timeouts,
-   while a line completes every 20ms. `Failed()` stays open, the waiting `Send`
-   completes once `seq` 81 is written, and every line arrives in `seq` order
-   with no gap. Fails for a plain per-`Send` timer, which latches after 50ms.
+   lane with 256 more lines (`seq` 81-336). **Start the token feed now, one token
+   every 20ms, and only then** start one more `Send` in a goroutine (W4, review
+   2c). The feed is running before that `Send` begins to wait, so every progress
+   window the `Send` opens already has tokens arriving in it, however long the
+   test takes to see the `Send` waiting. The order of the lanes does not depend
+   on when the feed starts: `seq` 41-80 are the lower head, so they are written
+   before `seq` 81 whatever the timing, and the waiting `Send` sees no space for
+   about 800ms (40 tokens at 20ms), eight write timeouts, while a line completes
+   every 20ms. The test records that it saw the `Send` waiting while `seq` 81 was
+   still unwritten, and fails as inconclusive if not (with 800ms of margin, that
+   is a test-harness fault, not a pass). `Failed()` stays open, the waiting `Send`
+   completes once `seq` 81 is written, and every line arrives in `seq` order with
+   no gap. Fails for a plain per-`Send` timer, which latches after 100ms, an
+   eighth of the wait. The timeout is 100ms, not 50ms, so a feed goroutine
+   delayed under `-race` has five token intervals of slack per window instead of
+   two and a half; it stays well under the 800ms wait, which is what keeps the
+   test able to fail.
 5. **`Close` wakes a waiting `Send` (W-1):** with the data lane full and the writer
    on a gate, `Close` is called while a `Send` waits; that `Send` returns within
    100ms, long before the 30s default timeout (the test uses a 10s write timeout
@@ -1066,6 +1118,16 @@ Tests, all under `-race`:
    100ms with both `ErrWriterStalled` and `ErrLinesLost`. Fails if the stall is
    not progress-based (it would wait the full limit) or the loss is not
    reported.
+10. **`Close` waits for the line inside `Write` (W1, review 2c).** Three lines are
+    queued and the writer's `Write` for the third is held on a gate, so the lanes
+    are empty while that line is in progress. Close timeout 50ms, close limit
+    10s. (a) The gate is never released: `Close` returns within about 100ms with
+    `ErrWriterStalled` and `ErrLinesLost` with a count of 1, and the output holds
+    `seq` 1 and 2. (b) The gate is released 20ms after `Close` begins: `Close`
+    returns nil only after the third `Write` has returned, and the output holds
+    `seq` 1-3. Fails if "done" is read off the lanes: (a) would return nil with a
+    line unwritten, or count 0, and (b) could return before the third line is
+    out.
 
 ### 3.4 Text is coalesced
 
@@ -1085,11 +1147,16 @@ the `approval_denied` line, so `Decide` still does not wait (section 3.3).
 
 **A flush and the event that caused it are enqueued together.** When an emitted
 event arrives in `Send` with text buffered, two lines go out: the `text` line,
-then the event's line. `Send` waits until the data lane has room for both, then
-encodes both and puts them on the lane in one hold of the mutex, with
-consecutive `seq` values, so no other line can fall between them and the stall
-timer counts one wait, not two. The lane's cap of 256 is far above 2, so the
-wait always ends once the writer progresses. `Decide` puts its flush and its
+then the event's line. A `ToolCompleted` whose tool has output bytes held
+(section 3.5, "Streamed output") adds a third, in a fixed order: the `text`
+line, the held `tool_output` line, then the `tool_completed` line. `Send` waits
+until the data lane has room for all of them (at most three), then encodes them
+and puts them on the lane in one hold of the mutex, with consecutive `seq`
+values, so no other line can fall between them and the stall timer counts one
+wait, not several. The lane's cap of 256 is far above 3, so the wait always ends
+once the writer progresses. (The same group is the natural place for any later
+"flush before this event" rule: it is a short list of pending lines ahead of the
+event, not a special case per kind.) `Decide` puts its flush and its
 `approval_denied` line on the control lane the same way, in one hold; if the
 control lane has fewer than two free slots it latches `ErrWriterStalled` (section
 3.3), as it does for one.
@@ -1148,14 +1215,77 @@ replaced by `·`; tabs and newlines are kept; there is no width limit, except fo
 the fields listed next.* A consumer that prints it to a terminal may still want
 its own width handling.
 
-**One limit, for streamed output.** `text` is scrubbed whole at flush (section
-3.4), but `tool_output` is not coalesced: each `CommandOutputChunk` is its own
-line, scrubbed on its own. An escape sequence or a CRLF pair split across two
-chunks therefore leaves a `·` in place of the ESC or the `\r`, and the printable
-rest of the sequence (`[31m`) in the next chunk. Nothing executable survives,
-because the ESC itself is gone; the cost is visible debris. The schema docs say
-so. Coalescing tool output to fix it would delay every chunk to the next line
-break, which a consumer following a long command would notice, so it is not done.
+**Streamed output: incomplete tails are carried (W2, review 2c).** `text` is
+scrubbed whole at flush (section 3.4), but `tool_output` is not coalesced: each
+`CommandOutputChunk` is a raw `Write` buffer of the running command
+(`capWriter.Write` hands `string(p)` to the progress sink, run_command.go:340-349),
+cut wherever the operating system cut it. A chunk can therefore end inside a
+multi-byte UTF-8 character, an escape sequence or a CRLF pair. Scrubbed on its
+own, each half of a split `é` decodes as U+FFFD, which `IsControl` includes, so
+ordinary non-ASCII output would turn into `··`; a split escape would leave a `·`
+and the printable rest (`[31m`); a split CRLF would leave a `·`. The first case is
+far the most common.
+
+So `jsonfe` keeps, per tool `ID`, the bytes at the end of a chunk that cannot be
+judged yet, and puts them in front of that tool's next chunk:
+
+- `textsafe.CarryLen(s)` returns how many trailing bytes of `s` to hold back: the
+  longest of (a) an incomplete UTF-8 sequence, one to three bytes that
+  `utf8.FullRune` reports as not yet a whole rune (an invalid byte is a whole
+  rune by that test and is never carried, so garbage does not wait for more);
+  (b) a final `\r`; (c) an escape sequence that has started but not ended: from
+  the last ESC, or the last U+009B, to the end, when that tail is a proper
+  prefix of one of the forms `clipboard.StripANSI` removes (OSC, CSI, 8-bit CSI,
+  two-byte escape, charset selection) and is at most 256 bytes long. A longer
+  unterminated escape is not carried; its ESC is replaced by `·` as before and
+  nothing executable survives.
+- In `Send`, for a `CommandOutputChunk`, `jsonfe` joins the held bytes for that
+  `ID` with the new chunk, holds back the new `CarryLen` tail, and writes the
+  rest as the line's `chunk`. When the rest is empty (the chunk was nothing but
+  an incomplete tail), no line is written for it. Chunks of other tools do not
+  touch this tool's held bytes, so parallel tools interleave correctly.
+- **Flush at completion.** When a `ToolCompleted` for that `ID` arrives in `Send`
+  with bytes held, they are written as one last `tool_output` line just ahead of
+  the `tool_completed` line, scrubbed like any chunk (an incomplete character
+  becomes `·` there, as it would in the TUI). The two are enqueued together, as
+  section 3.4 sets out.
+- **Flush at `Close`.** Bytes still held for any `ID` (a tool whose completion
+  never arrived, such as a straggler after `closing`) are written by `Close` as
+  `tool_output` lines in ascending `ID` order, on the control lane, before the
+  final `text` flush, which stays the last line. Then the held set is discarded.
+
+What it costs: one small byte slice per running tool, and a delay of at most
+the held tail (three bytes for a character, one for `\r`, 256 for an escape)
+until that tool's next chunk or its completion. No complete line is delayed,
+so a consumer following a long command sees the same pace as before. It needs
+no timer. The one piece of debt is named here: rule (c) restates, as a prefix
+test in `textsafe`, the five forms whose pattern lives in `clipboard`'s
+`ansiRe`. A change to `ansiRe` that `CarryLen` does not follow would make a split
+escape of the new form leave debris again (`·` and printable bytes), never an
+executable escape, because the ESC is still replaced. The `textsafe` table test
+below ties the two together so the drift fails a test. Moving `ansiRe` into
+`textsafe` would remove the duplicate but changes `clipboard`, which section 1
+keeps untouched; it is left for later (open question 8).
+
+What remains documented in the schema docs: a `tool_output` line holds whole
+characters and whole escape-free text, but its boundaries are not the command's
+`Write` boundaries; a chunk may produce no line; and a tool may get one extra
+`tool_output` line immediately before its `tool_completed`. The full output also
+survives in `tool_completed.content`, which is scrubbed whole (app.go:467-474).
+
+Tests: in `textsafe`, a table for `CarryLen` with, for each form `ansiRe`
+matches, every proper prefix of a sample sequence (carry equals the prefix's
+length) and the whole sequence (carry 0, and `StripANSI` removes it), plus a
+two-, three- and four-byte character cut at each byte, a final `\r`, an invalid
+byte (carry 0), and an unterminated OSC of 300 bytes (carry 0). In `jsonfe`,
+`TestToolOutputCarriesSplitSequences`: `ID` 1 sends `"caf\xc3"` then `"\xa9 ok"`,
+with a chunk of `ID` 2 in between, and the lines read `caf`, the `ID` 2 chunk,
+then `é ok`, with no `·`; an ESC sequence split as `"a\x1b[3"` and `"1mb"` gives
+`a` and `b`; a CRLF split as `"a\r"` and `"\nb"` gives `a` and `\nb`; a chunk
+`"x\xc3"` followed by `ToolCompleted` for its `ID` gives `x`, then a
+`tool_output` line `·` and the `tool_completed` line with consecutive `seq`; and
+a held tail with no completion is written by `Close` before the final `text`
+line.
 
 **Fields the app has already sanitised (W-5).** The contract above is not true of
 every field, because the app runs `tui.SanitizeSingleLine` on some strings before
@@ -1353,7 +1483,9 @@ Files, in order:
    helpers of section 1, `Scrub` included, with the tests copied from the tui
    tests that cover the sanitiser, plus hostile-input cases for `Scrub` (an ESC
    sequence, a bare `\r`, a C1 code point, a bidi override, a tag character, a
-   lone invalid byte, and `\n` and `\t` kept). A table test pins the set
+   lone invalid byte, and `\n` and `\t` kept), and the `CarryLen` table of
+   section 3.5, which ties its escape prefixes to what `clipboard.StripANSI`
+   removes. A table test pins the set
    differences of section 1 between `IsControl`/`Scrub` and `clipboard.Clean`, so
    neither can drift unnoticed. `clipboard`'s own tests are not touched.
 2. `internal/tui/transcript.go`, `markdown.go`, `userblock.go`, `view.go`,
@@ -1488,12 +1620,14 @@ text coalescing (deltas of two blocks, then `Close`) giving two `text` lines, th
 last complete, and a dropped type between two deltas not splitting a block; a
 block split by a tool event and joined by `block_id` (section 3.4); the
 reflection tests of section 3.5 (`TestEveryStringFieldIsScrubbed`,
-`TestEveryEventIsInTypes` with `NotEmitted`, `Consumed` and `Emits`); the nine
+`TestEveryEventIsInTypes` with `NotEmitted`, `Consumed` and `Emits`); the ten
 queue tests of section 3.3 (stall, write error, `Decide` while `Send` waits, a
 live consumer behind control-lane lines, `Close` wakes `Send` and reports it,
 `Send` and `Decide` after `Close`, `Close` waits for a live consumer, `Close`'s
-limit reports what it leaves, a stopped consumer during `Close`); a flush and its
-event enqueued together with consecutive `seq` (section 3.4); `Decide` denies and
+limit reports what it leaves, a stopped consumer during `Close`, `Close` waits
+for the line inside `Write`); a flush and its event enqueued together with
+consecutive `seq` (section 3.4); `TestToolOutputCarriesSplitSequences`
+(section 3.5); `Decide` denies and
 writes `approval_denied`, writes nothing for an unseen ID, and a repeated ID
 writes one line (section 3.2); the no-`os`-or-`bufio` parse test; a concurrent
 `Send` and `Decide` run under `-race`.
@@ -1565,9 +1699,11 @@ was away. Each can be overturned, and the design says what it costs.
    in all; lines it gives up on are reported as `ErrLinesLost`. A slow but live
    consumer does not trip the write timeout, and loses lines at close only if it
    cannot take a full queue in 15s (slower than about 55ms a line). On SIGINT,
-   `CloseFrontend` wakes a waiting `Send`, so exit 130 takes at most m8-d2's
-   `CloseFrontend` context plus 15s, or plus 5s against a consumer that has
-   stopped (section 2.5). All three are defaults; m8-d2 may expose them. The
+   `CloseFrontend` wakes a waiting `Send`, so `CloseFrontend` returns within
+   m8-d2's `CloseFrontend` context plus 15s, or plus 5s against a consumer that
+   has stopped, and exit 130 comes within those figures plus `App.Close`'s
+   `closeGrace` of 2s (section 2.5, "Two points, two bounds"). All three jsonfe
+   limits are defaults; m8-d2 may expose them. The
    alternative, a close with no overall limit, would let a slow consumer hold
    the process open for as long as it likes.
 6. **`App.Close` before `CloseFrontend` logs and does not repair** (section 2.5).
@@ -1591,3 +1727,15 @@ was away. Each can be overturned, and the design says what it costs.
    codes. The alternative, returning only
    `Close`'s error, is what review 2b showed lets m8-d2 exit 0 with a truncated
    stream.
+8. **`tool_output` carries incomplete tails per tool** (section 3.5, added after
+   review 2c). Decided: `jsonfe` holds back an incomplete UTF-8 character, a final
+   `\r` or an unterminated escape of up to 256 bytes until that tool's next chunk,
+   its `tool_completed`, or `Close`. Cost: `tool_output` line boundaries are no
+   longer the command's `Write` boundaries, a chunk can produce no line, a tool
+   can get one extra `tool_output` line just before its `tool_completed`, and
+   `textsafe.CarryLen` restates the escape forms of `clipboard`'s `ansiRe` (tied
+   by a table test, not shared code). The alternatives: document the limit and
+   let non-ASCII output arrive as `·` wherever a chunk splits it, which is
+   ordinary text, not an edge case; or move `ansiRe` into `textsafe` so both use
+   one pattern, which removes the duplicate at the price of changing `clipboard`
+   in this deliverable.
