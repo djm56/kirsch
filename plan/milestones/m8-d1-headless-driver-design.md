@@ -1,6 +1,6 @@
 # m8-d1: Headless driver, seam design
 
-Status: design for review (revised after review 2a). No Go code is written by this
+Status: design for review (revised after review 2b). No Go code is written by this
 document. Step 3 of the mission implements it, as steps 3a and 3b (section 6).
 
 Done-when, from `milestone-8.md` (m8-d1):
@@ -28,11 +28,12 @@ the interactive auto-approval settings are ignored (section 2.3).
   exactly three places: two `== nil` checks (app.go:3236, 3304) and one
   `!= nil` check (app.go:3324). Delivery is already a single seam; generation
   fencing, ordering and the outbox live above it and stay untouched.
-- Three facts about shutdown bind section 2.5. (1) `Submit` (app.go:2874) calls
+- Four facts about shutdown bind section 2.5. (1) `Submit` (app.go:2874) calls
   `RunTurn`, which does `inFlight.Add(1)`, starts the turn goroutine
-  (app.go:3396-3398) and returns at once. No exported method waits on
-  `inFlight`: the only waits are inside `App.Close` (app.go:1338, bounded by
-  `closeGrace`) and `NewSession` (app.go:1712). (2) Some producers are not
+  (app.go:3396-3398) and returns at once. The only other `inFlight.Add` is
+  `beginManualCompact` (app.go:4883), for `ManualCompact`. No exported method
+  waits on `inFlight`: the only waits are inside `App.Close` (app.go:1338,
+  bounded by `closeGrace`) and `NewSession` (app.go:1712). (2) Some producers are not
   tracked by `inFlight`: `sendQuotaGaugeAsync` starts its own goroutine
   (app.go:2525-2539) and calls `sendAsyncSequenceFenced`; `Resolve` queues with
   `sendAsyncSequence`. (3) `App.Close` calls `rootCancel` first (app.go:1334),
@@ -42,6 +43,13 @@ the interactive auto-approval settings are ignored (section 2.3).
   `enqueue` (app.go:3161-3173) calls `wg.Add(1)` under `out.mu` whenever it
   finds the queue idle, so an `enqueue` that runs while another goroutine is in
   `out.wg.Wait()` is a `WaitGroup` misuse unless something orders them.
+  (4) A turn goroutine does not always outlive its tools. The agent runs each
+  tool's `Invoke` on a goroutine of its own (agent/agent.go:767-770), and when
+  the turn's context ends first it answers the call as cancelled and returns
+  without waiting for that goroutine (agent.go:772-778). So `inFlight` reaching
+  zero does not mean no tool goroutine is running: after a cancelled turn, an
+  `Invoke` can still be running, and can still `send` its `tool_completed`, ask
+  for an approval, or stream output.
 - Two facts about that delivery path bind the headless design (section 3.3).
   `deliverIfCurrent` holds `genMu.RLock` across the whole `deliver` call
   (app.go:3113-3120), so a `Send` that never returns holds a read lock for as
@@ -53,7 +61,7 @@ the interactive auto-approval settings are ignored (section 2.3).
   `done` channel leaves that goroutine blocked until the root context ends. The
   only writer of `genMu` is `bumpGeneration`
   (app.go:3102), called from `NewSession` (app.go:1815), which a headless run
-  never calls.
+  never calls; m8-d1 makes that a refusal, not a convention (section 2.4).
 - Approval: `askApproval` (app.go:4067) records the approval, sends an
   `ApprovalRequestedMsg`, and blocks on `app.decision`. The TUI answers through
   `App.Resolve` (app.go:4101). Two callers build the message: `App.Request`
@@ -86,8 +94,16 @@ the interactive auto-approval settings are ignored (section 2.3).
   two sets differ (section 1, "Two predicates, on purpose").
 - The app already sanitises some event fields itself, before the event exists:
   `describeInput` runs `tui.SanitizeSingleLine` on the tool target at
-  app.go:4985, 5000 and 5013, and app.go:4379 does the same for a provider
-  error text. Section 3.5 lists them.
+  app.go:4985, 5000 and 5013, and that target is the `Target` of
+  `ToolStarted`, `ToolTarget` and `ToolCompleted` (app.go:413, 421, 467-468,
+  495, 503, 505-506, 3853-3857). app.go:4379 is a different case: it is
+  `buildCompactModel`'s failure reason, which app.go:4419 embeds in a compaction
+  `Notice` between two endpoint names that are not sanitised there. Section 3.5
+  lists them.
+- The TUI's delivery is not bounded: `program.Send` blocks once the Bubble Tea
+  program has stopped reading (the `App.Close` docblock, app.go:1322-1326). The
+  bounded-`Send` contract of section 2.1 is therefore a contract for headless
+  frontends only.
 - `internal/arch/imports_test.go` holds a `forbidden` map keyed by package, with
   an exact-match `allowed` map for exceptions. It checks direct imports of each
   guarded package, its in-package tests and its external tests.
@@ -190,20 +206,29 @@ In `internal/event/frontend.go`:
 ```go
 // Frontend is where an App sends what it wants shown: one value per call,
 // in the order the app's outbox delivers them.
+//
+// Every Frontend: Send is called from the app's outbox goroutine only, never
+// concurrently with itself and never from the event loop, and must not call
+// back into the App. Values it does not know are ignored.
+//
+// A HeadlessFrontend also keeps the shutdown contract: Send returns in bounded
+// time, a Send after Close returns at once and delivers nothing, and Close
+// returns in bounded time. The TUI's frontend (tui.NewFrontend) is exempt: its
+// Send is tea.Program.Send, which blocks once the program has stopped reading,
+// and App.Close's bounded wait is what keeps that from hanging the process
+// (app.go:1322-1326).
 type Frontend interface {
-    // Send delivers one event. The app calls it from its outbox goroutine only,
-    // never concurrently with itself and never from the event loop. It must not
-    // call back into the App, and it must return in bounded time: a Send that
-    // hangs holds the app's generation read lock and blocks every tool goroutine
-    // waiting on delivery (section 3.3). Values it does not know are ignored.
-    // A Send after Close returns at once and delivers nothing.
+    // Send delivers one event. A headless Send that hangs would hold the app's
+    // generation read lock and block every tool goroutine waiting on delivery
+    // (section 3.3), which is why the headless contract bounds it.
     Send(msg any)
     // Close is called once by App.CloseFrontend, normally after the last Send.
     // A frontend with buffered output flushes it. It returns the first error the
-    // frontend latched, or nil. It must return in bounded time. It does not stop
-    // the App. Close is safe to call while a Send is in progress: it makes that
-    // Send return promptly (section 3.3), which is how CloseFrontend cuts short
-    // a Send that is waiting on a slow consumer (section 2.5).
+    // frontend latched, and an error for every line it accepted but did not
+    // write, or nil. It does not stop the App. For a headless frontend, Close is
+    // safe to call while a Send is in progress: it makes that Send return
+    // promptly without delivering, and reports the line that Send held as lost
+    // (section 3.3).
     Close() error
 }
 
@@ -217,11 +242,18 @@ type ApprovalDecider interface {
     Decide(req ApprovalRequested) ApprovalDecision
 }
 
-// HeadlessFrontend is a Frontend that also decides approvals. It is the only
-// kind of frontend App.SetHeadless accepts (section 2.4).
+// HeadlessFrontend is a Frontend that also decides approvals and keeps the
+// shutdown contract above. It is the only kind of frontend App.SetHeadless
+// accepts (section 2.4).
 type HeadlessFrontend interface {
     Frontend
     ApprovalDecider
+    // Emits reports whether Send would write msg as a line, or use it toward
+    // one (a text delta). It is a pure function of msg's type: no lock, no
+    // side effect, no output. The app asks it about each item the outbox drops
+    // during shutdown, so that only a lost line, never a dropped TUI-only
+    // message, makes CloseFrontend fail (section 2.5).
+    Emits(msg any) bool
 }
 
 // ApprovalDecision is a headless frontend's answer to one approval.
@@ -247,7 +279,8 @@ Because `sendFn` wins in `deliverOne`, a test that calls both `SetSendFn` and
 `SetHeadless` never reaches `fe.Send`. With `jsonfe` as the frontend that would
 make every approval an orphan (section 3.2): `Decide` has not seen the ID. So the
 rule for tests is fixed here: app tests that need only the approval decision use
-a stub `HeadlessFrontend` (its `Decide` keeps no seen set) with or without
+a stub `HeadlessFrontend` (its `Decide` keeps no seen set; its `Emits` returns
+true for the `internal/event` types and false for everything else) with or without
 `SetSendFn`; the app tests that must see what reaches the frontend (the
 shutdown-order tests of section 2.5) use a recording stub and do **not** call
 `SetSendFn`, so items reach `fe.Send`. App tests do not import `jsonfe`: the
@@ -258,19 +291,24 @@ There are no session start and end methods. The TUI's session lifetime is the
 Bubble Tea program, and the headless driver (m8-d2) owns its own. Both are events
 instead: `event.SessionStarted{SessionID, Endpoint, Model, Version string}` and
 `event.SessionEnded{Status string; Turns int}` are defined in `internal/event`.
-The driver queues them through `App.SendEvent(msg)` (in `headless.go`, a thin
-wrapper over `sendAsyncSequence`), so they stay in order with every other event
-and `Send` keeps its one-caller guarantee. The TUI never receives them.
+The driver queues them through `App.SendEvent(msg) error` (in `headless.go`, a
+thin wrapper over `sendAsyncSequence`), so they stay in order with every other
+event and `Send` keeps its one-caller guarantee. The TUI never receives them.
 `SendEvent` is queued like every other producer, so it follows the shutdown
 order of section 2.5: the driver waits for the turn (`WaitTurns`), queues
-`session_ended`, then calls `CloseFrontend`. An event queued after
-`CloseFrontend` has begun is dropped, not delivered.
+`session_ended`, then calls `CloseFrontend`. `SendEvent` reads the outbox's
+`closing` flag under `out.mu`, in the same critical section as the append, and
+returns `ErrFrontendClosing` without queuing once `CloseFrontend` has set it, so
+a driver that queues its own event too late is told so instead of losing it
+silently.
 
 ### 2.2 How the TUI implements it, with no visible change
 
 `internal/tui/frontend.go` adds `func NewFrontend(p *tea.Program) event.Frontend`.
-It is a struct whose `Send` is `p.Send(msg)` and whose `Close` returns nil. In
-`app.go`:
+It is a struct whose `Send` is `p.Send(msg)` and whose `Close` returns nil. It
+is not a `HeadlessFrontend` and does not keep the headless shutdown contract
+(section 2.1): its `Send` can block after the program stops, as today, and the
+TUI never calls `CloseFrontend`. In `app.go`:
 
 - the `program *tea.Program` field (app.go:558) becomes `fe event.Frontend`;
 - `Attach(p *tea.Program)` keeps its signature and does
@@ -288,19 +326,20 @@ The app code that produces messages does not change at all.
 `askApproval` gets one addition, after the existing `a.send(a.turnGen(ctx), msg)`:
 
 ```go
-if d := a.decider; d != nil {
-    a.Resolve(id, approvalOutcomeFor(d.Decide(msg))) // msg is the event.ApprovalRequested
+if h := a.hfe; h != nil {
+    a.Resolve(id, approvalOutcomeFor(h.Decide(msg))) // msg is the event.ApprovalRequested
 }
 ```
 
-`a.decider` is a field set once by `SetHeadless` (section 2.4), not a type
-assertion on `a.fe`, so a wrapper frontend cannot lose it. `Resolve` is
+`a.hfe` (type `event.HeadlessFrontend`) is a field set once by `SetHeadless`
+(section 2.4), not a type assertion on `a.fe`, so a wrapper frontend cannot lose
+it. It serves `Decide` here and `Emits` in section 2.5. `Resolve` is
 non-blocking and idempotent (app.go:4101), and `app.decision` is already
 registered by then, so the select below it returns at once. The `Decide` call
 must not block on the frontend's output (section 3.3 gives `jsonfe` a separate
 control lane for that), because it runs on the tool goroutine that `send` has
 just released and the turn waits on it. The TUI path leaves
-`a.decider` nil, so it is byte-for-byte what it is now. `ApproveLoop` goes through
+`a.hfe` nil, so it is byte-for-byte what it is now. `ApproveLoop` goes through
 the same function: a headless denial rejects the loop, and the turn ends as
 `TurnCancelled` after the existing "turn stopped" notice.
 
@@ -345,8 +384,14 @@ session grants are off, the allowlist is off. The change:
   `effectivePolicyFlags` and `applyPolicyFor` (agent_profile.go:207, 218), starts
   from the strict set, and `Tighten` only tightens, so a profile switch cannot
   loosen it.
-- `SetHeadless` then calls `applyPolicyFor` with the active profile so the policy
-  is rebuilt at once, with no grants.
+- `SetHeadless` then calls `applyPolicyFor` with the active profile.
+  `applyPolicyFor` swaps in a new policy only when the flags change, and keeps
+  the current one, grants included, when they are already equal
+  (agent_profile.go:222-224). Both cases end with no grants: when the flags
+  change, the new policy holds none; when they were already the strict set,
+  `AllowSessionGrants` was already false, and `Policy.Grant` refuses every grant
+  while it is (`validateGrant`, policy.go:292-295), so the kept policy cannot
+  hold one. Test 1 checks `Grants()` is empty either way.
 - Belt and braces: `patchAutoBlocked` (patch_level.go:456) also returns true when
   `a.headless` is set, so `decidePatch` cannot auto-approve even if some path
   built a loose policy. (`RequestToolApproval` reads the level only through
@@ -354,28 +399,51 @@ session grants are off, the allowlist is off. The change:
 
 Tests, all in `internal/app`, in a new `headless_policy_test.go`:
 
+**Precondition for every patch case (tests 1, 2 and 4).** The test sets
+`a.lockHeld` (the atomic `AcquireLock` sets) before it asks about a patch.
+Without it `lockForcesAsk` forces ask (patch_level.go:114-124) and
+`decidePatch` returns at its first `patchAutoBlocked` check (patch_level.go:429),
+so a patch would ask with or without the headless switch and the patch half of
+tests 2 and 4 would prove nothing. Test 4's control asserts the patch really is
+auto-approved, which is what shows the precondition held.
+
 1. With the config holding `patch_approval = "auto"`, `patch_auto_paths` covering
    the test file, `policy.allow = ["ls"]`, both `require_approval_*` false and a
    session grant already recorded, call `SetHeadless(stub)` and check that
    `policy().ForCommand(["ls"])` is `DecisionAskUser`, a patch description is
    `DecisionAskUser`, and `Grants()` is empty.
-2. The same config, driven end to end. `Request` (app.go:4002-4056) never reads
-   policy: it only builds the card and calls `askApproval`. The policy decision
-   for a command is made earlier, in the `run_command` tool, so the command case
-   drives that tool: a `tool.RunCommand` (tool/run_command.go:80) built with
-   `Policy: app.policy()` and `Approver: app`, invoked for `["ls"]`, reaches
-   `Policy.ForCommandIn` (run_command.go:160), gets `DecisionAskUser`, calls
-   `Request`, and the stub's `Decide` runs exactly once. The tool returns
-   `KindPolicyDenied` "command rejected" (run_command.go:174-175) and no process
-   starts. With the same config and `Attach`, the same invocation would have
-   been allowlisted and run (test 4's control). For a patch, `RequestToolApproval`
-   (app.go:4185), which does read the policy through `decidePatch`, is called with
-   a patch that `patch_auto_paths` would have approved: it calls `Decide` exactly
-   once and returns `DecisionDeny`.
+2. The same config, driven end to end through the **production wiring**, not a
+   tool built by the test. `Request` (app.go:4002-4056) never reads policy: it
+   only builds the card and calls `askApproval`. The policy decision for a
+   command is made earlier, in the `run_command` tool. The test therefore calls
+   the registered tool, `a.reg.Invoke(ctx, "run_command", input)` for
+   `["ls"]`. That instance is the one `New` registers (app.go:940), with
+   `Policy: appCommandPolicy{app: a}`, which reads `a.policy()` live on every
+   call (agent_profile.go:60-76), and `Approver: &approvalAdapter{app: a}`,
+   which is the `tool.Approver` (`Request` returns `policy.Decision`,
+   tool/apply_patch.go:26-29); `App.Request` itself returns
+   `(ApprovalOutcome, error)` and is not a `tool.Approver`. Building a
+   `tool.RunCommand` with `Policy: app.policy()` would also test a snapshot
+   instead of the live read. The call reaches `ForCommandIn`
+   (run_command.go:160), gets `DecisionAskUser`, goes through the adapter to
+   `RequestToolApproval` and `Request`, and the stub's `Decide` runs exactly
+   once. The tool returns `KindPolicyDenied` "command rejected"
+   (run_command.go:174-175) and no process starts. For a patch, the test calls
+   the registered `apply_patch` the same way, with a patch that
+   `patch_auto_paths` would have approved: `RequestToolApproval` (app.go:4185)
+   reads the policy through `decidePatch`, asks, `Decide` runs exactly once, and
+   the tool returns `KindPolicyDenied` "patch rejected" (tool/apply_patch.go:132,
+   147) with the file unchanged on disk.
 3. A deny entry still wins: a command that matches a deny entry returns
    `DecisionDeny` from `ForCommand` with no `Decide` call.
-4. A control: with `Attach` instead (interactive), the same config still
-   auto-approves, so the headless switch, not the config, made test 2 deny.
+4. A control, with no `SetHeadless` (the interactive path; a recording
+   `SetSendFn` collector stands in for the TUI, since no card is expected): the
+   same config and the same two registered-tool calls. `ls` is allowlisted and
+   runs, and the patch is auto-approved: the file changes on disk and no
+   `ApprovalRequested` is collected. (The auto-approval note is added by
+   `toolExecutor.Invoke`, app.go:459-465, not by the registry, so the test does
+   not look for it.) So the headless switch, not the config or a missing lock,
+   made test 2 deny.
 5. An agent profile switch under headless (default preset) leaves test 1's
    assertions true.
 
@@ -391,11 +459,21 @@ Tests, all in `internal/app`, in a new `headless_policy_test.go`:
 func (a *App) SetHeadless(fe event.HeadlessFrontend) error
 ```
 
-It sets `a.fe = fe`, `a.decider = fe` and `a.headless`, and rebuilds the policy as
+It sets `a.fe = fe`, `a.hfe = fe` and `a.headless`, and rebuilds the policy as
 section 2.3 says. `Attach` after `SetHeadless` **panics** with a message naming
 both calls: `Attach` has no error return and keeps its signature, and a silent
-replacement of `a.fe` would leave `a.decider` and `a.headless` set against a
+replacement of `a.fe` would leave `a.hfe` and `a.headless` set against a
 TUI, so approvals would be answered with no card shown. A test pins the panic.
+
+**A headless App refuses `NewSession`.** `NewSession` returns a new
+`ErrHeadlessNewSession` as its first statement when `a.headless` is set, before
+it takes `opMu` or creates a file. The reason is the lock order of section 3.3:
+`NewSession` is the only caller of `bumpGeneration`, which takes `genMu` for
+writing, and a headless `Send` waiting on a slow consumer holds `genMu.RLock`
+inside `deliverIfCurrent`. Allowing it would make every later delivery wait
+behind that writer for as long as the consumer stalls. The TUI path is
+unchanged. A test, in `TestSetHeadlessRejects`, calls `NewSession` after
+`SetHeadless` and requires the error and no new session file.
 
 **Call order for the driver (m8-d2).** `SetHeadless` is called before
 `AcquireLock` and `ResumeLastSession`. Both send through the outbox, and the lock
@@ -404,18 +482,19 @@ while no frontend is set (`a.fe == nil`). Calling `SetHeadless` later drops thos
 warnings silently. m8-d2's driver test checks the order; m8-d1 documents it in
 `SetHeadless`'s docblock. There is no `SetFrontend(event.Frontend)`: an interactive
 frontend arrives only through `Attach`. A headless run therefore cannot start
-without something that implements `Decide`, and the compiler checks it. A m8-d2
-wrapper around `jsonfe` (a `Frontend` that forwards `Send` and `Close` to an inner
-one) does not compile against `SetHeadless` unless it also forwards `Decide`, so
-a wrapper cannot silently drop the decider. Because `a.decider` is stored at
-`SetHeadless` time and not recovered by assertion on each approval, a wrapper
-that does forward `Decide` keeps working through any further wrapping.
+without something that implements `Decide` and `Emits`, and the compiler checks
+it. A m8-d2 wrapper around `jsonfe` (a `Frontend` that forwards `Send` and
+`Close` to an inner one) does not compile against `SetHeadless` unless it also
+forwards `Decide` and `Emits`, so a wrapper cannot silently drop the decider.
+Because `a.hfe` is stored at `SetHeadless` time and not recovered by assertion on
+each approval, a wrapper that does forward them keeps working through any
+further wrapping.
 The compile-time assertion `var _ event.HeadlessFrontend = (*Frontend)(nil)` lives
 in package `jsonfe` (in `jsonfe.go`), since `app` does not import `jsonfe`. In
 `internal/app`, `TestSetHeadlessRejects` is a runtime test: `SetHeadless(nil)`
 and a typed nil return an error, a second `SetHeadless` returns an error, a
-`SetHeadless` after `Attach` returns an error, and an `Attach` after
-`SetHeadless` panics.
+`SetHeadless` after `Attach` returns an error, an `Attach` after `SetHeadless`
+panics, and a `NewSession` after `SetHeadless` returns `ErrHeadlessNewSession`.
 
 ### 2.5 Who closes the frontend, and when (W2)
 
@@ -424,61 +503,159 @@ not: no exported method waits on `inFlight` (section 0). m8-d1 now provides the
 wait, and puts the whole shutdown in one call so the order cannot be got wrong.
 
 ```go
-// WaitTurns blocks until every turn goroutine started by RunTurn has returned
-// (inFlight is zero), or ctx is done. It returns nil in the first case and
+// WaitTurns blocks until inFlight is zero, or ctx is done. inFlight counts every
+// turn goroutine RunTurn started and a ManualCompact in progress
+// (beginManualCompact, app.go:4883). It returns nil in the first case and
 // ctx.Err() in the second. It never cancels anything. Like App.Close's wait it
 // runs the WaitGroup wait on its own goroutine, which outlives an expired ctx
-// until the turns end. Call it after Submit has returned (Submit's RunTurn does
-// inFlight.Add before it returns, so there is no Add racing the Wait).
+// until the count reaches zero.
+//
+// It must not overlap Submit, RunTurn or ManualCompact: an inFlight.Add at a zero
+// count that runs concurrently with this Wait is a WaitGroup misuse. The headless
+// driver calls it from the goroutine that called Submit, after Submit has
+// returned, and never calls ManualCompact.
+//
+// A nil return does not mean that no tool goroutine is running: a cancelled turn
+// returns without waiting for its tool (section 2.5, "What WaitTurns covers").
 func (a *App) WaitTurns(ctx context.Context) error
 
 // CloseFrontend flushes and closes the headless frontend, in a fixed order, and
-// is the one call the headless driver makes at the end of a run. It is safe to
-// call more than once; later calls return the first call's result.
+// is the one call the headless driver makes at the end of a run. It returns nil
+// only when every item queued for the frontend was handed to it and the
+// frontend's Close reported no loss. Otherwise it returns errors.Join of each of
+// these that applies, in this order: ErrTurnsStillRunning, ErrDrainIncomplete,
+// ErrEventsDropped and the frontend's Close error. It is safe to call more than
+// once; later calls return the first call's result.
 func (a *App) CloseFrontend(ctx context.Context) error
 ```
+
+The errors, all in `headless.go`. Each is matched with `errors.Is`; the counts are
+in the message, through `fmt.Errorf("%w: ...", ...)`:
+
+| Error | Means | Count |
+|---|---|---|
+| `ErrTurnsStillRunning` | step 1's wait ended with `ctx`; wraps `ctx.Err()` | none |
+| `ErrDrainIncomplete` | step 3's wait ended with `ctx` while the drain was still running | items still queued, plus one when a delivery was in progress: none of them is confirmed delivered |
+| `ErrEventsDropped` | the outbox dropped items the frontend `Emits`: refused by `enqueue` after step 2, or discarded by `drainOutbox` because the root context was already cancelled | those items, counted up to step 5 |
+| `ErrFrontendClosing` | returned by `SendEvent`, not by `CloseFrontend` (section 2.1) | none |
+| `ErrHeadlessNewSession` | returned by `NewSession` on a headless App (section 2.4) | none |
+
+The frontend's own errors come back through `Close`: for `jsonfe`,
+`ErrWriterStalled`, a `Write` error, and `ErrLinesLost` (section 3.3).
 
 The caller of both is the headless driver (m8-d2). The TUI never calls them
 (`tea.Program.Run` owns that lifetime). The driver's normal end is
 `Submit`, `WaitTurns(ctx)`, `SendEvent(session_ended)`, `CloseFrontend(ctx)`, then
 `App.Close`. The sequence inside `CloseFrontend(ctx)`:
 
-1. **Wait for the tracked producers.** `WaitTurns(ctx)`. After it returns nil no
-   tool goroutine is running, so nothing that `send`s is left, and the last
-   `turn_complete` and `approval_*` items are already in the outbox. If `ctx`
-   expires first, `CloseFrontend` carries on to step 2 (it must always reach
-   `Close`) and returns `ErrTurnsStillRunning` wrapping `ctx.Err()`, unless
-   `Close` returns an error of its own, which is returned instead.
+1. **Wait for the tracked producers.** `WaitTurns(ctx)`. After it returns nil
+   every turn goroutine has returned, so each turn's final event
+   (`turn_complete`, `turn_error` or `turn_cancelled`) is already in the outbox.
+   It does not prove that no tool goroutine is left: see "What WaitTurns covers"
+   below. If `ctx` expires first, `CloseFrontend` records `ErrTurnsStillRunning`
+   wrapping `ctx.Err()` and carries on to step 2: it must always reach `Close`.
 2. **Stop new items, under the outbox's own mutex.** It takes `a.out.mu`, sets
    `a.out.closing = true`, and releases it. `enqueue` reads `closing` under the
    same `mu` it already takes, and when it is set it does not append, does not call
    `wg.Add`, and **closes the `done` channel of every item it was given that has
    one** (so a `send` that races the shutdown returns at once and its tool
-   goroutine does not stay blocked, app.go:3241-3244), then returns. `wg.Add`
-   and the `closing` write are both under `mu`, so every `Add` that will ever
-   happen has happened before `closing` is visible, and so before step 3's
-   `Wait` starts: no `Add` at a zero count can run during `Wait`.
-3. **Drain what is queued.** It waits for `a.out.wg` on a goroutine, bounded by
-   `ctx`: the drain goroutine exits only when it finds the queue empty
-   (app.go:3182-3191), so a nil wait means everything queued was delivered (or
-   discarded, if the root context was already cancelled). The drain goroutine may
-   be inside `fe.Send`; that `Send` is bounded and wakeable (step 4).
+   goroutine does not stay blocked, app.go:3241-3244). After releasing `mu` it
+   asks `a.hfe.Emits` about each refused item and adds the ones it emits to
+   `a.out.lost` (an atomic counter); it calls nothing of the frontend's while
+   holding `mu`. `wg.Add` and the `closing` write are both under `mu`, so every
+   `Add` that will ever happen has happened before `closing` is visible, and so
+   before step 3's `Wait` starts: no `Add` at a zero count can run during `Wait`.
+3. **Drain what is queued, and account for what is not.** `drainOutbox` gains
+   two things. It sets `a.out.delivering` under `mu` when it takes an item off the
+   queue and clears it under `mu` when that item's delivery has returned. And in
+   its discard branch (the root context already cancelled, app.go:3197-3198) it
+   adds each discarded item that `a.hfe.Emits` to `a.out.lost`, when `a.hfe` is
+   set. Step 3 then waits for `a.out.wg` on a goroutine, bounded by `ctx`. The
+   drain goroutine exits only when it finds the queue empty (app.go:3182-3191),
+   so a nil wait means every queued item was handed to `fe.Send` or counted in
+   `a.out.lost`.
+   When `ctx` ends first, step 3 decides under `a.out.mu`, not by which channel
+   won the `select`: if `running` is already false, the drain finished and there
+   is no error. Otherwise it sets `a.out.abandon = true`, reads
+   `n = len(queue)`, plus one if `delivering` is set, and records
+   `ErrDrainIncomplete` with `n`. `drainOutbox` checks `abandon` under `mu` at the
+   top of each loop; when it is set, it takes the rest of the queue, clears
+   `running`, releases `mu`, closes each item's `done`, and exits without calling
+   `Send` (those items are in `n`, and are not added to `a.out.lost` as well).
+   So from that point the drain goroutine calls `Send` at most once more,
+   for the item in delivery, and that item is already in `n`.
 4. **Close the frontend once.** `sync.Once` around `a.fe.Close()`. It is called
-   even when step 1 or 3 timed out. `Close` is safe to call while a `Send` is
-   waiting and makes that `Send` return (section 3.3), so a drain goroutine stuck
-   in a slow consumer is released, the wait of step 3 ends, and nothing is held
-   for the write timeout. It returns `Close`'s error.
+   even when step 1 or 3 timed out. A headless `Close` is safe to call while a
+   `Send` is waiting: it makes that `Send` return without delivering, and its own
+   error reports that line as lost (section 3.3, `ErrLinesLost`). So a drain
+   goroutine stuck on a slow consumer is released, and the line it held is
+   reported twice (in `n` and by `Close`), never zero times.
+5. **Report.** It reads `a.out.lost`; when it is not zero it records
+   `ErrEventsDropped` with the count. It returns `errors.Join` of what steps 1,
+   3, 4 and 5 recorded, in the order of the table above, or nil when nothing was.
+
+**Why this closes the loss in the first design (CR-1).** The loss needed step 3
+to time out and step 4 to close anyway: the woken `Send` returned without
+enqueuing, the queued items went to a closed frontend, and `CloseFrontend`
+returned `Close`'s nil. Now a step 3 timeout always returns
+`ErrDrainIncomplete`, and `abandon` stops the drain goroutine from handing a
+closed frontend anything but the one item already in delivery, which `n`
+counts. When step 3 does not time out, the drain goroutine has exited with an
+empty queue and `closing` stops a new one starting, so the app calls no `Send`
+after `Close` at all. Lines the frontend accepted but did not write come back as
+`Close`'s error. Items the outbox refused or discarded come back as
+`ErrEventsDropped`. That is every way a line can go missing between the outbox and
+`Close`'s return.
+
+**Drops after `CloseFrontend` has returned** are outside its result, because
+nothing can return them. So `enqueue` also logs every refused item that the
+frontend `Emits`, at `Warn`, with its Go type, through `a.log`, whenever it
+happens; a drop after the return is at least on record. The driver's own events
+cannot be lost that way: `SendEvent` returns `ErrFrontendClosing` instead.
+
+**What WaitTurns covers, and what m8-d2 may rely on (W-A).** The first draft said
+that after `WaitTurns` "no tool goroutine is running". That is false for a
+cancelled turn (section 0, fact 4): the agent runs `Invoke` on its own goroutine
+(agent.go:767-770) and, when the turn's context ends, returns without waiting for
+it (agent.go:772-778). For a turn that ended without its context ending, the
+agent only went on after it received each tool's result (agent.go:779), so every
+`Invoke` of that turn had returned, and its `tool_completed` was queued ahead of
+the turn's final event.
+
+A straggler `Invoke` after a cancelled turn is safe for these reasons, not because
+anything waits for it:
+
+- Its `send` before step 2 is queued and delivered like any item. Its `send` after
+  step 2 is refused by `enqueue`, which closes its `done` (so it does not block),
+  adds nothing to the `WaitGroup`, and counts the item in `a.out.lost`.
+- If it asks for an approval, `askApproval` registers it and `send`s the
+  `approval_requested` item. After step 2 that item is refused, so `jsonfe` never
+  saw the ID, and `Decide` treats it as an orphan: it returns `ApprovalDeny` and
+  writes no line (section 3.2). After `Close`, `Decide` returns `ApprovalDeny` and
+  writes nothing (section 3.3). `Decide` never blocks. `Resolve` queues something
+  only for `ApprovalSession`, which m8-d1 never returns, and that would be refused
+  by `closing` too.
+- `App.Close`'s `rootCancel` ends the tool's context and every `askApproval` wait,
+  so the straggler ends by then at the latest, as it does in the TUI today.
+
+m8-d2 may rely on: each turn's final event is in the outbox once `WaitTurns`
+returns nil, so it precedes `session_ended`; a straggler cannot hang or panic the
+shutdown; and a line a straggler loses is reported by `CloseFrontend`
+(`ErrEventsDropped`). m8-d2 may **not** rely on: no tool running after `WaitTurns`
+when the turn was cancelled; the straggler's side effects having ended before
+`App.Close`; or no `tool_*` line following `turn_cancelled` in the stream (a
+straggler's line queued between `WaitTurns` and step 2 is delivered after it).
 
 **The untracked producers.** `sendQuotaGaugeAsync` (app.go:2525-2539) starts its
-own goroutine, and `Resolve` queues with `sendAsyncSequence`. Neither waits for
-delivery, and neither can be waited for by `WaitTurns`. They compose with this
-shutdown by the `closing` flag, not by being waited on: one that enqueues before
-step 2 is delivered or drained like any item; one that enqueues after is dropped
-by `enqueue` (nothing blocks, nothing is added to the `WaitGroup`). Dropping it is
-correct, because the gauge is a TUI-only message that `jsonfe` ignores, and a
-`Resolve` runs on a tool goroutine that `WaitTurns` already covered. A later
-producer that is neither fire-and-forget nor waited for is a bug the `closing`
-flag turns into a dropped item instead of a hang or a panic.
+own goroutine, `Resolve` queues with `sendAsyncSequence`, and a straggler `Invoke`
+is above. None can be waited for by `WaitTurns`. They compose with this shutdown by
+the `closing` flag, not by being waited on: one that enqueues before step 2 is
+delivered or drained like any item; one that enqueues after is refused by
+`enqueue` (nothing blocks, nothing is added to the `WaitGroup`). The gauge is a
+TUI-only message (`tui.QuotaGaugeMsg`), so `Emits` is false for it and its drop
+is not a lost line and does not fail `CloseFrontend`. A later producer that is
+neither fire-and-forget nor waited for is a bug the `closing` flag turns into a
+refused item, reported if the frontend emits it, instead of a hang or a panic.
 
 **Order against `App.Close` (enforced).** `App.Close` calls `rootCancel` first
 (app.go:1334), after which `drainOutbox` discards what is still queued. So
@@ -500,32 +677,55 @@ from the `turn_complete` flush and a run that ends by SIGINT gets it from `Close
 SIGINT. The turns end as cancelled, the outbox discards what is queued, and the
 driver calls `CloseFrontend(ctx)` with a short context (m8-d2 picks it; 2s is
 suggested). The bounds add up as: `WaitTurns` at most `ctx`, the drain wait at
-most the rest of `ctx`, then `jsonfe.Close` at most the close timeout (5s). A
-`Send` waiting on a full queue, which is the only place a drain can sit, is
-woken by `Close` instead of running out its 30s write timeout, so the old
-"30s + 5s" does not apply. The exit-130 path is reached in at most
-`ctx` + 5s, and that is the number m8-d2 states. A `Send` cannot sit in
-`w.Write`, because only the writer goroutine calls it (section 3.3).
+most the rest of `ctx`, then `jsonfe.Close` at most its close limit (15s by
+default), and at most its close timeout (5s) when the consumer has stopped
+reading (section 3.3). A `Send` waiting on a full queue, which is the only place
+a drain can sit, is woken by `Close` instead of running out its 30s write
+timeout, so the old "30s + 5s" does not apply. The exit-130 path is reached in at
+most `ctx` + 15s, and in at most `ctx` + 5s against a consumer that has stopped;
+those are the numbers m8-d2 states. A `Send` cannot sit in `w.Write`, because
+only the writer goroutine calls it (section 3.3).
+
+On this path the outbox discards what it holds, so `CloseFrontend` normally
+returns `ErrEventsDropped` (and `ErrDrainIncomplete` if `ctx` ran out). That is
+the loss being reported, as section 3.3 requires; it is not a second failure.
+m8-d2 maps it: a run interrupted by SIGINT exits 130 whatever `CloseFrontend`
+returns (open question 7).
 
 **Tests, in `internal/app`, each of which fails without the piece it covers.** All
-use a recording stub `HeadlessFrontend` and no `SetSendFn` (section 2.1), run
+use a recording stub `HeadlessFrontend` whose `Close` returns nil unless a test
+says otherwise, and no `SetSendFn` (section 2.1), run
 under `-race`, and set the `inFlight` count with the same `Add`/`Done` calls
 `RunTurn` makes, since a test needs no real model:
 
 1. `TestWaitTurnsReturnsWhenTurnsEnd`: with one `inFlight.Add(1)` held, `WaitTurns`
    with a 50ms context returns `context.DeadlineExceeded`; after `Done`, it
    returns nil. Fails if `WaitTurns` ignores `inFlight` or ignores `ctx`.
-2. `TestCloseFrontendWaitsForTurnsThenDelivers`: a goroutine, standing for a tool
-   goroutine, queues `turn_complete` through the outbox while `inFlight` is held,
-   then `Done`s. `CloseFrontend` must return only after the stub has received it,
-   and the stub's `Close` must run after that `Send`. Fails if step 1 is missing
-   (Close runs first and the item arrives after it).
-3. `TestCloseFrontendBoundedWhenTurnsHang`: `inFlight` never released, `ctx` 50ms:
-   `CloseFrontend` returns in under a second, wraps `ErrTurnsStillRunning`, and
-   the stub saw `Close` once. Fails if the wait is unbounded or `Close` is skipped.
-4. `TestEnqueueAfterClosingDoesNotAddToWaitGroup`: 1,000 iterations, each racing a
-   burst of `sendAsyncSequence` calls against `CloseFrontend`, under `-race`.
-   Every iteration ends with no panic and the stub receiving nothing after its
+2. `TestCloseFrontendWaitsForTurnsThenDelivers`: the enqueue is forced to happen
+   after `CloseFrontend` has entered its wait, by a gate, not left to timing.
+   `WaitTurns` calls a test-only hook field, `waitTurnsHook` (the same pattern as
+   `quotaQueueHook`), after it has started its wait goroutine and before it
+   blocks. With one `inFlight.Add(1)` held, a goroutine standing for a tool
+   goroutine waits on a channel the hook closes, then queues `turn_complete`
+   through the outbox, then `Done`s. `CloseFrontend` must return nil only after
+   the stub has received the item, and the stub's `Close` must run after that
+   `Send`. Fails if step 1 is missing: the hook never runs, the item is never
+   queued, and `CloseFrontend` returns with the stub empty. (Were the hook kept
+   and the wait dropped, step 2 would set `closing` first and the item would be
+   refused: the stub is empty again.)
+3. `TestCloseFrontendBoundedWhenTurnsHang`: `inFlight` never released, nothing
+   queued, `ctx` 50ms: `CloseFrontend` returns in under a second, the error
+   satisfies `errors.Is(err, ErrTurnsStillRunning)` and not
+   `ErrDrainIncomplete` (the drain was idle, so step 3 decides "finished" under
+   `mu`), and the stub saw `Close` once. Fails if the wait is unbounded, if
+   `Close` is skipped, or if step 3 decides by the `select`.
+4. `TestEnqueueAfterClosingDoesNotAddToWaitGroup`, two parts.
+   (a) Deterministic: after `CloseFrontend` has returned, call
+   `sendAsyncSequence` with an event and `a.send` with another. Both return at
+   once, the stub's count of `Send` calls is unchanged, and no `Send` reaches the
+   stub after its `Close`. (b) A race: 1,000 iterations, each racing a burst of
+   `sendAsyncSequence` calls against `CloseFrontend`, under `-race`. Every
+   iteration ends with no panic and no `Send` reaching the stub after its
    `Close`. Fails (a "WaitGroup is reused" or misuse panic, or a delivery after
    `Close`) if `closing` is not set and read under `out.mu`.
 5. `TestSendAfterClosingReturnsAtOnce`: after `CloseFrontend`, `a.send` returns
@@ -535,26 +735,71 @@ under `-race`, and set the `inFlight` count with the same `Add`/`Done` calls
    returns the first's error.
 7. `TestShutdownOrderKeepsFinalEvents`: queue `turn_complete`, `session_ended`
    and a last text delta, call `CloseFrontend` and then `App.Close`: the stub
-   has all three. The control runs `App.Close` first, with the stub's first
-   `Send` held on a gate until after `rootCancel` so the result does not depend
-   on timing, and shows the queued items are lost and that the warning of the
-   order rule is logged. Fails if the order is not
-   as stated, or the warning is missing.
-8. `TestUntrackedProducerAfterClosing`: `sendQuotaGaugeAsync` (through a test
-   hook that starts its goroutine after `CloseFrontend`) enqueues, and nothing
-   panics, blocks or is delivered.
+   has all three and `CloseFrontend` returns nil. The control runs `App.Close`
+   first, with the stub's first `Send` (`turn_complete`) held on a gate that the
+   test releases only after `App.Close` has returned, so `rootCancel` has
+   happened and the result does not depend on timing. The item inside `Send` is
+   past the root check (app.go:3197-3200), so it is still delivered: the stub
+   ends with `turn_complete` only, `session_ended` and the text delta are lost,
+   and the warning of the order rule is logged. Fails if the order is not as
+   stated, or the warning is missing.
+8. `TestUntrackedProducerAfterClosing`: the gauge goroutine must really reach its
+   enqueue, so the test gives the App a quota for the endpoint `mainEndpoint`
+   returns, following the harness in quota_gauge_test.go:260-275
+   (`cfg.Provider.Quotas` keyed by that endpoint, `SetGetenv`, and `holdHook` as
+   `quotaQueueHook`), on an App with the recording stub and no `SetSendFn`.
+   Without the quota, `sendQuotaGaugeAsync` returns before the enqueue
+   (app.go:2527-2529) and the test would prove nothing. It calls
+   `sendQuotaGaugeAsync(currentGen(), mainEndpoint())`, waits for the hook to
+   report entry (the goroutine then holds `gaugeMu`, just before
+   `sendAsyncSequenceFenced`, app.go:2535-2538), runs `CloseFrontend`, and
+   releases the hook. Nothing panics or blocks, nothing is delivered, and
+   `CloseFrontend` returned nil because the gauge is not emitted. Fails if a
+   refused item adds to the `WaitGroup` (a panic under `-race`), or if refused
+   items are counted without asking `Emits`.
+9. `TestCloseFrontendReportsUndrainedItems` (CR-1, step 3 timeout): the stub's
+   `Send` for the first item blocks until the stub's `Close` is called, and then
+   returns without recording it, as `jsonfe`'s woken `Send` does. Queue three
+   items with `sendAsyncSequence`, with `inFlight` at zero, and call
+   `CloseFrontend` with a 50ms `ctx`. It returns within 1s with
+   `errors.Is(err, ErrDrainIncomplete)` and a count of 3 (two queued, one in
+   delivery); the stub recorded no line; and no `Send` call started after the
+   stub's `Close` began. Fails without the fix in both ways the first design
+   failed: `CloseFrontend` returned the stub's nil, and the second and third
+   items went to `Send` after `Close`.
+10. `TestCloseFrontendReportsRefusedEvents`: a test-only hook field,
+    `afterClosingHook`, runs between steps 2 and 3. In it the test queues an
+    `event.Notice` and a `tui.QuotaGaugeMsg`. `CloseFrontend` returns
+    `ErrEventsDropped` with a count of 1, and the stub received neither. Fails if
+    refused items are not counted (nil) or not filtered through `Emits` (count 2).
+11. `TestCloseFrontendReportsDiscardAfterCancel`: the stub's first `Send` is held
+    on a gate; three items are queued; the test cancels the root context, then
+    releases the gate, then calls `CloseFrontend`. The first item is delivered,
+    the other two are discarded, and `CloseFrontend` returns `ErrEventsDropped`
+    with a count of 2. Fails if `drainOutbox`'s discards are not counted.
+12. `TestSendEventAfterClosing`: `SendEvent` after `CloseFrontend` returns
+    `ErrFrontendClosing` and the stub receives nothing; `SendEvent` before it
+    returns nil and its event is delivered.
 
 ## 3. The JSON frontend
 
-Package `internal/jsonfe`. It imports `encoding/json`, `errors`, `io`, `reflect`,
-`sync`, `time`, `internal/event` and `internal/textsafe`, and nothing else of ours.
+Package `internal/jsonfe`. It imports `encoding/json`, `errors`, `fmt`, `io`,
+`reflect`, `sync`, `sync/atomic`, `time`, `internal/event` and
+`internal/textsafe`, and nothing else of ours.
 
 ```go
 func New(w io.Writer, opts ...Option) *Frontend  // *Frontend implements event.HeadlessFrontend
 ```
 
-Options: `WithWriteTimeout(d)` (default 30s, section 3.3) and
-`WithCloseTimeout(d)` (default 5s).
+Options: `WithWriteTimeout(d)` (default 30s), `WithCloseTimeout(d)` (default 5s:
+no line completed for this long during `Close` is a stall) and
+`WithCloseLimit(d)` (default 15s: the most `Close` waits in total). Section 3.3
+gives the meaning of each.
+
+`Emits(msg)` (the `HeadlessFrontend` method of section 2.1) is true for a value
+whose type is a `Types` entry or in the `consumed` list (`AssistantTextDelta`),
+and false for everything else. It looks the type up in a map built once from
+`Types` at package init, so it takes no lock.
 
 **Reads nothing.** The only input to `New` is an `io.Writer`. The package does not
 import `os` or `bufio`. A test parses the package's non-test files with `go/parser`
@@ -623,8 +868,9 @@ the tui-only messages are not in `internal/event` at all, so they need no entry.
 The one rule that keeps the three lists honest: every exported struct type in
 `internal/event` is either a `Types` entry (a type `jsonfe` writes as a line,
 which includes `AssistantText`, written by the coalescer), listed in
-`NotEmitted`, or in the test's short `consumed` list (`AssistantTextDelta`,
-input to the coalescer and never a line itself). Section 3.5's tests enforce it.
+`NotEmitted`, or in the short exported `Consumed` list (`AssistantTextDelta`,
+input to the coalescer and never a line itself; `Emits` reads it, so it lives in
+the package, not in the test). Section 3.5's tests enforce it.
 
 ### 3.2 Approvals are denied and recorded
 
@@ -695,6 +941,19 @@ How it works:
   returns an error latches that error at once. After a latch the frontend writes
   nothing and every later `Send` returns at once. A busy but healthy consumer
   therefore never latches a failure; neither does `Decide`, which does not wait.
+- **Why the timer counts the writer's progress and not the `Send`'s wait (W-C).**
+  A `Send` waits for space on the data lane, and space there frees only when a
+  data-lane line is written. The writer takes the lower `seq` head, so control-lane
+  lines that were queued before the data lane's head are written first, and a
+  waiting `Send` sees no space for as long as they take, though the writer is
+  completing lines all the time. A plain per-`Send` timer would latch a live
+  consumer then, and lose the lines behind it. That happens only when approvals
+  interleave with a full data lane, which is uncommon, so the progress timer buys
+  little in the common case; it is kept because it costs one counter read per
+  timeout and is the definition the bullet above states ("a stall is no
+  progress").
+  Test 4 below is built on exactly that interleaving, so it fails for a
+  per-`Send` timer.
 - **After `Close`.** `Close` sets `closed` under the mutex. `Send` after that
   returns at once, delivering nothing. `Decide` after that returns `ApprovalDeny`,
   writes nothing, and does not touch the lanes. The lanes are slices guarded by
@@ -702,8 +961,20 @@ How it works:
   (`closed`, `failed` and the signal channel are only closed or signalled by
   their owner, once, under `sync.Once` where needed), so there is no send on a
   closed channel by construction. `Close` also wakes any `Send` waiting for space;
-  that `Send` sees `closed` and returns without enqueuing.
-- The latched error is **returned by `Close`**, as the first error only.
+  that `Send` sees `closed` and returns without enqueuing. Each waiting `Send`
+  registers itself under the mutex (a `waiting` count), so when `Close` sets
+  `closed` it reads, in the same critical section, how many lines are about to be
+  turned away, and adds them to its lost count. A `Send` that arrives after
+  `closed` is set is outside the contract the App keeps (section 2.5: the App
+  calls no `Send` after `Close`, except the one item it already counts in
+  `ErrDrainIncomplete`); it returns at once and is not counted again.
+- The latched error is **returned by `Close`**, as the first error only, joined
+  with `ErrLinesLost` when `Close` turned lines away or left them unwritten.
+- `ErrLinesLost` (new) means lines `jsonfe` accepted, or was handed while
+  closing, that did not reach the writer: the lines still on the lanes when
+  `Close` stopped waiting, plus the `Send`s woken by `Close`. Its message carries
+  the count. The lines that were written are a prefix of the stream with no `seq`
+  gap, so a consumer sees where it stops.
 - `Frontend.Failed() <-chan struct{}` closes when the error is latched. The
   m8-d2 driver watches it and cancels the root context, which discards the rest
   of the outbox, then exits with an output-error code. (The exit code is m8-d2's
@@ -712,12 +983,27 @@ How it works:
 - `Decide` never blocks on the writer or on a waiting `Send`: it takes the mutex
   (which a waiting `Send` has released), puts its lines on the control lane and
   returns `ApprovalDeny`. The answer does not depend on the write.
-- `Close` sets `closed`, wakes any waiting `Send`, signals the writer goroutine to
-  drain what is queued and waits at most the close timeout (default 5s). On
-  timeout it returns the latched error (or `ErrWriterStalled` if none was latched
-  yet) and abandons the writer goroutine, which may be stuck inside `Write`. The
-  process is about to exit, so the leak is accepted and said so in the docblock.
-  `Close` therefore cannot hang on a stalled writer.
+- `Close` sets `closed`, wakes any waiting `Send`, flushes the text buffer as the
+  last line (section 3.4) on the control lane, so `Close` never waits for space,
+  signals the writer goroutine to drain what is queued,
+  and waits. **The wait is progress-based within an overall bound (W-D).** It
+  ends in one of three ways:
+  1. The lanes are empty: `Close` returns the latched error, if any, joined with
+     `ErrLinesLost` for any woken `Send`s, or nil.
+  2. No line completed for one close timeout (default 5s): the consumer has
+     stopped. `Close` latches `ErrWriterStalled` if nothing was latched yet.
+  3. The close limit (default 15s) has passed since `Close` began, though lines
+     were still completing: a slow but live consumer with a deep queue. This is
+     the honest limit: a run must end, and 15s covers a full data lane
+     (256 lines) plus a flush at up to about 55ms a line. Below that rate,
+     lines are lost.
+  In cases 2 and 3 it returns the latched error joined with `ErrLinesLost`
+  counting the lines still on the lanes, and abandons the writer goroutine,
+  which may be stuck inside `Write`. The process is about to exit, so the leak is
+  accepted and said so in the docblock. `Close` therefore cannot hang, and a
+  line it gives up on is reported, never dropped silently. The first draft's
+  fixed 5s, which turned a slow but live consumer into `ErrWriterStalled`, is
+  gone.
 - What the stall costs the rest of the app: a `Send` that waits holds
   `genMu.RLock` (app.go:3113-3120) and, through `send`, its tool goroutine (the
   one that called it). Until the latch, that lasts as long as the consumer makes
@@ -727,8 +1013,8 @@ How it works:
   before delivery). Two things end it: the latch, and `Close`, which
   `CloseFrontend` calls once its context expires (section 2.5). The second is what
   lets m8-d2 reach exit 130 without waiting out the write timeout. No
-  `bumpGeneration` can be waiting for the write lock, because a headless run
-  never calls `NewSession`.
+  `bumpGeneration` can be waiting for the write lock, because a headless App
+  refuses `NewSession` (section 2.4).
 
 Tests, all under `-race`:
 
@@ -745,18 +1031,41 @@ Tests, all under `-race`:
    waiting `Send` finish, and the output holds the `approval_denied` line, with
    every `seq` in order with no gap. Fails if `Send` holds the mutex while it waits
    or if `Decide` uses the data lane.
-4. **A slow but healthy consumer does not latch:** a writer that takes 20ms per
-   line with a 50ms write timeout, and a producer that fills the lane and waits
-   for more than one write timeout in total: `Failed()` stays open and every line
-   arrives. Fails if the stall timer is a plain per-`Send` timeout.
+4. **A live consumer behind control-lane lines does not latch (W-C).** The writer
+   completes one line per token from the test, and the write timeout is 50ms.
+   With no tokens given: 40 `Send`s of `approval_requested` (data lane, `seq`
+   1-40), then 40 `Decide`s for those IDs (control lane, `seq` 41-80). Give 40
+   tokens: the writer writes `seq` 1-40 and the data lane is empty. Fill the data
+   lane with 256 more lines (`seq` 81-336) and start one more `Send`, which waits.
+   Now give one token every 20ms. The writer writes `seq` 41-80 first (the lower
+   head), so the waiting `Send` sees no space for about 800ms, 16 write timeouts,
+   while a line completes every 20ms. `Failed()` stays open, the waiting `Send`
+   completes once `seq` 81 is written, and every line arrives in `seq` order
+   with no gap. Fails for a plain per-`Send` timer, which latches after 50ms.
 5. **`Close` wakes a waiting `Send` (W-1):** with the data lane full and the writer
    on a gate, `Close` is called while a `Send` waits; that `Send` returns within
    100ms, long before the 30s default timeout (the test uses a 10s write timeout
-   to show it).
+   to show it), and `Close`'s error satisfies `errors.Is(err, ErrLinesLost)` with
+   the woken line in its count. Fails if `Close` does not count the waiting
+   `Send`.
 6. **After `Close` (W-3):** `Send` and `Decide` after `Close` return at once, write
    nothing (the buffer's length is unchanged) and `Decide` returns `ApprovalDeny`;
    and 200 goroutines calling `Send` and `Decide` while `Close` runs end with no
    panic and no data race.
+7. **`Close` waits for a slow but live consumer (W-D):** a writer that takes 30ms
+   per line, 200 lines queued, close timeout 50ms, close limit 10s. `Close`
+   returns nil after every line is written. Fails for a fixed close timeout,
+   which gives up after 50ms.
+8. **`Close`'s overall limit reports what it leaves (W-D):** the same writer and
+   lines, close limit 300ms. `Close` returns within about 400ms with
+   `errors.Is(err, ErrLinesLost)` and a count equal to 200 minus the lines
+   written, and the written lines are `seq` 1 to n with no gap. Fails if `Close`
+   overruns the limit or loses lines without reporting them.
+9. **A stopped consumer during `Close`:** a writer that blocks forever after its
+   first line, close timeout 50ms, close limit 10s. `Close` returns within about
+   100ms with both `ErrWriterStalled` and `ErrLinesLost`. Fails if the stall is
+   not progress-based (it would wait the full limit) or the loss is not
+   reported.
 
 ### 3.4 Text is coalesced
 
@@ -773,6 +1082,24 @@ including the dropped-type case.
 
 A flush triggered by `Decide` writes its `text` line on the control lane, next to
 the `approval_denied` line, so `Decide` still does not wait (section 3.3).
+
+**A flush and the event that caused it are enqueued together.** When an emitted
+event arrives in `Send` with text buffered, two lines go out: the `text` line,
+then the event's line. `Send` waits until the data lane has room for both, then
+encodes both and puts them on the lane in one hold of the mutex, with
+consecutive `seq` values, so no other line can fall between them and the stall
+timer counts one wait, not two. The lane's cap of 256 is far above 2, so the
+wait always ends once the writer progresses. `Decide` puts its flush and its
+`approval_denied` line on the control lane the same way, in one hold; if the
+control lane has fewer than two free slots it latches `ErrWriterStalled` (section
+3.3), as it does for one.
+
+**Text is scrubbed once, at flush.** The coalescer buffers the raw deltas of a
+block and runs `textsafe.Scrub` over the joined text when it writes the `text`
+line, not over each delta. A model can split an escape sequence or a CRLF pair
+across two deltas; scrubbing each delta on its own would leave the halves (an
+ESC turned into `·` followed by a printable `[31m`, or a lone `\r` turned into
+`·`). Scrubbing the whole block sees each sequence whole.
 
 **One block can still produce more than one `text` line.** A flush by an emitted
 event ends the line, and later deltas of the same `block_id` (the model keeps
@@ -821,22 +1148,52 @@ replaced by `·`; tabs and newlines are kept; there is no width limit, except fo
 the fields listed next.* A consumer that prints it to a terminal may still want
 its own width handling.
 
+**One limit, for streamed output.** `text` is scrubbed whole at flush (section
+3.4), but `tool_output` is not coalesced: each `CommandOutputChunk` is its own
+line, scrubbed on its own. An escape sequence or a CRLF pair split across two
+chunks therefore leaves a `·` in place of the ESC or the `\r`, and the printable
+rest of the sequence (`[31m`) in the next chunk. Nothing executable survives,
+because the ESC itself is gone; the cost is visible debris. The schema docs say
+so. Coalescing tool output to fix it would delay every chunk to the next line
+break, which a consumer following a long command would notice, so it is not done.
+
 **Fields the app has already sanitised (W-5).** The contract above is not true of
 every field, because the app runs `tui.SanitizeSingleLine` on some strings before
 it builds the event, and m8-d1 does not move that (3a changes no behaviour, and
 moving it into the TUI would change what the transcript shows for the same input
-unless every call site were re-proved byte-identical). These fields hold text that
-is **single-line** (every `\r` and `\n` became a space), has **tabs expanded to
-spaces**, and is **truncated at `MaxRenderedLineWidth` columns with `⋯`**:
+unless every call site were re-proved byte-identical).
 
-- `ToolStarted.Target` and `ToolTarget.Target`, built by `describeInput`
-  (app.go:4985, 5000, 5013);
-- the provider error text returned by app.go:4379, wherever it later appears in a
-  `Notice` or `Error` string (I did not trace every place that string is shown).
+The fields are the three tool targets, all built by `describeInput`
+(app.go:4985, 5000, 5013) through `describeToolCallInput`:
 
-`Scrub` run over them again changes nothing (they hold no control character, and
-`·` is not one), so the double treatment is harmless. m8-d11's schema docs list
-these fields as the exception to "no width limit".
+- `ToolStarted.Target` (app.go:421, 503);
+- `ToolTarget.Target` (app.go:3853-3857);
+- `ToolCompleted.Target` (app.go:467-468 in `Invoke`, 505-506 in `Unrun`; the
+  first draft missed it).
+
+What `SanitizeSingleLine` (transcript.go:592-601) does to them: it turns CRLF and
+every `\r` into a space, then runs `Sanitize`, which splits on `\n`, expands tabs
+to spaces and caps **each line** at `MaxRenderedLineWidth` columns with `⋯`, and
+then turns the `\n`s into spaces. So these fields are **single-line**, have
+**tabs expanded**, and each line of the original input was cut at
+`MaxRenderedLineWidth` columns, but the field as a whole has **no total cap**: a
+target of many lines becomes one long line. (The `buildCompactModel` docblock
+says the same: "caps each line's width ... no cap on the total length",
+app.go:4354-4355.)
+
+`Scrub` run over them again is not always a no-op: they hold no ESC, no CR and no
+C0 or C1 control (`Sanitize` replaced those), but `Sanitize` leaves the Unicode tag
+characters U+E0000-U+E007F alone and `Scrub` replaces them with `·` (section 1,
+"Two predicates, on purpose"). That is the one difference, and it is the intended
+one. m8-d11's schema docs list these three fields as the exception to "no width
+limit", with the per-line cap described as above.
+
+**Not an exception: the compaction notice.** app.go:4379 is the failure reason
+`buildCompactModel` returns, sanitised with `SanitizeSingleLine`, and app.go:4419
+embeds it in a `Notice` text, `compact endpoint <name> is not usable (<reason>);
+compacting on <main>`, where the two endpoint names are not sanitised there. So
+`Notice.Text` as a whole is not single-line or capped, and only the reason inside
+it is. `Notice.Text` follows the general contract: scrubbed, no width limit.
 
 **Field coverage is by reflection, not by a list.** `jsonfe` runs `Scrub` over a
 copy of the event with `reflect`, on every `string` field and every element of a
@@ -850,16 +1207,31 @@ remembering it. Two tests keep that true:
   line, and fails if any string in `data` still holds one. It also fails on a
   field of a kind it does not handle (a map, a pointer, an interface, a nested
   struct), so a new kind of field cannot be added without a decision.
+  Two `Types` entries are never handed to `Send` as themselves, so "sends it"
+  would test nothing for them, and the test gives each its own path.
+  `AssistantText` is built by the coalescer: the test sends `AssistantTextDelta`s
+  whose text holds the hostile values, including an ESC sequence and a CRLF pair
+  each split across two deltas, flushes with `Close`, and checks the `text` line.
+  `ApprovalDenied` is built by `Decide` with a fixed reason, so a hostile value
+  cannot arrive through `Decide`. Every line, from `Send`, `Decide`, a flush or
+  `Close`, is encoded by one unexported function, which scrubs; the in-package
+  test calls it with a hostile `ApprovalDenied` and checks the line. That
+  function being the only path to the lanes is what makes the check cover
+  `Decide`, and the step 3b review checks it by reading. The walk fails if it
+  meets either type without taking its path.
 - `TestEveryEventIsInTypes` fails when an exported struct type in `internal/event`
-  is in none of `Types`, `NotEmitted` and the test's `consumed` list
+  is in none of `Types`, `NotEmitted` and `Consumed`
   (`AssistantTextDelta`, the coalescer's input), so a new event cannot skip the
   table. It lists the types with `go/parser` over the non-test files of
   `internal/event` (reflection cannot enumerate a package's types), collecting
   every exported `type X struct` declaration, and compares those names to
   `reflect.TypeOf(entry.Event).Name()` for each list. It also fails on a
-  `NotEmitted` or `consumed` name that does not exist in the package, on a type
+  `NotEmitted` or `Consumed` name that does not exist in the package, on a type
   that is in both `Types` and `NotEmitted`, and on a type in `NotEmitted` that
   `Send` still writes (a test sends each `NotEmitted` value and expects no line).
+  It checks `Emits` against the lists: true for every `Types` and `Consumed`
+  value, false for every `NotEmitted` value and for a tui-only stand-in (a local
+  struct type of the test, since `jsonfe` cannot import `tui`).
 
 ## 4. The arch test
 
@@ -1054,9 +1426,13 @@ text), with the strings used:
   `plan/testing/manual/completed/milestone-5.md`. Other plan documents
   (`plan/spec/architecture.md`, `plan/spec/kirsch-plan.md`, `plan/PROGRESS.md`,
   `plan/testing/manual/user-testing/milestone-2-donovan.md`) also mention `tui.`.
-  No test compares any of them (I checked the `%T` and string-compare sites
-  listed below, not every doc's text); step 3a does not edit them, and reports
-  any it finds that a test does read.
+  One test does read one of them: `internal/tui/highlight_test.go:2420-2428`
+  reads `plan/spec/kirsch-plan.md` (and two other docs), but only the
+  excluded-lexer name lists between fixed markers, which hold no Go type names
+  and do not change. No test compares a `tui.` type name in any of these files
+  (I checked the `%T` and string-compare sites listed below, and the doc-reading
+  test above, not every doc's text); step 3a does not edit them, and reports any
+  other test it finds that reads one.
 - `grep -rnF 'tui.' internal/tui/testdata`: finds only capture-inputs.json:148-150.
 - `grep -rlF 'tui.'` over `internal` and `cmd` for `.txt`, `.json`, `.golden`,
   `.md`, `.yaml` and `.toml`: finds only capture-inputs.json.
@@ -1083,18 +1459,25 @@ Files, in order:
 2. `internal/tui/frontend.go` (new): `NewFrontend` and its test.
 3. `internal/app/app.go`: `program` becomes `fe`; `Attach`, `deliverOne` and the
    three `a.program` checks; the `askApproval` addition (section 2.3); the
-   `decider` and `headless` fields; the `closing` field of `outbox` and its check
-   in `enqueue`, which closes the `done` of every item it drops (section 2.5);
-   the order warning in `App.Close`; the `Attach` panic after `SetHeadless`.
+   `hfe` and `headless` fields; the `closing`, `abandon` and `delivering` fields
+   of `outbox` and the `lost` counter; the `closing` check in `enqueue`, which
+   closes the `done` of every item it refuses and counts the emitted ones, and
+   the `abandon` check, `delivering` flag and discard count in `drainOutbox`
+   (section 2.5); the order warning in `App.Close`; the `Attach` panic after
+   `SetHeadless`; the `NewSession` refusal (section 2.4); the test-only hook
+   fields `waitTurnsHook` and `afterClosingHook`.
    `internal/app/headless.go` (new): `SetHeadless`, `SendEvent`, `WaitTurns`,
-   `CloseFrontend`, `ErrTurnsStillRunning`, `approvalOutcomeFor`.
+   `CloseFrontend`, the errors of section 2.5 (`ErrTurnsStillRunning`,
+   `ErrDrainIncomplete`, `ErrEventsDropped`, `ErrFrontendClosing`,
+   `ErrHeadlessNewSession`), `approvalOutcomeFor`.
    `internal/app/agent_profile.go`: `configPolicyFlags`.
    `internal/app/patch_level.go`: `patchAutoBlocked`. Tests: a stub
    `HeadlessFrontend` gets `ApprovalRequested` then is denied, and `Request` returns
    `ApprovalOutcomeDeny` without blocking; the `approvalOutcomeFor` table with
    out-of-range values (section 2.3); the policy tests of section 2.3, test 2
-   driven through `tool.RunCommand`; `TestSetHeadlessRejects` (section 2.4); the
-   eight shutdown tests of section 2.5.
+   driven through the registered `run_command` and `apply_patch` with the
+   workspace lock held; `TestSetHeadlessRejects` (section 2.4, with the
+   `NewSession` case); the twelve shutdown tests of section 2.5.
 4. `internal/jsonfe/jsonfe.go` + `jsonfe_test.go` (new): the frontend, with the
    tests listed below, and `var _ event.HeadlessFrontend = (*Frontend)(nil)` in
    `jsonfe.go`.
@@ -1105,9 +1488,12 @@ text coalescing (deltas of two blocks, then `Close`) giving two `text` lines, th
 last complete, and a dropped type between two deltas not splitting a block; a
 block split by a tool event and joined by `block_id` (section 3.4); the
 reflection tests of section 3.5 (`TestEveryStringFieldIsScrubbed`,
-`TestEveryEventIsInTypes` with `NotEmitted`); the six queue tests of section 3.3
-(stall, write error, `Decide` while `Send` waits, slow but healthy consumer,
-`Close` wakes `Send`, `Send` and `Decide` after `Close`); `Decide` denies and
+`TestEveryEventIsInTypes` with `NotEmitted`, `Consumed` and `Emits`); the nine
+queue tests of section 3.3 (stall, write error, `Decide` while `Send` waits, a
+live consumer behind control-lane lines, `Close` wakes `Send` and reports it,
+`Send` and `Decide` after `Close`, `Close` waits for a live consumer, `Close`'s
+limit reports what it leaves, a stopped consumer during `Close`); a flush and its
+event enqueued together with consecutive `seq` (section 3.4); `Decide` denies and
 writes `approval_denied`, writes nothing for an unseen ID, and a repeated ID
 writes one line (section 3.2); the no-`os`-or-`bufio` parse test; a concurrent
 `Send` and `Decide` run under `-race`.
@@ -1174,14 +1560,34 @@ was away. Each can be overturned, and the design says what it costs.
    kept. The alternative, raw text, is lossless but lets a terminal escape reach
    an operator through `jq -r`.
 5. **A stalled output ends the run** (section 3.3): a consumer that completes no
-   line for a 30s write timeout latches the failure, and a close takes at most 5s.
-   A slow but live consumer does not trip it. On SIGINT, `CloseFrontend` wakes a
-   waiting `Send`, so exit 130 takes at most m8-d2's `CloseFrontend` context plus
-   the 5s close timeout (section 2.5). Both timeouts are defaults; m8-d2 may
-   expose them.
+   line for a 30s write timeout latches the failure. A close waits while lines
+   keep completing, gives up after 5s with no line completed, and stops at 15s
+   in all; lines it gives up on are reported as `ErrLinesLost`. A slow but live
+   consumer does not trip the write timeout, and loses lines at close only if it
+   cannot take a full queue in 15s (slower than about 55ms a line). On SIGINT,
+   `CloseFrontend` wakes a waiting `Send`, so exit 130 takes at most m8-d2's
+   `CloseFrontend` context plus 15s, or plus 5s against a consumer that has
+   stopped (section 2.5). All three are defaults; m8-d2 may expose them. The
+   alternative, a close with no overall limit, would let a slow consumer hold
+   the process open for as long as it likes.
 6. **`App.Close` before `CloseFrontend` logs and does not repair** (section 2.5).
    Decided: the order is enforced by one driver call and a warning, not by
    making `App.Close` run `CloseFrontend` itself, because by then the root
    context is cancelled and the flush would be of discarded lines. The
    alternative, `App.Close` closing the frontend before it cancels, would make
    `Close` wait for running turns, which it does not do today.
+7. **Any lost line makes `CloseFrontend` fail, SIGINT included** (section 2.5,
+   added after review 2b). Decided: `CloseFrontend` returns an error whenever a
+   line the frontend would have written did not reach it or was not written:
+   an unfinished drain (`ErrDrainIncomplete`), an item the outbox refused or
+   discarded (`ErrEventsDropped`, filtered by the frontend's `Emits` so a
+   TUI-only message never counts), or a line `jsonfe` gave up on
+   (`ErrLinesLost`). On SIGINT the outbox discards by design, so `CloseFrontend`
+   normally fails there too. m8-d2 must therefore give SIGINT precedence: an
+   interrupted run exits 130 whatever `CloseFrontend` returns, and a run that
+   was not interrupted and gets an error from `CloseFrontend` must not exit 0.
+   Cost: one more method on `HeadlessFrontend` (`Emits`), three more fields in
+   the outbox (`abandon`, `delivering`, `lost`), and m8-d2 has to order its exit
+   codes. The alternative, returning only
+   `Close`'s error, is what review 2b showed lets m8-d2 exit 0 with a truncated
+   stream.
