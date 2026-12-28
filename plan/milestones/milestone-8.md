@@ -48,8 +48,9 @@ Milestone 8 and Milestone 8.5 (Hooks, [`milestone-8.5-hooks.md`](milestone-8.5-h
 - [ ] `kirsch run --json --approve .kirsch/policy.toml --worktree t1 "add a test for X"` from a Bishop task; the harness parses the stream; exit 0.
 - [ ] Same with `--shadow`; tree unchanged; `kirsch session export --md` shows the proposed diff.
 - [ ] TUI: apply a patch, `/undo`; file restored; `git status` clean.
-- [ ] The hook-on-patch check moved to Milestone 8.5 (`plan/milestones/milestone-8.5-hooks.md`, Acceptance). M8 and M8.5 are accepted together for `v0.4.0`.
 - [ ] `git_commit` after two patches; `git log -1` shows both trailers; no stray staged files.
+
+The hook-on-patch check moved to Milestone 8.5 (`plan/milestones/milestone-8.5-hooks.md`, Acceptance). M8 and M8.5 are accepted together for `v0.4.0`.
 
 ## Not in this milestone
 
