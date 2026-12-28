@@ -89,7 +89,24 @@ func (a *App) policy() *policy.Policy {
 // tightens it. The allowlist is in use: the entries policy.New always holds and
 // the config's own, the global ones and, when the project file is trusted, its
 // entries (config.PolicyConfig.AllowEntries).
+//
+// A headless App gets the strict set instead, the one Profile.Tighten gives the
+// careful and read-only presets: every patch and every command asks, session
+// grants are off and the allowlist is off. Until the approval policy file exists
+// (m8-d3) the headless frontend denies every request, so the interactive
+// auto-approval settings, which assume a person watching a card, have no effect.
+// Deny entries still apply: buildPolicy adds them whatever the flags say. Every
+// later policy build starts from this set, and Tighten only tightens, so an agent
+// profile cannot loosen it.
 func (a *App) configPolicyFlags() agent.PolicyFlags {
+	if a.headless.Load() {
+		return agent.PolicyFlags{
+			RequirePatchApproval:   true,
+			RequireCommandApproval: true,
+			AllowSessionGrants:     false,
+			UseAllowlist:           false,
+		}
+	}
 	return agent.PolicyFlags{
 		// The config never forces every patch to ask through this flag: how often a
 		// patch asks is the patch level (policy.patch_approval), held by the policy

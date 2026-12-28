@@ -453,7 +453,13 @@ func (a *App) decidePatch(ctx context.Context, req tool.ApprovalRequest) (auto b
 // done (the turn was cancelled), or the App's root context is done (Close
 // cancelled it). Every field it reads is an atomic or a context, so a tool
 // goroutine may call it while Close runs.
+//
+// A headless App is always blocked: no patch is auto-approved, even if some path
+// built a loose policy (belt and braces beside configPolicyFlags).
 func (a *App) patchAutoBlocked(ctx context.Context) bool {
+	if a.headless.Load() {
+		return true
+	}
 	if _, forced := a.lockForcesAsk(); forced {
 		return true
 	}

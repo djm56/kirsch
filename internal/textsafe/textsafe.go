@@ -197,10 +197,12 @@ func Scrub(s string) string {
 //	    utf8.FullRune reports as not yet a whole rune. An invalid byte is a whole
 //	    rune by that test and is never carried, so garbage does not wait.
 //	(b) a "\r" that may be the first half of a CRLF pair: the longest suffix of
-//	    at most 256 bytes that is a "\r" followed by nothing but complete escape
-//	    sequences, and then optionally one unfinished escape. Scrub strips escapes
-//	    before it joins CRLF, so "\r", an escape and "\n" become one LF when
-//	    scrubbed whole; the "\r" must wait with the escapes behind it.
+//	    at most 256 bytes that is a "\r", outside any escape, followed by nothing
+//	    but complete escape sequences, and then optionally one unfinished escape
+//	    (a lone 0xC2 at the end counts: it may become U+009B). Scrub strips
+//	    escapes before it joins CRLF, so "\r", an escape and "\n" become one LF
+//	    when scrubbed whole; the "\r" must wait with the escapes behind it. A "\r"
+//	    inside a complete OSC body is no candidate: the OSC is removed whole.
 //	(c) an escape sequence that has started and not ended: the longest suffix of
 //	    at most 256 bytes that is a proper prefix of one of the forms
 //	    clipboard.StripANSI removes (OSC, CSI, 8-bit CSI, two-byte escape,
@@ -215,8 +217,9 @@ func Scrub(s string) string {
 // this package cannot share. A test derives from clipboard.StripANSI which
 // bytes after ESC begin a form longer than two bytes and requires CarryLen to
 // treat exactly those as openers, so a new longer form that starts with a byte
-// now in the two-byte class fails it. The prefix tests for the forms themselves
-// are covered by the escape-prefix tables, not tied to ansiRe beyond that.
+// now in the two-byte class fails it if one of openerProbe's continuations
+// completes the form. The prefix tests for the forms themselves are covered by
+// the escape-prefix tables, not tied to ansiRe beyond that.
 func CarryLen(s string) int {
 	n := carryRune(s)
 	if c := carryCR(s); c > n {
@@ -229,13 +232,20 @@ func CarryLen(s string) int {
 }
 
 // carryCR is rule (b): the length of the longest suffix of s, at most
-// maxEscapeCarry bytes, that starts with "\r" and whose rest is complete escape
-// sequences only, optionally followed by one unfinished escape that runs to the
-// end of s. The earliest such "\r" wins, because it gives the longest suffix.
+// maxEscapeCarry bytes, that starts with a "\r" outside any escape sequence and
+// whose rest is complete escape sequences only, optionally followed by one
+// unfinished escape that runs to the end of s. The earliest such "\r" wins,
+// because it gives the longest suffix.
 //
 // The unfinished escape is tested on the raw tail, not on a stripped copy:
 // StripANSI would remove the "ESC ]" that opens an unfinished OSC as a two-byte
-// escape and hide it.
+// escape and hide it. A lone 0xC2 at the very end counts as an unfinished escape:
+// it is the first half of U+009B, and the next chunk's 0x9B would make it the
+// 8-bit CSI introducer.
+//
+// A "\r" inside a complete OSC (its body may hold one) is not a candidate: Scrub
+// removes the whole OSC, so cutting it at the "\r" would leave "0;" behind and
+// a stray "·".
 func carryCR(s string) int {
 	from := len(s) - maxEscapeCarry
 	if from < 0 {
@@ -253,18 +263,48 @@ func carryCR(s string) int {
 			if clipboard.StripANSI(s[p+1:q]) != "" {
 				break // text before q: no later q can make the rest escapes only
 			}
-			if q == len(s) || carryEscape(s[q:]) == len(s)-q {
-				return len(s) - p
+			if q == len(s) || carryEscape(s[q:]) == len(s)-q || loneC2(s, q) {
+				if crOutsideEscape(s, p) {
+					return len(s) - p
+				}
+				break // this "\r" is inside a complete escape; try the next one
 			}
 		}
 	}
 	return 0
 }
 
-// startsEscape reports whether an escape sequence can start at s[i]: an ESC, or
-// the two bytes of U+009B.
+// loneC2 reports whether s[i:] is the single byte 0xC2: half of U+009B, the
+// 8-bit CSI introducer, waiting for its second byte.
+func loneC2(s string, i int) bool {
+	return i == len(s)-1 && s[i] == 0xc2
+}
+
+// crOutsideEscape reports whether the "\r" at s[p] survives StripANSI, that is,
+// is not part of a complete escape sequence in s (an OSC body can hold one). It
+// swaps the "\r" for a control byte that no ansiRe class matches any more than
+// it matches "\r", strips, and sees whether that byte is still there.
+//
+// Only an OSC body can hold a "\r", and a body has no ESC in it, so an escape
+// that covers s[p] starts at the last ESC before p. The strip therefore runs on
+// s from there, not on all of s: a long chunk costs no more than the stretch
+// after its last ESC.
+func crOutsideEscape(s string, p int) bool {
+	lo := strings.LastIndexByte(s[:p], 0x1b)
+	if lo < 0 {
+		return true
+	}
+	const marker = "\x01"
+	seg := s[lo:]
+	t := seg[:p-lo] + marker + seg[p-lo+1:]
+	return strings.Count(clipboard.StripANSI(t), marker) > strings.Count(clipboard.StripANSI(seg), marker)
+}
+
+// startsEscape reports whether an escape sequence can start at s[i]: an ESC, the
+// two bytes of U+009B, or a 0xC2 that is the last byte of s and so may become
+// them.
 func startsEscape(s string, i int) bool {
-	return s[i] == 0x1b || (s[i] == 0xc2 && i+1 < len(s) && s[i+1] == 0x9b)
+	return s[i] == 0x1b || (s[i] == 0xc2 && (i+1 == len(s) || s[i+1] == 0x9b))
 }
 
 // carryRune is rule (a): the length of a trailing incomplete UTF-8 sequence.

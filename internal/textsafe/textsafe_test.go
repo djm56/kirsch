@@ -310,11 +310,12 @@ func openerProbe() map[byte]bool {
 // bytes that open a longer form is derived from StripANSI by openerProbe;
 // CarryLen("ESC x") must be 2 for exactly those x in 0x20-0x7e and 0 for the
 // rest. A longer form added to ansiRe under a byte now in its two-byte class
-// makes the derived set larger than CarryLen's and fails here. A byte removed
-// from the two-byte class is not caught, because StripANSI then leaves "ESC x"
-// whole and nothing would be left to carry. Outside that range, "ESC ESC" and
-// "ESC CR" are carried by one byte (the stray ESC; rule (b)) and every other
-// control byte is not carried.
+// makes the derived set larger than CarryLen's and fails here, if one of
+// openerProbe's continuations completes the form. A byte removed from the
+// two-byte class is not caught, because StripANSI then leaves "ESC x" whole and
+// nothing would be left to carry. Outside that range, "ESC ESC" is carried by
+// one byte, the second ESC (rule (c)), "ESC CR" by one byte, the CR (rule (b)),
+// and every other control byte is not carried.
 func TestCarryLenTwoByteClass(t *testing.T) {
 	derived := openerProbe()
 	for _, x := range []byte{'[', '(', ']'} {
@@ -361,6 +362,16 @@ func TestCarryLenCRThenEscape(t *testing.T) {
 		{"a\r\x1b[K\r", 1},                         // a second CR takes over
 		{"a\r\x1b[K\n", 0},                         // already joined
 		{"a\r" + strings.Repeat("\x1b[K", 100), 0}, // past the 256-byte window
+		// A lone 0xC2 behind the CR may become U+009B (W-B of review 4a-p).
+		{"a\r\xc2", 2},
+		{"a\r\x1b[K\xc2", 5},
+		{"a\r\xc2\xa9", 0}, // a whole rune after the CR: text, not an escape
+		// A CR inside a complete OSC body is not a candidate (W-A of review 4a-p).
+		{"x\x1b]0;\r\x1b\\", 0},
+		{"x\x1b]0;\r\x07", 0},
+		{"x\x1b]0;a\rb\x07", 0},
+		// An unfinished OSC is carried whole by rule (c), which is longer.
+		{"x\x1b]0;\r", 5},
 	}
 	for _, c := range cases {
 		if got := CarryLen(c.in); got != c.want {
@@ -466,6 +477,16 @@ func TestCarryThenScrubEqualsWholeScrub(t *testing.T) {
 		"a\r\x1b[K\x1b[0m\nb",
 		"a\r\x1b]0;t\x07\nb",
 		"a\r\x1b[K\r\x1b[K\nb",
+		// W-A of review 4a-p: a CR inside a complete OSC that ends in ST or BEL.
+		"x\x1b]0;\r\x1b\\y",
+		"x\x1b]0;a\rb\x1b\\y",
+		"x\x1b]0;\r\x07y",
+		"a\x1b]0;t\r\x1b\\\nb",
+		// W-B: a CR followed by half of U+009B, the 8-bit CSI introducer.
+		"a\r\xc2\x9bm\nb",
+		"a\r\x1b[K\xc2\x9bm\nb",
+		"a\r\xc2\x9b0;x\nb",
+		"a\r\xc2\xa9b",
 	}
 	for _, text := range texts {
 		for cut := 0; cut <= len(text); cut++ {
@@ -476,5 +497,70 @@ func TestCarryThenScrubEqualsWholeScrub(t *testing.T) {
 				t.Errorf("text %q cut at %d: got %q, want %q", text, cut, got, want)
 			}
 		}
+	}
+}
+
+// TestCarryLenCRWindowBoundary is the rule (b) boundary (S-b of review 4a-p): a
+// CR and the complete escapes behind it are carried when together they are 256
+// bytes, and not at 257.
+func TestCarryLenCRWindowBoundary(t *testing.T) {
+	// esc builds exactly n bytes of complete escapes from three-byte CSIs and,
+	// when the remainder needs it, two-byte ones.
+	esc := func(n int) string {
+		var b strings.Builder
+		for b.Len() < n {
+			if n-b.Len() == 2 || n-b.Len() == 4 {
+				b.WriteString("\x1bM")
+			} else {
+				b.WriteString("\x1b[K")
+			}
+		}
+		return b.String()
+	}
+	for _, c := range []struct{ escBytes, want int }{
+		{255, 256}, // CR + 255 = 256 bytes: carried
+		{254, 255},
+		{256, 0}, // CR + 256 = 257 bytes: past the window
+	} {
+		body := esc(c.escBytes)
+		if len(body) != c.escBytes {
+			t.Fatalf("test bug: built %d escape bytes, want %d", len(body), c.escBytes)
+		}
+		s := "a\r" + body
+		if got := CarryLen(s); got != c.want {
+			t.Errorf("CR + %d escape bytes: CarryLen = %d, want %d", c.escBytes, got, c.want)
+		}
+	}
+}
+
+// hostileCarryInput is the worst case CarryLen is built for: a long chunk with a
+// complete OSC that holds carriage returns, then a full window of carriage
+// returns each followed by a complete escape, so the 256-byte scan finds many
+// candidates and crOutsideEscape has real work to do.
+func hostileCarryInput() string {
+	prefix := strings.Repeat("plain text line\n", 2048)
+	osc := "\x1b]0;" + strings.Repeat("\r", 10) + "\x1b\\"
+	tail := strings.Repeat("\r\x1b[K", 64)
+	return prefix + osc + tail
+}
+
+// BenchmarkCarryLenHostile measures CarryLen on hostileCarryInput.
+func BenchmarkCarryLenHostile(b *testing.B) {
+	s := hostileCarryInput()
+	b.SetBytes(int64(len(s)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = CarryLen(s)
+	}
+}
+
+// BenchmarkCarryLenPlain is the common case: a chunk of ordinary text with no
+// escape and no CR.
+func BenchmarkCarryLenPlain(b *testing.B) {
+	s := strings.Repeat("plain text line\n", 2048)
+	b.SetBytes(int64(len(s)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = CarryLen(s)
 	}
 }

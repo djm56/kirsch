@@ -257,14 +257,33 @@ type HeadlessFrontend interface {
     Emits(msg any) bool
 }
 
-// ApprovalDecision is a headless frontend's answer to one approval.
-type ApprovalDecision uint8
+// ApprovalVerdict is what a headless frontend decided for one approval.
+type ApprovalVerdict uint8
 
 const (
-    ApprovalDeny ApprovalDecision = iota // zero value: the restrictive default
+    ApprovalDeny ApprovalVerdict = iota // zero value: the restrictive default
     ApprovalOnce
     ApprovalSession
 )
+
+// ApprovalSource says who decided: the m8-d3 policy file or the decider's own
+// default. It is a plain string so it goes into approval_denied unchanged.
+type ApprovalSource string
+
+const (
+    ApprovalSourcePolicyFile ApprovalSource = "policy-file"
+    ApprovalSourceDecider    ApprovalSource = "decider"
+)
+
+// ApprovalDecision is a headless frontend's answer to one approval (A2, asked
+// for by Lane B so the m8-d3 policy file can name its own decisions). The
+// verdict is the restrictive zero value, and an unknown verdict is a denial
+// (section 2.3). It lives in internal/event but is a seam type, not an event:
+// the event tests skip it (`seamTypes`).
+type ApprovalDecision struct {
+    Verdict ApprovalVerdict
+    Source  ApprovalSource
+}
 ```
 
 `Send(msg any)` takes `any` on purpose. `tea.Msg` is `any`, and the app's outbox
@@ -359,8 +378,8 @@ default:                    return ApprovalOutcomeDeny // any other value is a d
 `ApprovalOutcomeOnce` is the zero value of `ApprovalOutcome` (`iota`, app.go:258),
 which is an allow, so an unmapped value that fell through to a zero would allow.
 The explicit `default` and the lack of casts are what prevent that. A test calls
-it with `ApprovalDecision(0xff)` and with `ApprovalDecision(3)` (the first
-value past `ApprovalSession`) and requires `ApprovalOutcomeDeny` for both, plus
+it with `ApprovalDecision{Verdict: 0xff}` and with `ApprovalDecision{Verdict: 3}`
+(the first value past `ApprovalSession`) and requires `ApprovalOutcomeDeny` for both, plus
 the three known values mapping to their outcomes.
 
 **Headless ignores the interactive auto-approval settings until m8-d3.** This is
@@ -447,6 +466,13 @@ auto-approved, which is what shows the precondition held.
    made test 2 deny.
 5. An agent profile switch under headless (default preset) leaves test 1's
    assertions true.
+
+The config in these tests also sets `allow_session_scoped_grants = true` and
+records a session grant before `SetHeadless` (S9), so test 1 shows the grants are
+dropped, and `ls` is on the built-in allowlist, so the control (test 4) is
+skipped on Windows, where `ls` is not a stock command. The tests run a
+`require_approval_for_commands = false` config, so a command that only an
+allowlist entry would allow is also asked.
 
 ### 2.4 Who can start a headless run, and the type that enforces a decider (W5)
 
@@ -702,7 +728,15 @@ On this path the outbox discards what it holds, so `CloseFrontend` normally
 returns `ErrEventsDropped` (and `ErrDrainIncomplete` if `ctx` ran out). That is
 the loss being reported, as section 3.3 requires; it is not a second failure.
 m8-d2 maps it: a run interrupted by SIGINT exits 130 whatever `CloseFrontend`
-returns (open question 7).
+returns (open question 7). Exit-code precedence for m8-d2 (S9): a SIGINT exits
+130 first; then an output failure (`Failed()` closed); then the run's own result.
+
+**Hand-off for m8-d2 on the first SIGINT (A4, S8).** The goroutine that called
+`Submit` (never the signal handler) runs `CancelTurn`, then a bounded `WaitTurns`,
+then `EndSession(endCtx, "cancel")`, then `SendEvent(session_ended)`, then
+`CloseFrontend`, then `App.Close`. Cancelling the root context is the fallback,
+and `EndSession` still runs after it. `CancelTurn` goes first: cancelling the
+root context first would make the outbox discard the final events.
 
 **Tests, in `internal/app`, each of which fails without the piece it covers.** All
 use a recording stub `HeadlessFrontend` whose `Close` returns nil unless a test
@@ -839,8 +873,11 @@ Their fields are strings, ints, floats, bools, `[]string` and `time.Duration`
 nanosecond count). The plain-structs test allows exactly those kinds. That is what
 lets m8-d11 generate the schema docs by reflecting over `internal/event` and
 `jsonfe`'s name table. `jsonfe` holds that table as one exported
-`var Types = []TypeEntry{...}` of `{Type string; Event any}` (zero values), which
-doubles as m8-d11's input. Its companion is `var NotEmitted = []any{...}` of zero
+`var Types = []TypeEntry{...}` of `{Type string; Event any; Omit []string}` (zero
+values; `Omit` names the Go fields a line leaves out, today only `Lines` of
+`context_added`, A1), which doubles as m8-d11's input. A nil slice encodes as `[]`,
+never `null`: `jsonfe`'s encoder does it, so the event types carry no tag options
+for it. Its companion is `var NotEmitted = []any{...}` of zero
 values of the exported `internal/event` struct types that `jsonfe` deliberately
 never writes (below), so that "not in `Types`" is always a decision on record. Escaping is done by `encoding/json` with
 `SetEscapeHTML(false)`, so a `<` stays readable.
@@ -1004,7 +1041,33 @@ How it works:
   are a prefix of the stream with no `seq` gap, so a consumer sees where it stops.
   The count errs toward over-reporting in one case only: a `Write` that `Close`
   gave up on can still complete after `Close` has returned, so that one line may
-  reach the consumer though it was counted. It is never under-counted.
+  reach the consumer though it was counted.
+
+  **The count covers everything handed to the frontend (2d W-1).** It also
+  includes each event `Send` or `Decide` turned away because the frontend had
+  latched, and each event that arrives after `session_ended` was queued
+  (`dropped`). `Close` therefore reports
+  `issued - written + woken Sends + dropped`. The units are lines for the first
+  term and events for the others: an event that would have made several lines
+  (held tails, a text flush) counts once. The count is an honest lower bound on
+  what the consumer did not see, not a line count. A `Send` that begins after
+  `Close` has returned is outside the contract and is not counted. The counts of
+  `ErrDrainIncomplete`, `ErrEventsDropped` and `ErrLinesLost` can overlap, since
+  each is taken at a different point and an item can be in two of them (S10); a
+  consumer must not add them.
+- **`session_ended` is the last line (2d W-2).** Held tool-output tails are
+  written in the `session_ended` group: the text buffer, then the tails by
+  ascending `ID`, then `session_ended`. After that the frontend is `ended`, and
+  any later event is counted in `dropped` and not written. A tail is never
+  written after `session_ended`.
+- **After the writer has failed, `Close` stops at once (S3).** When the failed
+  channel has closed, `Close` does not wait for progress that cannot come.
+- **The writer goroutine exits after `Close` (2d S5).** It is abandoned only in
+  cases 2 and 3 below; otherwise it returns once `closed` is set and the lanes
+  are empty.
+- **The stall baseline resets in each window (2d S4).** The timer measures time
+  since the last completed line or since the line began, not since the process
+  began.
 - `Frontend.Failed() <-chan struct{}` closes when the error is latched. The
   m8-d2 driver watches it and cancels the root context, which discards the rest
   of the outbox, then exits with an output-error code. (The exit code is m8-d2's
@@ -1235,8 +1298,11 @@ judged yet, and puts them in front of that tool's next chunk:
   rune by that test and is never carried, so garbage does not wait for more);
   (b) a `\r` that may start a CRLF pair: the longest suffix of at most 256 bytes
   that is a `\r` followed by nothing but complete escape sequences and then
-  optionally one unfinished one (`Scrub` strips escapes before it joins CRLF, so
-  `\r`, an escape and `\n` scrub whole to one LF); (c) an escape sequence that has
+  optionally one unfinished one, or one lone trailing `0xC2` (the first byte of
+  U+0085, which `Scrub` also treats as a line break). The `\r` must lie outside a
+  complete escape: a `\r` inside an OSC that has its terminator is part of that
+  escape and is not a CRLF candidate (`Scrub` strips escapes before it joins CRLF,
+  so `\r`, an escape and `\n` scrub whole to one LF); (c) an escape sequence that has
   started but not ended: the longest suffix of at most 256 bytes that is a proper
   prefix of one of the forms `clipboard.StripANSI` removes (OSC, CSI, 8-bit CSI,
   two-byte escape, charset selection), starting at any ESC or U+009B in that
@@ -1259,7 +1325,9 @@ judged yet, and puts them in front of that tool's next chunk:
   final `text` flush, which stays the last line. Then the held set is discarded.
 
 What it costs: one small byte slice per running tool, and a delay of at most
-the held tail (three bytes for a character, one for `\r`, 256 for an escape)
+the held tail (three bytes for a character, 256 for an escape, and for a `\r`
+that is outside any complete escape, the `\r` with up to 256 bytes behind it, or
+with a lone trailing `0xC2`)
 until that tool's next chunk or its completion. No complete line is delayed,
 so a consumer following a long command sees the same pace as before. It needs
 no timer. The one piece of debt is named here: rule (c) restates, as a prefix
@@ -1276,6 +1344,13 @@ characters and whole escape-free text, but its boundaries are not the command's
 `Write` boundaries; a chunk may produce no line; and a tool may get one extra
 `tool_output` line immediately before its `tool_completed`. The full output also
 survives in `tool_completed.content`, which is scrubbed whole (app.go:467-474).
+It is the tool's capped result, not the raw stream: `run_command` cuts it to
+`tools.command_output_kib` and marks the cut, so a consumer that needs more than
+that cannot get it from this line (2d S3). The scrub removes escape sequences
+(OSC included) before it joins line endings, so the text after an OSC is
+whatever followed it, and a line break inside a stripped OSC is lost with the
+OSC; this matches the TUI's own cleaning and is not a byte-exact copy of the
+command's output (2d S2).
 
 Tests: in `textsafe`, a table for `CarryLen` with, for each form `ansiRe`
 matches, every proper prefix of a sample sequence (carry equals the prefix's
@@ -1441,7 +1516,8 @@ How each travels:
   `sendAsyncSequenceFenced(gen, ...)`. Lane B adds small `App` helpers
   (`SendActivity`, `SendContextAdded` and `SendReadOnly`, next to
   `SendStatusWarning`); m8-d1 defines the types and the JSON mapping only.
-- JSON frontend: `activity`, `context_added` (with `lines`), `read_only`, `notice`
+- JSON frontend: `activity`, `context_added` (with the `source`, `summary` and `bytes` fields and never `lines`,
+which `TypeEntry.Omit` drops from the line, A1), `read_only`, `notice`
   and `warning`, in the table above.
 - TUI: m8-d1 adds no `case` for the three new types. The message `switch` is in
   `Model.update` (update.go:302-303, called by `Update` at update.go:289) and ends
@@ -1591,13 +1667,19 @@ sanitise tests pass unchanged.
 Files, in order:
 
 1. `internal/event/frontend.go` (new): `Frontend`, `ApprovalDecider`,
-   `HeadlessFrontend`, `ApprovalDecision` and its constants.
+   `HeadlessFrontend`, `ApprovalDecision` (a `{Verdict, Source}` struct),
+   `ApprovalVerdict`, `ApprovalSource` and their constants.
 2. `internal/tui/frontend.go` (new): `NewFrontend` and its test.
 3. `internal/app/app.go`: `program` becomes `fe`; `Attach`, `deliverOne` and the
    three `a.program` checks; the `askApproval` addition (section 2.3); the
    `hfe` and `headless` fields; the `closing`, `abandon` and `delivering` fields
    of `outbox` and the `lost` counter; the `closing` check in `enqueue`, which
-   closes the `done` of every item it refuses and counts the emitted ones, and
+   returns a bool (false when it refused the item) and is split into `tryEnqueue`
+   (the append, no accounting) and `refuse` (closes the `done` of every item it
+   refuses and counts the emitted ones); `SendEvent` uses `tryEnqueue`, so an event
+   it refuses is reported as `ErrFrontendClosing` and is not also counted as
+   dropped (S4, S7); the log line for a refused event names its Go type, read
+   at the refusal; and
    the `abandon` check, `delivering` flag and discard count in `drainOutbox`
    (section 2.5); the order warning in `App.Close`; the `Attach` panic after
    `SetHeadless`; the `NewSession` refusal (section 2.4); the test-only hook
@@ -1605,7 +1687,16 @@ Files, in order:
    `internal/app/headless.go` (new): `SetHeadless`, `SendEvent`, `WaitTurns`,
    `CloseFrontend`, the errors of section 2.5 (`ErrTurnsStillRunning`,
    `ErrDrainIncomplete`, `ErrEventsDropped`, `ErrFrontendClosing`,
-   `ErrHeadlessNewSession`), `approvalOutcomeFor`.
+   `ErrHeadlessNewSession`, and `ErrNotHeadless`, which `SendEvent` and
+   `CloseFrontend` return before `SetHeadless` has run, S7), `approvalOutcomeFor`.
+   `CloseFrontend` runs once (a `sync.Once`; a second call returns the first's
+   result) and returns an error when no frontend was set (S5). `ErrDrainIncomplete`
+   counts only the items the frontend `Emits`, and a count of 0 is no error (S1).
+   `Attach(nil)` is allowed and leaves the App with no frontend (S6).
+   Turns are counted from the app's turn counter (the one `RecordTurnStarted`
+   uses), never from event kinds, because `context_overflow` is sent both before a
+   turn starts and inside one; m8-d2 supplies `SessionEnded.Turns` from it, and no
+   accessor exists yet.
    `internal/app/agent_profile.go`: `configPolicyFlags`.
    `internal/app/patch_level.go`: `patchAutoBlocked`. Tests: a stub
    `HeadlessFrontend` gets `ApprovalRequested` then is denied, and `Request` returns

@@ -106,6 +106,15 @@ var forbidden = map[string][]string{
 	"internal/textsafe": {
 		"internal",
 	},
+	// The JSON frontend is the headless path's output. It may import the event
+	// types and the sanitiser and no other package of ours, so it cannot import
+	// tui, app, agent, provider, tool, policy, session or workspace (m8-d1). The
+	// one prefix "internal" bans every package of ours and allowed below lets event
+	// and textsafe back in. TestJSONFrontendDepsExcludeTUI checks the same thing
+	// transitively.
+	"internal/jsonfe": {
+		"internal",
+	},
 }
 
 // allowed lists, per guarded package, imports that a prefix in forbidden would
@@ -115,6 +124,7 @@ var allowed = map[string][]string{
 	"internal/doctor":       {"internal/agent/prompt"},
 	"internal/projectfiles": {"internal/command"},
 	"internal/textsafe":     {"internal/clipboard"},
+	"internal/jsonfe":       {"internal/event", "internal/textsafe"},
 }
 
 // isAllowed reports whether pkg may import dep despite a forbidden prefix.
@@ -232,6 +242,12 @@ func TestAllowedIsExact(t *testing.T) {
 		{"internal/textsafe", "internal/tui", false},
 		{"internal/event", "internal/clipboard", false},
 		{"internal/event", "internal/textsafe", false},
+		{"internal/jsonfe", "internal/event", true},
+		{"internal/jsonfe", "internal/textsafe", true},
+		{"internal/jsonfe", "internal/tui", false},
+		{"internal/jsonfe", "internal/app", false},
+		{"internal/jsonfe", "internal/clipboard", false},
+		{"internal/jsonfe", "internal/event/sub", false},
 	} {
 		if got := isAllowed(tc.pkg, tc.dep); got != tc.want {
 			t.Errorf("isAllowed(%q, %q) = %v, want %v", tc.pkg, tc.dep, got, tc.want)
@@ -280,5 +296,36 @@ func TestGuardedPackagesAreReal(t *testing.T) {
 	}
 	if !exists["internal/textsafe"] {
 		t.Error("internal/textsafe not found; the rule table or the module path is wrong")
+	}
+	if !exists["internal/jsonfe"] {
+		t.Error("internal/jsonfe not found; the rule table or the module path is wrong")
+	}
+}
+
+// TestJSONFrontendDepsExcludeTUI fails if the JSON frontend can reach the TUI,
+// the app or Bubble Tea, directly or through a dependency. TestImportRules checks
+// direct imports only; the headless output path's claim is the transitive one.
+func TestJSONFrontendDepsExcludeTUI(t *testing.T) {
+	out, err := exec.Command("go", "list", "-deps", "-f", "{{.ImportPath}}", "../jsonfe").Output()
+	if err != nil {
+		t.Fatalf("go list -deps: %v", err)
+	}
+	deps := strings.Fields(string(out))
+	if len(deps) == 0 {
+		t.Fatal("go list -deps returned nothing; the invocation is probably wrong")
+	}
+	sawEvent := false
+	for _, dep := range deps {
+		switch {
+		case dep == modulePrefix+"internal/event":
+			sawEvent = true
+		case dep == modulePrefix+"internal/tui",
+			dep == modulePrefix+"internal/app",
+			strings.HasPrefix(dep, "github.com/charmbracelet/"):
+			t.Errorf("the JSON frontend reaches %s through its dependencies", dep)
+		}
+	}
+	if !sawEvent {
+		t.Error("internal/event is missing from the JSON frontend's dependencies; the listing is probably wrong")
 	}
 }

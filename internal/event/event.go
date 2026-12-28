@@ -99,8 +99,9 @@ const ApprovalKindLoop = "loop"
 // ID identifies the request and is what the answer refers to. ToolID is the
 // run it belongs to when it belongs to one, and zero otherwise. Kind is
 // "command", "patch" or ApprovalKindLoop. Description is a short description
-// of what is asked (a command's may span more than one line), and Subject a short form of what is asked (for example "2 files
-// changed", or the start of a command line).
+// of what is asked (a command's may span more than one line), and Subject a
+// short form of what is asked (for example "2 files changed", or the start of
+// a command line).
 //
 // Detail is further lines the app worked out for a person to read when they
 // expand the request, such as a patch's files or a command's description and
@@ -208,15 +209,21 @@ type Budget struct {
 // to flush the session log can send an Error after it.
 type TurnComplete struct{}
 
-// TurnError reports that a request ended with a failure. Kind is a plain word
-// such as "max_turns_exceeded" or "context_overflow" for a turn that started
-// and failed, or "busy", "config", "auth", "session_store" or "provider" for a
-// request refused before any turn began. Message says what happened in one
+// TurnError reports that a request ended with a failure. Kind is a plain word.
+// "max_turns_exceeded" is a turn that started and failed. "busy", "config",
+// "auth", "session_store" and "provider" are a request refused before any turn
+// began. "context_overflow" is both: the app sends it before the turn starts
+// when compaction cannot make the request fit (or fails), and inside a turn
+// when the provider reports the overflow. Message says what happened in one
 // line and Detail carries any further text. It is the last event of the turn or
 // request that ended this way, except that a failure to flush the session log
-// can send an Error after it. So it is not one per started turn: a consumer
-// counting turns must not count a TurnError whose Kind is one of the
-// refusal kinds.
+// can send an Error after it.
+//
+// So a TurnError is not one per started turn, and its Kind does not always say
+// whether a turn started. A consumer that counts turns must not count them from
+// TurnComplete, TurnError or TurnCancelled events by kind. The app numbers a
+// turn when it starts, at the point it records the turn's start in the session
+// log, and that count is the one to use.
 type TurnError struct {
 	Kind    string `json:"kind"`
 	Message string `json:"message"`

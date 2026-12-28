@@ -76,7 +76,14 @@ func sourceFiles(t *testing.T) []*ast.File {
 	return files
 }
 
-// structTypeNames lists the exported struct types the package declares.
+// seamTypes are the exported struct types of frontend.go. They belong to the
+// Frontend seam, not to the stream: no frontend sends them as events and they
+// carry no json tags, so the event-shape tests leave them out. The docblock test
+// still covers them.
+var seamTypes = map[string]bool{"ApprovalDecision": true}
+
+// structTypeNames lists the exported struct types the package declares as
+// events: every one except the seam types.
 func structTypeNames(t *testing.T) []string {
 	t.Helper()
 	var names []string
@@ -88,7 +95,7 @@ func structTypeNames(t *testing.T) []string {
 			}
 			for _, s := range gd.Specs {
 				ts := s.(*ast.TypeSpec)
-				if _, isStruct := ts.Type.(*ast.StructType); isStruct && ts.Name.IsExported() {
+				if _, isStruct := ts.Type.(*ast.StructType); isStruct && ts.Name.IsExported() && !seamTypes[ts.Name.Name] {
 					names = append(names, ts.Name.Name)
 				}
 			}
@@ -260,5 +267,37 @@ func TestDocBlocksStartWithTheName(t *testing.T) {
 	}
 	if !hasPkgDoc {
 		t.Error(`package event has no doc comment starting "Package event "`)
+	}
+}
+
+// TestSeamTypesAreDeclaredAndRestrictive keeps seamTypes honest: each name in it
+// is a struct the package declares, and the zero ApprovalDecision is a denial, so
+// an unset answer from a frontend can never allow.
+func TestSeamTypesAreDeclaredAndRestrictive(t *testing.T) {
+	declared := map[string]bool{}
+	for _, f := range sourceFiles(t) {
+		for _, d := range f.Decls {
+			gd, ok := d.(*ast.GenDecl)
+			if !ok || gd.Tok != token.TYPE {
+				continue
+			}
+			for _, s := range gd.Specs {
+				ts := s.(*ast.TypeSpec)
+				if _, isStruct := ts.Type.(*ast.StructType); isStruct {
+					declared[ts.Name.Name] = true
+				}
+			}
+		}
+	}
+	for n := range seamTypes {
+		if !declared[n] {
+			t.Errorf("seamTypes names %s, which the package does not declare as a struct", n)
+		}
+	}
+	if (ApprovalDecision{}).Verdict != ApprovalDeny {
+		t.Error("the zero ApprovalDecision is not a denial")
+	}
+	if ApprovalDeny != 0 {
+		t.Error("ApprovalDeny is not the zero verdict")
 	}
 }
