@@ -190,8 +190,8 @@ func (a *App) WaitTurns(ctx context.Context) error {
 //     drain that has already finished is no error. Otherwise it sets abandon and
 //     records ErrDrainIncomplete with the number of items the frontend emits among
 //     those still queued plus the one in delivery. None of them is confirmed
-//     delivered. The drain then calls Send at most once more, for the item
-//     already in delivery. A count of zero (only TUI-only messages remained) is
+//     delivered. The drain makes no new Send call: the Send for the item already
+//     in delivery is running and may still finish. A count of zero (only TUI-only messages remained) is
 //     no error.
 //  4. The frontend's Close, once. It is called even if step 1 or 3 timed out.
 //  5. The report: ErrEventsDropped with the count of items refused or discarded

@@ -949,6 +949,15 @@ branch it takes, and `Close` discards the set. A second `Decide` for the same ID
 is therefore also an orphan and writes nothing. (Tests: seen then decided writes
 one line; an unseen ID writes none; a repeated ID writes one line only.)
 
+`Close` counts each ID still in the seen set when it discards it (W1, review 4b)
+as one lost event, in the same `dropped` count as an event turned away after a
+latch (section 3.3). A `Decide` that comes after `Close` returns the denial and
+writes nothing, so without that count the consumer would read a request with no
+answer and nothing would report it, and `CloseFrontend` could return nil. The
+answer to the tool is still the denial. (Test: a request is seen, `Close` runs,
+`Decide` follows: `Close` returns `ErrLinesLost` with a count of 1, and `Decide`
+returns the denial and writes nothing.)
+
 ### 3.3 A stalled writer: fail fast, end the run (W1)
 
 An `io.Writer` cannot be interrupted, so a consumer that stops reading a pipe
@@ -1045,7 +1054,8 @@ How it works:
 
   **The count covers everything handed to the frontend (2d W-1).** It also
   includes each event `Send` or `Decide` turned away because the frontend had
-  latched, and each event that arrives after `session_ended` was queued
+  latched, each event that arrives after `session_ended` was queued, and each
+  `approval_requested` still undecided when `Close` runs (section 3.2)
   (`dropped`). `Close` therefore reports
   `issued - written + woken Sends + dropped`. The units are lines for the first
   term and events for the others: an event that would have made several lines
@@ -1167,12 +1177,12 @@ Tests, all under `-race`:
    nothing (the buffer's length is unchanged) and `Decide` returns `ApprovalDeny`;
    and 200 goroutines calling `Send` and `Decide` while `Close` runs end with no
    panic and no data race.
-7. **`Close` waits for a slow but live consumer (W-D):** a writer that takes 30ms
-   per line, 200 lines queued, close timeout 50ms, close limit 10s. `Close`
+7. **`Close` waits for a slow but live consumer (W-D):** a writer that takes 10ms
+   per line, 100 lines queued, close timeout 40ms, close limit 10s. `Close`
    returns nil after every line is written. Fails for a fixed close timeout,
-   which gives up after 50ms.
-8. **`Close`'s overall limit reports what it leaves (W-D):** the same writer and
-   lines, close limit 300ms. `Close` returns within about 400ms with
+   which gives up after 40ms.
+8. **`Close`'s overall limit reports what it leaves (W-D):** the same writer
+   with 200 lines and a close timeout of 40ms, close limit 300ms. `Close` returns within about 400ms with
    `errors.Is(err, ErrLinesLost)` and a count equal to 200 minus the lines
    written, and the written lines are `seq` 1 to n with no gap. Fails if `Close`
    overruns the limit or loses lines without reporting them.

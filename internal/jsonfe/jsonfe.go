@@ -686,7 +686,8 @@ func (f *Frontend) Send(msg any) {
 // during shutdown) is denied and writes nothing, so a consumer never reads a
 // denial for a request it never saw. The ID is forgotten whichever branch runs,
 // so a second Decide for it is an orphan too. After Close it returns the denial
-// and touches nothing. If the denial cannot be written (a latch, session_ended
+// and touches nothing: a request still undecided when Close ran was already
+// counted as lost by Close, which wrote no denial for it. If the denial cannot be written (a latch, session_ended
 // already queued, or no room on the control lane, which latches) the answer is
 // still the denial, and the line is counted as lost.
 func (f *Frontend) Decide(req event.ApprovalRequested) event.ApprovalDecision {
@@ -755,7 +756,8 @@ func (f *Frontend) Decide(req event.ApprovalRequested) event.ApprovalDecision {
 // in ErrLinesLost is issued - written (the lines still on a lane, the one inside
 // Write, and one whose Write failed), plus each Send Close woke, plus each event
 // turned away or unwritable before Close returned (after a latch, after
-// session_ended, a flush that found no room). An event that would have made
+// session_ended, a flush that found no room), plus each approval_requested
+// written whose Decide had not yet run (its denial can no longer be written). An event that would have made
 // several lines counts once. A Send after Close returns is not counted: nothing
 // can return it, and the app calls none.
 func (f *Frontend) Close() error {
@@ -773,6 +775,10 @@ func (f *Frontend) doClose() error {
 
 	f.flushOnCloseLocked()
 	f.held = map[int64]string{}
+	// A request written and not yet decided has no denial line, and Decide after
+	// Close writes nothing, so the consumer would read a request with no answer.
+	// Count each as lost, so the gap is reported and not silent.
+	f.dropped += int64(len(f.seen))
 	f.seen = map[int64]struct{}{}
 
 	idle := time.NewTimer(f.closeTimeout)

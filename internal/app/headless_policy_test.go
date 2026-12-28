@@ -206,6 +206,11 @@ func TestInteractiveControlAutoApproves(t *testing.T) {
 	if res := e.runCommand("ls"); !res.OK {
 		t.Fatalf("run_command ls = %+v, want it to run", res)
 	}
+	// The config entry is effective interactively, so test 1's ask under headless
+	// comes from the headless switch and not from a missing entry.
+	if d, _ := e.a.policy().ForCommand([]string{"make", "build"}); d != policy.DecisionAllow {
+		t.Errorf("ForCommand(make build) = %v, want allow", d)
+	}
 	if res := e.applyPatch(modifyA); !res.OK {
 		t.Fatalf("apply_patch = %+v, want it auto-approved", res)
 	}

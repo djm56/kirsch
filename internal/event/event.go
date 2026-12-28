@@ -1,8 +1,9 @@
 // Package event defines the plain values an App sends to whatever is showing
 // its session: the TUI, or a headless frontend that writes them out as JSON.
 //
-// It is a leaf. It imports no package of ours, and it holds only structs of
-// strings, ints, floats, bools, []string and one time.Duration, so that a
+// It is a leaf. It imports no package of ours. Its events are structs of
+// strings, ints, floats, bools, []string and one time.Duration (frontend.go adds
+// the frontend interfaces, ApprovalVerdict, a uint8, and ApprovalSource), so that a
 // frontend can read every field without importing the UI, and so that the
 // JSON shape of each event is fixed by the struct tags here. The tags are
 // snake_case and are the contract: adding a field is not breaking.

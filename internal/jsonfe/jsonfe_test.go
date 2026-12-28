@@ -212,6 +212,7 @@ func TestNilSlicesEncodeAsEmptyArrays(t *testing.T) {
 	w := &testWriter{}
 	f := New(w)
 	f.Send(event.ApprovalRequested{ID: 1})
+	f.Decide(event.ApprovalRequested{ID: 1}) // decided, so Close has no lost request to count
 	if err := f.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -544,7 +545,11 @@ func TestEveryStringFieldIsScrubbed(t *testing.T) {
 				return
 			default:
 				wantType = e.Type
-				f.Send(hostileValue(t, e.Event))
+				ev := hostileValue(t, e.Event)
+				f.Send(ev)
+				if req, ok := ev.(event.ApprovalRequested); ok {
+					f.Decide(req) // decided, so Close has no lost request to count
+				}
 			}
 			if err := f.Close(); err != nil {
 				t.Fatalf("Close = %v", err)
@@ -1060,6 +1065,7 @@ func TestSendAndDecideAfterClose(t *testing.T) {
 	w := &testWriter{}
 	f := New(w)
 	f.Send(event.ApprovalRequested{ID: 1})
+	f.Decide(event.ApprovalRequested{ID: 1}) // decided before Close, so Close reports no loss
 	if err := f.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -1325,8 +1331,9 @@ func b2i(b bool) int {
 	return 0
 }
 
-// TestConcurrentSendDecideAndClose runs Send, Decide and Close at once under the
-// race detector: the stream stays a gapless seq run.
+// TestConcurrentSendDecideAndClose runs Send and Decide at once under the race
+// detector, then Close once both have finished: the stream stays a gapless seq
+// run. (Queue test 6 covers calls made while Close runs.)
 func TestConcurrentSendDecideAndClose(t *testing.T) {
 	w := &testWriter{}
 	f := New(w)
@@ -1346,8 +1353,38 @@ func TestConcurrentSendDecideAndClose(t *testing.T) {
 		}
 	}()
 	wg.Wait()
+	// A Decide that ran before its Send wrote the request was an orphan, so the
+	// request is still undecided. Answer every ID again so Close has nothing to count.
+	for i := 0; i < 300; i++ {
+		f.Decide(event.ApprovalRequested{ID: int64(i)})
+	}
 	if err := f.Close(); err != nil {
 		t.Fatalf("Close = %v", err)
 	}
 	requireSeqRun(t, parseLines(t, w.out.String()))
+}
+
+// TestDecideAfterCloseCountsUndecidedRequest (W1): a request is written, Close
+// runs, and Decide comes after. The answer is still a denial and nothing more is
+// written, but Close reports the request as lost, so the consumer's request with
+// no denial after it is not silent.
+func TestDecideAfterCloseCountsUndecidedRequest(t *testing.T) {
+	w := &testWriter{}
+	f := New(w)
+	req := event.ApprovalRequested{ID: 7}
+	f.Send(req)
+	err := closeWithin(t, f, 2*time.Second)
+	if !errors.Is(err, ErrLinesLost) {
+		t.Fatalf("Close = %v, want ErrLinesLost", err)
+	}
+	if n := lostCount(err); n != 1 {
+		t.Errorf("lost count = %d, want 1", n)
+	}
+	before := w.out.String()
+	if d := f.Decide(req); d.Verdict != event.ApprovalDeny {
+		t.Errorf("Decide after Close = %+v, want a denial", d)
+	}
+	if after := w.out.String(); after != before {
+		t.Errorf("Decide after Close wrote: %q -> %q", before, after)
+	}
 }
