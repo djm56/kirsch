@@ -95,6 +95,17 @@ var forbidden = map[string][]string{
 		"internal/policy",
 		"internal/workspace",
 	},
+	// The event package is a leaf: plain event types, imported by the TUI and by
+	// the headless path alike, so it must reach neither (m8-d1).
+	"internal/event": {
+		"internal",
+	},
+	// The sanitiser is a leaf apart from the ANSI stripper it shares with the
+	// clipboard: the one prefix "internal" bans every package of ours and allowed
+	// below lets internal/clipboard back in (m8-d1).
+	"internal/textsafe": {
+		"internal",
+	},
 }
 
 // allowed lists, per guarded package, imports that a prefix in forbidden would
@@ -103,6 +114,7 @@ var forbidden = map[string][]string{
 var allowed = map[string][]string{
 	"internal/doctor":       {"internal/agent/prompt"},
 	"internal/projectfiles": {"internal/command"},
+	"internal/textsafe":     {"internal/clipboard"},
 }
 
 // isAllowed reports whether pkg may import dep despite a forbidden prefix.
@@ -215,6 +227,11 @@ func TestAllowedIsExact(t *testing.T) {
 		{"internal/projectfiles", "internal/agent", false},
 		{"internal/projectfiles", "internal/command/sub", false},
 		{"internal/doctor", "internal/command", false},
+		{"internal/textsafe", "internal/clipboard", true},
+		{"internal/textsafe", "internal/clipboard/sub", false},
+		{"internal/textsafe", "internal/tui", false},
+		{"internal/event", "internal/clipboard", false},
+		{"internal/event", "internal/textsafe", false},
 	} {
 		if got := isAllowed(tc.pkg, tc.dep); got != tc.want {
 			t.Errorf("isAllowed(%q, %q) = %v, want %v", tc.pkg, tc.dep, got, tc.want)
@@ -257,5 +274,11 @@ func TestGuardedPackagesAreReal(t *testing.T) {
 	}
 	if !exists["internal/doctor"] {
 		t.Error("internal/doctor not found; the rule table or the module path is wrong")
+	}
+	if !exists["internal/event"] {
+		t.Error("internal/event not found; the rule table or the module path is wrong")
+	}
+	if !exists["internal/textsafe"] {
+		t.Error("internal/textsafe not found; the rule table or the module path is wrong")
 	}
 }

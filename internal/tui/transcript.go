@@ -4,9 +4,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mattn/go-runewidth"
-
-	"github.com/djm56/kirsch/internal/clipboard"
+	"github.com/djm56/kirsch/internal/textsafe"
 )
 
 // ItemID identifies a transcript item. Zero is the none sentinel.
@@ -537,29 +535,15 @@ func (s *Scroll) repin() {
 // be pure waste; more importantly, output stored clean means the renderer
 // *cannot* leak an escape, which makes the property provable rather than
 // merely tested.
+//
+// The work is done by textsafe.Sanitize; this wrapper keeps the TUI's name for it.
 func Sanitize(s string) string {
-	s = clipboard.StripANSI(s)
-
-	// Normalise CRLF to LF before collapsing \r runs. Order matters: collapsing
-	// first would reduce a whole CRLF file to its last line.
-	s = strings.ReplaceAll(s, "\r\n", "\n")
-
-	out := make([]string, 0, 8)
-	for _, line := range strings.Split(s, "\n") {
-		if strings.Contains(line, "\r") {
-			line = lastNonEmptySegment(line)
-		}
-		line = expandTabs(line)
-		line = replaceControls(line)
-		line = capWidth(line, MaxRenderedLineWidth)
-		out = append(out, line)
-	}
-	return strings.Join(out, "\n")
+	return textsafe.Sanitize(s)
 }
 
 // SanitizeLines is Sanitize, split ready for storage.
 func SanitizeLines(s string) []string {
-	return strings.Split(Sanitize(s), "\n")
+	return textsafe.SanitizeLines(s)
 }
 
 // trimTrailingEmpty drops exactly one trailing empty element when the original
@@ -590,74 +574,5 @@ func sanitizeAndSplitLines(s string) []string {
 // This is exported so that tool cards can sanitise targets without exposing
 // ANSI escape sequences to the transcript.
 func SanitizeSingleLine(s string) string {
-	// Turn \r into a space before Sanitize can collapse a \r run to its last
-	// segment. CRLF goes first so the pair makes one space, not two.
-	s = strings.ReplaceAll(s, "\r\n", "\n")
-	s = strings.ReplaceAll(s, "\r", " ")
-	s = Sanitize(s)
-	// Remove any embedded newlines that Sanitize preserved
-	s = strings.ReplaceAll(s, "\n", " ")
-	return s
-}
-
-// lastNonEmptySegment keeps only the final segment of a \r-separated run, which
-// is how a progress bar renders as its finished state. §7.1.
-func lastNonEmptySegment(line string) string {
-	parts := strings.Split(line, "\r")
-	for i := len(parts) - 1; i >= 0; i-- {
-		if parts[i] != "" {
-			return parts[i]
-		}
-	}
-	return ""
-}
-
-// expandTabs expands to a 4-column tab stop, consistently everywhere. §7.1.
-func expandTabs(s string) string {
-	if !strings.Contains(s, "\t") {
-		return s
-	}
-	var b strings.Builder
-	col := 0
-	for _, r := range s {
-		if r == '\t' {
-			n := 4 - col%4
-			b.WriteString(strings.Repeat(" ", n))
-			col += n
-			continue
-		}
-		b.WriteRune(r)
-		col += runewidth.RuneWidth(r)
-	}
-	return b.String()
-}
-
-// replaceControls swaps remaining control characters for a visible bullet.
-//
-// Covers C0 (0x00–0x1f), DEL, the C1 range (0x80–0x9f) left over after
-// clipboard.StripANSI, the replacement rune that invalid UTF-8 decodes to, and the
-// Unicode bidi format controls (U+061C, U+200E, U+200F, U+202A–U+202E,
-// U+2066–U+2069). The first group have no sensible width and any can move a
-// terminal's cursor; the bidi controls have no width but reorder the text drawn
-// around them, so they are shown as a bullet rather than deleted. §7.1.
-func replaceControls(s string) string {
-	return strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || r == 0xfffd {
-			return '·'
-		}
-		if r == 0x061c || r == 0x200e || r == 0x200f ||
-			(r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069) {
-			return '·'
-		}
-		return r
-	}, s)
-}
-
-// capWidth truncates to n display columns, marker included, so the cap is a
-// hard guarantee. A minified bundle on one line must not hang the wrapper.
-func capWidth(s string, n int) string {
-	if cellWidth(s) <= n {
-		return s
-	}
-	return runewidth.Truncate(s, n, "⋯")
+	return textsafe.SanitizeSingleLine(s)
 }

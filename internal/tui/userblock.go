@@ -6,6 +6,8 @@ import (
 
 	"github.com/mattn/go-runewidth"
 	"github.com/rivo/uniseg"
+
+	"github.com/djm56/kirsch/internal/textsafe"
 )
 
 // userRowKind says how a text row of a user block joins the row above it. It
@@ -98,7 +100,7 @@ func wrapUser(s string, w int) []userRow {
 			return ' '
 		}
 		return r
-	}, expandTabs(s))
+	}, textsafe.ExpandTabs(s))
 	var cls []userCluster
 	state := -1
 	for rest := s; rest != ""; {

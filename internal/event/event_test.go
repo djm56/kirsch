@@ -1,0 +1,264 @@
+package event
+
+import (
+	"encoding/json"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"os"
+	"reflect"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+)
+
+// all holds a zero value of every exported struct type in the package. A type
+// added to the package without an entry here is caught by TestAllIsComplete.
+var all = []any{
+	ToolStarted{},
+	ToolTarget{},
+	ToolCompleted{},
+	CommandOutputChunk{},
+	Error{},
+	Notice{},
+	ApprovalRequested{},
+	AssistantTextDelta{},
+	ThinkingDelta{},
+	Usage{},
+	SessionUsage{},
+	ModelChanged{},
+	AgentChanged{},
+	Budget{},
+	TurnComplete{},
+	TurnError{},
+	TurnCancelled{},
+	Compacting{},
+	SessionCompacted{},
+	StatusWarning{},
+	AssistantText{},
+	ApprovalDenied{},
+	SessionStarted{},
+	SessionEnded{},
+	Activity{},
+	ContextAdded{},
+	ReadOnly{},
+}
+
+// snake matches a snake_case json tag name.
+var snake = regexp.MustCompile(`^[a-z][a-z0-9]*(_[a-z0-9]+)*$`)
+
+// sourceFiles parses the package's non-test Go files, with comments.
+// Reflection cannot enumerate a package's types or read its docblocks, so the
+// source is read.
+func sourceFiles(t *testing.T) []*ast.File {
+	t.Helper()
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatalf("read package directory: %v", err)
+	}
+	fset := token.NewFileSet()
+	var files []*ast.File
+	for _, e := range entries {
+		n := e.Name()
+		if e.IsDir() || !strings.HasSuffix(n, ".go") || strings.HasSuffix(n, "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(fset, n, nil, parser.ParseComments)
+		if err != nil {
+			t.Fatalf("parse %s: %v", n, err)
+		}
+		files = append(files, f)
+	}
+	if len(files) == 0 {
+		t.Fatal("no source files found")
+	}
+	return files
+}
+
+// structTypeNames lists the exported struct types the package declares.
+func structTypeNames(t *testing.T) []string {
+	t.Helper()
+	var names []string
+	for _, f := range sourceFiles(t) {
+		for _, d := range f.Decls {
+			gd, ok := d.(*ast.GenDecl)
+			if !ok || gd.Tok != token.TYPE {
+				continue
+			}
+			for _, s := range gd.Specs {
+				ts := s.(*ast.TypeSpec)
+				if _, isStruct := ts.Type.(*ast.StructType); isStruct && ts.Name.IsExported() {
+					names = append(names, ts.Name.Name)
+				}
+			}
+		}
+	}
+	return names
+}
+
+// TestAllIsComplete keeps the list above honest: every exported struct type in
+// the package is in it, and nothing else is.
+func TestAllIsComplete(t *testing.T) {
+	inList := map[string]bool{}
+	for _, v := range all {
+		inList[reflect.TypeOf(v).Name()] = true
+	}
+	declared := map[string]bool{}
+	for _, n := range structTypeNames(t) {
+		declared[n] = true
+		if !inList[n] {
+			t.Errorf("type %s is declared in the package but missing from the test's list", n)
+		}
+	}
+	for n := range inList {
+		if !declared[n] {
+			t.Errorf("the test's list names %s, which the package does not declare", n)
+		}
+	}
+	if len(declared) != 27 {
+		t.Errorf("package declares %d exported struct types, want 27 (20 moved, 7 new)", len(declared))
+	}
+}
+
+// TestEventsArePlain fails on a field that is not one of the kinds a JSON
+// frontend and the schema generator can handle: strings, ints, floats, bools,
+// []string and time.Duration. A field of any other kind (a map, a pointer, an
+// interface, a nested struct) needs a decision, not a silent addition. It also
+// requires every field to be exported and tagged with a snake_case name, with no
+// option such as omitempty, and the names within a type to be distinct.
+func TestEventsArePlain(t *testing.T) {
+	durationType := reflect.TypeOf(time.Duration(0))
+	for _, v := range all {
+		rt := reflect.TypeOf(v)
+		seen := map[string]bool{}
+		for i := 0; i < rt.NumField(); i++ {
+			f := rt.Field(i)
+			if !f.IsExported() {
+				t.Errorf("%s.%s is unexported: an event holds only exported fields", rt.Name(), f.Name)
+			}
+			tag, ok := f.Tag.Lookup("json")
+			if !ok {
+				t.Errorf("%s.%s has no json tag", rt.Name(), f.Name)
+				continue
+			}
+			if !snake.MatchString(tag) {
+				t.Errorf("%s.%s json tag %q is not snake_case (or carries an option)", rt.Name(), f.Name, tag)
+			}
+			if seen[tag] {
+				t.Errorf("%s: json name %q used twice", rt.Name(), tag)
+			}
+			seen[tag] = true
+			if !plainKind(f.Type, durationType) {
+				t.Errorf("%s.%s has type %s, which is not a plain event field", rt.Name(), f.Name, f.Type)
+			}
+		}
+	}
+}
+
+// plainKind reports whether t is one of the allowed field types.
+func plainKind(t, duration reflect.Type) bool {
+	if t == duration {
+		return true
+	}
+	if t.Kind() == reflect.Slice {
+		return t.Elem().Kind() == reflect.String
+	}
+	return plainScalar[t.Kind()]
+}
+
+// plainScalar is the set of scalar kinds an event field may have.
+var plainScalar = map[reflect.Kind]bool{
+	reflect.String: true, reflect.Bool: true,
+	reflect.Int: true, reflect.Int8: true, reflect.Int16: true, reflect.Int32: true, reflect.Int64: true,
+	reflect.Uint: true, reflect.Uint8: true, reflect.Uint16: true, reflect.Uint32: true, reflect.Uint64: true,
+	reflect.Float32: true, reflect.Float64: true,
+}
+
+// TestPlainKindRejects shows the check above can fail: each kind it must refuse
+// is refused.
+func TestPlainKindRejects(t *testing.T) {
+	d := reflect.TypeOf(time.Duration(0))
+	for _, bad := range []any{map[string]string{}, new(int), struct{}{}, []int{}, [2]string{}, make(chan int), func() {}, any(nil)} {
+		var rt reflect.Type
+		if bad == nil {
+			rt = reflect.TypeOf((*any)(nil)).Elem()
+		} else {
+			rt = reflect.TypeOf(bad)
+		}
+		if plainKind(rt, d) {
+			t.Errorf("plainKind accepted %s", rt)
+		}
+	}
+}
+
+// TestJSONShape pins the wire shape of two events, one with every kind of field,
+// so a tag cannot change by accident.
+func TestJSONShape(t *testing.T) {
+	cases := []struct {
+		name string
+		v    any
+		want string
+	}{
+		{
+			"completed",
+			ToolCompleted{ID: 3, Name: "run", Target: "ls", OK: true, Elapsed: 1500 * time.Nanosecond},
+			`{"id":3,"name":"run","target":"ls","ok":true,"summary":"","content":"","truncated":false,"error_kind":"","error_msg":"","elapsed_ns":1500}`,
+		},
+		{"turn complete", TurnComplete{}, `{}`},
+		{"notice", Notice{Text: "x", BeforeTool: 2}, `{"text":"x","before_tool":2}`},
+		{"context added", ContextAdded{Source: "hook:a", Lines: []string{"l"}}, `{"source":"hook:a","summary":"","bytes":0,"lines":["l"]}`},
+	}
+	for _, c := range cases {
+		got, err := json.Marshal(c.v)
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if string(got) != c.want {
+			t.Errorf("%s: got %s, want %s", c.name, got, c.want)
+		}
+	}
+}
+
+// TestDocBlocksStartWithTheName fails for an exported type or constant whose
+// docblock is missing or does not start with its name, as golint and go vet's
+// doc checks expect, and for the package itself.
+func TestDocBlocksStartWithTheName(t *testing.T) {
+	hasPkgDoc := false
+	for _, f := range sourceFiles(t) {
+		if f.Doc != nil && strings.HasPrefix(f.Doc.Text(), "Package event ") {
+			hasPkgDoc = true
+		}
+		for _, d := range f.Decls {
+			gd, ok := d.(*ast.GenDecl)
+			if !ok || gd.Tok != token.TYPE && gd.Tok != token.CONST {
+				continue
+			}
+			for _, s := range gd.Specs {
+				var name *ast.Ident
+				doc := gd.Doc
+				switch sp := s.(type) {
+				case *ast.TypeSpec:
+					name = sp.Name
+					if sp.Doc != nil {
+						doc = sp.Doc
+					}
+				case *ast.ValueSpec:
+					name = sp.Names[0]
+					if sp.Doc != nil {
+						doc = sp.Doc
+					}
+				}
+				if !name.IsExported() {
+					continue
+				}
+				if doc == nil || !strings.HasPrefix(doc.Text(), name.Name+" ") {
+					t.Errorf("%s has no docblock starting with its name", name.Name)
+				}
+			}
+		}
+	}
+	if !hasPkgDoc {
+		t.Error(`package event has no doc comment starting "Package event "`)
+	}
+}

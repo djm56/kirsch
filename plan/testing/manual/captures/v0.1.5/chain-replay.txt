@@ -7,7 +7,7 @@
 # the "selection" line is the item the gutter is on; "none" means no item is selected
 # the "gutter" line gives the selected item's rows and the transcript window's rows: the gutter is drawn only when a row of the item is in the window
 # the "hint row" line is the last row of the frame, or says there is none at that height
-# section 10 resume: App.ResumeLastSession sends [tui.NoticeMsg tui.TranscriptLoadedMsg tui.SessionUsageMsg]; this replay sends [tui.NoticeMsg tui.TranscriptLoadedMsg]; not sent: [tui.SessionUsageMsg]
+# section 10 resume: App.ResumeLastSession sends [event.Notice tui.TranscriptLoadedMsg event.SessionUsage]; this replay sends [event.Notice tui.TranscriptLoadedMsg]; not sent: [event.SessionUsage]
 # the resumed items in section 10 are the live model's own, not what the app builds from a session log, so the offset recorded there is not evidence of what a real resume shows
 # live turns send further messages the replay leaves out, among them a BudgetMsg before each turn and a UsageMsg and a SessionUsageMsg for each usage report
 
