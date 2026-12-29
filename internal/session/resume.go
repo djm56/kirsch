@@ -1,11 +1,11 @@
 package session
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 
 	"github.com/djm56/kirsch/internal/agent"
@@ -64,11 +64,18 @@ func Resume(path string) (*agent.Conversation, Transcript, error) {
 		conv    []agent.Message
 		trans   []TranscriptMessage
 		pending map[string]struct{} // expected tool call ids from last assistant.message
-		scanner = bufio.NewScanner(f)
+		lines   = newLineReader(f)  // no line-length limit: tool.completed lines are not capped
 	)
 
-	for scanner.Scan() {
-		line := bytes.TrimSpace(scanner.Bytes())
+	for {
+		raw, readErr := lines.Next()
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
+		if readErr != nil {
+			return nil, Transcript{}, readErr
+		}
+		line := bytes.TrimSpace(raw)
 		if len(line) == 0 {
 			continue
 		}
@@ -168,10 +175,6 @@ func Resume(path string) (*agent.Conversation, Transcript, error) {
 			// Ignore every other event type.
 			continue
 		}
-	}
-
-	if err := scanner.Err(); err != nil {
-		return nil, Transcript{}, err
 	}
 
 	return &agent.Conversation{Messages: conv}, Transcript{Messages: trans}, nil
