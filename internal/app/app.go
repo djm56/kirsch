@@ -1429,6 +1429,18 @@ func (a *App) Close() {
 	_ = a.log.Close()
 }
 
+// CancelRoot cancels the root context and does nothing else: it does not close
+// the session store, release the workspace lock, set the outbox's closing flag or
+// touch the frontend. It is the cancel-only seam that milestone-8.5-hooks.md D12
+// request A4 asks for, so the headless driver can cut off a turn that ignored
+// CancelTurn and still send the session_end hook's record and session_ended
+// before CloseFrontend and Close. Work derived from the root context stops; lines
+// still queued in a headless outbox are discarded and counted, as Close's cancel
+// does. It is idempotent and safe from any goroutine. Close must still be called.
+func (a *App) CancelRoot() {
+	a.rootCancel()
+}
+
 // closeGrace bounds how long Close waits for in-flight tools.
 const closeGrace = 2 * time.Second
 

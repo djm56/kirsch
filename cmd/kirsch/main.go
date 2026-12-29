@@ -91,6 +91,11 @@ var errDoctorFailed = errors.New("doctor found a failing check")
 var doctorProbes = doctor.Run
 
 func main() {
+	// `kirsch run` has its own exit codes (run.go), which run's error return
+	// cannot carry, so it is dispatched here and never reaches run.
+	if len(os.Args) > 1 && os.Args[1] == "run" {
+		os.Exit(runCommand(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
+	}
 	if err := run(os.Args[1:], os.Stdout, os.Stderr); err != nil {
 		if errors.Is(err, errDoctorFailed) {
 			os.Exit(1)
@@ -110,8 +115,10 @@ const usageText = `Usage:
   kirsch models [--json]
   kirsch usage
   kirsch trust [--yes]
+  kirsch run [flags] "task"
 
 Commands:
+  run       run one task without the TUI (kirsch run -h lists its flags and exit codes)
   resume    resume the most recent session for this workspace
   doctor    check the installation and report problems
   models    list the global config's endpoints, their models and roles
@@ -563,7 +570,13 @@ func loadStartConfig(ws *workspace.Workspace, home string) (config.Config, []con
 // cfg.ResolveLimits, which it calls with the trust state before the App copies
 // cfg. run and the start-up tests share it: the order here is the order of a real
 // start.
-func buildApp(ws *workspace.Workspace, cfg *config.Config, warnings []config.Warning, log *telemetry.Logger) (*app.App, projectState, []string) {
+//
+// An adjust function, when one is given, runs on cfg after the limits are
+// resolved and before the App copies cfg, so a value it sets is not overwritten
+// by ResolveLimits. `kirsch run` passes one for --max-turns; the TUI start passes
+// none. It is variadic so the existing calls are unchanged and app.New stays
+// called from this one function (TestRunWiresStartThroughSharedFunctions).
+func buildApp(ws *workspace.Workspace, cfg *config.Config, warnings []config.Warning, log *telemetry.Logger, adjust ...func(*config.Config)) (*app.App, projectState, []string) {
 	st := resolveProject(cfg, ws.Root, ws.CanonicalRoot)
 	notices := append(projectIgnoredNotices(warnings), st.Notices...)
 	// A limit value Load did not take (out of range, wrong type) is shown as a
@@ -581,6 +594,9 @@ func buildApp(ws *workspace.Workspace, cfg *config.Config, warnings []config.War
 	// that broke) follow as transcript notices and go to the debug log with them.
 	for _, w := range cfg.ResolveLimits(st.Trusted) {
 		notices = append(notices, visible(w.String()))
+	}
+	for _, f := range adjust {
+		f(cfg)
 	}
 	a := app.New(ws, *cfg, log)
 	// What /status reports, and where the profile loader gets the project
