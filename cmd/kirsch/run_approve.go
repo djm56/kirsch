@@ -75,6 +75,20 @@ type approveSeams struct {
 	// lstat, when set, replaces os.Lstat for the repository-marker tests of the
 	// location walk, so a test can make one fail the way a permission error does.
 	lstat func(name string) (os.FileInfo, error)
+	// open, when set, replaces openApprovalFile. Every open the loader makes goes
+	// through it (the approval file, and the walk's handle, which opens nothing), so
+	// a test can record each path that is opened and assert that no repository
+	// marker is among them.
+	open func(path string) (*os.File, error)
+}
+
+// approveIO is what the loader's steps use to touch the disk: lstat for the checks
+// that only look at a name, open for every open of a file. checkApprovalLocation
+// receives it so its walk has no way to open anything except through the same seam;
+// the walk itself uses lstat only (design 5.1: a marker is never opened).
+type approveIO struct {
+	lstat func(name string) (os.FileInfo, error)
+	open  func(path string) (*os.File, error)
 }
 
 // loadApprovalFile reads and parses the approval file at path for a run in ws. It
@@ -97,7 +111,8 @@ type approveSeams struct {
 //   - the handle is read through a limit of policy.FileMaxBytes plus one byte, hashed
 //     and parsed, and never read again.
 //
-// An error is always a refusal, and it never repeats the file's content: it names a
+// A build for a platform that is not Unix refuses every file before reading anything
+// (approveSupported). An error is always a refusal, and it never repeats the file's content: it names a
 // fixed reason, or the operating system's own message for the path. The workspace
 // root must exist when this runs: the walk stats it first and refuses the file when
 // it cannot.
@@ -107,6 +122,11 @@ func loadApprovalFile(path string, ws *workspace.Workspace) (*approvalFile, erro
 
 // loadApprovalFileWith is loadApprovalFile with test seams.
 func loadApprovalFileWith(path string, ws *workspace.Workspace, seams approveSeams) (*approvalFile, error) {
+	// First of all: a build that cannot do the whole of the checks below refuses
+	// --approve outright, so no weaker read is ever possible (run_approve_other.go).
+	if err := approveSupported(); err != nil {
+		return nil, err
+	}
 	if ws == nil {
 		return nil, errors.New("there is no workspace to check the file against")
 	}
@@ -128,7 +148,11 @@ func loadApprovalFileWith(path string, ws *workspace.Workspace, seams approveSea
 		seams.afterLstat()
 	}
 
-	f, err := openApprovalFile(abs)
+	open := seams.open
+	if open == nil {
+		open = openApprovalFile
+	}
+	f, err := open(abs)
 	if err != nil {
 		return nil, fmt.Errorf("cannot be opened: %w", err)
 	}
@@ -165,7 +189,7 @@ func loadApprovalFileWith(path string, ws *workspace.Workspace, seams approveSea
 	if lstat == nil {
 		lstat = os.Lstat
 	}
-	if err := checkApprovalLocation(resolved, ws, lstat); err != nil {
+	if err := checkApprovalLocation(resolved, ws, approveIO{lstat: lstat, open: open}); err != nil {
 		return nil, err
 	}
 
@@ -173,6 +197,8 @@ func loadApprovalFileWith(path string, ws *workspace.Workspace, seams approveSea
 	if err != nil {
 		return nil, fmt.Errorf("cannot be read: %w", err)
 	}
+	// This size check is deliberate and independent of ParseFile's own cap: the
+	// loader reads at most FileMaxBytes+1 bytes, and refuses before hashing or parsing.
 	if len(data) > policy.FileMaxBytes {
 		return nil, fmt.Errorf("is larger than %d bytes", policy.FileMaxBytes)
 	}
@@ -189,8 +215,11 @@ func loadApprovalFileWith(path string, ws *workspace.Workspace, seams approveSea
 // filesystem root and refuses when any folder on the way is the workspace root (by
 // file identity), holds a repository marker, or is named .kirsch. Each test errs
 // toward refusing: a stat error, other than a marker that does not exist, refuses
-// the file. lstat is os.Lstat, or a test's stand-in for it.
-func checkApprovalLocation(resolved string, ws *workspace.Workspace, lstat func(string) (os.FileInfo, error)) error {
+// the file. fsys.lstat is os.Lstat, or a test's stand-in for it. The walk never
+// calls fsys.open; the field is there so the seam covers every open the loader could
+// make, and a test proves that none reaches a marker.
+func checkApprovalLocation(resolved string, ws *workspace.Workspace, fsys approveIO) error {
+	lstat := fsys.lstat
 	// By identity, not by text: dataRootInsideWorkspace stats the workspace and each
 	// folder above the file and compares them with os.SameFile, so another case or
 	// Unicode spelling on a case-insensitive volume, or a link, counts. It errors

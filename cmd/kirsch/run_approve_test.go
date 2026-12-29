@@ -56,7 +56,7 @@ func plainFolder(t *testing.T) string {
 		t.Fatal(err)
 	}
 	probe := filepath.Join(canon, "probe.toml")
-	if err := checkApprovalLocation(probe, literalWS(t, t.TempDir()), os.Lstat); err != nil {
+	if err := checkApprovalLocation(probe, literalWS(t, t.TempDir()), approveIO{lstat: os.Lstat, open: openApprovalFile}); err != nil {
 		t.Skipf("the temporary folder is itself refused by the location rule: %v", err)
 	}
 	return dir
@@ -198,7 +198,7 @@ func TestApproveFileInsideWorkspaceRefused(t *testing.T) {
 		if _, err := os.Stat(upper); err != nil {
 			t.Skip("this volume does not fold case")
 		}
-		mustRefuse(t, upper, ws, "")
+		mustRefuse(t, upper, ws, inside)
 	})
 	t.Run("unicode", func(t *testing.T) {
 		parent := t.TempDir()
@@ -346,8 +346,9 @@ func TestApproveFileInsideDotKirschRefused(t *testing.T) {
 // TestApproveFileGitEntryKinds (10.3): a .git that is a folder, a regular file (the
 // pointer of a linked worktree) and a symlink (even a dangling one) each refuse a
 // file below the folder that holds it; a .git that cannot be statted refuses; and
-// the entry is never opened, which TestApproveFileMarkerNeverOpened
-// (run_approve_unix_test.go) proves with named pipes as markers.
+// the entry is never opened, which TestApproveFileMarkerNeverOpened proves for every
+// open the loader makes, and TestApproveFileMarkerNotBlockingOpened
+// (run_approve_unix_test.go) proves for a blocking open with named pipes as markers.
 func TestApproveFileGitEntryKinds(t *testing.T) {
 	other := literalWS(t, t.TempDir())
 	for _, kind := range []string{"folder", "file", "symlink"} {
@@ -374,6 +375,57 @@ func TestApproveFileGitEntryKinds(t *testing.T) {
 		}
 		mustLoad(t, path, other) // control: without the failure it is accepted
 	})
+}
+
+// TestApproveFileMarkerNeverOpened (10.3, TestApproveFileGitEntryKinds "never
+// opened"): every open the loader makes goes through the approveSeams.open seam,
+// which records the path and then opens as production does (openApprovalFile). For
+// each marker name, made as a regular file next to the approval file so the walk
+// meets it, the load is refused naming the marker and the only path ever opened is
+// the approval file itself; a control with no marker opens that one path and
+// loads. It proves "no marker path reaches an open the loader makes", whatever the
+// flags of the open (blocking or O_NONBLOCK) and whatever is read after it. It does
+// not see an os.Open written outside the seam: the seam is the one way to open
+// something in the loader, which a reader of run_approve.go can check, and the
+// named-pipe test in run_approve_unix_test.go still catches a blocking open made
+// by any route.
+func TestApproveFileMarkerNeverOpened(t *testing.T) {
+	other := literalWS(t, t.TempDir())
+	recording := func(opened *[]string) func(string) (*os.File, error) {
+		return func(p string) (*os.File, error) {
+			*opened = append(*opened, p)
+			return openApprovalFile(p)
+		}
+	}
+
+	t.Run("control", func(t *testing.T) {
+		path := writeIn(t, plainFolder(t), "p.toml", approveValid)
+		var opened []string
+		if _, err := loadApprovalFileWith(path, other, approveSeams{open: recording(&opened)}); err != nil {
+			t.Fatalf("control: %v", err)
+		}
+		if len(opened) != 1 || opened[0] != path {
+			t.Errorf("opened %q, want only the approval file %q", opened, path)
+		}
+	})
+
+	for _, name := range repositoryMarkers {
+		t.Run(name, func(t *testing.T) {
+			dir := plainFolder(t)
+			makeMarker(t, dir, name, "file")
+			path := writeIn(t, dir, "p.toml", approveValid)
+			var opened []string
+			_, err := loadApprovalFileWith(path, other, approveSeams{open: recording(&opened)})
+			if err == nil || !strings.Contains(err.Error(), "("+name+")") {
+				t.Errorf("err = %v, want a refusal naming (%s)", err, name)
+			}
+			for _, p := range opened {
+				if p != path {
+					t.Errorf("the loader opened %q; only the approval file %q may be opened", p, path)
+				}
+			}
+		})
+	}
 }
 
 // makeMarker creates a repository marker named name in dir as an empty folder, a
@@ -488,9 +540,10 @@ func TestApproveFileMovedBetweenWalkAndOpen(t *testing.T) {
 }
 
 // TestApproveFileSwappedBetweenCheckAndOpen (10.3): through the afterLstat seam, a
-// symlink is put in place of the checked file before the open. The open does not
-// follow it (O_NOFOLLOW; elsewhere the comparison of the handle with the Lstat
-// result catches it), so the file is refused.
+// symlink is put in place of the checked file before the open, and the file is
+// refused. That O_NOFOLLOW is what refuses it is pinned on its own, on Unix, by
+// TestApproveFileSwappedForLinkFailsAtOpen (run_approve_unix_test.go); this test
+// holds for any build, whichever check catches the link.
 func TestApproveFileSwappedBetweenCheckAndOpen(t *testing.T) {
 	ws := literalWS(t, t.TempDir())
 	dir := plainFolder(t)

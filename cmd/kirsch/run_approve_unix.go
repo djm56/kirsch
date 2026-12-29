@@ -7,6 +7,10 @@ import (
 	"syscall"
 )
 
+// approveSupported reports whether this build can apply every check of the loader.
+// A Unix build can (O_NOFOLLOW, O_NONBLOCK and a link count), so it never refuses.
+func approveSupported() error { return nil }
+
 // openApprovalFile opens the approval file read only, without following a link
 // (O_NOFOLLOW) and without blocking (O_NONBLOCK, which returns at once for a pipe
 // and changes nothing for a regular file; the caller checks the open handle is a

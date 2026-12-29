@@ -2,16 +2,25 @@
 
 package main
 
-import "os"
+import (
+	"errors"
+	"os"
+)
 
-// openApprovalFile opens the approval file read only. This platform has no
-// O_NOFOLLOW, so a link put in place after the caller's Lstat is caught by the
-// caller's comparison of the open handle with the Lstat result (os.SameFile), not
-// by the open itself.
-func openApprovalFile(path string) (*os.File, error) {
-	return os.OpenFile(path, os.O_RDONLY, 0) // #nosec G304 -- the operator's --approve path, checked with Lstat by the caller
+// approveSupported refuses --approve on this platform. The loader's checks lean on
+// O_NOFOLLOW (no link followed at the open), O_NONBLOCK (a pipe cannot hang the
+// open) and a hard-link count, and none of the three is available here; os.SameFile
+// alone does not give them back. The restrictive choice is to refuse the flag, with
+// exit 1 before any model call, and not to read the file with weaker checks.
+func approveSupported() error {
+	return errors.New("--approve is not supported on this platform: the checks that keep a repository from approving its own commands need a Unix system")
 }
 
-// linkCount cannot read a link count on this platform; known is false, and the
-// caller does not apply the hard-link rule.
+// openApprovalFile opens the approval file read only. It is never reached in
+// practice, since approveSupported refuses first; it exists so the package builds.
+func openApprovalFile(path string) (*os.File, error) {
+	return os.OpenFile(path, os.O_RDONLY, 0) // #nosec G304 -- unreachable: approveSupported refuses every file on this platform
+}
+
+// linkCount cannot read a link count on this platform; known is false.
 func linkCount(os.FileInfo) (n uint64, known bool) { return 0, false }
