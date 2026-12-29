@@ -33,8 +33,9 @@ const (
 // a project hook is taken only when it is trustTrusted. When trust was not checked
 // the project hook is listed as not taken, since doctor cannot say it runs.
 //
-// Doctor never runs a hook and starts no process. The only calls are HookEntries,
-// lookPath (Options.LookPath, or exec.LookPath) and a stat of a path.
+// Doctor never runs a hook and starts no process. It calls HookEntries, lookPath
+// (Options.LookPath, or exec.LookPath) and read-only file calls on the path: stat,
+// access(2), lstat, readlink and filepath.EvalSymlinks.
 func hookResults(out Outcome, lookPath func(string) (string, error), state trustState) []Result {
 	if !out.ConfigLoaded {
 		return nil
@@ -214,7 +215,13 @@ type run0 struct {
 //   - a word with a separator is not looked up. The child changes into the
 //     workspace root first, so a relative path such as "./tools/notify" is read
 //     against the workspace root, not against the folder doctor was started in; an
-//     absolute path is read as it is. Doctor stats the file.
+//     absolute path is read as it is. Doctor stats the file. A relative word is
+//     placed by joining the root and the word as text with no cleaning, so the
+//     kernel resolves any ".." after the links on the way, as it does for exec:
+//     with a workspace root that is a link, "../bin/x" is read beside the link's
+//     target, not beside the link. The links are read from that same spelling
+//     (insideWorkspace, linkTargetInside). The text printed is the cleaned path,
+//     unless the word holds "..", when it is the spelling that was read.
 //
 // A path counts as found when it is a file the current user can execute (see
 // executableFile); a folder or a file that user cannot execute would fail to start.
@@ -248,15 +255,26 @@ func resolveRun0(argv0 string, ws *workspace.Workspace, lookPath func(string) (s
 		}
 		return run0{found: true, inside: insideWorkspace(path, ws), text: "found at " + quotePath(path)}
 	}
-	path := argv0
-	if !filepath.IsAbs(path) {
+	// raw is the path every call below reads; path is only the text printed.
+	raw, path := argv0, argv0
+	if !filepath.IsAbs(raw) {
 		if ws == nil {
 			return run0{unchecked: true, text: "is a relative path and there is no workspace to read it against, not checked"}
 		}
-		path = filepath.Join(ws.Root, path)
+		// The root and the word are joined as text with no cleaning, so the kernel
+		// resolves any ".." the way it does for the host's child: after the links on
+		// the way. filepath.Join would remove "dir/.." as text first, which reaches a
+		// different file when dir is a link (and ws.Root may be one).
+		raw = strings.TrimSuffix(ws.Root, string(os.PathSeparator)) + string(os.PathSeparator) + argv0
+		path = filepath.Join(ws.Root, argv0)
+		if hasDotDot(argv0) {
+			// The cleaned text would name a file the kernel does not read, so print
+			// the spelling that was read.
+			path = raw
+		}
 	}
-	inside := insideWorkspace(path, ws)
-	info, err := os.Stat(path)
+	inside := insideWorkspace(raw, ws)
+	info, err := os.Stat(raw)
 	switch {
 	case err != nil && errors.Is(err, fs.ErrNotExist):
 		return run0{inside: inside, text: "not found at " + quotePath(path)}
@@ -266,10 +284,20 @@ func resolveRun0(argv0 string, ws *workspace.Workspace, lookPath func(string) (s
 		return run0{unchecked: true, inside: inside, text: "cannot be checked at " + quotePath(path) + ": " + strconv.Quote(oneLine(err.Error()))}
 	case info.IsDir():
 		return run0{inside: inside, text: quotePath(path) + " is a folder"}
-	case !executableFile(path, info):
+	case !executableFile(raw, info):
 		return run0{inside: inside, text: quotePath(path) + " is not executable"}
 	}
 	return run0{found: true, inside: inside, text: "found at " + quotePath(path)}
+}
+
+// hasDotDot reports whether a path has a ".." segment.
+func hasDotDot(path string) bool {
+	for _, seg := range strings.FieldsFunc(path, func(r rune) bool { return r == '/' || r == os.PathSeparator }) {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
 }
 
 // insideWorkspace reports whether the file path names is one the repository
@@ -298,7 +326,7 @@ const maxLinkHops = 40
 // linkTargetInside follows path as a chain of links, one hop at a time with
 // os.Lstat and os.Readlink (no resolution of folders on the way), and reports
 // whether any target, taken lexically, lies inside the workspace. A relative target
-// is joined to the folder that holds its link. It is for a dangling link, which
+// is added, with no cleaning, to the folder text that holds its link. It is for a dangling link, which
 // filepath.EvalSymlinks refuses: a link outside the workspace to a file inside it
 // that does not exist yet. It reads only, and is false when path is not a link.
 func linkTargetInside(path string, ws *workspace.Workspace) bool {
@@ -312,9 +340,16 @@ func linkTargetInside(path string, ws *workspace.Workspace) bool {
 			return false
 		}
 		if !filepath.IsAbs(target) {
-			target = filepath.Join(filepath.Dir(path), target)
+			// The folder is cut off as text and the target added with no cleaning
+			// (filepath.Dir and Join would clean), so the kernel resolves any ".."
+			// as the host's exec does.
+			dir := "." + string(os.PathSeparator)
+			if i := strings.LastIndexAny(path, "/"+string(os.PathSeparator)); i >= 0 {
+				dir = path[:i+1]
+			}
+			target = dir + target
 		}
-		path = filepath.Clean(target)
+		path = target
 		if insideWorkspaceAs(path, ws) {
 			return true
 		}

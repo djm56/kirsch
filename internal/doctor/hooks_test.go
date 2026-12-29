@@ -357,6 +357,55 @@ func TestHookRunPathResolution(t *testing.T) {
 	}
 }
 
+// TestHookRelativeRun0IsResolvedByTheKernel: the host's child changes into the
+// workspace root and runs a relative run[0] from there, so the kernel resolves any
+// ".." after the links on the way. With a workspace root that is a link, "../bin/x"
+// is read beside the link's target, and cleaning the joined text first ("base/bin/x")
+// would name another file. The layout:
+//
+//	base/real/proj    the workspace (ws.CanonicalRoot)
+//	base/link         a link to base/real/proj (ws.Root)
+//	base/real/bin/x   what the kernel reaches from link/../bin/x
+//	base/bin/y        what cleaned text reaches from link/../bin/y; the kernel does not
+func TestHookRelativeRun0IsResolvedByTheKernel(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	proj := filepath.Join(base, "real", "proj")
+	if err := os.MkdirAll(proj, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(proj, link); err != nil {
+		t.Fatal(err)
+	}
+	writeExec(t, filepath.Join(base, "real", "bin", "x"))
+	writeExec(t, filepath.Join(base, "bin", "y"))
+	writeExec(t, filepath.Join(proj, "tools", "z"))
+	ws := &workspace.Workspace{Root: link, CanonicalRoot: proj}
+
+	cases := []struct {
+		name   string
+		word   string
+		found  bool
+		inside bool
+	}{
+		{"kernel reaches a file that cleaned text would miss", "../bin/x", true, false},
+		{"cleaned text would find a file the kernel does not reach", "../bin/y", false, false},
+		{"control: no dots", "tools/z", true, true},
+		{"control: a dot segment", "./tools/z", true, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := resolveRun0(tc.word, ws, lookWithout())
+			if got.found != tc.found || got.inside != tc.inside || got.unchecked {
+				t.Errorf("resolveRun0(%q) = %+v, want found %v, inside %v", tc.word, got, tc.found, tc.inside)
+			}
+		})
+	}
+}
+
 // TestHookNotCheckedRun0IsNeverMissing: when doctor cannot decide whether run[0]
 // is there (a stat or a lookup that fails for a reason whose outcome it does not
 // know), a taken block hook on session_start is a warn with its own wording: not a
