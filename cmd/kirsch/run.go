@@ -342,7 +342,9 @@ func startRun(f runFlags, task string, sigs <-chan os.Signal, stdout, stderr io.
 			announcePolicyNotices(a, log, policyNotices)
 			announceAgentWarnings(a, log, agentWarnings)
 		},
-		Stderr: stderr,
+		// session_end for the hooks (D13): a no-op with none configured.
+		EndSession: headlessEndSession(a),
+		Stderr:     stderr,
 	})
 
 	if report != nil {

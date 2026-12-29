@@ -292,6 +292,10 @@ type approvalWait struct {
 	// call's patch without asking, or nothing when the patch asked. Invoke reads it
 	// after the tool returns to say so on the result.
 	autoLevel atomic.Value
+	// origin holds the origin (a string) a headless approver reported for this
+	// call's approval, `policy-file` or `decider`, or nothing (reportApprovalOrigin).
+	// Invoke reads it after the tool returns, for the patch_applied payload.
+	origin atomic.Value
 }
 
 // Request implements tool.Approver. When ctx carries an approvalWait, the time
@@ -411,6 +415,22 @@ func (te *toolExecutor) ApproveLoop(ctx context.Context, c agent.ToolCall, repea
 // for the call, reusing the app-side tool ID allocated by adaptTurnEvent when
 // EventToolCallStart was seen, or allocating a new one when it was not.
 func (te *toolExecutor) Invoke(ctx context.Context, c agent.ToolCall) agent.ToolResult {
+	// Register with the hook session this call's turn started in (D3a), before
+	// anything else, so a call that begins after its session started ending is
+	// refused instead of running. The agent has already answered a cancelled call as
+	// cancelled, so nothing is lost. With no hook configured this does nothing.
+	hs, hookRun, hookOK := te.app.hookBegin(ctx, c.Name)
+	if !hookOK {
+		return agent.ToolResult{
+			OK:        false,
+			Content:   "cancelled: the session is ending",
+			ErrorKind: string(tool.KindCancelled),
+		}
+	}
+	if hs != nil {
+		defer hs.finish(hookRun)
+	}
+
 	target := describeToolCallInput(c.Input)
 
 	var id int64
@@ -437,6 +457,13 @@ func (te *toolExecutor) Invoke(ctx context.Context, c agent.ToolCall) agent.Tool
 	// call's total below. The result is never negative.
 	wait := &approvalWait{}
 	ctx = context.WithValue(ctx, approvalWaitKey{}, wait)
+	// With hooks configured, run_command reports its exit code, duration and
+	// approval here for command_finished (D3). No holder, no cost, otherwise.
+	var outcome *tool.CommandOutcome
+	if hs != nil && c.Name == "run_command" {
+		outcome = &tool.CommandOutcome{}
+		ctx = tool.WithCommandOutcome(ctx, outcome)
+	}
 	start := time.Now()
 	var res tool.Result
 	if text, refused := te.app.refusal(c.Name); refused {
@@ -451,6 +478,13 @@ func (te *toolExecutor) Invoke(ctx context.Context, c agent.ToolCall) agent.Tool
 	// Track touched files when apply_patch succeeds.
 	if res.OK && c.Name == "apply_patch" {
 		te.app.recordTouchedFilesFromDiff(c.Input)
+	}
+	// The tool-side hooks run here, on this goroutine, under the hook session the
+	// turn started in and never under the turn's own context, so the result goes
+	// back after them and a turn cancel cannot reach them (D3a, D6). The card's
+	// elapsed time above does not include them.
+	if hs != nil {
+		te.app.hooks.fireToolEnd(hs, hookRun, toolCallView{name: c.Name, input: c.Input}, res.OK, outcome, wait)
 	}
 	// A patch a level approved without a card says so on its card and in the
 	// session log (the tool.completed content), so an auto-approved change is
@@ -629,6 +663,11 @@ type App struct {
 
 	rootCtx    context.Context
 	rootCancel context.CancelFunc
+
+	// hooks is the hook host (hooks.go), built by New only when at least one hook
+	// is configured. Nil means no hooks: every path that reaches it is a no-op on a
+	// nil host, and nothing is marshalled or run.
+	hooks *hookHost
 
 	mu       sync.Mutex
 	turnCtx  context.Context
@@ -966,6 +1005,11 @@ func New(ws *workspace.Workspace, cfg config.Config, log *telemetry.Logger) *App
 	a.checkpoints = newCheckpointer(a)
 	a.reg.Register(&tool.ApplyPatch{WS: ws, Approver: &approvalAdapter{app: a}, Checkpoints: a.checkpoints})
 	a.reg.Register(&tool.RunCommand{WS: ws, Config: &a.cfg, Policy: appCommandPolicy{app: a}, Approver: &approvalAdapter{app: a}, ProgressSink: nil})
+	// The hook host exists only when a hook is configured; the list is the one the
+	// loader resolved (config.ResolveHooks), fixed for the run.
+	if len(cfg.Hooks) > 0 {
+		a.hooks = newHookHost(a, cfg.Hooks)
+	}
 	return a
 }
 
@@ -1362,11 +1406,17 @@ func (a *App) AcquireLock() error {
 // replaced, Close's abandonEmpty waits on abandonMu until that file is gone,
 // so the lock release comes after that removal too.
 //
-// The wait is bounded on purpose. A tool goroutine finishing after the Bubble
-// Tea program has stopped blocks in program.Send — the program's loop is no
-// longer draining its message channel — so an unbounded Wait here deadlocks
-// the whole process on quit. Shutdown paths must not be able to hang: a
-// straggler goroutine is a smaller problem than a program that will not exit.
+// The wait is bounded on purpose. The agent answers a cancelled tool call and
+// returns without waiting for the call's goroutine, so a tool that is slow to
+// stop (a command in its group-kill grace, a hook in its own) must not be able
+// to hold the quit. Shutdown paths must not be able to hang: a straggler
+// goroutine is a smaller problem than a program that will not exit. It would
+// not block in program.Send: once p.Run has returned, Program.Send returns at
+// once (it selects on the program's context).
+//
+// After the wait Close calls WaitHookRuns(hookKillGrace), so a hook a straggler
+// goroutine started, which inFlight does not count, is dead and its record queued
+// before the store closes below.
 //
 // Before anything else Close clears lockHeld, so from that moment no patch is
 // auto-approved by the patch level (lockForcesAsk), even by a straggler still
@@ -1397,6 +1447,10 @@ func (a *App) Close() {
 	case <-done:
 	case <-time.After(closeGrace):
 	}
+	// The root is cancelled, so every hook is being killed. Wait for the runs and
+	// their records to be handed to the store before it is closed (a no-op with no
+	// hook configured).
+	a.hooks.waitRuns(hookKillGrace)
 
 	a.storeMu.Lock()
 	a.closed = true
@@ -1445,6 +1499,14 @@ func (a *App) Close() {
 // does. It is idempotent and safe from any goroutine. Close must still be called.
 func (a *App) CancelRoot() {
 	a.rootCancel()
+}
+
+// RootContext returns the app's root context. It is never nil, it outlives every
+// turn, and Close (or CancelRoot) cancels it. The start and exit code in
+// cmd/kirsch derives from it the context its signal handling wraps around a hook
+// call (milestone 8.5, D6).
+func (a *App) RootContext() context.Context {
+	return a.rootCtx
 }
 
 // closeGrace bounds how long Close waits for in-flight tools.
@@ -1758,6 +1820,14 @@ func (a *App) discardFailedCreate(layout *session.Layout, origin *sessionOrigin)
 // anything. If Close runs while NewSession waits for the old turn, it abandons
 // the parked session and NewSession returns errAppClosing, installing nothing.
 //
+// With hooks configured it also, in this order (milestone 8.5, D3): refuses with
+// errAppClosing, before creating anything, once a quit has begun; opens the
+// message window, so what hooks say while it runs reaches the TUI with
+// TakeNewSessionMessages, after the TUI's reset; after the old turn has stopped,
+// ends the old session's tool-side hooks (bounded) and fires its session_end with
+// reason `new`; returns errAppClosing, installing nothing, if a quit arrived
+// meanwhile; and gives the new session its own hook record once it is installed.
+//
 // The advisory lock is not released; this process keeps holding it.
 // NewSession holds opMu throughout, so Submit and ManualCompact cannot start
 // work between the Wait and the swap. It holds storeMu from the closed check
@@ -1775,6 +1845,14 @@ func (a *App) NewSession(getenv func(string) string) error {
 	}
 	a.opMu.Lock()
 	defer a.opMu.Unlock()
+
+	// Hooks, step 1 (D3, /new): once a quit has begun, refuse before anything is
+	// created or run; otherwise open the window that buffers the hook messages this
+	// call produces, which endNew closes on every path out (nil host: no-ops).
+	if err := a.hooks.beginNew(); err != nil {
+		return err
+	}
+	defer a.hooks.endNew()
 
 	// The closed check and the file creation (both in createSessionStore) and
 	// the parking below run under one storeMu hold. Close sets closed, abandons
@@ -1805,6 +1883,15 @@ func (a *App) NewSession(getenv func(string) string) error {
 	// turn goroutines hold the old store; after Wait none of them can write.
 	a.CancelTurn()
 	a.inFlight.Wait()
+
+	// Hooks, steps 3 to 5 (D3, /new): end the old session's tool-side hooks, give up
+	// if a quit arrived meanwhile (the parked file is Close's to abandon), and fire
+	// the old session's session_end with reason `new`, reading its turn count and
+	// cost now, before installSession resets them. The old session's lines are all
+	// written, and it is sealed, before its store is closed below.
+	if err := a.hooks.endOldSession(a.currentHookSession()); err != nil {
+		return err
+	}
 	if h := a.beforeInstallHook; h != nil {
 		h()
 	}
@@ -1813,6 +1900,9 @@ func (a *App) NewSession(getenv func(string) string) error {
 	if err := a.installSession(store, layout, sessionID, origin); err != nil {
 		return err
 	}
+	// Step 6: the new session gets its own hook record. M85-d5 fires session_start
+	// for it here and m85-d6 writes the read_only line when the latch is set.
+	a.hooks.adoptNewSession(sessionID, store)
 	// installSession put the patch level back to the configured one. Tell the
 	// status bar when that moved it; installSession bumped the generation, so this
 	// message is fenced to the new session.
@@ -3524,6 +3614,21 @@ func (a *App) SendNotice(text string) {
 	a.sendAsyncSequence([]tea.Msg{tui.NoticeMsg{Text: text}})
 }
 
+// SendActivity queues a running-status event (a hook started or stopped) to the
+// frontend, unfenced: it is status, not transcript content, and it must show
+// while /new waits for a hook (milestone 8.5, D6, D12). It is safe to call from
+// any goroutine and does not block.
+func (a *App) SendActivity(act event.Activity) {
+	a.sendAsyncSequence([]tea.Msg{act})
+}
+
+// sendFencedMsg queues one message fenced to gen, as sendAsyncSequenceFenced does
+// for a sequence. It takes any message, so the hook host can send an event type
+// without importing Bubble Tea (milestone 8.5, D12).
+func (a *App) sendFencedMsg(gen uint64, msg any) {
+	a.sendAsyncSequenceFenced(gen, []tea.Msg{msg})
+}
+
 // SendStatusWarning queues a persistent warning to the status bar. It is safe
 // to call from outside the Bubble Tea event loop.
 func (a *App) SendStatusWarning(text string) {
@@ -3580,6 +3685,11 @@ func (a *App) RunTurn(ag *agent.Agent, conv *agent.Conversation, userText string
 	// Submit holds opMu here and NewSession holds it across its generation
 	// bump, so this is the generation the turn really starts under.
 	gen := a.currentGen()
+	// The hook session is captured here too, beside the generation, while the
+	// caller holds opMu and before the go statement: it is the session that was
+	// live when the turn started, which the turn's tool-side hooks carry (D3a). Nil
+	// when no hook is configured.
+	hookSess := a.currentHookSession()
 
 	a.mu.Lock()
 	a.turnsLive++
@@ -3597,6 +3707,9 @@ func (a *App) RunTurn(ag *agent.Agent, conv *agent.Conversation, userText string
 		callIDs := make(map[string]int64)
 		ctx = context.WithValue(ctx, toolCallsKey{}, callIDs)
 		ctx = context.WithValue(ctx, turnGenKey{}, gen)
+		if hookSess != nil {
+			ctx = withHookSession(ctx, hookSess)
+		}
 
 		// The agent must use the app-side tool executor so that tool calls
 		// driven by the model send ToolStartedMsg / ToolCompletedMsg and are
@@ -4271,7 +4384,12 @@ func (a *App) askApproval(ctx context.Context, app *approval, msg tui.ApprovalRe
 	// idempotent, and app.decision is registered above, so the select below
 	// returns at once. The TUI path leaves hfe nil and is unchanged.
 	if h := a.hfe; h != nil {
-		a.Resolve(id, approvalOutcomeFor(h.Decide(msg)))
+		d := h.Decide(msg)
+		// Say where an approval came from before it is acted on, so the command's
+		// or the patch's hook payload reads policy-file or decider, never manual or
+		// session (D4, D12 A2). An empty Source reads as decider.
+		reportApprovalOrigin(ctx, d)
+		a.Resolve(id, approvalOutcomeFor(d))
 	}
 
 	select {

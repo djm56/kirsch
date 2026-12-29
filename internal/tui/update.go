@@ -495,6 +495,11 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.relayout(m.layout())
 		return m, nil
 
+	case ActivityMsg:
+		// A hook is running or has stopped (m85-d4); the ContextAdded and ReadOnly
+		// arms are m85-d5 and m85-d6.
+		return m.applyActivity(msg)
+
 	case AssistantTextDeltaMsg:
 		if id, ok := m.textBlocks[msg.BlockID]; ok {
 			if m.tr.AppendText(id, msg.Delta) {
@@ -913,7 +918,7 @@ func (m Model) handleKey(k tea.KeyMsg, lay Layout) (tea.Model, tea.Cmd) {
 	if k.Type == tea.KeyCtrlC {
 		now := m.now()
 		if !m.lastCtrlC.IsZero() && now.Sub(m.lastCtrlC) < DoubleInterrupt {
-			return m, tea.Quit
+			return m.quitWith(QuitCancel)
 		}
 		m.lastCtrlC = now
 	}
@@ -1886,7 +1891,7 @@ func (m Model) runSlash(cmd, args string, lay Layout) (tea.Model, tea.Cmd) {
 	case "help":
 		m.openModal(ModalState{Kind: ModalHelp, Title: "help", Lines: helpLines(m.custom...)})
 	case "quit", "exit":
-		return m, tea.Quit
+		return m.quitWith(QuitExit)
 	case "new":
 		if m.undoPending {
 			// A /new during an undo would change the session under the plan the user
