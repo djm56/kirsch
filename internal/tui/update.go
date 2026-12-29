@@ -268,7 +268,7 @@ func (m *Model) clearApprovalRelease() {
 // error card.
 //
 // /undo gets the same hold. While undoPending is set, busy belongs to the undo
-// until its result, a refusal or a declined confirm ends it, and a late message
+// until its result, a refusal, a declined confirm or a bad-payload cancel ends it, and a late message
 // from the cancelled turn cannot clear it. The two holds are independent: each is
 // applied only to a message after which its own flag is still set.
 //
@@ -305,7 +305,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return next, cmd
 }
 
-// update handles one message. Update wraps it; see there for the /new rule.
+// update handles one message. Update wraps it; see there for the /new and /undo rule.
 func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:

@@ -491,10 +491,28 @@ func TestUndoHoldsBusyAgainstLateMessages(t *testing.T) {
 	if m.confirm == nil || !m.busy.Active || m.busy.Verb != "undoing" || !m.undoPending {
 		t.Errorf("a late TurnCompleteMsg with the confirm open: confirm = %+v, busy = %+v, undoPending = %v", m.confirm, m.busy, m.undoPending)
 	}
+	// A late message during the restore (after y, before the result) is held too.
+	next, _ := m.Update(key('y'))
+	m = next.(Model)
+	m = drive(m, TurnCompleteMsg{})
+	if !m.busy.Active || m.busy.Verb != "undoing" || !m.undoPending {
+		t.Errorf("a late TurnCompleteMsg during the restore: busy = %+v, undoPending = %v", m.busy, m.undoPending)
+	}
 	// The result is not held: it ends the undo.
 	m = drive(m, UndoResultMsg{Restored: 3, Files: []string{"a.txt"}})
 	if m.busy.Active || m.undoPending {
 		t.Errorf("after the result: busy = %+v, undoPending = %v", m.busy, m.undoPending)
+	}
+}
+
+// TestStaleUndoResultKeepsOtherBusy: an UndoResultMsg that arrives with no undo
+// pending (a stale one) goes through Update and leaves a "thinking" busy alone.
+func TestStaleUndoResultKeepsOtherBusy(t *testing.T) {
+	m := readyModel(t)
+	m.busy = Busy{Active: true, Verb: "thinking"}
+	m = drive(m, UndoResultMsg{Restored: 3, Files: []string{"a.txt"}})
+	if !m.busy.Active || m.busy.Verb != "thinking" || m.undoPending {
+		t.Errorf("a stale result: busy = %+v, undoPending = %v, want busy thinking kept", m.busy, m.undoPending)
 	}
 }
 
