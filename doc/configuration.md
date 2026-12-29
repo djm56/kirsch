@@ -958,15 +958,20 @@ each in file order.
 hook is configured, it prints a `hooks` line with the counts and one `hook` line
 for each, in the effective order, just before the `trust` line. With no hooks,
 the report has no such lines. A `hook` line gives the hook's name, its event, the
-file it came from, whether the project is trusted, and whether the first word of
-`run` is found: a bare name is looked up on `PATH`, and a word with a `/` is
-checked as a file, a relative one against the workspace root, where Kirsch
-starts the hook. A project hook that is not trusted is listed too. The status is:
+file it came from, for a project hook whether it is trusted, how many arguments
+follow the first word of `run` (never the arguments themselves), and whether that
+first word is found: a bare name is looked up on `PATH`, and a word with a `/` is
+checked as a file the current user can execute, a relative one against the
+workspace root, where Kirsch starts the hook. A project hook that is not trusted
+is listed too. The status is:
 
 - `ok`: the program is found and the hook is taken.
-- `fail`: the program is not found, and the hook is taken with `on_error =
-  "block"` on `session_start`, because the session would not start.
-- `warn`: the program is not found in any other case; or a project hook is not
+- `fail`: the program is not found, or Kirsch could not start it, and the hook is
+  taken with `on_error = "block"` on `session_start`, because the session would
+  not start. Kirsch could not start it when a folder on the way to it is a file,
+  cannot be searched or loops through links, or when a bare name is found on
+  `PATH` only as a relative entry.
+- `warn`: the program is not found, or could not be started, in any other case; or a project hook is not
   taken because the project is not trusted (`ignored until kirsch trust`); or a
   project hook is not taken because doctor could not check trust (`not taken:
   trust was not checked`); or a project hook runs a file inside the workspace,
@@ -975,9 +980,11 @@ starts the hook. A project hook that is not trusted is listed too. The status is
   naming the file and the problem, and the `hooks` line adds `a project hooks list
   was refused whole`.
 - `warn`: doctor could not tell whether the program is there, for example a
-  lookup or a check of the file failed for a reason other than "not found". The
-  line says `run[0] could not be checked`. It is never a `fail`, and it never
-  says the start would stop, because doctor cannot say the program is missing.
+  relative path with no workspace to read it against, or a lookup or a check of
+  the file that failed for a reason doctor cannot decide (a file name that is too
+  long, say). The line says `run[0] could not be checked`. It is never a `fail`,
+  and it never says the start would stop, because doctor cannot say the program is
+  missing.
 
 ## The model catalog
 

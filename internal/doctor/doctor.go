@@ -12,8 +12,8 @@
 // loaded config feeds, and the search_code backend, which takes no config; then
 // the state folder and the lock (state.go), then, when hooks are configured, one
 // line for each (hooks.go; doctor never runs one), and the project trust line
-// last (trust.go). The caller hands Run its
-// environment values, then passes the results to Report and Failed.
+// last (trust.go). The caller hands Run its environment values, then passes the
+// results to Report and Failed.
 package doctor
 
 import (

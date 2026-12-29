@@ -121,13 +121,14 @@ type Outcome struct {
 // model and project-context lines (resolvedResults), then the state-folder and
 // lock lines (stateResults), then the hook lines (hookResults: a summary and one
 // line per configured hook, nothing when none is configured), then the project
-// trust line (trustResult), which stays last. It never
-// stops at the first failure; every check that can run does run. It only reads: it creates no file or folder and uses no network. Its
-// lock activity is a momentary, non-blocking shared lock attempt on an
-// existing .lock file (session.ProbeLock), which it drops at once. It never
-// disturbs a kirsch that already holds the lock, but a kirsch starting in that
-// moment is refused the lock and starts in concurrent-instance mode (no resume,
-// no session grants). Two doctors at once share the lock harmlessly.
+// trust line (trustResult), which stays last. It never stops at the first
+// failure; every check that can run does run. It only reads: it creates no file
+// or folder and uses no network. Its lock activity is a momentary, non-blocking
+// shared lock attempt on an existing .lock file (session.ProbeLock), which it
+// drops at once. It never disturbs a kirsch that already holds the lock, but a
+// kirsch starting in that moment is refused the lock and starts in
+// concurrent-instance mode (no resume, no session grants). Two doctors at once
+// share the lock harmlessly.
 //
 // The pass/fail rule is O5: a check fails when the problem would stop kirsch
 // starting, and warns when kirsch still starts but works less well. "Would stop

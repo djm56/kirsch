@@ -651,35 +651,42 @@ each hook and starts nothing. They come just before the `trust` line. See
 [`[[hooks]]`](configuration.md#hooks) for the settings.
 
 ```text
-ok  hooks: 2 hooks: 1 global, 1 project; 2 taken
-ok  hook: record on patch_applied: source global /home/you/.config/kirsch/config.toml; trust not needed (global); run[0] "some-binary" found at /usr/local/bin/some-binary
+ok  hooks: 2 hooks (1 global, 1 project); 2 taken
+ok  hook: record on patch_applied: source global /home/you/.config/kirsch/config.toml; run[0] "some-binary" (+1 arg) found at /usr/local/bin/some-binary
 ```
 
 The `hooks` line counts the hooks. A `hook` line gives the hook's name, its
-event, the config file it came from, the trust state and the program it would
-run, which is the first word of `run`. A bare name is looked up on your `PATH`.
-A word with a `/` in it is checked as a file; a relative one is read against the
-workspace root, because that is where Kirsch starts a hook. The program has to be
-a file you can execute. Names and paths with an unprintable character are shown
-in quotes.
+event, the config file it came from, and for a project hook whether it is
+trusted. It then gives the program it would run, which is the first word of `run`,
+and how many arguments follow that word: `(+1 arg)`, `(+2 args)`. The arguments
+themselves are never shown; `kirsch trust` lists a project hook's full argv. A
+bare name is looked up on your `PATH`. A word with a `/` in it is checked as a
+file; a relative one is read against the workspace root, because that is where
+Kirsch starts a hook. The program has to be a file you can execute. Names and
+paths with an unprintable character are shown in quotes.
 
 ```text
-fail  hook: gate on session_start: source global /home/you/.config/kirsch/config.toml; trust not needed (global); run[0] "gate-bin" not found on PATH; on_error block on session_start: the start would stop
+fail  hook: gate on session_start: source global /home/you/.config/kirsch/config.toml; run[0] "gate-bin" (+1 arg) not found on PATH; on_error block on session_start: the start would stop
 ```
 
 The program is not found, and the hook is `on_error = "block"` on
 `session_start`, so Kirsch would refuse to start. Install the program, fix the
-name or path, or set `on_error` to `"warn"`.
+name or path, or set `on_error` to `"warn"`. The same `fail` is given when the
+program is there but Kirsch could not start it: a folder on the way to it is a
+file (`not a directory`), cannot be searched (`permission denied`) or loops
+through links (`too many levels of symbolic links`), or a bare name is found only
+as a relative `PATH` entry, which Kirsch does not start. The line says `cannot
+be started at` or `relative path` instead of `not found`.
 
 ```text
-warn  hook: record on patch_applied: source global /home/you/.config/kirsch/config.toml; trust not needed (global); run[0] "some-binary" not found on PATH
+warn  hook: record on patch_applied: source global /home/you/.config/kirsch/config.toml; run[0] "some-binary" (+1 arg) not found on PATH
 ```
 
 The program is not found, and a failure would only warn. The hook fails each time
 its event comes, until the program is found.
 
 ```text
-warn  hook: gate on patch_applied: source project .kirsch/config.toml; trust not trusted; run[0] "gate-bin" found at /usr/local/bin/gate-bin; ignored until kirsch trust
+warn  hook: gate on patch_applied: source project .kirsch/config.toml, not trusted; run[0] "gate-bin" (+1 arg) found at /usr/local/bin/gate-bin; ignored until kirsch trust
 ```
 
 A project hook does not run until the project is trusted, so it is listed and
@@ -687,12 +694,12 @@ not taken. Run `kirsch trust`, read the hooks it lists, and answer `y`. See
 [My project allow entries are ignored](#my-project-allow-entries-are-ignored).
 
 ```text
-warn  hook: lint on patch_applied: source project .kirsch/config.toml; trust trusted; run[0] "./tools/lint" found at /home/you/project/tools/lint; trust does not cover that file
+warn  hook: lint on patch_applied: source project .kirsch/config.toml, trusted; run[0] "./tools/lint" (+1 arg) found at /home/you/project/tools/lint; trust does not cover that file
 ```
 
 A project hook runs a file inside the workspace. This is also said when the path
-points outside but a link leads into the workspace, or the path is inside and a
-link leads out. Trust covers the whole set, the config, the commands and the agent
+points outside but a link leads into the workspace (even a link whose target does
+not exist yet), or the path is inside and a link leads out. Trust covers the whole set, the config, the commands and the agent
 profiles, and not the file the hook runs, so an edit to that file after you
 trusted the project is not noticed. Read the file before you rely on it.
 
@@ -705,7 +712,7 @@ problem names the entry and the key to fix. The `hooks` line then ends with `; a
 project hooks list was refused whole`.
 
 ```text
-warn  hook: gate on patch_applied: source project .kirsch/config.toml; trust not checked; run[0] "gate-bin" found at /usr/local/bin/gate-bin; not taken: trust was not checked
+warn  hook: gate on patch_applied: source project .kirsch/config.toml, trust not checked; run[0] "gate-bin" (+1 arg) found at /usr/local/bin/gate-bin; not taken: trust was not checked
 ```
 
 Doctor could not check trust, so it cannot say the project hook runs and lists it
@@ -713,14 +720,16 @@ as not taken. Fix whatever the `trust` line says stopped the check, then run
 doctor again.
 
 ```text
-warn  hook: gate on session_start: source global /home/you/.config/kirsch/config.toml; trust not needed (global); run[0] "/opt/gate" cannot be checked at /opt/gate: "stat /opt/gate: permission denied"; run[0] could not be checked, so doctor cannot say whether the hook starts
+warn  hook: gate on session_start: source global /home/you/.config/kirsch/config.toml; run[0] "./gate" (+1 arg) is a relative path and there is no workspace to read it against, not checked; run[0] could not be checked, so doctor cannot say whether the hook starts
 ```
 
-Doctor could not tell whether the program is there: the check of the file, or the
-lookup on `PATH`, failed for a reason other than "not found", or a relative path
-had no workspace to be read against. This is a warn even with `on_error =
-"block"` on `session_start`, because doctor cannot say the start would stop. Fix
-the cause the line gives, then run doctor again.
+Doctor could not tell whether the program is there: a relative path had no
+workspace to be read against, or the check of the file, or the lookup on `PATH`,
+failed for a reason doctor cannot decide, such as a file name that is too long.
+The failures Kirsch's own start would meet too are not in this group: they are
+`not found`, or `cannot be started` as described above. This is a warn even with
+`on_error = "block"` on `session_start`, because doctor cannot say the start would
+stop. Fix the cause the line gives, then run doctor again.
 
 ---
 
