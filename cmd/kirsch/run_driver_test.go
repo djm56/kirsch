@@ -51,6 +51,7 @@ type spyApp struct {
 	acquireErr     error
 	closeFEErr     error
 	setHeadlessErr error
+	setFileErr     error                           // what SetApprovalFile returns
 	dropBarrier    bool                            // SendEvent swallows the barrier, so it never reaches the observer
 	closeFE        func(ctx context.Context) error // when set, CloseFrontend calls it with its context
 	refused        int                             // what RefusedApprovals reports: refusals a loaded file counted
@@ -95,12 +96,12 @@ func (s *spyApp) SetHeadless(fe event.HeadlessFrontend) error {
 	return s.setHeadlessErr
 }
 
-// SetApprovalFile records the file it was given. The driver does not call it yet
-// (step C wires the call), so no ordering test lists it.
+// SetApprovalFile records the file it was given. The driver calls it only for a
+// run with a file, so the ordering test without one does not list it.
 func (s *spyApp) SetApprovalFile(f *policy.File) error {
 	s.rec("SetApprovalFile")
 	s.fileSet = f
-	return nil
+	return s.setFileErr
 }
 
 // RefusedApprovals reports the count the test set.

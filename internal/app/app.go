@@ -645,6 +645,10 @@ type App struct {
 	// drain. Tests set them to force an interleaving; production leaves them nil.
 	waitTurnsHook    func()
 	afterClosingHook func()
+	// describePatchHook, when set, is called by filePatch immediately before it
+	// describes a patch, the step that reads the disk. A test counts the calls to
+	// prove a capped patch never reaches it; production leaves it nil.
+	describePatchHook func()
 	// sendFn overrides delivery. Tests set it; production leaves it nil and
 	// goes through fe.Send.
 	sendFn func(any)
@@ -4475,8 +4479,12 @@ func (a *App) askApproval(ctx context.Context, app *approval, msg tui.ApprovalRe
 			// Say where an approval came from before it is acted on, so the
 			// command's or the patch's hook payload reads policy-file or decider,
 			// never manual or session (D4, D12 A2). An empty Source reads as decider.
-			// Only an approval is reported, and only one that stands.
-			reportApprovalOrigin(ctx, d)
+			// Only an approval is reported, and only one that stands. The origin is
+			// the App's own answer's, not the frontend's returned decision: the
+			// answer is what approved the request (approvalOutcomeFor needs it to
+			// allow), so what the hook payload says cannot depend on what a frontend
+			// chose to write in its Source (review 7b, S4).
+			reportApprovalOrigin(ctx, answer)
 		}
 		a.Resolve(id, outcome)
 	}

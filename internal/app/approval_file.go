@@ -93,12 +93,22 @@ func (a *App) RefusedApprovals() int {
 }
 
 // fileDenyEntries returns the deny entries the file decider adds before its own:
-// the config's, global and project, trusted or not. It is the one place the
-// decider's FileEnv.ExtraDeny comes from. The hooks work (m85-d5) adds the App's
-// hook deny entries (App.hookDeny); they join this list when that branch merges,
-// so that a command a hook refuses is refused by the file's matcher too.
+// the config's, global and project, trusted or not, followed by the deny entries
+// session_start hooks returned (App.hookDeny), so a command a hook refuses is
+// refused by the file's matcher too, whatever the file allows. It is the one place
+// the decider's FileEnv.ExtraDeny comes from.
+//
+// hookDeny is read under polMu.RLock, as addHookDeny writes it under polMu.Lock,
+// and copied: the decider keeps the slice for the length of one decision, and a
+// later addHookDeny must not change it under the decider. The result is a fresh
+// slice every call, so the caller may keep it.
 func (a *App) fileDenyEntries() []policy.DenyEntry {
-	return a.cfg.Policy.DenyEntries()
+	cfg := a.cfg.Policy.DenyEntries()
+	a.polMu.RLock()
+	defer a.polMu.RUnlock()
+	out := make([]policy.DenyEntry, 0, len(cfg)+len(a.hookDeny))
+	out = append(out, cfg...)
+	return append(out, a.hookDeny...)
 }
 
 // fileDeny is a denial by the approval file with reason.
@@ -223,6 +233,9 @@ func (a *App) filePatch(file *policy.File, changes []patch.FileChange) policy.Fi
 			return policy.FileAnswer{Reason: fmt.Sprintf("denied by the approval file: a path of the patch is longer than %d bytes, which the approval file does not read", filePatchMaxPathBytes)}
 		}
 	}
+	if a.describePatchHook != nil {
+		a.describePatchHook()
+	}
 	desc, resolved, ok := a.describePatch(changes)
 	if !ok {
 		return policy.FileAnswer{Reason: "not approved by the approval file: the patch cannot be described (a path cannot be resolved, or a file cannot be counted)"}
@@ -248,11 +261,20 @@ func (a *App) filePatch(file *policy.File, changes []patch.FileChange) policy.Fi
 //     path the denylist or containment refuses, an empty word.
 //   - ok is false for a word whose resolution leaves the workspace by any
 //     spelling. Resolve refuses a link to a folder outside, and a link whose
-//     target is absolute or climbs above the root, whether or not the target
-//     exists, because it checks containment at every hop. A link to the root by
-//     another spelling is refused the same way; one that stays inside (`up -> .`)
-//     resolves to ".". Resolve never answers by file identity, so a word that
-//     reaches the workspace by an outside spelling is refused, never approved.
+//     target climbs above the root, whether or not the target exists, because it
+//     checks containment at every hop. It refuses every link whose target is
+//     absolute, outside the root or not: resolveWithin restarts the walk at "/",
+//     and its containment check on each step then refuses the first folder above
+//     the root (workspace.go, the step that follows `cur = next`), so
+//     `inabs -> <canonical root>/sub` is refused as well, and `in -> sub` is the
+//     way to write a link that stays inside. That is a property of the walk and not
+//     a rule written for absolute targets (the comment at the restart says "unless
+//     the target happens to lie inside the workspace", which the walk cannot
+//     satisfy), so TestFileSpellingsGuarantees pins the `inabs` row: a Resolve that
+//     began following such a link would change this guarantee, and the test fails
+//     first. A link that stays inside by a relative target (`up -> .`) resolves to
+//     ".". Resolve never answers by file identity, so a word that reaches the
+//     workspace by an outside spelling is refused, never approved.
 //   - every spelling is relative to the root and slash-separated: a result that
 //     is absolute, or that is ".." or starts "../" after the relative walk from the
 //     canonical root, is ok false.
@@ -279,6 +301,11 @@ func (a *App) fileSpellings(cwd, word string) ([]string, bool) {
 			return nil, false
 		}
 		rel := filepath.ToSlash(inside)
+		// Defence in depth: this cannot be reached while Resolve keeps its
+		// containment rule, since a path it returns lies under the canonical root
+		// and so gives a Rel that never leads out. It stays so that a Resolve that
+		// ever returned such a path fails closed here, not open in the decider,
+		// which relies on every spelling being relative and inside.
 		if rel == ".." || strings.HasPrefix(rel, "../") || path.IsAbs(rel) {
 			return nil, false
 		}

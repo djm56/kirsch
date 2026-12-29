@@ -153,7 +153,7 @@ func (t *RunCommand) Invoke(ctx context.Context, raw json.RawMessage) Result {
 	}
 	absDir, res, bad := resolve(t.WS, in.Cwd)
 	if bad {
-		refusedByWorkspace(t.Approver, "command", res)
+		refusedByWorkspace(t.Approver, "command", in.Cwd, res)
 		return res
 	}
 

@@ -35,7 +35,8 @@ type headlessApp interface {
 	Close()
 	// SetApprovalFile gives the App the approval policy file that answers the
 	// run's approval requests (design 8.2). The driver calls it, with a loaded
-	// file, right after SetHeadless; step C wires the call.
+	// file, right after SetHeadless and before AcquireLock, so no request can
+	// arrive before it. It is not called for a run with no file.
 	SetApprovalFile(f *policy.File) error
 	// RefusedApprovals is how many refusals tools made before asking for an
 	// approval while a file was loaded (design 8.4); zero with no file. The driver
@@ -99,6 +100,12 @@ type driveConfig struct {
 	// session cost cap in force, 0 for none.
 	Version, SessionID, Endpoint, Model string
 	CapUSD                              float64
+
+	// ApprovalFile, when not nil, is the approval policy file loaded at start. drive
+	// gives it to the App right after SetHeadless and before AcquireLock and the
+	// first Submit. A nil file is a run with none: every request is denied, as m8-d2
+	// built it.
+	ApprovalFile *policy.File
 
 	// Announce, when not nil, runs once the session is initialised and before
 	// Submit: start-up notices go to the frontend there, after session_started.
@@ -207,6 +214,23 @@ func drive(c driveConfig) driveResult {
 		closeApp()
 		_, _ = fmt.Fprintf(c.Stderr, "kirsch run: %v\n", err)
 		return driveResult{exitFailure, statusError}
+	}
+	// The approval file goes in right after SetHeadless: SetApprovalFile needs the
+	// headless frontend SetHeadless connects, and it must be set before AcquireLock,
+	// the session start and Submit so no request can arrive without it (design 8.2).
+	// The App refuses it for a stricter agent profile (careful, read-only), which
+	// asks for every approval: the run then ends with exit 1 before any model call.
+	if c.ApprovalFile != nil {
+		if err := c.App.SetApprovalFile(c.ApprovalFile); err != nil {
+			// SetHeadless succeeded, so the frontend is connected and CloseFrontend
+			// must come before Close, as at every other end. Nothing was sent.
+			ctx, cancel := context.WithTimeout(context.Background(), c.CloseBound)
+			_ = c.App.CloseFrontend(ctx)
+			cancel()
+			closeApp()
+			_, _ = fmt.Fprintf(c.Stderr, "kirsch run: approval file: %v\n", err)
+			return driveResult{exitFailure, statusError}
+		}
 	}
 
 	// stopCtx ends on the first signal or an output failure; hurryCtx on a second

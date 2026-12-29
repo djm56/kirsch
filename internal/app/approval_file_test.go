@@ -545,44 +545,86 @@ func TestFileCommandCwdReachesTheDecider(t *testing.T) {
 }
 
 // TestFileDenyEntriesAreTheConfigs: the one helper that feeds FileEnv.ExtraDeny
-// returns the config's deny entries.
+// returns the config's deny entries followed by the deny entries session_start
+// hooks returned (review 7b, W1), as a copy; and the file's own decider refuses a
+// command only a hook entry names, whatever the file allows.
 func TestFileDenyEntriesAreTheConfigs(t *testing.T) {
 	e := newFileEnv(t, func(c *config.Config) { c.Policy.Deny = []string{"git push *", "rm -rf *"} })
 	if got := len(e.fileDenyEntries()); got != 2 {
 		t.Errorf("fileDenyEntries = %d entries, want the config's 2", got)
 	}
+
+	e.addHookDeny(hookDenyEntries(t, "touch *")...)
+	got := e.fileDenyEntries()
+	if len(got) != 3 {
+		t.Fatalf("fileDenyEntries = %d entries after a hook entry, want 2 config + 1 hook", len(got))
+	}
+	if last := got[2].String(); !strings.Contains(last, "touch") {
+		t.Errorf("last entry = %q, want the hook's touch entry after the config's", last)
+	}
+
+	// A copy: changing the result changes nothing in the App, and a later
+	// addHookDeny does not change a slice already handed out.
+	got[0] = got[2]
+	e.addHookDeny(hookDenyEntries(t, "wget *")...)
+	if len(got) != 3 {
+		t.Errorf("a slice handed out grew to %d entries", len(got))
+	}
+	if first := e.fileDenyEntries()[0].String(); !strings.Contains(first, "git push") {
+		t.Errorf("first entry = %q after the caller changed its copy, want the config's git push", first)
+	}
+
+	// The decider the App builds refuses a command only the hook entry names,
+	// though the file allows it.
+	file := parseFile(t, allowAll)
+	if ans := e.fileDecider(file).Command("", []string{"touch", "x.txt"}); ans.Allow {
+		t.Errorf("a command a hook deny entry names was allowed by the file: %+v", ans)
+	}
+	if ans := e.fileDecider(file).Command("", []string{"ls"}); !ans.Allow {
+		t.Errorf("ls denied (%s): a hook entry reached too far", ans.Reason)
+	}
 }
 
 // ---- Refusals that never reach Decide (design 8.4) ----------------------------
 
-// refusalsOf runs the three refusals of section 8.4 and the three that are not
-// refusals, and returns the count after each group: a command a config deny entry
-// matches, a command whose working folder the workspace refuses, and a patch to a
-// path the workspace refuses; then a malformed working folder, a patch that does
-// not parse and a patch to a file that is not there.
+// refusalsWanted is how many calls refusalsOf makes that are refusals.
+const refusalsWanted = 6
+
+// refusalsOf runs the refusals of section 8.4 and the calls that are not
+// refusals, and returns the count after each group. The refusals: a command a
+// config deny entry matches; a command whose working folder the workspace refuses
+// (one that climbs out of it, and an absolute one); and a patch to a path the
+// workspace refuses (a denylisted one, an absolute one, and a rename from an
+// absolute one: m8-d3 review 7b, W2, where an absolute path counts like
+// "../etc/hosts"). Then what is not: a patch that does not parse, a patch to a file
+// that is not there, and a working folder holding a NUL byte, which is malformed
+// text and not a path outside the workspace.
 func refusalsOf(t *testing.T, e *fileEnv) (refused, notRefused int) {
 	t.Helper()
 	e.run([]string{"git", "push", "origin"}, "")
 	e.run([]string{"ls"}, "../../outside")
+	e.run([]string{"ls"}, "/abs/path")
 	applyPatchCall(t, e.App, "--- a/.git/config\n+++ b/.git/config\n@@ -1 +1 @@\n-a\n+b\n")
+	applyPatchCall(t, e.App, "--- /etc/hosts\n+++ /etc/hosts\n@@ -1 +1 @@\n-a\n+b\n")
+	applyPatchCall(t, e.App, "diff --git a/x b/y\nrename from /etc/hosts\nrename to y\n")
 	refused = e.RefusedApprovals()
 
-	e.run([]string{"ls"}, "/abs/path")
 	applyPatchCall(t, e.App, "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,3 +1,3 @@\n")
 	applyPatchCall(t, e.App, "--- a/missing.go\n+++ b/missing.go\n@@ -1 +1 @@\n-a\n+b\n")
+	e.run([]string{"ls"}, "a\x00b")
 	return refused, e.RefusedApprovals() - refused
 }
 
-// TestRefusedApprovalsCountWithAFile (10.2): with a file, each of the three
-// refusals adds one to the count; a malformed path, a patch that does not parse
-// and a missing file add nothing. The frontend is told through its optional
-// Refused method.
+// TestRefusedApprovalsCountWithAFile (10.2): with a file, each refusal adds one to
+// the count, an absolute path or working folder among them (m8-d3 review 7b, W2);
+// a patch that does not parse, a missing file and a malformed working folder add
+// nothing. The frontend is told through its optional Refused method.
 func TestRefusedApprovalsCountWithAFile(t *testing.T) {
 	e := newFileEnv(t, nil)
 	setAllowFile(t, e.App, allowAll)
 	refused, notRefused := refusalsOf(t, e)
-	if refused != 3 {
-		t.Errorf("refusals counted = %d, want 3", refused)
+	if refused != refusalsWanted {
+		t.Errorf("refusals counted = %d, want %d", refused, refusalsWanted)
 	}
 	if notRefused != 0 {
 		t.Errorf("malformed and missing paths counted %d, want 0", notRefused)
@@ -650,8 +692,9 @@ func TestRefusedIsReportedToAFrontendThatTakesIt(t *testing.T) {
 
 // linkEnv builds a fileEnv whose repository holds links, for the resolver tests:
 // in -> sub (inside), up -> . (the root by another spelling), out -> a folder
-// outside, loop1 <-> loop2 (a cycle), abs -> an absolute path outside, climb ->
-// ../x, and a plain file.
+// outside, loop1 <-> loop2 (a cycle), abs -> an absolute path outside, inabs ->
+// <canonical root>/sub (an absolute target that lies inside), climb -> ../x, and a
+// plain file.
 func linkEnv(t *testing.T) *fileEnv {
 	t.Helper()
 	e := newFileEnv(t, nil)
@@ -663,6 +706,7 @@ func linkEnv(t *testing.T) *fileEnv {
 		"loop1": "loop2",
 		"loop2": "loop1",
 		"abs":   outside,
+		"inabs": filepath.Join(e.ws.CanonicalRoot, "sub"),
 		"climb": "../x",
 	} {
 		if err := os.Symlink(target, filepath.Join(e.repo, name)); err != nil {
@@ -697,7 +741,12 @@ func TestFileSpellingsGuarantees(t *testing.T) {
 		{"link cycle, below", "", "loop1/x", nil, false},
 		{"link to a folder outside", "", "out", nil, false},
 		{"file below a link outside", "", "out/x", nil, false},
-		{"link with an absolute target", "", "abs", nil, false},
+		{"link with an absolute target outside", "", "abs", nil, false},
+		// Refused too, though the target lies inside: the walk restarts at "/" and
+		// its containment check refuses the first folder above the root. Review 7b,
+		// W3, expected "sub"; the row pins what Resolve does.
+		{"link with an absolute target inside", "", "inabs", nil, false},
+		{"file below a link with an absolute target inside", "", "inabs/x.txt", nil, false},
 		{"link whose target climbs", "", "climb", nil, false},
 		{"the denylist refuses it", "", ".git/config", nil, false},
 		{"the state folder", "", ".kirsch/x", nil, false},
@@ -753,12 +802,22 @@ func TestFileDeniesAPathReachedThroughALink(t *testing.T) {
 	}
 }
 
-// TestFilePatchBounds (S1 of review 5-s, design 2.6): a patch past the file cap or
-// the path-length cap is denied before any disk is read, and a patch at the caps
-// is decided as usual.
+// TestFilePatchBounds (S1 of review 5-s, design 2.6; S2 of review 7b): a patch
+// past the file cap or the path-length cap is denied before any disk is read, and
+// a patch at the caps is decided as usual. "Before any disk is read" is proved by
+// a seam that counts the calls to describePatch, the step that reads the disk: a
+// capped patch makes none, and the controls make one.
 func TestFilePatchBounds(t *testing.T) {
 	e := newFileEnv(t, nil)
 	f := parseFile(t, allowAll)
+	described := 0
+	e.describePatchHook = func() { described++ }
+	wantNoDisk := func(label string) {
+		t.Helper()
+		if described != 0 {
+			t.Errorf("%s: describePatch was called %d times, want none for a capped patch", label, described)
+		}
+	}
 
 	many := make([]patch.FileChange, filePatchMaxFiles+1)
 	for i := range many {
@@ -767,6 +826,7 @@ func TestFilePatchBounds(t *testing.T) {
 	if ans := e.filePatch(f, many); ans.Allow || !strings.Contains(ans.Reason, "more than 256 files") {
 		t.Errorf("a patch of %d files = %+v, want the file cap", len(many), ans)
 	}
+	wantNoDisk("too many files")
 	long := strings.Repeat("a", filePatchMaxPathBytes+1)
 	for name, c := range map[string]patch.FileChange{
 		"path":     {Op: patch.OpModify, Path: long},
@@ -775,10 +835,15 @@ func TestFilePatchBounds(t *testing.T) {
 		if ans := e.filePatch(f, []patch.FileChange{c}); ans.Allow || !strings.Contains(ans.Reason, "longer than 4096 bytes") {
 			t.Errorf("a long %s = %+v, want the length cap", name, ans)
 		}
+		wantNoDisk("a long " + name)
 	}
-	// At the caps the patch is decided, not capped: one file is approved.
+	// At the caps the patch is decided, not capped: one file is approved, and the
+	// seam shows the disk step was reached.
 	if ans := e.filePatch(f, []patch.FileChange{{Op: patch.OpModify, Path: "a.go"}}); !ans.Allow {
 		t.Errorf("control: one file = %+v, want an approval", ans)
+	}
+	if described != 1 {
+		t.Errorf("control: describePatch was called %d times for an uncapped patch, want 1 (the seam is not wired)", described)
 	}
 	atCap := make([]patch.FileChange, filePatchMaxFiles)
 	for i := range atCap {
@@ -786,5 +851,8 @@ func TestFilePatchBounds(t *testing.T) {
 	}
 	if ans := e.filePatch(f, atCap); strings.Contains(ans.Reason, "more than") {
 		t.Errorf("a patch of exactly %d files was capped: %+v", filePatchMaxFiles, ans)
+	}
+	if described != 2 {
+		t.Errorf("a patch of exactly %d files: describePatch called %d times in all, want 2", filePatchMaxFiles, described)
 	}
 }

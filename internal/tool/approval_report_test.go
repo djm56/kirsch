@@ -72,9 +72,9 @@ func (denyingCommandPolicy) ForCommandIn(string, []string) (policy.Decision, str
 
 // TestRefusedBeforeApprovalIsReported: a refusal made by policy before an
 // approval was asked reaches Approver.Refused, once, with the kind: a command a
-// deny entry matches, a working folder the workspace refuses (escape and
-// denylist), and a patch path the workspace refuses (target, and a rename's
-// source). The tool's own result is unchanged.
+// deny entry matches, a working folder the workspace refuses (escape, denylist
+// and an absolute path), and a patch path the workspace refuses (target, and a
+// rename's source, absolute paths included). The tool's own result is unchanged.
 func TestRefusedBeforeApprovalIsReported(t *testing.T) {
 	ctx := context.Background()
 	conf := config.Defaults()
@@ -110,6 +110,21 @@ func TestRefusedBeforeApprovalIsReported(t *testing.T) {
 		})
 	}
 
+	// An absolute working folder is refused as malformed input by the workspace
+	// (KindToolInputInvalid), but it names a folder outside the workspace and is
+	// reported like one that climbs out (m8-d3 review 7b, W2).
+	for _, cwd := range []string{"/etc", "/"} {
+		t.Run("workspace refuses absolute cwd "+cwd, func(t *testing.T) {
+			approver, res := command(t, policy.New(false, true, true), cwd)
+			if res.OK || res.Error.Kind != KindToolInputInvalid {
+				t.Fatalf("result = %+v", res)
+			}
+			if len(approver.refusals) != 1 || !strings.HasPrefix(approver.refusals[0], "command: ") {
+				t.Errorf("refusals = %q, want one command refusal", approver.refusals)
+			}
+		})
+	}
+
 	patchOf := func(path, oldPath string) string {
 		if oldPath == "" {
 			oldPath = path
@@ -121,12 +136,14 @@ func TestRefusedBeforeApprovalIsReported(t *testing.T) {
 		"denylisted file":          patchOf(".env", ""),
 		"denylisted folder":        patchOf(".git/config", ""),
 		"denylisted rename source": "diff --git a/.env b/ok.txt\nsimilarity index 100%\nrename from .env\nrename to ok.txt\n",
+		"absolute path":            "--- /etc/hosts\n+++ /etc/hosts\n@@ -1 +1 @@\n-a\n+b\n",
+		"absolute rename source":   "diff --git a/x b/y\nrename from /etc/hosts\nrename to y\n",
 	} {
 		t.Run("workspace refuses patch "+name, func(t *testing.T) {
 			approver := newFakeApprover(policy.DecisionAllow)
 			raw, _ := json.Marshal(applyPatchInput{Diff: diff, Description: "t"})
 			res := (&ApplyPatch{WS: newTestWorkspace(t), Approver: approver}).Invoke(ctx, raw)
-			if res.OK || res.Error.Kind != KindWorkspaceViolation {
+			if res.OK || (res.Error.Kind != KindWorkspaceViolation && res.Error.Kind != KindToolInputInvalid) {
 				t.Fatalf("result = %+v", res)
 			}
 			if len(approver.refusals) != 1 || !strings.HasPrefix(approver.refusals[0], "patch: ") {
@@ -140,15 +157,18 @@ func TestRefusedBeforeApprovalIsReported(t *testing.T) {
 }
 
 // TestMalformedAndMissingAreNotRefusals: a malformed input and a path that merely
-// does not exist are not policy refusals and report nothing: an empty or absolute
-// working folder, a missing working folder, a patch that does not parse, and a
-// patch to a file that is not there.
+// does not exist are not policy refusals and report nothing: a working folder
+// holding a NUL byte, a missing working folder, a patch that does not parse, and
+// a patch to a file that is not there. An absolute path is not in this list: it
+// names a place outside the workspace and is reported (m8-d3 review 7b, W2;
+// TestRefusedBeforeApprovalIsReported). An empty path cannot be built here: an
+// empty cwd becomes ".", and the patch parser rejects an empty path.
 func TestMalformedAndMissingAreNotRefusals(t *testing.T) {
 	ctx := context.Background()
 	conf := config.Defaults()
 	ws := newTestWorkspace(t)
 
-	for _, cwd := range []string{"/etc", "no/such/folder"} {
+	for _, cwd := range []string{"a\x00b", "no/such/folder"} {
 		approver := newFakeApprover(policy.DecisionDeny)
 		rc := &RunCommand{WS: ws, Config: &conf, Policy: policy.New(false, true, true), Approver: approver}
 		raw, _ := json.Marshal(runCommandInput{Argv: []string{"true"}, Cwd: cwd})
