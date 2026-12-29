@@ -115,6 +115,13 @@ var forbidden = map[string][]string{
 	"internal/jsonfe": {
 		"internal",
 	},
+	// The hook runner is a leaf: it starts one command and reports what happened,
+	// so the one prefix "internal" bans every package of ours (m85-d2, D1, D10).
+	// That is also what keeps a hook's output from reaching policy, config or the
+	// patch path: the runner cannot import any of them.
+	"internal/hook": {
+		"internal",
+	},
 }
 
 // allowed lists, per guarded package, imports that a prefix in forbidden would
@@ -299,6 +306,9 @@ func TestGuardedPackagesAreReal(t *testing.T) {
 	}
 	if !exists["internal/jsonfe"] {
 		t.Error("internal/jsonfe not found; the rule table or the module path is wrong")
+	}
+	if !exists["internal/hook"] {
+		t.Error("internal/hook not found; the rule table or the module path is wrong")
 	}
 }
 
