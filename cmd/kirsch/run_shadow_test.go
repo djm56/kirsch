@@ -489,7 +489,13 @@ func TestShadowBuildAppHooksClearedAfterResolve(t *testing.T) {
 	if n, has := build(t, func(c *config.Config) { c.Hooks = nil }); n != 1 || !has {
 		t.Errorf("control: clearing before buildApp: %d hooks, session_start hook %v, want 1 and true (ResolveHooks rebuilds)", n, has)
 	}
-	if n, has := build(t, nil, clearHooks); n != 0 || has {
-		t.Errorf("with the shadow adjust function: %d hooks, session_start hook %v, want 0 and false", n, has)
+	// What startRun passes to buildApp: runAdjusts. A shadow run's list empties the
+	// hooks; a run that is not shadow keeps them, so the test can fail either way.
+	shadow := runFlags{shadow: shadowFlag{on: true, calls: 1}, maxTurns: 3, maxTurnsSet: true}
+	if n, has := build(t, nil, runAdjusts(shadow)...); n != 0 || has {
+		t.Errorf("with the adjust functions of a shadow run: %d hooks, session_start hook %v, want 0 and false", n, has)
+	}
+	if n, has := build(t, nil, runAdjusts(runFlags{maxTurns: 3, maxTurnsSet: true})...); n != 1 || !has {
+		t.Errorf("control: the adjust functions of a run that is not shadow: %d hooks, session_start hook %v, want 1 and true", n, has)
 	}
 }

@@ -404,22 +404,7 @@ func startRun(f runFlags, task string, sigs <-chan os.Signal, stdout, stderr io.
 		log = telemetry.Disabled()
 	}
 
-	// --max-turns is applied after the limits are resolved, which would otherwise
-	// rebuild the value from the config layers.
-	var adjust []func(*config.Config)
-	if f.maxTurnsSet {
-		adjust = append(adjust, func(c *config.Config) { c.Agent.MaxToolRounds = f.maxTurns })
-	}
-	// Layer 2 of the hook stop (design note section 6): no hook runs in a shadow run.
-	// buildApp rebuilds cfg.Hooks from the config's own layers with ResolveHooks, so
-	// the list cannot be cleared before it; an adjust function runs after that call
-	// and before app.New copies the config, the one point where the clear holds. It
-	// is appended last, so nothing sets the list again. App.SetShadow clears the
-	// App's own copy as well (layer 1); each is enough alone.
-	if f.shadow.on {
-		adjust = append(adjust, clearHooks)
-	}
-	a, _, policyNotices := buildApp(ws, &cfg, warnings, log, adjust...)
+	a, _, policyNotices := buildApp(ws, &cfg, warnings, log, runAdjusts(f)...)
 	a.SetCatalog(catalog)
 	a.SetGetenv(os.Getenv)
 	// From here the App is closed by drive on every path, and by failApp before it.
@@ -500,6 +485,30 @@ func startRun(f runFlags, task string, sigs <-chan os.Signal, stdout, stderr io.
 		return emitReportWith(res, report.Report(), shadowText, stdout, stderr)
 	}
 	return res.Code
+}
+
+// runAdjusts returns the functions buildApp applies to the config after it has
+// resolved the limits and the hook list and before app.New copies it.
+//
+// --max-turns is applied here because resolving the limits would otherwise rebuild
+// the value from the config layers.
+//
+// Layer 2 of the hook stop (design note section 6): no hook runs in a shadow run.
+// buildApp rebuilds cfg.Hooks from the config's own layers with ResolveHooks, so the
+// list cannot be cleared before it; an adjust function runs after that call and
+// before app.New copies the config, the one point where the clear holds. It is
+// appended last, so nothing sets the list again. App.SetShadow clears the App's own
+// copy as well (layer 1); each is enough alone. It is a function of its own so a
+// test can pin what startRun passes without starting a run.
+func runAdjusts(f runFlags) []func(*config.Config) {
+	var adjust []func(*config.Config)
+	if f.maxTurnsSet {
+		adjust = append(adjust, func(c *config.Config) { c.Agent.MaxToolRounds = f.maxTurns })
+	}
+	if f.shadow.on {
+		adjust = append(adjust, clearHooks)
+	}
+	return adjust
 }
 
 // clearHooks is the adjust function of a shadow run that empties the hook list

@@ -749,7 +749,11 @@ func TestShadowApprovedPatchesAreListed(t *testing.T) {
 	if b, _ := os.ReadFile(filepath.Join(s.repo, "a.go")); string(b) != "package main\n" {
 		t.Errorf("a.go = %q, want it unchanged", b)
 	}
-	p := res.ofType("patch_proposed")[0]
+	proposals := res.ofType("patch_proposed")
+	if len(proposals) != 1 {
+		t.Fatalf("patch_proposed lines = %d, want 1", len(proposals))
+	}
+	p := proposals[0]
 	if p.Data["diff"] != fmt.Sprint(shadowModifyA.args["diff"]) || p.Data["description"] != "rename the package" {
 		t.Errorf("patch_proposed data = %+v", p.Data)
 	}
@@ -846,6 +850,11 @@ func TestShadowRefusedCommandExitsFour(t *testing.T) {
 	}
 	if n := len(res.ofType("approval_requested")); n != 0 {
 		t.Errorf("approval_requested lines = %d, want none: a command is refused before approval", n)
+	}
+	// With no approval file the refusal counts as well (design note U2): exit 4.
+	s.model.requests.Store(0)
+	if noFile := s.run("--shadow"); noFile.code != exitDenied {
+		t.Errorf("no approval file: code = %d, want 4\nstderr:\n%s", noFile.code, noFile.stderr)
 	}
 	// In plain mode the refusal is a progress line and the report counts it.
 	s.model.requests.Store(0)
