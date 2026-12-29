@@ -234,9 +234,10 @@ func (o *observer) Decide(req event.ApprovalRequested, answer event.ApprovalDeci
 
 // Refused says on the progress stream that a tool refused something by policy
 // before it asked for an approval (design 8.4): "approval refused (<source>):
-// <reason>". The App calls it, through an optional interface, only when an
-// approval file is loaded. The count is the App's (RefusedApprovals); this only
-// writes the line.
+// <reason>". The App calls it, through an optional interface, when an approval
+// file is loaded and in every shadow run, whose refusing tools report here with
+// the kind "tool" (or "command" for run_command). The count is the App's
+// (RefusedApprovals); this only writes the line.
 func (o *observer) Refused(source, reason string) {
 	o.say("approval refused (" + source + "): " + reason)
 }

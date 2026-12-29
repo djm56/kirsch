@@ -27,6 +27,13 @@ import (
 // is not idempotent, as SetApprovalFile is not.
 var ErrShadowSet = errors.New("shadow mode is already set")
 
+// ErrShadowLate is returned by SetShadow when it was called too late: a session
+// store is open, a turn has begun, or the workspace's branch and dirty state have
+// already been read (by a plain git status, which may rewrite the index). The App
+// is left unchanged, so a wrong call order fails closed and does not leave a run
+// half in shadow mode.
+var ErrShadowLate = errors.New("shadow mode must be set before a session starts, a turn runs or the workspace is read")
+
 // shadowState is the App's shadow-mode state. The zero value is a normal run.
 type shadowState struct {
 	// on is set by SetShadow. It is the one flag every shadow-only behaviour reads
@@ -82,15 +89,18 @@ type callIDKey struct{}
 // read-only one (design note section 7, call order).
 //
 // It returns ErrNotHeadless on an App SetHeadless has not connected, so a TUI App
-// can never hold it, and ErrShadowSet when it was already called. A refused call
-// changes nothing. On success it:
+// can never hold it, ErrShadowSet when it was already called, and ErrShadowLate
+// when a session store is open, a turn has begun or the workspace's branch and
+// dirty state were already read. A refused call changes nothing. On success it:
 //
 //   - sets the workspace's git status reads read-only (Workspace.SetMetaReadOnly);
 //   - replaces every registered tool: read_file, list_files and search_code stay,
 //     git_status becomes its read-only form, apply_patch becomes ShadowApplyPatch,
 //     run_command and every other name become a refusing tool of the same name, and
 //     the real types are not kept anywhere. apply_patch and run_command are
-//     registered in their shadow forms whether or not the App had them;
+//     registered in their shadow forms whether or not the App had them. A tool
+//     registered after this call is refused at call time (toolExecutor.Invoke,
+//     tool.IsShadowForm);
 //   - drops the hook host and clears the App's own copy of the hook list, so no hook
 //     runs and the two agree (layer 1 of design note section 6).
 //
@@ -99,6 +109,25 @@ type callIDKey struct{}
 func (a *App) SetShadow() error {
 	if a.hfe == nil {
 		return ErrNotHeadless
+	}
+	if a.shadow.on.Load() {
+		return ErrShadowSet
+	}
+	// Fail closed on a wrong call order: refuse, changing nothing, once a session
+	// store is open, a turn has begun (so also one in flight), or the start-up git
+	// read has run (m8-d4, review 5c W1). Each is read under the lock its other readers use,
+	// one at a time (no lock is held across two, so no lock order is in play).
+	a.storeMu.Lock()
+	late := a.store != nil
+	a.storeMu.Unlock()
+	a.mu.Lock()
+	late = late || a.turnStop != nil // set by the first BeginTurn and never cleared
+	a.mu.Unlock()
+	if a.ws != nil && a.ws.MetaRead() {
+		late = true
+	}
+	if late {
+		return ErrShadowLate
 	}
 	if !a.shadow.on.CompareAndSwap(false, true) {
 		return ErrShadowSet

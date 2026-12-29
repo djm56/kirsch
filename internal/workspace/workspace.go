@@ -452,6 +452,17 @@ func (w *Workspace) RefreshMetaReadOnly() { w.refreshMeta(true, true) }
 // section 5). It is safe to call at any time and from any goroutine.
 func (w *Workspace) SetMetaReadOnly() { w.metaReadOnly.Store(true) }
 
+// MetaRead reports whether the branch and dirty state have been read at least
+// once, by Branch, IsDirty or a refresh. SetShadow uses it to refuse a late call:
+// a read made before the read-only latch was set may already have run a plain
+// `git status`. It is false for a workspace outside a repository, which never
+// runs one.
+func (w *Workspace) MetaRead() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.metaValid
+}
+
 // DirtyCount returns the number of uncommitted changes in the workspace.
 // It counts the entries in git status --porcelain. Returns 0 outside a repo.
 // On git error, returns -1 and the error. After SetMetaReadOnly the status call

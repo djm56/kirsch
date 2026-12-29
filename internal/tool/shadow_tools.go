@@ -7,10 +7,40 @@ import (
 
 // The refusing tools of a shadow run (m8-d4, design note sections 4 and 5). A
 // shadow run offers a closed set of tools; the name of every other tool the App
-// had registered is answered by a RefusingTool, so a tool added later is refused
-// until someone classifies it. Nothing here starts a process or touches a file.
-// TestShadowApplyPatchSourceWritesNothing reads this source and fails on any call
-// that could.
+// had registered when SetShadow ran is answered by a RefusingTool. A tool
+// registered after SetShadow is caught at call time instead: the App's tool
+// executor runs only a tool whose type IsShadowForm accepts, so the closed set
+// does not depend on when a tool is registered. Nothing here starts a process or
+// touches a file. TestShadowApplyPatchSourceWritesNothing reads this source and
+// fails on any call that could.
+
+// IsShadowForm reports whether t is one of the six forms a shadow run may run:
+// ReadFile, ListFiles, SearchCode, a read-only GitStatus, ShadowApplyPatch and
+// RefusingTool. It decides on the type, never the name, so a tool registered
+// under a shadow-list name is not let through by its name. The App's tool
+// executor asks it before every call of a shadow run.
+func IsShadowForm(t Tool) bool {
+	switch v := t.(type) {
+	case *ReadFile, *ListFiles, *SearchCode, *ShadowApplyPatch, *RefusingTool:
+		return true
+	case *GitStatus:
+		return v.ReadOnly
+	}
+	return false
+}
+
+// RefuseShadow reports the refusal of a call of name to a, as RefusingTool does,
+// and returns the failure the model is told. It is the refusal for a tool that
+// failed IsShadowForm at call time. It runs nothing of the tool.
+func RefuseShadow(a Approver, name string) Result {
+	msg := ShadowRefusalMessage(name)
+	kind := "tool"
+	if name == "run_command" {
+		kind = "command"
+	}
+	refused(a, kind, msg)
+	return Fail(KindPolicyDenied, "%s", msg)
+}
 
 // shadowPrefix starts every refusal a shadow run gives, so a program that reads
 // the stream can tell it from any other policy denial. A test pins it.
@@ -83,11 +113,5 @@ func (t *RefusingTool) Schema() json.RawMessage { return t.schema }
 // Invoke implements Tool. It reports the refusal to the approver and returns a
 // policy_denied failure with the fixed message. It never reads raw.
 func (t *RefusingTool) Invoke(_ context.Context, _ json.RawMessage) Result {
-	msg := ShadowRefusalMessage(t.name)
-	kind := "tool"
-	if t.name == "run_command" {
-		kind = "command"
-	}
-	refused(t.approver, kind, msg)
-	return Fail(KindPolicyDenied, "%s", msg)
+	return RefuseShadow(t.approver, t.name)
 }

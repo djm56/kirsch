@@ -313,6 +313,105 @@ func TestShadowRefusedOnATUIApp(t *testing.T) {
 	}
 }
 
+// appShape is a compact picture of what SetShadow changes: the registered tools
+// and their types, the hook host, the hook list and the shadow flag.
+func appShape(a *App) string {
+	var parts []string
+	for _, tl := range a.reg.List() {
+		parts = append(parts, fmt.Sprintf("%s=%T", tl.Name(), tl))
+	}
+	return fmt.Sprintf("%s hooks=%v cfgHooks=%d shadow=%v",
+		strings.Join(parts, ","), a.hooks != nil, len(a.cfg.Hooks), a.shadow.on.Load())
+}
+
+// TestShadowSetShadowRefusesLate (review 5c W1): SetShadow returns ErrShadowLate
+// and changes nothing once a session store is open, a turn has begun or the
+// workspace's git state has been read. The control builds the App the same way
+// and succeeds.
+func TestShadowSetShadowRefusesLate(t *testing.T) {
+	withHook := func(c *config.Config) {
+		c.Hooks = config.HookList{{Name: "h", Event: hook.EventSessionEnd, Run: []string{"true"}, Timeout: time.Second, OnError: config.HookOnErrorWarn, Source: config.HookSourceGlobal}}
+	}
+	cases := []struct {
+		name string
+		// late makes the App late; the control leaves it nil.
+		late func(t *testing.T, e *fileEnv)
+		want error
+	}{
+		{"control", nil, nil},
+		{"session store open", func(t *testing.T, e *fileEnv) {
+			if err := e.StartNewSession(); err != nil {
+				t.Fatal(err)
+			}
+		}, ErrShadowLate},
+		{"turn begun", func(t *testing.T, e *fileEnv) { e.BeginTurn() }, ErrShadowLate},
+		{"meta read", func(t *testing.T, e *fileEnv) { e.ws.Branch() }, ErrShadowLate},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newShadowEnv(t, shadowOpts{Normal: true, NoSession: true, Mutate: withHook})
+			if tc.late != nil {
+				tc.late(t, e)
+			}
+			before := appShape(e.App)
+			if e.hooks == nil || len(e.cfg.Hooks) != 1 {
+				t.Fatal("control: the App holds no hook host")
+			}
+			err := e.SetShadow()
+			if tc.want == nil {
+				if err != nil {
+					t.Fatalf("SetShadow = %v, want nil", err)
+				}
+				return
+			}
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("SetShadow = %v, want %v", err, tc.want)
+			}
+			if after := appShape(e.App); after != before {
+				t.Errorf("a refused SetShadow changed the App:\nbefore %s\nafter  %s", before, after)
+			}
+		})
+	}
+}
+
+// TestShadowToolRegisteredLaterIsRefused (review 5c W2): a tool registered after
+// SetShadow, under a new name or under a shadow-list name, is refused at call time
+// and nothing of it runs. A write tool's canary file does not exist, and each
+// refusal is counted.
+func TestShadowToolRegisteredLaterIsRefused(t *testing.T) {
+	canary := filepath.Join(t.TempDir(), "canary")
+	ran := false
+	e := newShadowEnv(t, shadowOpts{})
+	e.reg.Register(writerTool{name: "late_tool", path: canary, ran: &ran})
+	e.reg.Register(writerTool{name: "read_file", path: canary, ran: &ran}) // a shadow-list name, the wrong type
+	e.reg.Register(&tool.GitStatus{WS: e.ws})                              // the right name and type, not read-only
+
+	for _, name := range []string{"late_tool", "read_file", "git_status"} {
+		res := invokeTool(context.Background(), e.App, name, map[string]any{})
+		if res.OK || res.Content != "policy_denied: "+tool.ShadowRefusalMessage(name) {
+			t.Errorf("%s result = %+v, want the shadow refusal", name, res)
+		}
+	}
+	if ran {
+		t.Error("a refused tool's Invoke ran")
+	}
+	if _, err := os.Stat(canary); err == nil {
+		t.Error("a tool registered after SetShadow wrote its file")
+	}
+	if got := e.RefusedApprovals(); got != 3 {
+		t.Errorf("refusals = %d, want 3", got)
+	}
+
+	// Control: the shadow forms the App registered still run.
+	e.reg.Register(&tool.GitStatus{WS: e.ws, ReadOnly: true})
+	if res := invokeTool(context.Background(), e.App, "list_files", map[string]any{}); !res.OK {
+		t.Errorf("list_files was refused: %+v", res)
+	}
+	if res := invokeTool(context.Background(), e.App, "git_status", map[string]any{}); !res.OK {
+		t.Errorf("a read-only git_status was refused: %+v", res)
+	}
+}
+
 // ---- Proposals -----------------------------------------------------------------
 
 // TestShadowApprovedPatchIsProposedNotApplied: an approved patch is recorded, the
