@@ -16,6 +16,7 @@ import (
 	"io"
 	"os"
 	"sync"
+	"unicode/utf8"
 )
 
 // Limits on proposals. They are constants, not configuration (design note 3.6).
@@ -28,11 +29,31 @@ const (
 	MaxProposals = 256
 	// MaxProposedTotalBytes is the most diff bytes one Store records in all, 8 MiB.
 	MaxProposedTotalBytes = 8 << 20
-	// MaxProposalLineBytes is the longest patch_proposed line, newline included:
-	// the diff cap plus room for the other fields.
-	MaxProposalLineBytes = MaxProposedDiffBytes + 16<<10
+	// MaxProposalMetaBytes is the most the line may hold besides the diff text:
+	// the JSON of every other field (the keys, paths, ops, old paths, digests,
+	// description, call id, moves and overlaps, and the empty "diff":"" itself),
+	// newline included. 64 KiB. For the largest change list, 100 changes, the
+	// fixed parts (a 64-digit digest, an op name, an empty old path and the
+	// punctuation) take about 100 * 90 = 9 KiB, which leaves some 55 KiB for the
+	// paths, the description and the moves.
+	MaxProposalMetaBytes = 64 << 10
+	// MaxProposalLineBytes is the longest patch_proposed line, newline included. It
+	// is the worst case, not a guess: a diff of MaxProposedDiffBytes in which every
+	// byte is escaped is at most maxJSONEscape (6) times as long in JSON, because
+	// the longest escape, \u00XX for a control byte, is six bytes for one (a quote
+	// or a backslash is two for one, and a character that is not escaped is
+	// never longer than itself). So the diff takes at most 6 * 262144 =
+	// 1572864 bytes, the other fields at most MaxProposalMetaBytes = 65536, and the
+	// line at most 1638400 bytes (1.5625 MiB). Any diff the cap allows therefore
+	// fits, whatever it holds, so long as the other fields are within
+	// MaxProposalMetaBytes; RecordPatchProposed enforces that bound.
+	MaxProposalLineBytes = maxJSONEscape*MaxProposedDiffBytes + MaxProposalMetaBytes
 	// MaxProposalFiles is the most changes one proposal may list.
 	MaxProposalFiles = 100
+
+	// maxJSONEscape is the most bytes one byte of a valid UTF-8 string takes in
+	// JSON as encoding/json writes it with HTML escaping off.
+	maxJSONEscape = 6
 )
 
 var (
@@ -41,10 +62,15 @@ var (
 	// follow the last one). Nothing is written.
 	ErrInvalidProposal = errors.New("session: invalid patch proposal")
 	// ErrProposalTooLarge is returned, together with ErrInvalidProposal for a
-	// diff over MaxProposedDiffBytes and alone for a line over
-	// MaxProposalLineBytes, when one proposal is too large to record in full.
+	// diff over MaxProposedDiffBytes and alone for other fields over
+	// MaxProposalMetaBytes, when one proposal is too large to record in full.
 	// Nothing is written.
 	ErrProposalTooLarge = errors.New("session: patch proposal is too large")
+	// ErrProposalFileUsed is returned by RecordPatchProposed when the Store was
+	// opened on a session file that already held lines. The Store counts only what
+	// it wrote itself, so on such a file its proposal numbers and caps could be
+	// wrong; it refuses instead (fails closed). Nothing is written.
+	ErrProposalFileUsed = errors.New("session: patch proposals need a session file that was empty when it was opened")
 	// ErrProposalLimit is returned by RecordPatchProposed when the Store already
 	// holds MaxProposals proposals, or this one would take its diffs past
 	// MaxProposedTotalBytes. Nothing is written.
@@ -93,10 +119,16 @@ type patchProposedEvent struct {
 }
 
 // proposalState is what a Store keeps across RecordPatchProposed calls, to
-// enforce the rules that span lines. It counts only what this Store wrote: a
-// shadow run always opens a new, empty session file, so the counts start at zero
-// for the file as well.
+// enforce the rules that span lines. It counts only what this Store wrote, so the
+// counts are the file's only when the file was empty at New (a shadow run opens
+// a new session file). New records whether it was, and RecordPatchProposed
+// refuses with ErrProposalFileUsed when it was not, so the counts are never
+// wrong for the file; they are not read from it.
 type proposalState struct {
+	// usedFile is true when the session file held lines after New repaired it. It
+	// is set once, in New, before any other goroutine can see the Store.
+	usedFile bool
+
 	mu sync.Mutex
 	// lastN is the number of the last proposal posted, 0 for none.
 	lastN int
@@ -113,25 +145,47 @@ type proposalState struct {
 // not on disk must not be reported as proposed. It returns ErrInvalidProposal for
 // input that breaks a rule of validateProposal, or whose number is not above the
 // last one this Store wrote (ErrProposalTooLarge too, when the diff is over
-// MaxProposedDiffBytes); ErrProposalTooLarge for a line over MaxProposalLineBytes;
-// ErrProposalLimit when MaxProposals or MaxProposedTotalBytes is reached;
+// MaxProposedDiffBytes); ErrProposalTooLarge for other fields over
+// MaxProposalMetaBytes; ErrProposalLimit when MaxProposals or MaxProposedTotalBytes is reached;
 // ErrClosed for a closed store; and the flush error otherwise. On an error before
 // the flush nothing was written; after ErrClosed or a flush error the line may
 // still be on disk, so the Store counts it.
+//
+// Precondition: the session file was empty when New opened it (after New's
+// repair). The cross-line rules (the number, MaxProposals, MaxProposedTotalBytes)
+// are counted from what this Store wrote, so on a file that already held lines,
+// such as a resumed session, the counts could be wrong. The Store fails closed:
+// it returns ErrProposalFileUsed for every proposal and writes nothing.
+//
+// Besides the diff, the line may hold MaxProposalMetaBytes of other fields;
+// beyond that it returns ErrProposalTooLarge alone. A diff within
+// MaxProposedDiffBytes always fits the line (see MaxProposalLineBytes).
 //
 // Rules that span lines but need no state, such as an overlap naming a number
 // above the proposal's own, are in validateProposal. The caller numbers the
 // proposals; the Store only refuses a number that does not go up.
 func (s *Store) RecordPatchProposed(p Proposal) error {
+	if s.proposals.usedFile {
+		return ErrProposalFileUsed
+	}
 	if err := validateProposal(p); err != nil {
 		return fmt.Errorf("%w: %w", ErrInvalidProposal, err)
+	}
+	// Measure everything but the diff on its own: the line cap is the worst case
+	// for the diff plus MaxProposalMetaBytes, so bounding the rest here is what
+	// makes any in-cap diff fit. The line then cannot pass MaxProposalLineBytes.
+	rest := p
+	rest.Diff = ""
+	restLine, err := marshalProposalLine(rest)
+	if err != nil {
+		return err
+	}
+	if len(restLine) > MaxProposalMetaBytes {
+		return fmt.Errorf("%w: fields other than the diff take %d bytes, limit %d", ErrProposalTooLarge, len(restLine), MaxProposalMetaBytes)
 	}
 	line, err := marshalProposalLine(p)
 	if err != nil {
 		return err
-	}
-	if len(line) > MaxProposalLineBytes {
-		return fmt.Errorf("%w: line is %d bytes, limit %d", ErrProposalTooLarge, len(line), MaxProposalLineBytes)
 	}
 
 	// The lock is held across the flush so two proposals cannot interleave their
@@ -206,7 +260,10 @@ func marshalProposalLine(p Proposal) ([]byte, error) {
 //   - added and removed are not negative;
 //   - diff_bytes equals len(diff) and is at most MaxProposedDiffBytes, and
 //     diff_sha256 is the digest of diff;
-//   - each overlap is an earlier number: 1 or more and below n.
+//   - each overlap is an earlier number: 1 or more and below n;
+//   - every string (diff, description, call, paths, old paths and moves) is valid
+//     UTF-8: JSON cannot carry anything else byte for byte, so the reader would
+//     see other bytes than the writer was given and the digest would not match.
 //
 // Both RecordPatchProposed and LoadProposals call it, so the rules about one line
 // are the same for writer and reader. A diff over the cap also wraps
@@ -214,6 +271,9 @@ func marshalProposalLine(p Proposal) ([]byte, error) {
 func validateProposal(p Proposal) error {
 	if p.N < 1 {
 		return fmt.Errorf("n %d is not 1 or more", p.N)
+	}
+	if err := validateProposalUTF8(p); err != nil {
+		return err
 	}
 	n := len(p.Paths)
 	if n < 1 || n > MaxProposalFiles {
@@ -262,6 +322,37 @@ func validateProposal(p Proposal) error {
 	for _, o := range p.Overlaps {
 		if o < 1 || o >= p.N {
 			return fmt.Errorf("overlap %d is not an earlier proposal than %d", o, p.N)
+		}
+	}
+	return nil
+}
+
+// validateProposalUTF8 returns an error naming the first string field of p that is
+// not valid UTF-8. encoding/json replaces each invalid byte with U+FFFD on
+// write, so such a field would not read back as it was given.
+func validateProposalUTF8(p Proposal) error {
+	if !utf8.ValidString(p.Diff) {
+		return errors.New("diff is not valid UTF-8")
+	}
+	if !utf8.ValidString(p.Description) {
+		return errors.New("description is not valid UTF-8")
+	}
+	if !utf8.ValidString(p.Call) {
+		return errors.New("call is not valid UTF-8")
+	}
+	for i := range p.Paths {
+		if !utf8.ValidString(p.Paths[i]) {
+			return fmt.Errorf("change %d: path is not valid UTF-8", i)
+		}
+	}
+	for i := range p.OldPaths {
+		if !utf8.ValidString(p.OldPaths[i]) {
+			return fmt.Errorf("change %d: old_path is not valid UTF-8", i)
+		}
+	}
+	for i := range p.Moves {
+		if !utf8.ValidString(p.Moves[i]) {
+			return fmt.Errorf("move %d is not valid UTF-8", i)
 		}
 	}
 	return nil

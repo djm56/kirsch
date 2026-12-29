@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/djm56/kirsch/internal/agent"
 )
@@ -40,6 +41,13 @@ func sampleProposal(n int, diff string) Proposal {
 		DiffBytes:   len(diff),
 		DiffSHA256:  diffHash(diff),
 	}
+}
+
+// withoutDiff returns p with its diff text emptied: the fields RecordPatchProposed
+// holds to MaxProposalMetaBytes.
+func withoutDiff(p Proposal) Proposal {
+	p.Diff = ""
+	return p
 }
 
 // proposalLine builds a hand-written patch_proposed line, with no validation, so a
@@ -144,16 +152,31 @@ func TestRecordPatchProposedRefusesBadInput(t *testing.T) {
 		}
 	})
 
-	t.Run("line over MaxProposalLineBytes", func(t *testing.T) {
-		// A diff of exactly the cap passes the diff rule, but each control
-		// character is six bytes in JSON, so the line is far past its own cap.
+	t.Run("fields other than the diff over MaxProposalMetaBytes", func(t *testing.T) {
+		// The description is padded so the JSON of everything but the diff is
+		// exactly the limit (accepted, the control) and then one byte over.
+		base := sampleProposal(1, "d\n")
+		base.Description = "x" // omitempty drops the key when empty, so measure it present
+		rest, err := marshalProposalLine(withoutDiff(base))
+		if err != nil {
+			t.Fatal(err)
+		}
+		fill := MaxProposalMetaBytes - len(rest) + 1 // the one "x" is already counted
+
 		s, path := openTestStore(t)
-		err := s.RecordPatchProposed(sampleProposal(1, strings.Repeat("\x01", MaxProposedDiffBytes)))
+		over := sampleProposal(1, "d\n")
+		over.Description = strings.Repeat("x", fill+1)
+		err = s.RecordPatchProposed(over)
 		if !errors.Is(err, ErrProposalTooLarge) || errors.Is(err, ErrInvalidProposal) {
-			t.Fatalf("RecordPatchProposed = %v, want ErrProposalTooLarge alone", err)
+			t.Fatalf("RecordPatchProposed one byte over = %v, want ErrProposalTooLarge alone", err)
 		}
 		if n := fileSize(t, path); n != 0 {
 			t.Errorf("a refused proposal wrote %d bytes", n)
+		}
+		exact := sampleProposal(1, "d\n")
+		exact.Description = strings.Repeat("x", fill)
+		if err := s.RecordPatchProposed(exact); err != nil {
+			t.Fatalf("RecordPatchProposed with the other fields at exactly the limit: %v", err)
 		}
 	})
 
@@ -495,4 +518,227 @@ func TestHoldsNoTurnsCountsProposals(t *testing.T) {
 	if only, err := HoldsOnlyChoices(control); err != nil || !only {
 		t.Errorf("control: HoldsOnlyChoices = %v, %v; want true", only, err)
 	}
+}
+
+// TestRecordPatchProposedFitsAnyCappedDiff: entry points RecordPatchProposed,
+// LoadProposals, Resume and New (repair). A diff of exactly MaxProposedDiffBytes
+// is recorded and read back whatever it holds, including the worst case for JSON
+// (every byte a control character, six bytes each), and the line stays within
+// MaxProposalLineBytes. Resume and repair read the long line without a limit.
+func TestRecordPatchProposedFitsAnyCappedDiff(t *testing.T) {
+	// cycle repeats unit as often as fits the cap, never cutting a character. For
+	// a unit whose length divides the cap that is exactly the cap.
+	cycle := func(unit string) string {
+		return strings.Repeat(unit, MaxProposedDiffBytes/len(unit))
+	}
+	var controls strings.Builder
+	for i := 0; i < 0x20; i++ {
+		controls.WriteByte(byte(i))
+	}
+	cases := []struct {
+		name string
+		diff string
+		// minLine is a floor for the line, to show the case really is heavy.
+		minLine int
+	}{
+		{"tabs, newlines and quotes", cycle("\t\n\"\\"), 2 * MaxProposedDiffBytes},
+		{"control bytes, every one six bytes", strings.Repeat("\x01", MaxProposedDiffBytes), 6 * MaxProposedDiffBytes},
+		{"mixed control bytes", cycle(controls.String()), 4 * MaxProposedDiffBytes},
+		// Three bytes each, escaped to six: the cap is not a multiple of 6, so
+		// this diff is a few bytes under it.
+		{"line and paragraph separators", cycle("\u2028\u2029"), 2*MaxProposedDiffBytes - 16},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if len(tc.diff) > MaxProposedDiffBytes || len(tc.diff) < MaxProposedDiffBytes-16 {
+				t.Fatalf("fixture is %d bytes, want the cap, %d, or a few under", len(tc.diff), MaxProposedDiffBytes)
+			}
+			s, path := openTestStore(t)
+			if err := s.RecordPatchProposed(sampleProposal(1, tc.diff)); err != nil {
+				t.Fatalf("RecordPatchProposed of a cap-sized diff: %v", err)
+			}
+			size := fileSize(t, path)
+			if size > MaxProposalLineBytes {
+				t.Errorf("line is %d bytes, over MaxProposalLineBytes %d", size, MaxProposalLineBytes)
+			}
+			if size < int64(tc.minLine) {
+				t.Errorf("line is %d bytes, want at least %d: the fixture is not the heavy case", size, tc.minLine)
+			}
+			got, err := LoadProposals(path)
+			if err != nil || len(got) != 1 || got[0].Diff != tc.diff {
+				t.Fatalf("LoadProposals = %d proposals, %v; want the diff back byte for byte", len(got), err)
+			}
+			if _, _, err := Resume(path); err != nil {
+				t.Errorf("Resume of the long line: %v", err)
+			}
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			// Repair reads every line to the end, so it too must take the long line.
+			s2, err := New(path, WithCadence(time.Hour))
+			if err != nil {
+				t.Fatalf("New on the long line: %v", err)
+			}
+			if s2.Recovered() {
+				t.Error("repair cut a whole, valid long line")
+			}
+			if err := s2.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if n := fileSize(t, path); n != size {
+				t.Errorf("repair changed the file: %d bytes, was %d", n, size)
+			}
+		})
+	}
+}
+
+// TestRecordPatchProposedRefusesInvalidUTF8: entry point RecordPatchProposed,
+// through validateProposal. A diff or any string field that is not valid UTF-8
+// is refused with ErrInvalidProposal, naming UTF-8, and nothing is written: the
+// reader would otherwise see U+FFFD for each bad byte and a digest that does not
+// match. Each case keeps every other rule satisfied (the diff's size and digest
+// are those of its own bytes), so only the UTF-8 rule can refuse it.
+func TestRecordPatchProposedRefusesInvalidUTF8(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(p *Proposal)
+	}{
+		{"diff", func(p *Proposal) {
+			*p = sampleProposal(1, "diff --git a/a b/a\n+x\xff\n")
+		}},
+		{"diff, truncated multi-byte character", func(p *Proposal) {
+			*p = sampleProposal(1, "+\xe2\x82\n")
+		}},
+		{"description", func(p *Proposal) { p.Description = "bad \xc3(" }},
+		{"call", func(p *Proposal) { p.Call = "toolu_\xff" }},
+		{"path", func(p *Proposal) { p.Paths[0] = "a\xffb.go" }},
+		{"old path", func(p *Proposal) { p.OldPaths[1] = "dir/\xfeold.go" }},
+		{"move", func(p *Proposal) { p.Moves = []string{"a.go hunk 1 \xc0\xaf"} }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, path := openTestStore(t)
+			p := sampleProposal(1, "d\n")
+			tc.mutate(&p)
+			err := s.RecordPatchProposed(p)
+			if !errors.Is(err, ErrInvalidProposal) || !strings.Contains(err.Error(), "UTF-8") {
+				t.Fatalf("RecordPatchProposed = %v, want ErrInvalidProposal naming UTF-8", err)
+			}
+			if n := fileSize(t, path); n != 0 {
+				t.Errorf("a refused proposal wrote %d bytes", n)
+			}
+		})
+	}
+
+	t.Run("control: multi-byte text is accepted", func(t *testing.T) {
+		s, _ := openTestStore(t)
+		p := sampleProposal(1, "+\u00e9 \u4e16\u754c \U0001F600\n")
+		p.Description = "caf\u00e9"
+		p.Paths[0] = "\u00e9.go"
+		if err := s.RecordPatchProposed(p); err != nil {
+			t.Fatalf("RecordPatchProposed of valid multi-byte text: %v", err)
+		}
+	})
+}
+
+// TestRecordPatchProposedNeedsAnEmptyFile: entry points New, Resume and
+// RecordPatchProposed. The Store counts only what it wrote, so on a session file
+// that already held lines when New opened it (after repair) every proposal is
+// refused with ErrProposalFileUsed and nothing is written. A file that was new,
+// empty, or repaired down to empty is the control, and lines the Store itself
+// wrote before the proposal do not count.
+func TestRecordPatchProposedNeedsAnEmptyFile(t *testing.T) {
+	open := func(t *testing.T, path string) *Store {
+		t.Helper()
+		s, err := New(path, WithCadence(time.Hour))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+		return s
+	}
+	refused := func(t *testing.T, s *Store, path string) {
+		t.Helper()
+		if err := s.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		size := fileSize(t, path)
+		if err := s.RecordPatchProposed(sampleProposal(1, "d\n")); !errors.Is(err, ErrProposalFileUsed) {
+			t.Fatalf("RecordPatchProposed on a used file = %v, want ErrProposalFileUsed", err)
+		}
+		if n := fileSize(t, path); n != size {
+			t.Errorf("a refused proposal wrote %d bytes", n-size)
+		}
+	}
+
+	t.Run("reopened session", func(t *testing.T) {
+		s1, path := openTestStore(t)
+		s1.Record(agent.RecordAppend, userText("hello"))
+		if err := s1.RecordPatchProposed(sampleProposal(1, "d1\n")); err != nil {
+			t.Fatal(err)
+		}
+		if err := s1.Close(); err != nil {
+			t.Fatal(err)
+		}
+		refused(t, open(t, path), path)
+	})
+
+	t.Run("resumed session", func(t *testing.T) {
+		s1, path := openTestStore(t)
+		s1.Record(agent.RecordAppend, userText("hello"))
+		s1.Record(agent.RecordAppend, assistantText("hi"))
+		if err := s1.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := Resume(path); err != nil {
+			t.Fatalf("Resume: %v", err)
+		}
+		refused(t, open(t, path), path)
+	})
+
+	t.Run("file kept non-empty by repair", func(t *testing.T) {
+		path := writeLog(t, lineModel, `{"v":1,"type":"user.mes`)
+		s := open(t, path)
+		if !s.Recovered() {
+			t.Fatal("the torn file was not repaired")
+		}
+		refused(t, s, path)
+	})
+
+	t.Run("control: a new file", func(t *testing.T) {
+		s, _ := openTestStore(t)
+		if err := s.RecordPatchProposed(sampleProposal(1, "d\n")); err != nil {
+			t.Fatalf("RecordPatchProposed on a new file: %v", err)
+		}
+	})
+
+	t.Run("control: an existing empty file", func(t *testing.T) {
+		path := writeLog(t)
+		if err := open(t, path).RecordPatchProposed(sampleProposal(1, "d\n")); err != nil {
+			t.Fatalf("RecordPatchProposed on an empty file: %v", err)
+		}
+	})
+
+	t.Run("control: a file repaired down to empty", func(t *testing.T) {
+		path := writeLog(t, `{"v":1,"type":"user.mes`)
+		s := open(t, path)
+		if !s.Recovered() {
+			t.Fatal("the torn file was not repaired")
+		}
+		if err := s.RecordPatchProposed(sampleProposal(1, "d\n")); err != nil {
+			t.Fatalf("RecordPatchProposed on a file repaired to empty: %v", err)
+		}
+	})
+
+	t.Run("control: lines this Store wrote itself do not count", func(t *testing.T) {
+		s, path := openTestStore(t)
+		s.Record(agent.RecordAppend, userText("hello"))
+		s.RecordTurnStarted(1)
+		if err := s.RecordPatchProposed(sampleProposal(1, "d\n")); err != nil {
+			t.Fatalf("RecordPatchProposed after the Store's own lines: %v", err)
+		}
+		if got, err := LoadProposals(path); err != nil || len(got) != 1 {
+			t.Errorf("LoadProposals = %d proposals, %v; want 1", len(got), err)
+		}
+	})
 }

@@ -104,12 +104,16 @@ func New(path string, opts ...Option) (*Store, error) {
 		opt(s)
 	}
 
-	f, recovered, err := openAndRepair(path, s.report)
+	f, recovered, size, err := openAndRepair(path, s.report)
 	if err != nil {
 		return nil, err
 	}
 	s.file = f
 	s.recovered = recovered
+	// A file that already holds lines is a resumed or reopened session. The
+	// proposal counts are per Store, so RecordPatchProposed refuses on it
+	// (proposal.go, proposalState).
+	s.proposals.usedFile = size > 0
 	s.buf = bufio.NewWriter(f)
 
 	s.wg.Add(1)
@@ -132,13 +136,16 @@ func (s *Store) Recovered() bool {
 // Repair errors are reported through the supplied hook but do not prevent the
 // store from opening, satisfying the requirement that loading never fails
 // startup on one bad file.
-func openAndRepair(path string, report func(error)) (*os.File, bool, error) {
+//
+// It returns the file, whether it was repaired, and the file's size in bytes
+// after the repair (0 for a new or empty file).
+func openAndRepair(path string, report func(error)) (*os.File, bool, int64, error) {
 	// #nosec G304 -- path is caller-supplied; containment is the caller's
 	// responsibility, matching internal/workspace/detect.go,
 	// internal/tool/readfile.go and internal/agent/prompt/loader.go.
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
 	if err != nil {
-		return nil, false, err
+		return nil, false, 0, err
 	}
 
 	recovered, repairErr := repairSession(f)
@@ -147,11 +154,12 @@ func openAndRepair(path string, report func(error)) (*os.File, bool, error) {
 		// Continue anyway; a bad session file must not block startup.
 	}
 
-	if _, err := f.Seek(0, io.SeekEnd); err != nil {
+	size, err := f.Seek(0, io.SeekEnd)
+	if err != nil {
 		_ = f.Close()
-		return nil, false, err
+		return nil, false, 0, err
 	}
-	return f, recovered, nil
+	return f, recovered, size, nil
 }
 
 // Record implements agent.Recorder.
