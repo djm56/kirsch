@@ -1493,9 +1493,9 @@ type sessionOrigin struct {
 	prevID  string
 	prevAt  time.Time
 	hadPrev bool
-	// supersedes is the origin of the session this one replaced via /new when
-	// that one held no content, or nil. It lets abandonEmpty walk past a
-	// superseded session whose file has been removed to the entry before it.
+	// supersedes is the origin of the session this one replaced via /new, or
+	// nil. It lets restorePoint walk past a superseded session whose file has
+	// been removed, or is kept but holds no turn, to the entry before it.
 	supersedes *sessionOrigin
 }
 
@@ -1530,8 +1530,11 @@ func randomSessionID() string {
 // zero bytes or when every line in it is a model_changed or an agent_changed
 // event (session.HoldsOnlyChoices): a session opened under a main-endpoint
 // override or an agent profile writes those lines first, and with nothing after
-// them there is nothing to resume. The store must already be closed so its
-// buffer is flushed. A nil origin (a resumed session), a missing file, an
+// them there is nothing to resume. A file that holds hook_ran or read_only
+// lines and no turn (session.HoldsNoTurns) is kept, as the audit record of what
+// a hook did, but index.json is still put back as for a removed file, so resume
+// opens the last session that holds turns. The store must already be closed so
+// its buffer is flushed. A nil origin (a resumed session), a missing file, an
 // unreadable file or a file with any other event is left alone. Errors are
 // ignored: this is best-effort tidying on a path (quit, /new) that must not
 // fail or hang.
@@ -1553,7 +1556,18 @@ func (a *App) abandonEmptyLocked(layout *session.Layout, origin *sessionOrigin) 
 	}
 	if info.Size() != 0 {
 		onlyChoices, err := session.HoldsOnlyChoices(origin.path)
-		if err != nil || !onlyChoices {
+		if err != nil {
+			return
+		}
+		if !onlyChoices {
+			// A file with hook lines and no turns is the audit record of what a
+			// hook did, so it stays on disk; index.json still goes back to the
+			// last session that holds turns (plan D9, H21). Any other file holds
+			// a turn and both are left alone.
+			noTurns, err := session.HoldsNoTurns(origin.path)
+			if err == nil && noTurns {
+				restoreIndexLocked(layout, origin)
+			}
 			return
 		}
 	}
@@ -1592,17 +1606,23 @@ func restoreIndexLocked(layout *session.Layout, origin *sessionOrigin) {
 // restorePoint returns the index entry to put back when origin's session is
 // abandoned: origin's own previous entry, unless that entry names a session
 // that held no content, which /new replaced and abandonEmpty has since
-// removed, in which case the entry before that one, and so on. If the entry
-// that results names a session file that no longer exists (another instance
-// abandoned it), there is nothing valid to restore and had is false, so the
-// caller deletes the entry rather than leave index.json pointing at a missing
-// file. The caller holds abandonMu, so a removal is not half done while this
-// looks at the files.
+// removed, in which case the entry before that one, and so on. A superseded
+// session whose file is kept but holds no turn (session.HoldsNoTurns, a file
+// with only hook lines) is stepped over the same way, so resume never opens it.
+// If the entry that results names a session file that no longer exists (another
+// instance abandoned it), there is nothing valid to restore and had is false, so
+// the caller deletes the entry rather than leave index.json pointing at a
+// missing file. The caller holds abandonMu, so a removal is not half done while
+// this looks at the files.
 func restorePoint(layout *session.Layout, origin *sessionOrigin) (id string, at time.Time, had bool) {
 	id, at, had = origin.prevID, origin.prevAt, origin.hadPrev
 	for s := origin.supersedes; s != nil && had && id == s.id; s = s.supersedes {
 		if _, err := os.Stat(s.path); !errors.Is(err, fs.ErrNotExist) {
-			break // still on disk, so the entry is a valid restore point
+			// On disk. It is a valid restore point unless it holds no turn (a
+			// kept hook-only file); an unreadable file is treated as valid.
+			if noTurns, err := session.HoldsNoTurns(s.path); err != nil || !noTurns {
+				break
+			}
 		}
 		id, at, had = s.prevID, s.prevAt, s.hadPrev
 	}
@@ -1812,7 +1832,8 @@ func (a *App) NewSession(getenv func(string) string) error {
 // It returns errAppClosing, installing nothing, if Close has already run;
 // Close has then dealt with the pending store itself. The old session is
 // abandoned (see abandonEmpty) if it was created by this process and holds no
-// content (zero bytes, or only model_changed and agent_changed lines); a resumed
+// content (zero bytes, or only model_changed and agent_changed lines), or kept
+// with index.json put back if it holds hook lines and no turn; a resumed
 // session has no origin and is left alone.
 func (a *App) installSession(store *session.Store, layout *session.Layout, sessionID string, origin *sessionOrigin) error {
 	a.storeMu.Lock()
