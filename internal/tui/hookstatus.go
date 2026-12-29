@@ -5,7 +5,8 @@ package tui
 // and the status segment that names a running hook and the time it has left.
 //
 // What is not here: the `refused` quit reason, the event.ReadOnly arm and the
-// read-only status segment (m85-d6), and the event.ContextAdded arm (m85-d5).
+// read-only status segment (m85-d6). The event.ContextAdded arm and /hooks are in
+// hooksview.go (m85-d5).
 //
 // With no hook configured the app sends no event.Activity, so none of this runs and
 // the screen is the one it was before hooks existed.

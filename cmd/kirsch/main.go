@@ -417,7 +417,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 	// skipped project files are shown whatever the trust state, joined with the
 	// loaders' under one cap (startupWarnings).
 	globalCmds, projectCmds := commandDirs(ws.Root, os.Getenv("XDG_CONFIG_HOME"), home)
-	loadCommands := commandLoader(globalCmds, project.commandFiles(projectCmds))
+	loadCommands := commandLoader(globalCmds, project.commandFiles(projectCmds), hookBuiltins(a)...)
 	customCommands, commandWarnings := loadCommands()
 	commandWarnings, agentWarnings = startupWarnings(project, commandWarnings, agentWarnings)
 
@@ -729,10 +729,26 @@ func reloader(commands func() ([]command.Command, []string), a *app.App) func() 
 // calls it once at start and gives the same function to the TUI as its Reload
 // route. The global directory is read from disk on every call; the project files
 // are not: they are the bytes that were trusted.
-func commandLoader(globalDir string, project *command.DirFiles) func() ([]command.Command, []string) {
+//
+// extraBuiltins are the built-in names beyond tui.SlashCommands that this run
+// registers, so a custom file cannot take one: run passes /hooks when a hook is
+// configured (hookBuiltins). With none given the names are exactly SlashCommands.
+func commandLoader(globalDir string, project *command.DirFiles, extraBuiltins ...string) func() ([]command.Command, []string) {
+	builtins := append(append([]string(nil), tui.SlashCommands...), extraBuiltins...)
 	return func() ([]command.Command, []string) {
-		return command.LoadFiles(globalDir, project, tui.SlashCommands)
+		return command.LoadFiles(globalDir, project, builtins)
 	}
+}
+
+// hookBuiltins returns the built-in command names a run adds to tui.SlashCommands:
+// /hooks when at least one hook is configured, taken or not, and none otherwise, so
+// a run with no hook reads as it did before hooks existed (H18). wireCallbacks
+// registers /hooks under the same condition.
+func hookBuiltins(a *app.App) []string {
+	if len(a.HookViews()) == 0 {
+		return nil
+	}
+	return []string{tui.HooksCommand}
 }
 
 // announceCommandWarnings writes each custom command load warning to the debug
@@ -821,7 +837,9 @@ func buildApp(ws *workspace.Workspace, cfg *config.Config, warnings []config.War
 	// makes that the decision of this function, beside ResolveLimits. Its warning
 	// (a project file's hooks not applied) is not shown yet.
 	// Seam (m85-d7): pass st.Trusted, once `kirsch trust` records the covered bytes
-	// of the project's hooks and the start notice is built from this warning.
+	// of the project's hooks and the start notice is built from this warning. The
+	// /hooks view lists hooks through App.HookViews, which reads HookEntries(false)
+	// for the same reason; it takes the trust state in the same change.
 	_ = cfg.ResolveHooks(false)
 	for _, f := range adjust {
 		f(cfg)
@@ -1081,6 +1099,21 @@ func wireCallbacks(m *tui.Model, a *app.App, log *telemetry.Logger) {
 		return tui.PatchLevelsInfo{Session: i.Session, Configured: i.Configured, Effective: i.Effective, Reason: i.Reason}
 	}
 	m.SetPatchLevel = a.SetPatchLevel
+	// Hooks wires /hooks to the configured hooks and the context they supplied. It is
+	// set only when a hook is configured, which is what registers the command (H18);
+	// the context is the text the model reads, pulled when the view opens, never sent
+	// in an event (D12).
+	if len(a.HookViews()) > 0 {
+		m.Hooks = func() tui.HooksInfo {
+			info := tui.HooksInfo{Context: a.HookContextText()}
+			for _, v := range a.HookViews() {
+				info.Rows = append(info.Rows, tui.HookRow{
+					Name: v.Name, Event: v.Event, Source: v.Source, Taken: v.Taken, Reason: v.Reason,
+				})
+			}
+			return info
+		}
+	}
 	// GetDiff wires the /diff command to read the working tree.
 	m.GetDiff = func() tui.DiffResult {
 		return a.GetDiff()

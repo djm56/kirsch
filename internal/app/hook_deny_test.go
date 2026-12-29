@@ -117,12 +117,15 @@ func TestHookDenySurvivesPolicyRebuild(t *testing.T) {
 // only on a discarded policy, and no race is reported.
 //
 // What it forces (W4 of the m85-d5 review): the switcher and the adder start
-// together behind one start channel, and after every add the adder waits until the
-// switcher has swapped the policy at least once more, so there is a swap between
+// together behind one start channel, and after every add the adder waits until a
+// swap that began after the add returned has finished, so there is a swap between
 // any two adds and the test asserts the switcher ran at least once per entry. The
-// switcher is free-running between those waits, so a swap can also land while an
-// add is in progress; whether it does is the scheduler's, and that part is what
-// -race watches.
+// swap count is read after the add returns, and two more counts are waited for: the
+// first can belong to a swap that was already in flight and took polMu before the
+// add did, and the second can only belong to a swap that began after the first
+// finished, so after the add. The switcher is free-running between those waits, so
+// a swap can also land while an add is in progress; whether it does is the
+// scheduler's, and that part is what -race watches.
 func TestHookDenyRacesAgentSwitch(t *testing.T) {
 	a, _ := denyApp(t, func(p *config.PolicyConfig) { p.Deny = []string{"git push *"} })
 	const entries = 40
@@ -159,11 +162,13 @@ func TestHookDenyRacesAgentSwitch(t *testing.T) {
 	}()
 	close(start)
 	for _, e := range parsed {
-		seen := swaps.Load()
 		a.addHookDeny(e...)
-		// A swap after this add, before the next: the entry must survive it.
+		// Read after the add has returned (W4 of the m85-d5 review), so what is
+		// counted from here on is a swap after this add, before the next: the entry
+		// must survive it. Two counts, not one: see the docblock.
+		seen := swaps.Load()
 		deadline := time.Now().Add(10 * time.Second)
-		for swaps.Load() <= seen {
+		for swaps.Load() < seen+2 {
 			if time.Now().After(deadline) {
 				close(stop)
 				wg.Wait()

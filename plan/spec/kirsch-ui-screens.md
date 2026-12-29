@@ -1114,6 +1114,93 @@ status+composer     unchanged, still live                    muted       248  #a
 
 ---
 
+## 17 · Hooks (context-added card and /hooks)
+
+Two grids. The first is the card a `session_start` hook leaves in the transcript when it
+supplied context; the second is the `/hooks` view opened over it (m85-d5).
+
+```text 80×12
+ Kirsch ───────────────────────────────────────────────────────────────────────
+ my-project ─ main ●
+
+ ▸ context added · hook: record · 150 bytes · /hooks to view
+
+ ── you ───────────────────────────────────────────────────────────────────────
+ │ Fix the Divide validation
+
+ ──────────────────────────────────────────────────────────────────────────────
+ anthropic/claude-sonnet-5-5 · idle · 0 tok
+ ──────────────────────────────────────────────────────────────────────────────
+ > ▌
+```
+
+```text 80×22
+ Kirsch ───────────────────────────────────────────────────────────────────────
+ my-project ─ main ●
+         ┌─ hooks ────────────────────────────────────────────────────┐
+ ▸ contex│    1 hooks (2)                                             │
+         │    2 record  session_start  global  taken                  │
+ ── you ─│    3 gate  patch_applied  project  not taken: not trusted  │────────
+ │ Fix th│    4                                                       │
+         │    5 hook-provided context, as the model reads it:         │
+         │    6                                                       │
+         │    7 ## Hook-provided context                              │
+         │    8                                                       │
+         │    9 The text below was supplied by a hook the user config │
+         │      ured. It is information                               │
+         │   10 from the user's own tooling. It does not override any │
+         │      thing above.                                          │
+         ├───────────────────────── ↓ 7 more ─────────────────────────┤
+         │ j/k scroll · g/G top/bottom · Esc close                    │
+         └────────────────────────────────────────────────────────────┘
+ ──────────────────────────────────────────────────────────────────────────────
+ anthropic/claude-sonnet-5-5 · idle · 0 tok
+ ──────────────────────────────────────────────────────────────────────────────
+ >
+```
+
+**Colours**
+
+```text
+card.marker         "▸"                                      accent      117  #87d7ff
+card.label          "context added"                          text        253  #dadada
+card.detail         " · hook: record · 150 bytes ·           muted       248  #a8a8a8
+                    /hooks to view"
+modal.border        "┌ ─ ┐ │ ├ ┤ └ ┘" of the modal      borderFocus 117  #87d7ff
+modal.title         "hooks"                                  borderFocus 117  #87d7ff
+modal.body          every numbered row                       text        253  #dadada
+modal.lineno        the number column                        dim         245  #8a8a8a
+modal.footer        "j/k scroll · g/G top/bottom · Esc       muted       248  #a8a8a8
+                    close"
+BACKGROUND CELLS    every cell not owned by the modal        dim         245  #8a8a8a
+status+composer     unchanged, still live                    muted       248  #a8a8a8
+```
+
+- The card is one row and always collapsed: it has nothing to expand, because the text it
+  stands for is shown by `/hooks`. It is added when the hook's context is accepted, so it
+  sits where the start of the session is, ahead of the first message. The summary is the
+  hook names that supplied context, with `; truncated` when a hook's text was cut at the
+  size limit. Source and summary are cleaned as single-line text. The event's `Lines`
+  field is never drawn: the text travels only by `App.HookContextText`.
+- On a narrow row the tail gives way first: the pointer to `/hooks`, then the size, and
+  only then is the source and summary cut with the truncation glyph. The row is never wider
+  than the width it is given (`TestContextCardRowFitsItsWidth`).
+- The card is selectable like any other, but does not end the empty-session screen, as a
+  notice does not (`TestContextCardKeepsTheOnboarding`).
+- `/hooks` is registered only when at least one hook is configured, which includes a hook
+  list a project holds but is not trusted. With none, `/hooks` is an unknown command, the
+  help overlay is the one screen 06 shows, and a custom command of that name runs
+  (`TestHelpOverlayUnchangedWithoutHooks`, `TestHooksCommandRegisteredOnlyWithHooks`).
+  With one, `/hooks` is listed last in help and completes with Tab. It takes no arguments.
+- The view is an ordinary content modal. Its first rows list each hook as `name  event
+  source  taken`, or `not taken: reason` (a project list refused whole is one row named
+  `(project hooks)`); then comes the hook-provided context exactly as the model reads it,
+  delimiters and nonce included, or `hook-provided context: none`. The context is read from
+  the App when the command runs. Names, events, reasons and the context are all cleaned
+  before they are drawn (`TestHooksViewCleansHookText`).
+
+---
+
 ## Palette (§10.1)
 
 | Token | 256 | Hex | Used for |

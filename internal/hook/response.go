@@ -142,13 +142,17 @@ func ParseSessionStart(stdout []byte) (SessionStartResponse, error) {
 // other than newline and tab are removed (this takes out carriage return, escape,
 // NUL, DEL and the C1 controls), Unicode format characters (category Cf: the
 // bidirectional overrides such as U+202E, the zero-width characters, the byte
-// order mark, the soft hyphen) are removed too, and every byte of invalid UTF-8
-// becomes U+FFFD. It returns s unchanged when there is nothing to clean.
+// order mark, the soft hyphen) are removed too, the line separator U+2028 and the
+// paragraph separator U+2029 each become a newline, and every byte of invalid
+// UTF-8 becomes U+FFFD. It returns s unchanged when there is nothing to clean.
 //
 // Removing format characters is the restrictive reading (D5): they are invisible
 // or reorder what is shown, so the text the user reads in /hooks could differ from
 // what the model gets. The cost is that an emoji sequence joined by U+200D loses
-// its joiner and shows as separate emoji.
+// its joiner and shows as separate emoji. The two separators become newlines for
+// the same reason: a program that splits lines on them would show a different line
+// structure from the one a reader of the prompt sees, so both are given the one
+// line break there is.
 func CleanContext(s string) string {
 	var b strings.Builder
 	changed := false
@@ -158,6 +162,9 @@ func CleanContext(s string) string {
 			// range yields RuneError, width 1, for an invalid byte; a real U+FFFD in
 			// the text is three bytes and is kept as it is.
 			b.WriteRune(utf8.RuneError)
+			changed = true
+		case r == '\u2028' || r == '\u2029':
+			b.WriteByte('\n')
 			changed = true
 		case unicode.IsControl(r) && r != '\n' && r != '\t', unicode.Is(unicode.Cf, r):
 			changed = true

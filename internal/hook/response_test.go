@@ -223,7 +223,11 @@ func TestCleanContext(t *testing.T) {
 		{"a\u202eb\u200bc\u200dd\u200ce\ufeff\u00adf\U000E0041g", "abcdefg"},
 		{"\u2066isolate\u2069", "isolate"},
 		// Marks, other spaces and ordinary punctuation stay.
-		{"e\u0301 a\u00a0b \u2003c\u2028d", "e\u0301 a\u00a0b \u2003c\u2028d"},
+		{"e\u0301 a\u00a0b \u2003c", "e\u0301 a\u00a0b \u2003c"},
+		// The line and paragraph separators become a newline (S2), one each, so the
+		// model and /hooks see the same line structure.
+		{"c\u2028d\u2029e", "c\nd\ne"},
+		{"\u2028\u2029", "\n\n"},
 	}
 	for _, tc := range cases {
 		if got := CleanContext(tc.in); got != tc.want {

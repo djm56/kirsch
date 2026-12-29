@@ -26,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/djm56/kirsch/internal/agent"
 	"github.com/djm56/kirsch/internal/config"
 	"github.com/djm56/kirsch/internal/event"
 	"github.com/djm56/kirsch/internal/hook"
@@ -513,6 +514,75 @@ func TestSessionStartPayloadResumedAndModels(t *testing.T) {
 	}
 	if e.Resumed() != true {
 		t.Error("Resumed() = false after the flag was set")
+	}
+}
+
+// TestSessionStartPayloadResumedAfterResumeLastSession: the `resumed: true` of the
+// payload comes from ResumeLastSession itself (W2 of the m85-d5 review), not from a
+// flag the test sets. A first App writes a session that holds a turn; a second App
+// on the same state root and workspace resumes it, then RunSessionStart fires, and
+// the hook is handed `resumed: true`. A control App that starts a new session
+// instead is handed false, so the flag is not simply always true. Without the
+// assignment in ResumeLastSession (`a.resumed = true`) the first payload reads
+// false and the test fails.
+func TestSessionStartPayloadResumedAfterResumeLastSession(t *testing.T) {
+	first := newHKEnv(t, "ask")
+	store, _, err := first.ensureStore()
+	if err != nil {
+		t.Fatalf("ensureStore: %v", err)
+	}
+	for _, m := range []agent.Message{
+		{Role: agent.RoleUser, Content: []agent.Block{{Kind: agent.BlockText, Text: "a turn to resume"}}},
+		{Role: agent.RoleAssistant, Content: []agent.Block{{Kind: agent.BlockText, Text: "an answer"}}},
+	} {
+		store.Record(agent.RecordAppend, m)
+	}
+	if err := store.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	// second builds an App with a session_start hook over the first one's state
+	// root and workspace, so its session layout finds the first one's session.
+	second := func(t *testing.T) *hkEnv {
+		t.Helper()
+		cfg := first.cfg
+		cfg.Hooks = config.HookList{hkStartHook("r")}
+		e := &hkEnv{repo: first.repo, storage: first.storage}
+		e.App = New(first.ws, cfg, telemetry.Disabled())
+		e.sendFn = func(any) {}
+		t.Cleanup(e.Close)
+		e.hooks.run = e.fakeRun
+		e.say(sayAll(map[string]any{}))
+		return e
+	}
+
+	resumed := second(t)
+	if err := resumed.ResumeLastSession(); err != nil {
+		t.Fatalf("ResumeLastSession: %v", err)
+	}
+	if !resumed.Resumed() {
+		t.Fatal("Resumed() = false after ResumeLastSession")
+	}
+	resumed.start(t)
+	calls := resumed.callsFor(hook.EventSessionStart)
+	if len(calls) != 1 {
+		t.Fatalf("%d session_start runs after a resume, want 1", len(calls))
+	}
+	if got := calls[0].decode(t)["resumed"]; got != true {
+		t.Errorf("resumed = %v after ResumeLastSession, want true", got)
+	}
+
+	fresh := second(t)
+	if err := fresh.StartNewSession(); err != nil {
+		t.Fatalf("StartNewSession: %v", err)
+	}
+	fresh.start(t)
+	calls = fresh.callsFor(hook.EventSessionStart)
+	if len(calls) != 1 {
+		t.Fatalf("%d session_start runs after a new start, want 1", len(calls))
+	}
+	if got := calls[0].decode(t)["resumed"]; got != false {
+		t.Errorf("control: resumed = %v for a new session, want false", got)
 	}
 }
 

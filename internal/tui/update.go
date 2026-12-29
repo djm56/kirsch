@@ -496,9 +496,13 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case ActivityMsg:
-		// A hook is running or has stopped (m85-d4); the ContextAdded and ReadOnly
-		// arms are m85-d5 and m85-d6.
+		// A hook is running or has stopped (m85-d4); the ReadOnly arm is m85-d6.
 		return m.applyActivity(msg)
+
+	case ContextAddedMsg:
+		// A session_start hook's context reached the model (m85-d5): a collapsed
+		// card; the text is shown by /hooks, never by this event.
+		return m.applyContextAdded(msg)
 
 	case AssistantTextDeltaMsg:
 		if id, ok := m.textBlocks[msg.BlockID]; ok {
@@ -971,7 +975,7 @@ func (m Model) keyComposing(k tea.KeyMsg, lay Layout) (tea.Model, tea.Cmd) {
 		if strings.HasPrefix(value, "/") && !strings.ContainsAny(value, " \t\n") {
 			// Try to complete a unique prefix.
 			cmd := strings.TrimPrefix(value, "/")
-			if full, unique := completeSlash(cmd, m.custom...); unique {
+			if full, unique := completeSlashIn(m.builtinNames(), cmd, m.custom...); unique {
 				m.comp.SetValue("/" + full)
 				return m, nil
 			}
@@ -1191,7 +1195,7 @@ func (m Model) keyBrowsing(k tea.KeyMsg, lay Layout) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case "?":
-		m.openModal(ModalState{Kind: ModalHelp, Title: "help", Lines: helpLines(m.custom...)})
+		m.openModal(ModalState{Kind: ModalHelp, Title: "help", Lines: helpLinesFor(m.builtinNames(), m.custom...)})
 		return m, nil
 	}
 	return m, nil
@@ -1225,7 +1229,7 @@ func (m Model) keyApproval(k tea.KeyMsg, lay Layout) (tea.Model, tea.Cmd) {
 
 	// Help: show help modal, armed or released.
 	if string(k.Runes) == "?" {
-		m.openModal(ModalState{Kind: ModalHelp, Title: "help", Lines: helpLines(m.custom...)})
+		m.openModal(ModalState{Kind: ModalHelp, Title: "help", Lines: helpLinesFor(m.builtinNames(), m.custom...)})
 		return m, nil
 	}
 
@@ -1879,7 +1883,7 @@ func (m Model) sendUser(text string, lay Layout) (tea.Model, tea.Cmd) {
 // CopyResultMsg case relayouts itself, because a copy's result arrives as a
 // message, outside dispatchKey.
 //
-// /help and /diff need nothing extra: they open a modal over a transcript that
+// /help, /hooks and /diff need nothing extra: they open a modal over a transcript that
 // is now pinned underneath, so closing it lands at the bottom. /diff opens its
 // modal when its DiffResultMsg arrives, and that case re-pins as well. /new needs
 // nothing extra either — resetForNewSession re-pins for its own reason (a new
@@ -1887,9 +1891,17 @@ func (m Model) sendUser(text string, lay Layout) (tea.Model, tea.Cmd) {
 // has not reset yet: the confirm prompt, and the NewSession Cmd still running.
 func (m Model) runSlash(cmd, args string, lay Layout) (tea.Model, tea.Cmd) {
 	var later tea.Cmd // set by an arm whose answer arrives later as a message
-	switch cmd {
+	// /hooks is a command only while a hook is configured (Model.Hooks is set). With
+	// none, the arm below must not match, so the name is looked up as any other
+	// unknown name: a custom command of that name runs, else it is the unknown-command
+	// hint. The default arm reads cmd, not name, for that reason.
+	name := cmd
+	if cmd == HooksCommand && m.Hooks == nil {
+		name = ""
+	}
+	switch name {
 	case "help":
-		m.openModal(ModalState{Kind: ModalHelp, Title: "help", Lines: helpLines(m.custom...)})
+		m.openModal(ModalState{Kind: ModalHelp, Title: "help", Lines: helpLinesFor(m.builtinNames(), m.custom...)})
 	case "quit", "exit":
 		return m.quitWith(QuitExit)
 	case "new":
@@ -2100,6 +2112,16 @@ func (m Model) runSlash(cmd, args string, lay Layout) (tea.Model, tea.Cmd) {
 			plan := m.UndoPlan
 			later = tea.Batch(func() tea.Msg { return plan() }, m.tickSpinnerOnce())
 		}
+
+	case HooksCommand:
+		// Registered only when a hook is configured (see name above). The modal is
+		// the whole answer, over a transcript that is pinned underneath by the tail.
+		if args != "" {
+			// Hint-only, like /undo with arguments: nothing is added to the transcript.
+			m.setHint("/hooks takes no arguments", false)
+			return m, nil
+		}
+		m.openHooksView()
 
 	default:
 		// A custom Markdown command is looked up only here, after every

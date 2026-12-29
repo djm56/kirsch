@@ -229,8 +229,9 @@ type hookSession struct {
 	// can select on it.
 	wake chan struct{}
 	// endFired is set once its session_end has fired. admitted is true once its
-	// session_start hooks passed, or only warn ones failed (m85-d5; until then a
-	// session is admitted when it is created).
+	// session_start hooks passed, or only warn ones failed. A session is admitted
+	// when it is created: m85-d6 leaves one unadmitted when a `block` session_start
+	// hook failed, and until then nothing does.
 	endFired bool
 	admitted bool
 }
@@ -325,8 +326,10 @@ func (s *hookSession) holds(cond func() bool) bool {
 // first checks, under the mutex, that the session is not sealed: a sealed
 // session has had every line it owes written by seal, and a late one is dropped
 // (to the debug log) so no line goes to a store that is about to close. A
-// session-event run (run nil: session_end and, later, session_start) is written
-// whatever the state, because its session is sealed before session_end fires.
+// session-event run (run nil: session_start and session_end) is written whatever
+// the state: a session_end fires after its session is sealed, so the seal cannot
+// be what stops it, and a session_start is written to the file of the session it
+// started.
 //
 // The line is posted with the mutex held, so a seal cannot slip between the
 // check and the post. Posting is a channel send to the store's writer, not a
@@ -935,7 +938,9 @@ func (h *hookHost) endOldSession(old *hookSession) error {
 }
 
 // newSession makes the hookSession for a session whose store is rec. admitted is
-// true for a session that took no session_start hook yet (m85-d5 decides it).
+// true for a session that is not held back by a failed session_start hook: every
+// caller passes true today, because m85-d6 is the step that decides it, when a
+// `block` hook fails.
 func (h *hookHost) newSession(id string, gen uint64, rec hookRecorder, admitted bool) *hookSession {
 	ctx, cancel := context.WithCancel(h.hookCtx)
 	return &hookSession{
@@ -1157,7 +1162,8 @@ func (h *hookHost) warn(sess *hookSession, hc config.HookConfig, reason string, 
 
 // hookFailureReason is why a run failed, in the words of D7: `exit status 3`,
 // `timed out after 5s`, `could not start: <error>`, `cancelled`. (`invalid JSON:
-// <error>` is m85-d5's, for a session_start response.)
+// <error>`, for a session_start response, is the reason startCollector.read gives,
+// not this function.)
 func hookFailureReason(hc config.HookConfig, res hook.Result) string {
 	errText := ""
 	if res.Err != nil {
@@ -1658,8 +1664,9 @@ func (h *hookHost) contextBlock() string {
 // which kills the running hook's process group, and it is what the hooks run under
 // (D6). status is where each hook's running status is written, as one plain line,
 // while the call runs, because the TUI is not drawn yet (D12); nil sends the status
-// as an event.Activity instead, as a headless run does. The writer is dropped when
-// the call returns. A failed hook is one warning line, queued as a notice that the
+// as an event.Activity instead. No headless caller exists yet: `kirsch run` does not
+// call RunSessionStart until m85-d9 wires it, and that is the caller that passes
+// nil. The writer is dropped when the call returns. A failed hook is one warning line, queued as a notice that the
 // TUI shows when it starts; m85-d6 adds `block`.
 //
 // It returns an error only when there is no session to start. It does nothing, and
@@ -1713,6 +1720,48 @@ func (a *App) Resumed() bool {
 // pull, never in an event (D12). It is a read of host state and starts nothing.
 func (a *App) HookContextText() string {
 	return a.hooks.contextBlock()
+}
+
+// HookView is one row of the /hooks view: a configured hook, whether it is taken
+// (run) and, when it is not, why.
+type HookView struct {
+	// Name and Event are the hook's name and event, as configured.
+	Name  string
+	Event string
+	// Source is where it came from: config.HookSourceGlobal or config.HookSourceProject.
+	Source string
+	// Taken is true when the hook runs. Reason is "" for a taken hook, and says why
+	// not otherwise (`not trusted`, or the problem that made a project list refused
+	// whole, in which case Name and Event are empty).
+	Taken  bool
+	Reason string
+}
+
+// HookViews returns every configured hook in effective order, global first, then
+// project, each in file order, taken or not, for the /hooks view (D9). It reads the
+// configuration the App was built from and starts nothing. It is nil when no hook
+// is configured, which is the TUI's cue not to register /hooks (H18).
+//
+// A project hook is listed as not taken whatever the project's trust state says:
+// buildApp resolves the hook list with ResolveHooks(false) until m85-d7 passes the
+// real trust state, and this uses the same value, so the view never says a hook
+// runs that the host does not run. M85-d7 changes both together.
+func (a *App) HookViews() []HookView {
+	entries := a.cfg.HookEntries(false)
+	if len(entries) == 0 {
+		return nil
+	}
+	out := make([]HookView, len(entries))
+	for i, e := range entries {
+		out[i] = HookView{
+			Name:   e.Hook.Name,
+			Event:  e.Hook.Event,
+			Source: e.Hook.Source,
+			Taken:  e.Taken,
+			Reason: e.Reason,
+		}
+	}
+	return out
 }
 
 // BeginEnd marks that the session is ending (D3, exit order step 1). It never
@@ -1828,9 +1877,9 @@ func (a *App) EndSession(ctx context.Context, reason string) (warnings []string)
 	}
 	live.end(max(h.endGrace-time.Since(began), 0)) // step 6
 	// Step 7: a session gets at most one session_end, and none when it was never
-	// admitted (m85-d5 and m85-d6 leave a session unadmitted when a block
-	// session_start hook failed or went unrun; until then every session is
-	// admitted when it is created).
+	// admitted (m85-d6 leaves a session unadmitted when a block session_start hook
+	// failed or went unrun; until then every session is admitted when it is
+	// created).
 	if !live.admittedNow() || live.markEndFired() {
 		return nil
 	}
@@ -1932,9 +1981,12 @@ func (a *App) TakeNewSessionMessages() []any {
 
 // currentHookSession returns the host's record of the live session. When there is
 // none yet it makes one from the store in use, so the start session needs no call
-// from the start code: m85-d5's RunSessionStart creates that record itself, and
-// this fallback then only serves a session started some other way (a test). It
-// returns nil when no hook is configured or no session store is open.
+// from the start code: whichever caller asks first makes the record, and this
+// fallback is how the start session gets it, whether or not a session_start hook
+// is configured (RunSessionStart asks here when one is; a tool call through
+// hookBegin and EndSession ask here when none ran). A /new session's record is
+// made by adoptNewSession instead. It returns nil when no hook is configured or no
+// session store is open.
 func (a *App) currentHookSession() *hookSession {
 	h := a.hooks
 	if h == nil {

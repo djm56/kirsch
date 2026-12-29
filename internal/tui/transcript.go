@@ -25,6 +25,9 @@ const (
 	KindError
 	KindNotice
 	KindThinking
+	// KindContext is the collapsed card that says context was put in front of the
+	// model by something other than the user (m85-d5: a session_start hook).
+	KindContext
 )
 
 // Item is a closed tagged union: exactly one payload pointer is non-nil,
@@ -46,6 +49,7 @@ type Item struct {
 	Err      *ErrorCard
 	Notice   *NoticeCard
 	Thinking *ThinkingCard
+	Context  *ContextCard
 }
 
 // Selectable reports whether ↑/↓ stop on this item. Cards are selectable, and so
@@ -54,7 +58,7 @@ type Item struct {
 // either. ui-spec §3.9.
 func (i Item) Selectable() bool {
 	switch i.Kind {
-	case KindTool, KindApproval, KindError, KindNotice, KindThinking:
+	case KindTool, KindApproval, KindError, KindNotice, KindThinking, KindContext:
 		return true
 	case KindAssistant:
 		return i.Text != nil && len(i.Text.Lines) > 0

@@ -893,6 +893,14 @@ func (m Model) confirmRow(prompt string, w int) string {
 // The custom commands, if any are passed, follow the two columns as their own
 // section; see customHelpLines.
 func helpLines(custom ...command.Command) []string {
+	return helpLinesFor(SlashCommands, custom...)
+}
+
+// helpLinesFor is helpLines with the built-in commands given: SlashCommands, or
+// BuiltinCommands(true) when /hooks is registered, so the help line for /hooks
+// exists only while a hook is configured (H18). With SlashCommands it returns
+// exactly what helpLines always did.
+func helpLinesFor(builtins []string, custom ...command.Command) []string {
 	left := helpColumn(13, "composing", "browsing")
 	right := helpColumn(9, "approval", "modal")
 	// No blank row above "commands": the list grew by /patches (amendment 119) and
@@ -901,7 +909,7 @@ func helpLines(custom ...command.Command) []string {
 	// same row.
 	right = append(right, "commands")
 	var cmds []string
-	for _, c := range SlashCommands {
+	for _, c := range builtins {
 		cmds = append(cmds, "/"+c)
 	}
 	right = append(right, packHelpCommands(cmds, helpCmdsWidth)...)
