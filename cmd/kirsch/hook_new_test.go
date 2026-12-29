@@ -414,6 +414,33 @@ func TestEndTUIPrintsUndeliveredNewLines(t *testing.T) {
 			t.Errorf("stderr = %q, want %q", got, want)
 		}
 	})
+	// Review 7 W-1: the read-only state a /new entered is printed among the undelivered
+	// lines, in order, worded for after exit and cleaned of control characters, and
+	// like them only when the done message was never handled.
+	t.Run("pending: the read-only notice is printed in order, worded for after exit", func(t *testing.T) {
+		items := []app.NewLine{
+			{Text: "u1"},
+			{ReadOnly: &event.ReadOnly{Active: true, Source: "ga\x1bte", Event: "session_end", Reason: "exit status 3"}},
+			{Text: "u2"},
+		}
+		f := &fakeEndApp{ctx: context.Background(), undeliveredItems: items}
+		f.addCaptured("c1")
+		got := run(f, pendingModel{reasonModel: reasonModel{tui.QuitExit}, pending: true})
+		notice := tui.ReadOnlyExitNotice("ga\x1bte", "session_end", "exit status 3")
+		if want := "kirsch: u1\nkirsch: " + notice + "\nkirsch: u2\nkirsch: c1\n"; got != want {
+			t.Errorf("stderr = %q, want %q", got, want)
+		}
+		if strings.Contains(got, "\x1b") || !strings.Contains(got, "were refused from then on") {
+			t.Errorf("stderr = %q, want a notice with no control character, worded for after exit", got)
+		}
+	})
+	t.Run("handled: the read-only notice is not printed", func(t *testing.T) {
+		items := []app.NewLine{{ReadOnly: &event.ReadOnly{Active: true, Source: "gate", Event: "session_end", Reason: "x"}}}
+		f := &fakeEndApp{ctx: context.Background(), undeliveredItems: items}
+		if got := run(f, reasonModel{tui.QuitExit}); got != "" {
+			t.Errorf("stderr = %q, want none", got)
+		}
+	})
 	t.Run("a model that says nothing prints no undelivered line", func(t *testing.T) {
 		f := &fakeEndApp{ctx: context.Background(), undelivered: []string{"u1"}}
 		if got := run(f, reasonModel{tui.QuitExit}); got != "" {

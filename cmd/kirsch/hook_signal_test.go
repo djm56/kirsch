@@ -565,6 +565,9 @@ type fakeEndApp struct {
 	// undelivered is what UndeliveredNewLines reports: the /new lines from before the
 	// capture began.
 	undelivered []string
+	// undeliveredItems, when set, is reported instead of undelivered: items in their
+	// own order, read-only state included.
+	undeliveredItems []app.NewLine
 	// undoReadAfterEnd is set when UndoRunning was called after BeginEnd, which is
 	// what makes its answer final (BeginEnd seals /undo).
 	undoReadAfterEnd bool
@@ -604,7 +607,16 @@ func (f *fakeEndApp) Refused() *app.RefusedError { return f.refused }
 func (f *fakeEndApp) EndBlockFailure() *app.EndBlockError { return f.endBlock }
 
 // UndeliveredNewLines reports the fake's undelivered lines. It records no call.
-func (f *fakeEndApp) UndeliveredNewLines() []string { return f.undelivered }
+func (f *fakeEndApp) UndeliveredNewLines() []app.NewLine {
+	if f.undeliveredItems != nil {
+		return f.undeliveredItems
+	}
+	var out []app.NewLine
+	for _, u := range f.undelivered {
+		out = append(out, app.NewLine{Text: u})
+	}
+	return out
+}
 
 func (f *fakeEndApp) RootContext() context.Context { return f.ctx }
 func (f *fakeEndApp) BeginEnd()                    { f.rec("BeginEnd") }

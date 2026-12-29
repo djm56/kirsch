@@ -188,6 +188,13 @@ func readOnlyExitNoticeText(source, ev, reason string) string {
 	return readOnlyLine(source, ev, reason, ". Patches and commands were refused from then on; read tools still worked.")
 }
 
+// ReadOnlyExitNotice is readOnlyExitNoticeText for cmd/kirsch, whose exit tail prints
+// the read-only notice of a /new that a quit stopped before the TUI handled it. The
+// text is cleaned as a single line, so it is safe to print on a terminal.
+func ReadOnlyExitNotice(source, ev, reason string) string {
+	return readOnlyExitNoticeText(source, ev, reason)
+}
+
 // readOnlyLine builds a read-only notice: the hook, its event and the reason, each
 // cleaned as a single line, then closing as given (it starts with the full stop).
 func readOnlyLine(source, ev, reason, closing string) string {

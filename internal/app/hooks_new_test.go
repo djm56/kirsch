@@ -793,6 +793,217 @@ func TestRootCancelCountsAsQuitForWarningsAndRefusal(t *testing.T) {
 	})
 }
 
+// TestQuitChecksCountACancelledRoot (m85-d6 review 7 W-2, review 5 S-1): each place
+// that asks "has a quit begun?" counts a cancelled root context as one, with closing
+// still clear (the headless SIGINT fallback cancels the root before BeginEnd). One
+// subtest per place; each fails if that place is turned back into isClosing(). A
+// control with a live root, where there is one, shows the same setup does act when no
+// quit has begun, so "nothing happened" is not true for the wrong reason.
+//
+// The warnings are read from a collector, not from the frontend: with the root
+// cancelled the outbox sends nothing, which would make "no warning" true for any
+// reason.
+func TestQuitChecksCountACancelledRoot(t *testing.T) {
+	const timeout = 60 * time.Second
+
+	// The seal's warning loop (hookSession.end): a registered run that never reached
+	// its hook when the session ended.
+	t.Run("seal warning loop", func(t *testing.T) {
+		for _, cancelRoot := range []bool{true, false} {
+			e := newHKEnv(t, "ask", hkBlock("gate", hook.EventPatchApplied))
+			stop := e.CollectWarnings()
+			sess := e.currentHookSession()
+			if _, ok := sess.begin("apply_patch"); !ok {
+				t.Fatal("begin refused")
+			}
+			if cancelRoot {
+				e.rootCancel()
+			}
+			sess.end(10 * time.Millisecond)
+			w := stop()
+			if e.hooks.isClosing() {
+				t.Fatal("control: closing is set")
+			}
+			switch {
+			case cancelRoot && (len(w) != 0 || e.ReadOnly() != nil):
+				t.Errorf("a seal after the root's cancel warned %q or latched %+v", w, e.ReadOnly())
+			case !cancelRoot && (len(w) != 1 || e.ReadOnly() == nil):
+				t.Errorf("control: a seal with a live root warned %q and latched %+v, want one warning and the latch", w, e.ReadOnly())
+			}
+		}
+	})
+
+	// runEventRead's cutting-state branch: a hook that never started because its
+	// session was being cut. The state is set directly: the branch is reached in
+	// production only by a race between end's cut and the run's loop, and setting it
+	// makes the test deterministic.
+	t.Run("cutting-state warning", func(t *testing.T) {
+		for _, cancelRoot := range []bool{true, false} {
+			e := newHKEnv(t, "ask", hkHook("a", hook.EventPatchApplied), hkHook("b", hook.EventPatchApplied))
+			stop := e.CollectWarnings()
+			sess := e.currentHookSession()
+			run, ok := sess.begin("apply_patch")
+			if !ok {
+				t.Fatal("begin refused")
+			}
+			sess.mu.Lock()
+			sess.state = hookCutting
+			sess.mu.Unlock()
+			if cancelRoot {
+				e.rootCancel()
+			}
+			failures := e.hooks.runEvent(context.Background(), sess, run, hook.EventPatchApplied,
+				hook.PatchApplied{Common: e.hooks.common(sess)})
+			sess.finish(run)
+			w := stop()
+			if len(failures) != 2 {
+				t.Fatalf("failures = %d, want one per hook that never started", len(failures))
+			}
+			if want := map[bool]int{true: 0, false: 2}[cancelRoot]; len(w) != want {
+				t.Errorf("root cancelled %v: warnings = %q, want %d", cancelRoot, w, want)
+			}
+		}
+	})
+
+	// endOldSession's first check: after the stragglers are ended and before the old
+	// session's session_end. A quit there fires none, so the old file gets no line for
+	// it and it is not marked fired.
+	t.Run("endOldSession before session_end", func(t *testing.T) {
+		e := newHKEnv(t, "ask", hkHook("se", hook.EventSessionEnd))
+		old, id := e.currentHookSession(), e.sessionID()
+		e.rootCancel()
+		if err := e.hooks.endOldSession(old); err != errAppClosing {
+			t.Fatalf("endOldSession = %v, want errAppClosing", err)
+		}
+		if e.hooks.isClosing() {
+			t.Fatal("control: closing is set")
+		}
+		if lines := e.hookLines(t, id); len(lines) != 0 {
+			t.Errorf("old file's hook_ran lines = %v, want none: the quit began before session_end", lines)
+		}
+		if old.markEndFired() {
+			t.Error("session_end was marked fired for a quit that began before it")
+		}
+	})
+
+	// endOldSession's second check: the root is cancelled while the old session's
+	// session_end runs. It is cut, and the call reports the quit; a `block` hook
+	// sets no latch.
+	t.Run("endOldSession after session_end", func(t *testing.T) {
+		se := hkBlock("se", hook.EventSessionEnd)
+		se.Timeout = timeout
+		e := newHKEnv(t, "ask", se)
+		started := make(chan struct{})
+		e.behave = func(ctx context.Context, _ hook.Input) hook.Result {
+			close(started)
+			<-ctx.Done()
+			return cancelledResult(ctx)
+		}
+		done := make(chan error, 1)
+		old := e.currentHookSession()
+		go func() { done <- e.hooks.endOldSession(old) }()
+		<-started
+		e.rootCancel()
+		if err := <-done; err != errAppClosing {
+			t.Errorf("endOldSession = %v, want errAppClosing", err)
+		}
+		if e.hooks.isClosing() {
+			t.Fatal("control: closing is set")
+		}
+		if e.ReadOnly() != nil {
+			t.Errorf("a quit cut the session_end and set the latch %+v", e.ReadOnly())
+		}
+	})
+
+	// adoptNewSession's check after session_start: the root is cancelled while the new
+	// session's hook runs, so NewSession reports the quit, whatever on_error says.
+	// Only the `warn` case reaches the check: a `block` failure is also caught by
+	// setRefused, which tests the root itself, so that subtest passes either way and
+	// pins the outcome (no refusal) and not this line.
+	for _, onError := range []string{config.HookOnErrorWarn, config.HookOnErrorBlock} {
+		t.Run("adoptNewSession after session_start, on_error "+onError, func(t *testing.T) {
+			ss := hkHook("ss", hook.EventSessionStart)
+			ss.OnError = onError
+			ss.Timeout = timeout
+			e := newHKEnv(t, "ask", ss)
+			started := make(chan struct{})
+			e.behave = func(ctx context.Context, _ hook.Input) hook.Result {
+				close(started)
+				<-ctx.Done()
+				return cancelledResult(ctx)
+			}
+			done := make(chan error, 1)
+			go func() { done <- e.newSess() }()
+			<-started
+			e.rootCancel()
+			if err := <-done; err != errAppClosing {
+				t.Errorf("NewSession = %v, want errAppClosing", err)
+			}
+			if e.hooks.isClosing() {
+				t.Fatal("control: closing is set")
+			}
+			if e.Refused() != nil || e.ReadOnly() != nil {
+				t.Errorf("a quit set a latch: refused %v, read-only %+v", e.Refused(), e.ReadOnly())
+			}
+		})
+	}
+}
+
+// TestQuitDuringNewKeepsReadOnlyForExitTail (m85-d6 review 7 W-1, D7): a quit lands
+// while /new's session_start runs, after the old session's `block` session_end has
+// failed and latched read-only. The TUI never handles the /new's done message, so the
+// exit tail prints what /new produced: the failure's warning line and the read-only
+// state, once, in that order, though two events announced it (the latch and the new
+// session's carry-over). The control, a `warn` session_end, holds the warning only.
+func TestQuitDuringNewKeepsReadOnlyForExitTail(t *testing.T) {
+	for _, block := range []bool{true, false} {
+		endHook := hkHook("gate", hook.EventSessionEnd)
+		if block {
+			endHook = hkBlock("gate", hook.EventSessionEnd)
+		}
+		ss := hkHook("ss", hook.EventSessionStart)
+		ss.Timeout = 60 * time.Second
+		e := newHKEnv(t, "ask", endHook, ss)
+		started := make(chan struct{})
+		e.behave = func(ctx context.Context, in hook.Input) hook.Result {
+			if in.Event == hook.EventSessionEnd {
+				return hkFail(ctx, in)
+			}
+			close(started)
+			<-ctx.Done()
+			return cancelledResult(ctx)
+		}
+		newDone := make(chan error, 1)
+		go func() { newDone <- e.newSess() }()
+		<-started
+
+		// What cmd/kirsch's endTUI does first: the capture begins, then the exit runs.
+		e.BeginWarningCapture()
+		e.EndSession(context.Background(), EndReasonExit)
+		if err := <-newDone; err != errAppClosing {
+			t.Fatalf("block %v: NewSession = %v, want errAppClosing", block, err)
+		}
+
+		got := e.UndeliveredNewLines()
+		wantLen := 1
+		if block {
+			wantLen = 2
+		}
+		if len(got) != wantLen {
+			t.Fatalf("block %v: undelivered = %+v, want %d items", block, got, wantLen)
+		}
+		if got[0].ReadOnly != nil || !strings.Contains(got[0].Text, `hook "gate" (session_end) failed: exit status 3`) {
+			t.Errorf("block %v: first item = %+v, want the session_end warning line", block, got[0])
+		}
+		if block {
+			ro := got[1].ReadOnly
+			if ro == nil || !ro.Active || ro.Source != "gate" || ro.Event != hook.EventSessionEnd || ro.Reason != "exit status 3" {
+				t.Errorf("second item = %+v, want the read-only state of the gate hook, once", got[1])
+			}
+		}
+	}
+}
+
 // TestEndIdempotentWhenSealed (D3a, 2d-S2): end on a session that is already sealed
 // returns at once, writes no line, sets no latch and warns nothing.
 func TestEndIdempotentWhenSealed(t *testing.T) {

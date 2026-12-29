@@ -527,9 +527,9 @@ type endApp interface {
 	RootContext() context.Context
 	BeginWarningCapture()
 	CapturedWarnings() []string
-	// UndeliveredNewLines are the /new's warning lines from before the capture began,
-	// which the capture does not hold; read after BeginWarningCapture.
-	UndeliveredNewLines() []string
+	// UndeliveredNewLines are the /new's warning lines and read-only state from before
+	// the capture began, which the capture does not hold; read after BeginWarningCapture.
+	UndeliveredNewLines() []app.NewLine
 	BeginEnd()
 	// Refused is the app's refused-session latch, read after BeginEnd, when it can no
 	// longer change; EndBlockFailure is the first `block` failure of the session_end
@@ -630,9 +630,10 @@ func endReason(final tea.Model, runErr error) string {
 // A refused /new's own notice lines (tui.Model.RefusedNotices, read from final) are
 // printed first, before the capture's lines. When a quit stopped the program before
 // it handled a /new's result (tui.Model.NewSessionPending), the warning lines that
-// /new produced before the capture began (App.UndeliveredNewLines) are printed
-// after those and before the capture's lines. The three lists are disjoint, so no
-// line is printed twice on any path, and each is in the order produced.
+// /new produced before the capture began (App.UndeliveredNewLines, which holds the
+// read-only notice too, once, when that /new entered the state) are printed after
+// those and before the capture's lines. The three lists are disjoint, so no line is
+// printed twice on any path, and each is in the order produced.
 //
 // A hook the quit cut off warns nothing. The lines come from the exit capture
 // (App.CapturedWarnings), which started at the quit, so they are printed on the
@@ -679,8 +680,14 @@ func endTUI(a endApp, final tea.Model, runErr error, stderr io.Writer, sigs exit
 	// them above, and printing here would show a line twice. A line produced after
 	// the capture began is in the capture only, so no line is in both lists.
 	if p, ok := final.(interface{ NewSessionPending() bool }); ok && p.NewSessionPending() {
-		for _, w := range a.UndeliveredNewLines() {
-			_, _ = fmt.Fprintf(stderr, "kirsch: %s\n", w)
+		for _, l := range a.UndeliveredNewLines() {
+			if l.ReadOnly != nil {
+				// The state the /new entered, worded for after exit (review 7 W-1); the
+				// app keeps it once, at the place its first event came.
+				_, _ = fmt.Fprintf(stderr, "kirsch: %s\n", tui.ReadOnlyExitNotice(l.ReadOnly.Source, l.ReadOnly.Event, l.ReadOnly.Reason))
+				continue
+			}
+			_, _ = fmt.Fprintf(stderr, "kirsch: %s\n", l.Text)
 		}
 	}
 	// The capture, not EndSession's result, is what is printed, so the lines of hooks

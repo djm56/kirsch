@@ -592,13 +592,13 @@ type hookHost struct {
 	window  bool
 	newMsgs []any
 	ready   []any
-	// newLog is the text of every event.Notice notify saw while the last /new's window
-	// was open, in order. Unlike newMsgs and ready it is not emptied by the hand-over
-	// to the TUI: it is what the exit tail prints when a quit stopped the TUI before
-	// it handled that hand-over (UndeliveredNewLines). captureAt is len(newLog) when
-	// the exit capture began, so newLog[:captureAt] are the lines the capture missed.
-	// Both are replaced by beginNew and guarded by mu.
-	newLog    []string
+	// newLog holds every event.Notice and every active event.ReadOnly notify saw while
+	// the last /new's window was open, in order. Unlike newMsgs and ready it is not
+	// emptied by the hand-over to the TUI: it is what the exit tail prints when a quit
+	// stopped the TUI before it handled that hand-over (UndeliveredNewLines). captureAt
+	// is len(newLog) when the exit capture began, so newLog[:captureAt] are the items
+	// the capture missed. Both are replaced by beginNew and guarded by mu.
+	newLog    []NewLine
 	captureAt int
 
 	// ctxBlocks and ctxTag are the hook-provided context of the latest session_start
@@ -1083,8 +1083,15 @@ func (h *hookHost) notify(sess *hookSession, msg any) {
 	}
 	if h.window {
 		h.newMsgs = append(h.newMsgs, msg)
-		if n, ok := msg.(event.Notice); ok {
-			h.newLog = append(h.newLog, n.Text)
+		switch m := msg.(type) {
+		case event.Notice:
+			h.newLog = append(h.newLog, NewLine{Text: m.Text})
+		case event.ReadOnly:
+			// Kept so a quit during /new can still tell the user (review 7 W-1);
+			// leaving the state (Active false) has nothing to tell.
+			if m.Active {
+				h.newLog = append(h.newLog, NewLine{ReadOnly: &m})
+			}
 		}
 		h.mu.Unlock()
 		return
@@ -1141,13 +1148,25 @@ func (h *hookHost) beginCapture() {
 	}
 }
 
-// undeliveredNewLines returns the warning lines the last /new produced before the
-// exit capture began, in order: the ones notify put in the /new buffer that the
-// capture, which started later, does not hold. They are lines the TUI never showed
-// when it was stopped before it handled the /new hand-over; the caller decides
-// whether that is the case. Every later line is in the capture, so the two lists
-// never share a line. nil when there are none. It is safe on a nil host.
-func (h *hookHost) undeliveredNewLines() []string {
+// NewLine is one item the last /new produced for the user that the exit tail may
+// have to print: a warning line (Text, with ReadOnly nil) or the read-only state
+// (ReadOnly set, Text empty), kept as the event because the exit tail words it
+// itself, for after exit. Exactly one of the two is set.
+type NewLine struct {
+	// Text is a warning line, as notify saw it.
+	Text string
+	// ReadOnly is an event.ReadOnly that entered the state.
+	ReadOnly *event.ReadOnly
+}
+
+// undeliveredNewLines returns the items the last /new produced before the exit
+// capture began, in order: the ones notify put in the /new buffer that the capture,
+// which started later, does not hold. They are items the TUI never showed when it
+// was stopped before it handled the /new hand-over; the caller decides whether that
+// is the case. Every later item is in the capture, so the two lists never share
+// one. The read-only state appears once, at the place of its first event, however
+// many events announced it. nil when there are none. It is safe on a nil host.
+func (h *hookHost) undeliveredNewLines() []NewLine {
 	if h == nil {
 		return nil
 	}
@@ -1157,10 +1176,18 @@ func (h *hookHost) undeliveredNewLines() []string {
 	if h.captured != nil {
 		n = h.captureAt
 	}
-	if n == 0 {
-		return nil
+	var out []NewLine
+	seenReadOnly := false
+	for _, l := range h.newLog[:n] {
+		if l.ReadOnly != nil {
+			if seenReadOnly {
+				continue
+			}
+			seenReadOnly = true
+		}
+		out = append(out, l)
 	}
-	return slices.Clone(h.newLog[:n])
+	return out
 }
 
 // capturedLines returns a copy of the lines the exit capture holds, in order; nil
@@ -2287,14 +2314,15 @@ func (a *App) CapturedWarnings() []string {
 	return nil
 }
 
-// UndeliveredNewLines returns the warning lines the last /new produced before the
-// exit capture began, in the order produced, or nil. They went to the /new buffer and
+// UndeliveredNewLines returns the items the last /new produced before the exit
+// capture began, in the order produced, or nil: its warning lines and, once, the
+// read-only state if it entered that state (NewLine). They went to the /new buffer and
 // travel to the TUI in the NewSessionDoneMsg; when a quit stopped the TUI before it
 // handled that message they were never shown and CapturedWarnings does not hold them,
 // so cmd/kirsch prints them first on the exit tail, but only when the model says the
 // message was never handled. Call it after BeginWarningCapture: the two lists then
-// never share a line. It does nothing when no hook is configured.
-func (a *App) UndeliveredNewLines() []string {
+// never share an item. It does nothing when no hook is configured.
+func (a *App) UndeliveredNewLines() []NewLine {
 	return a.hooks.undeliveredNewLines()
 }
 
