@@ -728,7 +728,8 @@ func Load(o Options) (Config, []Warning, error) {
 	_ = cfg.ResolveLimits(false)
 	// The same for hooks: a project hook is applied by nothing until the caller
 	// passes the real trust state to ResolveHooks. The warning of this pass is
-	// dropped for the reason given above.
+	// dropped for the reason given above; mergeProjectHooks already returned the
+	// trust-independent "recorded and not applied" warning.
 	_ = cfg.ResolveHooks(false)
 	if cfg.Provider.defaultSet && cfg.Models.Main != "" && cfg.Models.Main != cfg.Provider.Default {
 		warns = append(warns, Warning{

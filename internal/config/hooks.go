@@ -317,9 +317,11 @@ func (c *Config) noteGlobalHooks(path string) {
 }
 
 // mergeProjectHooks records the project file's `hooks` value in the project
-// layer and applies it to nothing (D2). A list that does not validate is refused
-// whole: the start goes on, nothing of it is kept, and the returned warning names
-// the problem (H1). An empty array records nothing.
+// layer and applies it to nothing (D2). A valid list returns one warning saying
+// how many entries are recorded and not applied. A list that does not validate is
+// refused whole: the start goes on, nothing of it is kept, and the returned
+// warning names the problem (H1). An empty array records nothing and warns of
+// nothing.
 func mergeProjectHooks(cfg *Config, val any, path string) []Warning {
 	list, err := parseHookList(val)
 	if err != nil {
@@ -336,7 +338,17 @@ func mergeProjectHooks(cfg *Config, val any, path string) []Warning {
 	}
 	cfg.hooks.projectPath = path
 	cfg.hooks.project = stampHooks(list, HookSourceProject, path)
-	return nil
+	// One notice that does not depend on trust: Load drops the untrusted-pass
+	// warning of ResolveHooks, and nothing runs a project hook yet, so without this
+	// a valid project list would leave no trace in `kirsch doctor`.
+	noun := "entries are"
+	if len(list) == 1 {
+		noun = "entry is"
+	}
+	return []Warning{{
+		File: path, Key: "hooks", Kind: WarnHookIgnored,
+		Msg: fmt.Sprintf("%d [[hooks]] %s recorded and not applied", len(list), noun),
+	}}
 }
 
 // ResolveHooks sets Config.Hooks to the effective list for the given trust state

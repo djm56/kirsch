@@ -330,11 +330,24 @@ func TestHooksOldTableRefusedInProject(t *testing.T) {
 }
 
 // TestHooksProjectRecordedNotApplied: a project file's valid [[hooks]] is
-// recorded, appears in HookEntries, and is applied by nothing, with no warning
-// from Load.
+// recorded, appears in HookEntries, and is applied by nothing. Load returns one
+// trust-independent warning, so `kirsch doctor` shows that it was recorded.
 func TestHooksProjectRecordedNotApplied(t *testing.T) {
-	cfg, warns := hooksMustLoad(t, hookTable(`name = "g"`), hookTable(`name = "p"`, `event = "session_end"`))
-	if len(warns) != 0 {
+	dir := t.TempDir()
+	p := write(t, dir, "p.toml", hookTable(`name = "p"`, `event = "session_end"`))
+	g := write(t, dir, "g.toml", hookTable(`name = "g"`))
+	cfg, warns, err := Load(Options{GlobalPath: g, ProjectPath: p})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	hw := hookWarns(warns)
+	if len(hw) != 1 || hw[0].File != p || hw[0].Key != "hooks" || !strings.Contains(hw[0].Msg, "1 [[hooks]] entry is recorded and not applied") {
+		t.Fatalf("hook warnings: %v", hw)
+	}
+	if s := hw[0].String(); !strings.HasPrefix(s, p+": ") {
+		t.Errorf("String() = %q", s)
+	}
+	if len(warns) != 1 {
 		t.Fatalf("warnings: %v", warns)
 	}
 	if len(cfg.Hooks) != 1 || cfg.Hooks[0].Name != "g" {
