@@ -163,15 +163,22 @@ func wtWrite(t *testing.T, path, content string) {
 type wtOpts struct {
 	noIgnore bool // leave out the .gitignore line for .kirsch/worktrees
 	noCommit bool // an empty repository
+	spaced   bool // the root's folder name holds a space
 }
 
 // wtNewRepo makes a repository on branch main with a.go, sub/b.txt and, unless
 // asked not to, a .gitignore holding /.kirsch/worktrees/. It returns the resolved
-// root.
+// root (a folder named "dir with space" inside the temp folder when asked).
 func wtNewRepo(t *testing.T, o wtOpts) string {
 	t.Helper()
 	wtHermetic(t)
 	root := wtReal(t, t.TempDir())
+	if o.spaced {
+		root = filepath.Join(root, "dir with space")
+		if err := os.Mkdir(root, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
 	wtGit(t, root, "init", "-q", "-b", "main")
 	if o.noCommit {
 		return root
@@ -499,6 +506,97 @@ func TestWorktreeCleanGitMessage(t *testing.T) {
 	}
 }
 
+// TestWorktreeCleanGitMessageKnownPaths: a path this start knows is replaced whole,
+// so a folder name with a space in it leaves nothing behind.
+func TestWorktreeCleanGitMessageKnownPaths(t *testing.T) {
+	raw := "fatal: '/srv/a b/repo/.git' is not what was asked for"
+	// Control: the field-by-field pass alone cannot see where a spaced path ends.
+	if got := cleanGitMessage(raw); !strings.Contains(got, "b/repo") {
+		t.Fatalf("control: without known paths the message is %q; the leak this test guards against did not show", got)
+	}
+	got := cleanGitMessage(raw, "/srv/a b/repo", "/srv/a b/repo/.git")
+	if strings.Contains(got, "srv") || strings.Contains(got, "b/repo") || !strings.Contains(got, "<path>") {
+		t.Errorf("cleanGitMessage with known paths = %q, want the whole path replaced", got)
+	}
+	// Order does not matter: the longer path goes first, so no tail of it is left.
+	if got := cleanGitMessage(raw, "/srv/a b/repo/.git", "/srv/a b/repo"); strings.Contains(got, ".git") {
+		t.Errorf("a known path was replaced short: %q", got)
+	}
+	// A bare separator is never taken as a path: it would shred the message.
+	if got := cleanGitMessage("fatal: a/b is odd", "/", ""); got != "fatal: a/b is odd" {
+		t.Errorf("a bare separator changed the message: %q", got)
+	}
+}
+
+// TestWorktreeRefusalHidesSpacedRoot: a failed git call whose message names the
+// main root, in a root whose folder name holds a space, reaches the refusal with
+// none of the path. The seam points the worktree add at the existing main root, so
+// git says "'<root>' already exists".
+func TestWorktreeRefusalHidesSpacedRoot(t *testing.T) {
+	root := wtNewRepo(t, wtOpts{spaced: true})
+	target := filepath.Join(root, ".kirsch", "worktrees", "t1")
+	seam := &worktreeSeam{argv: func(args []string) []string {
+		out := slices.Clone(args)
+		for i, a := range out {
+			if a == target {
+				out[i] = root
+			}
+		}
+		return out
+	}}
+	_, err := wtOpen(t, root, "t1", ModeCreateOrReuse, seam)
+	we := wtCheck(t, err, CheckGit)
+	if !strings.Contains(we.Msg, "already exists") {
+		t.Fatalf("message = %q, want git's \"already exists\" (the seam did not steer the call)", we.Msg)
+	}
+	if strings.Contains(we.Msg, "space") || strings.Contains(we.Msg, "dir with") || strings.Contains(we.Msg, root) {
+		t.Errorf("the refusal leaks part of the root: %q", we.Msg)
+	}
+	if !strings.Contains(we.Msg, "<path>") {
+		t.Errorf("the refusal does not show the path replaced: %q", we.Msg)
+	}
+}
+
+// TestWorktreeAddFailureNamesTheBranch: when the worktree add call itself fails,
+// the refusal says the branch (and perhaps a registration) may remain, and nothing
+// is cleaned up. The seam adds an option git does not know, so the call fails.
+func TestWorktreeAddFailureNamesTheBranch(t *testing.T) {
+	root := wtNewRepo(t, wtOpts{})
+	rec := &wtRecorder{}
+	seam := rec.seam()
+	seam.argv = func(args []string) []string {
+		if slices.Contains(args, "worktree") && slices.Contains(args, "add") {
+			return append(args, "--no-such-option")
+		}
+		return args
+	}
+	_, err := wtOpen(t, root, "t1", ModeCreateOrReuse, seam)
+	we := wtCheck(t, err, CheckGit)
+	for _, want := range []string{"git worktree failed", "may have made the branch kirsch/t1", ".kirsch/worktrees/t1", "removed nothing"} {
+		if !strings.Contains(we.Msg, want) {
+			t.Errorf("message %q lacks %q", we.Msg, want)
+		}
+	}
+	// No clean-up ran: the last call is the failed add, and nothing removes or prunes.
+	for _, c := range rec.calls {
+		cmd := wtCmd(c)
+		if cmd[0] == "branch" || cmd[0] == "update-ref" || (cmd[0] == "worktree" && len(cmd) > 1 && (cmd[1] == "remove" || cmd[1] == "prune")) {
+			t.Errorf("a clean-up call ran: %v", cmd)
+		}
+	}
+	if last := wtCmd(rec.calls[len(rec.calls)-1]); len(last) < 2 || last[0] != "worktree" || last[1] != "add" {
+		t.Errorf("the last call was %v, want the failed worktree add", last)
+	}
+	// Control: a failure of an earlier read does not carry the sentence.
+	root2 := wtNewRepo(t, wtOpts{})
+	wtGit(t, root2, "branch", "kirsch/t1")
+	_, err = wtOpen(t, root2, "t1", ModeCreateOrReuse, nil)
+	we2 := wtCheck(t, err, CheckBranchExists)
+	if strings.Contains(we2.Msg, "may have made") {
+		t.Errorf("a refusal before the add carries the add-failure sentence: %q", we2.Msg)
+	}
+}
+
 // TestWorktreeCreateNew is design test 2.
 func TestWorktreeCreateNew(t *testing.T) {
 	root := wtNewRepo(t, wtOpts{})
@@ -562,13 +660,11 @@ func TestWorktreeCreateNew(t *testing.T) {
 		t.Errorf("main status changed:\n%s\nwas:\n%s", got, statusBefore)
 	}
 
-	// OBSERVED, and contradicting the design note (section 4 says a worktree of a
-	// sparse main checkout holds the full tree, because the sparse-checkout file is
-	// per worktree and a new one has none): on this git, core.sparseCheckout in the
+	// OBSERVED (design note section 4): on this git, core.sparseCheckout in the
 	// shared config plus the main checkout's info/sparse-checkout file makes the new
-	// worktree sparse too, with the same patterns. The test pins what is observed so
-	// a git that changes it fails here; the note needs the orchestrator's decision.
-	t.Run("sparse checkout of the main checkout: observed, not as the note says", func(t *testing.T) {
+	// worktree sparse too, with the same patterns, so the model sees a partial tree.
+	// The test pins what is observed so a git that changes it fails here.
+	t.Run("a sparse main checkout gives a sparse worktree with the same patterns", func(t *testing.T) {
 		root := wtNewRepo(t, wtOpts{})
 		wtGit(t, root, "config", "core.sparseCheckout", "true")
 		wtWrite(t, filepath.Join(root, ".git", "info", "sparse-checkout"), "/a.go\n")
@@ -743,25 +839,93 @@ func TestWorktreeCreateRunsNoHook(t *testing.T) {
 		}
 	})
 
-	t.Run("configured hook commands", func(t *testing.T) {
+	// This tests the U15 refusal (3.4), not the per-event switches: with a hook
+	// command configured, create is refused before any write, so no hook can run
+	// through OpenWorktree. The switches are tested directly, in
+	// TestWorktreeFlagsSwitchOffConfiguredHooks.
+	t.Run("a configured hook command is refused (U15) before any write", func(t *testing.T) {
 		root := wtNewRepo(t, wtOpts{})
-		marks := t.TempDir()
-		// Does this git run hook.<name>.command at all? Probe with a plain branch.
-		probeMark := filepath.Join(marks, "probe")
-		wtGit(t, root, "config", "hook.probe.command", "touch '"+probeMark+"'")
+		mark := filepath.Join(t.TempDir(), "probe")
+		wtGit(t, root, "config", "hook.probe.command", "touch '"+mark+"'")
 		wtGit(t, root, "config", "hook.probe.event", "reference-transaction")
-		wtGit(t, root, "branch", "probe-branch")
-		if _, err := os.Stat(probeMark); err != nil {
-			t.Skipf("this git (%s) does not run hook.<name>.command: the per-event switches cannot be observed here",
-				strings.TrimSpace(wtGit(t, root, "version")))
-		}
-		_ = os.Remove(probeMark)
-		_, err := wtOpen(t, root, "t1", ModeCreateOrReuse, nil)
+		rec := &wtRecorder{}
+		_, err := wtOpen(t, root, "t1", ModeCreateOrReuse, rec.seam())
 		wtCheck(t, err, CheckHookCommand)
-		if _, serr := os.Stat(probeMark); serr == nil {
-			t.Error("a configured hook command ran during create")
+		wtAssertNothingCreated(t, root)
+		if n := wtWrites(rec.calls); n != 0 {
+			t.Errorf("%d write call(s) ran before the refusal", n)
+		}
+		if _, serr := os.Stat(mark); serr == nil {
+			t.Error("a configured hook command ran during a refused create")
 		}
 	})
+}
+
+// wtSwitchCase is a write that fires one hook event, for the per-event switch test.
+type wtSwitchCase struct {
+	event string
+	// setup makes a repository and returns the folder and arguments of a write that
+	// fires the event, with nothing yet configured.
+	setup func(t *testing.T) (dir string, args []string)
+}
+
+// TestWorktreeFlagsSwitchOffConfiguredHooks is the per-event half of design test 3:
+// git is run with worktreeFlags() on a write that fires each event, with a
+// hook.<name>.command configured for that event, and the command must not run. It
+// cannot go through OpenWorktree, which refuses a configured hook command first
+// (U15). Each event has a control: the same write with that event's switch taken
+// out of the flag list must run the command, which shows the probe fires. A git
+// that does not run configured hooks skips each event, so on it the switches are
+// unobserved.
+func TestWorktreeFlagsSwitchOffConfiguredHooks(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the configured hooks are shell commands")
+	}
+	cases := []wtSwitchCase{
+		{"reference-transaction", func(t *testing.T) (string, []string) {
+			return wtNewRepo(t, wtOpts{}), []string{"branch", "x"}
+		}},
+		{"post-index-change", func(t *testing.T) (string, []string) {
+			root := wtNewRepo(t, wtOpts{})
+			wt := filepath.Join(wtReal(t, t.TempDir()), "nocheckout")
+			wtGit(t, root, "worktree", "add", "-q", "--no-checkout", wt, "-b", "y")
+			return wt, []string{"read-tree", "-m", "-u", "HEAD"}
+		}},
+		{"post-checkout", func(t *testing.T) (string, []string) {
+			return wtNewRepo(t, wtOpts{}), []string{"checkout", "-q", "-b", "z"}
+		}},
+	}
+	// fires runs the case's write with the given flag list in a fresh repository and
+	// reports whether the hook command configured for its event ran.
+	fires := func(t *testing.T, c wtSwitchCase, flags []string) bool {
+		t.Helper()
+		dir, args := c.setup(t)
+		mark := filepath.Join(t.TempDir(), "ran")
+		wtGit(t, dir, "config", "hook.wt-"+c.event+".command", "touch '"+mark+"'")
+		wtGit(t, dir, "config", "hook.wt-"+c.event+".event", c.event)
+		_ = os.Remove(mark) // a git that runs configured hooks may have fired one for the lines above
+		wtGuard(dir)
+		full := append([]string{"-C", dir, "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false"}, flags...)
+		cmd := exec.Command("git", append(full, args...)...) // #nosec G204 -- a test, literal binary
+		cmd.Env = worktreeEnv(os.Environ())
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, out)
+		}
+		_, err := os.Stat(mark)
+		return err == nil
+	}
+	for _, c := range cases {
+		t.Run(c.event, func(t *testing.T) {
+			without := wtDropConfig("hook." + c.event + ".enabled")(worktreeFlags())
+			if !fires(t, c, without) {
+				t.Skipf("this git (%s) does not run a configured %s hook even without its switch: the switch cannot be observed here",
+					wtGit(t, wtNewRepo(t, wtOpts{}), "version"), c.event)
+			}
+			if fires(t, c, worktreeFlags()) {
+				t.Errorf("a configured %s hook ran although worktreeFlags() switches the event off", c.event)
+			}
+		})
+	}
 }
 
 // TestWorktreeCreateIgnoresGitEnvironment is design test 4: a hostile GIT_
@@ -1562,6 +1726,24 @@ func TestWorktreeRefusesConfiguredFilter(t *testing.T) {
 	t.Run("a hook command set by includeIf onbranch is seen in the new folder", func(t *testing.T) {
 		secondContext(t, "hook.y.command", "[hook \"y\"]\n\tcommand = echo hi\n")
 	})
+	// A filter in the main checkout's own config.worktree is copied to the new
+	// worktree at add time, but it is also read by the first check in the main
+	// checkout, so create is refused there, before any write (design note 3.4).
+	t.Run("a filter in the main checkout's config.worktree is refused before any write", func(t *testing.T) {
+		root := wtNewRepo(t, wtOpts{})
+		wtGit(t, root, "config", "extensions.worktreeConfig", "true")
+		wtWrite(t, filepath.Join(root, ".git", "config.worktree"), "[filter \"y\"]\n\tsmudge = cat\n")
+		if _, code := wtGitCode(root, "config", "--get", "filter.y.smudge"); code != 0 {
+			t.Fatalf("control: the main checkout does not see filter.y.smudge (exit %d): config.worktree is not read here", code)
+		}
+		rec := &wtRecorder{}
+		_, err := wtOpen(t, root, "t1", ModeCreateOrReuse, rec.seam())
+		wtCheck(t, err, CheckFilter)
+		wtAssertNothingCreated(t, root)
+		if n := wtWrites(rec.calls); n != 0 {
+			t.Errorf("%d write call(s) ran before the refusal", n)
+		}
+	})
 	t.Run("a filter set by config.worktree is seen in the new folder", func(t *testing.T) {
 		root := wtNewRepo(t, wtOpts{})
 		wtGit(t, root, "config", "extensions.worktreeConfig", "true")
@@ -1665,39 +1847,63 @@ func wtCheckHelperCall(c worktreeCall) error {
 // filtered environment; none of the forbidden forms appears; and the source holds one
 // place that starts git.
 func TestWorktreeEveryCallUsesTheHelper(t *testing.T) {
-	wtHermetic(t)
 	// A hostile environment: if a call went round the helper, git would see it.
-	t.Setenv("GIT_TRACE", filepath.Join(t.TempDir(), "trace.log"))
-	t.Setenv("GIT_DIR", filepath.Join(t.TempDir(), "nowhere"))
-	t.Setenv("GIT_CONFIG_COUNT", "1")
-	t.Setenv("GIT_CONFIG_KEY_0", "core.hooksPath")
-	t.Setenv("GIT_CONFIG_VALUE_0", t.TempDir())
-	t.Setenv("GIT_ASKPASS", "/bin/false")
+	// wtNewRepo calls wtHermetic, which unsets every GIT_ variable, so the hostile
+	// ones are set again right before each OpenWorktree, after every setup call.
+	// The hermetic config files (GIT_CONFIG_GLOBAL and GIT_CONFIG_SYSTEM) stay as
+	// wtHermetic set them, and the hostile set does not touch them.
+	trace := filepath.Join(t.TempDir(), "trace.log")
+	nowhere := filepath.Join(t.TempDir(), "nowhere")
+	hooks := t.TempDir()
+	hostile := func() {
+		t.Helper()
+		t.Setenv("GIT_TRACE", trace)
+		t.Setenv("GIT_DIR", nowhere)
+		t.Setenv("GIT_CONFIG_COUNT", "1")
+		t.Setenv("GIT_CONFIG_KEY_0", "core.hooksPath")
+		t.Setenv("GIT_CONFIG_VALUE_0", hooks)
+		t.Setenv("GIT_ASKPASS", "/bin/false")
+		for _, name := range []string{"GIT_DIR", "GIT_TRACE", "GIT_CONFIG_COUNT", "GIT_ASKPASS", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"} {
+			if os.Getenv(name) == "" {
+				t.Fatalf("%s is not set at the call: the hostile environment is not in force", name)
+			}
+		}
+	}
 
 	rec := &wtRecorder{}
+	// open runs OpenWorktree with the hostile environment in force and the call recorded.
+	open := func(root, name string, mode WorktreeMode) error {
+		t.Helper()
+		hostile()
+		_, err := wtOpen(t, root, name, mode, rec.seam())
+		return err
+	}
 	root := wtNewRepo(t, wtOpts{})
 	// create, then reuse
-	if _, err := wtOpen(t, root, "t1", ModeCreateOrReuse, rec.seam()); err != nil {
+	if err := open(root, "t1", ModeCreateOrReuse); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := wtOpen(t, root, "t1", ModeCreateOrReuse, rec.seam()); err != nil {
+	if err := open(root, "t1", ModeCreateOrReuse); err != nil {
 		t.Fatal(err)
 	}
 	// refusal paths
 	wtGit(t, root, "branch", "kirsch/t3")
-	_, _ = wtOpen(t, root, "t3", ModeCreateOrReuse, rec.seam())
-	_, _ = wtOpen(t, root, "t4", ModeReuseOnly, rec.seam())
+	_ = open(root, "t3", ModeCreateOrReuse)
+	_ = open(root, "t4", ModeReuseOnly)
 	wtGit(t, root, "config", "filter.x.smudge", "cat")
-	_, _ = wtOpen(t, root, "t5", ModeCreateOrReuse, rec.seam())
+	_ = open(root, "t5", ModeCreateOrReuse)
 	wtGit(t, root, "config", "--unset", "filter.x.smudge")
 	wtGit(t, root, "config", "remote.o.promisor", "true")
-	_, _ = wtOpen(t, root, "t6", ModeCreateOrReuse, rec.seam())
+	_ = open(root, "t6", ModeCreateOrReuse)
 	wtGit(t, root, "config", "--unset", "remote.o.promisor")
-	bare := wtNewRepo(t, wtOpts{noIgnore: true})
-	_, _ = wtOpen(t, bare, "t1", ModeCreateOrReuse, rec.seam())
-	empty := wtNewRepo(t, wtOpts{noCommit: true})
-	_, _ = wtOpen(t, empty, "t1", ModeCreateOrReuse, rec.seam())
-	_, _ = wtOpen(t, filepath.Join(root, "sub"), "t1", ModeCreateOrReuse, rec.seam())
+	notIgnoredRepo := wtNewRepo(t, wtOpts{noIgnore: true})
+	_ = open(notIgnoredRepo, "t1", ModeCreateOrReuse)
+	emptyRepo := wtNewRepo(t, wtOpts{noCommit: true})
+	_ = open(emptyRepo, "t1", ModeCreateOrReuse)
+	_ = open(filepath.Join(root, "sub"), "t1", ModeCreateOrReuse)
+	if _, err := os.Stat(trace); err == nil {
+		t.Error("GIT_TRACE wrote its file: a call went round the helper's environment filter")
+	}
 
 	if len(rec.calls) < 40 {
 		t.Fatalf("only %d calls were recorded; the scenarios did not run", len(rec.calls))

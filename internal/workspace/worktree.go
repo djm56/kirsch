@@ -23,6 +23,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -275,7 +276,27 @@ type worktreeSeam struct {
 type worktreeRunner struct {
 	ctx  context.Context
 	seam *worktreeSeam
+	// known are the paths of this repository that cleanGitMessage replaces as
+	// whole strings: filled in as the start learns them (learn).
+	known []string
 }
+
+// learn records paths for cleanGitMessage, each as given and, when it resolves,
+// in its symlink-resolved form, since git may print either.
+func (r *worktreeRunner) learn(paths ...string) {
+	for _, p := range paths {
+		if p == "" {
+			continue
+		}
+		r.known = append(r.known, p)
+		if resolved, err := filepath.EvalSymlinks(p); err == nil && resolved != p {
+			r.known = append(r.known, resolved)
+		}
+	}
+}
+
+// clean is cleanGitMessage with the paths this start knows.
+func (r *worktreeRunner) clean(s string) string { return cleanGitMessage(s, r.known...) }
 
 // gitOut is the result of a git call that ran to an exit status.
 type gitOut struct {
@@ -350,7 +371,7 @@ func (r *worktreeRunner) run(dir string, pins []string, args ...string) (gitOut,
 		out.code = exit.ExitCode()
 		return out, nil
 	default:
-		return out, &WorktreeError{Check: CheckGit, Msg: "could not run git " + subcommandOf(args) + ": " + cleanGitMessage(err.Error()), Err: err}
+		return out, &WorktreeError{Check: CheckGit, Msg: "could not run git " + subcommandOf(args) + ": " + r.clean(err.Error()), Err: err}
 	}
 }
 
@@ -366,10 +387,28 @@ func subcommandOf(args []string) string {
 }
 
 // cleanGitMessage makes git's own error text fit for one line of a refusal: the
-// first non-empty line, control characters and escapes removed (textsafe), every
-// absolute path replaced by "<path>" so the message never names another
-// repository's location, and at most maxGitNoteRunes runes.
-func cleanGitMessage(s string) string {
+// first non-empty line, control characters and escapes removed (textsafe), paths
+// replaced by "<path>", and at most maxGitNoteRunes runes.
+//
+// Paths go in two passes. First each string of known (the paths this call knows
+// about: the main root, the worktree, the git directories, in any spelling) is
+// replaced as a whole, longest first, so a folder name with a space in it goes
+// whole and nothing of it reaches the message. Then every whitespace-separated
+// field that is an absolute path is replaced; that pass cannot see where a path
+// that holds a space ends, so such a path that is not in known can leak its later
+// part (design note section 8 states this limit).
+func cleanGitMessage(s string, known ...string) string {
+	paths := make([]string, 0, len(known))
+	for _, p := range known {
+		// A bare separator or a single character would shred every message.
+		if len(p) > 1 && p != string(filepath.Separator) {
+			paths = append(paths, p)
+		}
+	}
+	sort.SliceStable(paths, func(i, j int) bool { return len(paths[i]) > len(paths[j]) })
+	for _, p := range paths {
+		s = strings.ReplaceAll(s, p, "<path>")
+	}
 	line := ""
 	for _, l := range strings.Split(s, "\n") {
 		if l = strings.TrimSpace(l); l != "" {
@@ -392,8 +431,8 @@ func cleanGitMessage(s string) string {
 
 // gitFailed is the refusal for a git call that exited with a status the caller did
 // not expect.
-func gitFailed(args []string, out gitOut) *WorktreeError {
-	msg := cleanGitMessage(out.stderr)
+func (r *worktreeRunner) gitFailed(args []string, out gitOut) *WorktreeError {
+	msg := r.clean(out.stderr)
 	if msg == "" {
 		msg = fmt.Sprintf("exit status %d", out.code)
 	}
@@ -407,7 +446,7 @@ func (r *worktreeRunner) ok(dir string, pins []string, args ...string) (string, 
 		return "", err
 	}
 	if out.code != 0 {
-		return "", gitFailed(args, out)
+		return "", r.gitFailed(args, out)
 	}
 	return out.stdout, nil
 }
@@ -469,7 +508,9 @@ type worktreeMain struct {
 // clone; refuses a path git does not ignore; and never uses -B, reset --hard,
 // remove, prune, unlock or --force. When a create fails after git registered the
 // worktree, the half-made worktree is left in place and the error says so; the
-// next start refuses it as incomplete.
+// next start refuses it as incomplete. When the worktree add call itself fails,
+// the error says the branch (and perhaps a registration) may remain, since git
+// makes the branch first; nothing is removed.
 //
 // It writes: the folders .kirsch and .kirsch/worktrees (mode 0755) when absent,
 // the branch, the worktree registration, and the worktree's files and index. It
@@ -507,6 +548,7 @@ func openWorktree(ctx context.Context, main *Workspace, name string, mode Worktr
 	if main == nil || !main.IsGit {
 		return nil, refuse(CheckNotRepository, "the folder is not inside a git repository work tree")
 	}
+	r.learn(main.Root, main.CanonicalRoot)
 	m, err := r.checkMain(main)
 	if err != nil {
 		return nil, err
@@ -518,6 +560,7 @@ func openWorktree(ctx context.Context, main *Workspace, name string, mode Worktr
 	path := filepath.Join(m.canon, ".kirsch", "worktrees", name)
 	rel := worktreeRelDir + "/" + name
 	info := worktreeInfo{name: name, branch: worktreeBranchNS + name, path: path, rel: rel}
+	r.learn(m.canon, path)
 
 	_, statErr := os.Lstat(path)
 	switch {
@@ -526,7 +569,7 @@ func openWorktree(ctx context.Context, main *Workspace, name string, mode Worktr
 	case statErr == nil:
 		return r.reuse(m, info)
 	case !errors.Is(statErr, os.ErrNotExist):
-		return nil, refuse(CheckKirschFolder, "cannot read %s: %s", rel, cleanGitMessage(statErr.Error()))
+		return nil, refuse(CheckKirschFolder, "cannot read %s: %s", rel, r.clean(statErr.Error()))
 	case mode == ModeReuseOnly:
 		return nil, refuse(CheckMissing, "worktree %s does not exist; create it with kirsch --worktree %s", name, name)
 	}
@@ -569,13 +612,14 @@ func (r *worktreeRunner) checkMain(main *Workspace) (*worktreeMain, error) {
 	if perr != nil {
 		return nil, refuse(CheckGit, "git rev-parse printed an unexpected answer for the git directories")
 	}
+	r.learn(gitDir, common)
 	if same, serr := sameFile(gitDir, common); serr != nil || !same {
 		return nil, refuse(CheckLinkedWorktree, "this is a linked worktree; run it from the main checkout")
 	}
 
 	canon, err := filepath.EvalSymlinks(root)
 	if err != nil {
-		return nil, refuse(CheckNotTopLevel, "cannot resolve the workspace root: %s", cleanGitMessage(err.Error()))
+		return nil, refuse(CheckNotTopLevel, "cannot resolve the workspace root: %s", r.clean(err.Error()))
 	}
 	return &worktreeMain{root: root, canon: canon, common: common}, nil
 }
@@ -590,7 +634,7 @@ func checkKirschFolders(canon string) error {
 			return nil // the second cannot exist when the first does not
 		}
 		if err != nil {
-			return refuse(CheckKirschFolder, "cannot read %s: %s", relTo(canon, p), cleanGitMessage(err.Error()))
+			return refuse(CheckKirschFolder, "cannot read %s: %s", relTo(canon, p), cleanGitMessage(err.Error(), canon))
 		}
 		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
 			return refuse(CheckKirschFolder, "%s is not a real folder (a link or a file); Kirsch does not follow it; remove or rename it", relTo(canon, p))
@@ -614,12 +658,12 @@ func ensureRealDir(canon, p string) error {
 	fi, err := os.Lstat(p)
 	if errors.Is(err, os.ErrNotExist) {
 		if merr := os.Mkdir(p, 0o755); merr != nil && !errors.Is(merr, os.ErrExist) { // #nosec G301 -- project folders are 0755 by design
-			return refuse(CheckKirschFolder, "cannot create %s: %s", relTo(canon, p), cleanGitMessage(merr.Error()))
+			return refuse(CheckKirschFolder, "cannot create %s: %s", relTo(canon, p), cleanGitMessage(merr.Error(), canon))
 		}
 		fi, err = os.Lstat(p)
 	}
 	if err != nil {
-		return refuse(CheckKirschFolder, "cannot read %s: %s", relTo(canon, p), cleanGitMessage(err.Error()))
+		return refuse(CheckKirschFolder, "cannot read %s: %s", relTo(canon, p), cleanGitMessage(err.Error(), canon))
 	}
 	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
 		return refuse(CheckKirschFolder, "%s is not a real folder (a link or a file); Kirsch does not follow it", relTo(canon, p))
@@ -648,7 +692,7 @@ func (r *worktreeRunner) configEntries(dir, pattern string) ([]string, error) {
 	case 1:
 		return nil, nil
 	}
-	return nil, gitFailed(args, out)
+	return nil, r.gitFailed(args, out)
 }
 
 // checkFilters is 3.4, run with -C dir: create refuses when a smudge or process
@@ -691,7 +735,7 @@ func (r *worktreeRunner) checkNotPartialClone(dir string) error {
 		return refuse(CheckPartialClone, "the repository is a partial clone (extensions.partialclone is set); creating a worktree would fetch missing files; make it by hand")
 	case 1:
 	default:
-		return gitFailed(args, out)
+		return r.gitFailed(args, out)
 	}
 	promisors, err := r.configEntries(dir, `^remote[.].*[.]promisor$`)
 	if err != nil {
@@ -720,7 +764,7 @@ func (r *worktreeRunner) checkIgnored(root string, info worktreeInfo) error {
 		return refuse(CheckNotIgnored, "git does not ignore %s, so the main checkout would list the worktree as a nested repository; "+
 			"add the line /.kirsch/worktrees/ to .gitignore or to the repository's info/exclude, then run it again", info.rel)
 	}
-	return gitFailed(args, out)
+	return r.gitFailed(args, out)
 }
 
 // countDirty reads `status --porcelain` in the main checkout through the helper
@@ -759,6 +803,24 @@ func leftBehind(err error, info worktreeInfo) error {
 	copied := *we
 	copied.Msg += fmt.Sprintf("; the worktree %s was registered and left in place (the next start refuses it as incomplete; "+
 		"remove it with git worktree remove %s and delete the branch %s)", info.rel, info.rel, info.branch)
+	return &copied
+}
+
+// addMayHaveLeft appends to a refusal of the worktree add call itself what that
+// failure may leave. The call makes the branch before it builds the worktree, and
+// a kill after the wait delay can stop it with a registration written, so it is
+// not known which of the two exist. The message names both as possible, and says
+// Kirsch removed nothing, so the next start's "branch already exists" has a cause
+// the operator was told about. It runs no clean-up and no check of its own.
+func addMayHaveLeft(err error, info worktreeInfo) error {
+	var we *WorktreeError
+	if !errors.As(err, &we) {
+		return err
+	}
+	copied := *we
+	copied.Msg += fmt.Sprintf("; git may have made the branch %s (and a registration for %s) before it failed, and Kirsch removed nothing: "+
+		"check git branch --list %s and git worktree list, and remove what is left by hand before starting again",
+		info.branch, info.rel, info.branch)
 	return &copied
 }
 
@@ -814,7 +876,7 @@ func (r *worktreeRunner) create(m *worktreeMain, info worktreeInfo) (*WorktreeRe
 	// Step 2: the call that registers the worktree. From here a half-made
 	// worktree is possible, so every later failure says what it leaves.
 	if _, err := r.ok(root, nil, "worktree", "add", "--quiet", "--no-checkout", "-b", info.branch, info.path, base); err != nil {
-		return nil, err
+		return nil, addMayHaveLeft(err, info)
 	}
 	if err := r.stepSeam("registered", info.path); err != nil {
 		return nil, leftBehind(err, info)
@@ -852,7 +914,7 @@ func (r *worktreeRunner) create(m *worktreeMain, info worktreeInfo) (*WorktreeRe
 
 	ws, err := newWorkspace(info.path, true)
 	if err != nil {
-		return nil, leftBehind(refuse(CheckIdentity, "%s", cleanGitMessage(err.Error())), info)
+		return nil, leftBehind(refuse(CheckIdentity, "%s", r.clean(err.Error())), info)
 	}
 	return &WorktreeResult{
 		Name: info.name, Branch: info.branch, RelPath: info.rel, Path: info.path,
@@ -881,7 +943,7 @@ func (r *worktreeRunner) checkNotRegistered(root string, info worktreeInfo) erro
 		return err
 	}
 	for _, e := range entries {
-		if filepath.Clean(e.path) == info.path {
+		if samePath(e.path, info.path) {
 			return refuse(CheckState, "git still lists a worktree at %s whose folder is gone; run git worktree prune, then try again", info.rel)
 		}
 	}
@@ -947,6 +1009,7 @@ func (r *worktreeRunner) checkPointer(m *worktreeMain, path string, bad func(str
 	if perr != nil {
 		return "", bad("git printed an unexpected answer for its directories")
 	}
+	r.learn(gitDir, common)
 	if same, serr := sameFile(common, m.common); serr != nil || !same {
 		return "", bad("its common git directory is another repository's")
 	}
@@ -1080,7 +1143,7 @@ func (r *worktreeRunner) reuse(m *worktreeMain, info worktreeInfo) (*WorktreeRes
 	}
 	ws, werr := newWorkspace(info.path, true)
 	if werr != nil {
-		return nil, refuse(CheckIdentity, "%s", cleanGitMessage(werr.Error()))
+		return nil, refuse(CheckIdentity, "%s", r.clean(werr.Error()))
 	}
 	return &WorktreeResult{
 		Name: info.name, Branch: info.branch, RelPath: info.rel, Path: info.path,
