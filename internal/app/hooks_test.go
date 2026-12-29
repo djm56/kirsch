@@ -422,6 +422,9 @@ func TestHeadlessApprovalOriginIsDeciderNeverManual(t *testing.T) {
 				t.Fatal(err)
 			}
 
+			// The App approves only what its file allows; the stub frontend's
+			// Source is what this test pins, so the file must allow both calls.
+			setAllowFile(t, e.App, "[commands]\nallow = [\"echo *\"]\n[patches]\nlevel = \"all\"\npaths = [\"**\"]\n")
 			if res := e.runCommandCall(context.Background(), "echo", "hi"); !res.OK {
 				t.Fatalf("command failed: %s", res.Content)
 			}

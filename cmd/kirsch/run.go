@@ -23,8 +23,9 @@ package main
 // 129, 130 and 143 interrupted by SIGHUP, SIGINT or SIGTERM. Their precedence is
 // in run_driver.go (drive) and run_observe.go (exitCodeFor).
 //
-// Until the approval policy file exists (m8-d3), every approval request is denied
-// by the frontend, so a task that needs a patch or a command ends with exit 4.
+// Until `--approve` (m8-d3 step C) gives a run an approval policy file, every
+// approval request is denied, so a task that needs a patch or a command ends with
+// exit 4.
 
 import (
 	"errors"

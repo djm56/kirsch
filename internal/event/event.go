@@ -268,11 +268,25 @@ type AssistantText struct {
 }
 
 // ApprovalDenied records that a headless frontend refused an
-// ApprovalRequested without asking anyone. ID is the request's ID and Reason
-// says why. It is written after the request it answers, so a consumer reads a
-// request and then its denial.
+// ApprovalRequested without asking anyone. ID is the request's ID, Source says
+// who refused it (the value of an ApprovalSource: "policy-file" or "decider")
+// and Reason says why. It is written after the request it answers, so a
+// consumer reads a request and then its answer.
 type ApprovalDenied struct {
 	ID     int64  `json:"id"`
+	Source string `json:"source"`
+	Reason string `json:"reason"`
+}
+
+// ApprovalGranted records that a headless frontend approved an
+// ApprovalRequested once, without asking anyone: the counterpart of
+// ApprovalDenied, so a consumer reads every request followed by exactly one
+// answer line. ID is the request's ID, Source says who approved it (the value
+// of an ApprovalSource) and Reason says why. A frontend writes it only after the
+// line is queued, and an approval whose line cannot be queued is denied instead.
+type ApprovalGranted struct {
+	ID     int64  `json:"id"`
+	Source string `json:"source"`
 	Reason string `json:"reason"`
 }
 

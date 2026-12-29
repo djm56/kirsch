@@ -144,6 +144,23 @@ func wantCommand(t *testing.T, d *FileDecider, cwd, line string, allow bool, rea
 	}
 }
 
+// wantArgv is wantCommand for an argv given as it is, for a word that holds a
+// space, a tab or a newline and so cannot be written as a split line.
+func wantArgv(t *testing.T, d *FileDecider, cwd string, argv []string, allow bool, reasonPart string) {
+	t.Helper()
+	got := d.Command(cwd, argv)
+	if got.Allow != allow {
+		t.Errorf("cwd %q %q: Allow = %v (%s), want %v", cwd, argv, got.Allow, got.Reason, allow)
+		return
+	}
+	if got.Reason == "" {
+		t.Errorf("cwd %q %q: empty reason", cwd, argv)
+	}
+	if !allow && !strings.Contains(got.Reason, reasonPart) {
+		t.Errorf("cwd %q %q: reason %q lacks %q", cwd, argv, got.Reason, reasonPart)
+	}
+}
+
 // ── ParseFile ───────────────────────────────────────────────────────────────
 
 // TestParseFileRefuses: every refusal, fail-closed rows first, each naming its
@@ -616,10 +633,48 @@ func TestCommandPathsDenyDotDot(t *testing.T) {
 	for _, cwd := range []string{"a/..", "..", "../x", "a/../b"} {
 		wantCommand(t, d, cwd, "ls other", false, `".." part`)
 	}
-	// A ".." with text after it in the same piece, and a piece of dots alone,
-	// is not a folder above.
-	for _, line := range []string{"go test ...", "go test ./...", "echo ...", "git log HEAD~5..HEAD", "echo a..b", "cat a..b/c", "echo -a..b", "ls ...."} {
+	// S1 of review 5-s2: each of the four separators ends a piece, so a ".."
+	// before it is a piece of its own.
+	for _, line := range []string{"tool -C..:x", "tool -x..=y", "tool -x..@y", "tool -x..,y"} {
+		wantCommand(t, d, ".", line, false, `".." part`)
+	}
+	// W1 of review 5-s2: a ".." followed by any other byte ends its piece too. A
+	// space, a tab, a newline, ";", "|", "+", "&" and ")" are the bytes the
+	// review named, none a cut before; each is a word a program may split.
+	for _, argv := range [][]string{
+		{"go", "build", "-ldflags=-s -L.. -lz"},
+		{"make", "VPATH=.. src"},
+		{"cmake", "-DCMAKE_PREFIX_PATH=..;x"},
+		{"tool", "+cd ..|w ws/secrets/k"},
+		{"tool", "a..\tb"},
+		{"tool", "a..\nb"},
+		{"tool", "a..;b"},
+		{"tool", "a..|b"},
+		{"tool", "a..+b"},
+		{"tool", "a..&b"},
+		{"tool", "a..)b"},
+		{"tool", "(a..)"},
+		{"tool", "a..\"b"},
+		{"tool", "a..'b"},
+		{"tool", "a..$b"},
+		{"tool", "a..\\b"},
+		{"tool", "a..\xc3\xa9"}, // a byte of 0x80 or more cuts as well
+	} {
+		wantArgv(t, d, ".", argv, false, `".." part`)
+	}
+	// The review's own first example also holds `-extld`, which the code-running
+	// list denies first, so its reason is that one; the line above it is the same
+	// shape with the `..` rule as the only denial.
+	wantArgv(t, d, ".", []string{"go", "build", "-ldflags=-extldflags -L.. -lz"}, false, "runs a program")
+	// A ".." with piece bytes after it in the same piece, and a piece of dots
+	// alone, is not a folder above.
+	for _, line := range []string{"go test ...", "go test ./...", "echo ...", "git log HEAD~5..HEAD", "echo a..b", "cat a..b/c", "echo -a..b", "ls ....", "echo a.._b", "echo a..-b", "echo a..~b"} {
 		wantCommand(t, d, ".", line, true, "")
+	}
+	// The piece rule is pinned from both sides: the same piece bytes that stay
+	// inside a piece approve, and the one cut each separator makes denies.
+	for _, b := range "abzAZ09._~-" {
+		wantCommand(t, d, ".", "echo a.."+string(b)+"z", true, "")
 	}
 
 	// With no paths_deny entry this rule does not apply.
@@ -627,6 +682,51 @@ func TestCommandPathsDenyDotDot(t *testing.T) {
 	wantCommand(t, plain, ".", "ls ..", true, "")
 	wantCommand(t, plain, ".", "cat a/../b", true, "")
 	wantCommand(t, plain, "a/..", "cat a/../b", true, "")
+}
+
+// TestCommandPathsDenyPercentAndFileURL (W2 of review 5-s2): while paths_deny is
+// set, a word that holds a percent escape and a part that starts with "file:"
+// are denied, because a URL reader decodes the first and opens the second:
+// `curl file:///work/proj/ws/%73ecrets/key` reaches `secrets/key` with no glob
+// matching the text, and `%2e%2e` reaches the parent folder.
+func TestCommandPathsDenyPercentAndFileURL(t *testing.T) {
+	d := pathsDecider(t, []string{"secrets/**"}, fakeFS{})
+	for _, line := range []string{
+		"curl file:///work/proj/ws/%73ecrets/key",
+		"curl file:///work/proj/ws/docs/%2e%2e/%73ecrets/key",
+		"curl file:///real/proj/ws/%2E%2E/x",
+		"curl %73ecrets/key", "echo %2e", "echo %2E", "echo a%41", "echo %00", "echo %ff", "echo %Fa",
+		"echo 100%25", "echo x%61y",
+	} {
+		wantCommand(t, d, ".", line, false, "percent-encoded")
+	}
+	for _, line := range []string{
+		"curl file:///work/proj/ws/docs/a", "curl FILE:///work/proj/ws/docs/a", "curl File:x", "echo file:",
+		"tool --url=file:///work/proj/ws/docs/a", "tool -ofile:x", "tool x:file:y", "tool @file:x",
+		"tool a,file:x", "tool --url=FILE:x",
+	} {
+		wantCommand(t, d, ".", line, false, `"file:" URL`)
+	}
+	// What is not a percent escape or a file: part still approves: a "%" with
+	// fewer than two hex digits after it, a non-hex digit among them, and "file"
+	// without the colon or not at the start of a part.
+	for _, line := range []string{
+		"echo 100%", "echo %", "echo %1", "echo %z1", "echo %1z", "echo %%", "echo %g1", "echo 5%x",
+		"git log --format=%H", "echo file", "echo xfile:y", "echo profile:y", "echo fil:e", "echo filex:",
+	} {
+		wantCommand(t, d, ".", line, true, "")
+	}
+	// The cost, pinned: a git placeholder of two hex letters is a percent escape.
+	wantCommand(t, d, ".", "git log --format=%ad", false, "percent-encoded")
+	wantCommand(t, d, ".", "git log --format=%ae", false, "percent-encoded")
+	// The rule is for words only: a working folder is a path read from the disk
+	// as written, and no program decodes it.
+	wantCommand(t, d, "a%73b", "echo x", true, "")
+	// With no paths_deny entry neither rule applies.
+	plain := newDecider(t, build(nil, []string{"curl *", "echo *"}, nil, ""), fakeFS{}.env())
+	for _, line := range []string{"curl %73ecrets/key", "curl file:///x", "echo %2e"} {
+		wantCommand(t, plain, ".", line, true, "")
+	}
 }
 
 // TestCommandPathsDenyLiteralAllow: the rule covers every word, whatever allows
@@ -1877,6 +1977,24 @@ func FuzzCommand(f *testing.F) {
 		f.Fatalf("setup: %v", err)
 	}
 	d := file.Decider(fakeFS{links: map[string]string{"alias": "secrets"}}.env())
+	// approvedSeeds are commands the decider must approve. They are in the corpus
+	// so that the invariant below, which runs only on an approved command, runs
+	// under plain go test, and the loop after the corpus proves each one is
+	// approved: a seed that a later rule starts to deny would otherwise leave the
+	// invariant with nothing to check, and nothing would say so (W3 of review
+	// 5-s2).
+	approvedSeeds := [][2]string{
+		{"cat\x00if=/work/proj/ws/docs/a", "."},
+		{"ls\x00-Wl,/real/proj/ws/docs", "."},
+		{"ls\x00-cC/work/proj/ws/docs", "."},
+		{"ls\x00a,/work/proj/ws/docs", "."},
+		{"ls\x00--/work/proj/ws/docs", "."},
+	}
+	for _, s := range approvedSeeds {
+		if got := d.decideCommand(s[1], strings.Split(s[0], "\x00")); !got.Allow {
+			f.Fatalf("the approved seed %q is not approved: %s", s[0], got.Reason)
+		}
+	}
 	for _, s := range [][2]string{
 		{"git\x00push\x00origin", "."},
 		{"git\x00status", "."},
@@ -1901,19 +2019,15 @@ func FuzzCommand(f *testing.F) {
 		{"ls\x00-cC/work/proj", "."},
 		{"ls\x00-Wl,/work/proj/ws/secrets", "."},
 		{"go\x00env\x00-w=true\x00GOFLAGS=x", "."},
-		// Approved commands holding absolute parts, so that the invariant
-		// below runs under plain go test (W2 of review 5-s2).
-		{"cat\x00if=/work/proj/ws/docs/a", "."},
-		{"ls\x00-Wl,/real/proj/ws/docs", "."},
-		{"ls\x00-cC/work/proj/ws/docs", "."},
-		{"ls\x00a,/work/proj/ws/docs", "."},
-		{"ls\x00--/work/proj/ws/docs", "."},
 		// Denied only through the "," separator and the cluster rule: if either
 		// were dropped from wordParts, these would be approved, and the
 		// invariant's own extraction would fail them.
 		{"ls\x00a,/work/proj", "."},
 		{"ls\x00-cC/etc", "."},
 	} {
+		f.Add(s[0], s[1])
+	}
+	for _, s := range approvedSeeds {
 		f.Add(s[0], s[1])
 	}
 	// byteExact is the placement rule restated independently of placeAbs: an

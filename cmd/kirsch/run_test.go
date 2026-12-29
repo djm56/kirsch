@@ -86,9 +86,9 @@ func TestObserverCountsOnlySeenDenials(t *testing.T) {
 	h := newHarness(t, 0)
 	o := h.obs
 	o.Send(event.ApprovalRequested{ID: 1})
-	o.Decide(event.ApprovalRequested{ID: 1})
-	o.Decide(event.ApprovalRequested{ID: 1}) // repeated: an orphan now
-	o.Decide(event.ApprovalRequested{ID: 2}) // never seen
+	o.Decide(event.ApprovalRequested{ID: 1}, event.ApprovalDecision{})
+	o.Decide(event.ApprovalRequested{ID: 1}, event.ApprovalDecision{}) // repeated: an orphan now
+	o.Decide(event.ApprovalRequested{ID: 2}, event.ApprovalDecision{}) // never seen
 	if got := o.Outcome().Denied; got != 1 {
 		t.Errorf("Denied = %d, want 1", got)
 	}
@@ -105,7 +105,7 @@ func TestObserverRace(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			o.Send(event.ApprovalRequested{ID: id})
-			o.Decide(event.ApprovalRequested{ID: id})
+			o.Decide(event.ApprovalRequested{ID: id}, event.ApprovalDecision{})
 			_ = o.Outcome()
 		}()
 	}

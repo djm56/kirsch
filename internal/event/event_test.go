@@ -38,6 +38,7 @@ var all = []any{
 	StatusWarning{},
 	AssistantText{},
 	ApprovalDenied{},
+	ApprovalGranted{},
 	SessionStarted{},
 	SessionEnded{},
 	Activity{},
@@ -123,8 +124,8 @@ func TestAllIsComplete(t *testing.T) {
 			t.Errorf("the test's list names %s, which the package does not declare", n)
 		}
 	}
-	if len(declared) != 27 {
-		t.Errorf("package declares %d exported struct types, want 27 (20 moved, 7 new)", len(declared))
+	if len(declared) != 28 {
+		t.Errorf("package declares %d exported struct types, want 28 (20 moved, 8 new, ApprovalGranted of m8-d3 the latest)", len(declared))
 	}
 }
 
@@ -267,6 +268,29 @@ func TestDocBlocksStartWithTheName(t *testing.T) {
 	}
 	if !hasPkgDoc {
 		t.Error(`package event has no doc comment starting "Package event "`)
+	}
+}
+
+// TestApprovalDecisionZeroIsDenial: the zero ApprovalDecision, the answer a caller
+// that computed nothing hands Decide, is a denial with no source and no reason,
+// and it is not the zero value of any approving verdict. ApprovalDecision stays a
+// seam type, with no json tags: the lines are ApprovalDenied and ApprovalGranted.
+func TestApprovalDecisionZeroIsDenial(t *testing.T) {
+	var z ApprovalDecision
+	if z != (ApprovalDecision{Verdict: ApprovalDeny}) || z.Source != "" || z.Reason != "" {
+		t.Errorf("the zero ApprovalDecision = %+v, want a denial with no source and no reason", z)
+	}
+	if z.Verdict == ApprovalOnce || z.Verdict == ApprovalSession {
+		t.Error("the zero verdict approves")
+	}
+	rt := reflect.TypeOf(z)
+	for i := 0; i < rt.NumField(); i++ {
+		if tag := rt.Field(i).Tag.Get("json"); tag != "" {
+			t.Errorf("ApprovalDecision.%s has json tag %q; it is a seam type, not a line", rt.Field(i).Name, tag)
+		}
+	}
+	if !seamTypes["ApprovalDecision"] {
+		t.Error("ApprovalDecision is not a seam type")
 	}
 }
 

@@ -72,6 +72,35 @@ type Approver interface {
 	// Resolve is called from the TUI's Update and must never block.
 	// It records the decision and unblocks a pending Request.
 	Resolve(id int64, decision policy.Decision)
+
+	// Refused tells the approver that a tool refused something by policy before
+	// it asked for an approval: a command a deny entry matches, a working folder
+	// or a patch path the workspace refuses (its denylist or its containment). No
+	// request exists for it, so nothing else records it. kind is "command" or
+	// "patch" and reason is the tool's own text. It must never block and has no
+	// result. An approver that counts refusals (the App, when an approval policy
+	// file is loaded) counts this one; any other ignores it.
+	Refused(kind, reason string)
+}
+
+// refused tells a, when it is not nil, about a policy refusal made before
+// approval was asked (Approver.Refused). A nil approver is allowed, since a
+// refusal path must not panic on a tool built without one.
+func refused(a Approver, kind, reason string) {
+	if a != nil {
+		a.Refused(kind, reason)
+	}
+}
+
+// refusedByWorkspace is refused for the failure res that resolve returned: it
+// reports it only when the workspace refused the path by policy (the denylist,
+// containment, a link out: KindWorkspaceViolation). A malformed path
+// (KindToolInputInvalid: empty, absolute) is a mistake in the call, not a
+// refusal, and reports nothing, as does a result that is not a failure.
+func refusedByWorkspace(a Approver, kind string, res Result) {
+	if res.Error != nil && res.Error.Kind == KindWorkspaceViolation {
+		refused(a, kind, res.Error.Message)
+	}
 }
 
 // ApprovalRequest carries the information the approver needs to present to the user.
@@ -81,6 +110,10 @@ type ApprovalRequest struct {
 	Description string
 	Changes     []patch.FileChange
 	Argv        []string // Command argv for session grant; nil for patches
+	// Cwd is the working folder of a command, cleaned and relative to the
+	// workspace root ("." for the root), the folder run_command passes to the
+	// policy. It is empty for a patch.
+	Cwd string
 }
 
 type applyPatchInput struct {
@@ -139,6 +172,7 @@ func (t *ApplyPatch) Invoke(ctx context.Context, raw json.RawMessage) Result {
 		// Resolve the target path
 		abs, res, bad := resolve(t.WS, change.Path)
 		if bad {
+			refusedByWorkspace(t.Approver, "patch", res)
 			return res
 		}
 		resolvedChanges[i].Path = abs
@@ -147,6 +181,7 @@ func (t *ApplyPatch) Invoke(ctx context.Context, raw json.RawMessage) Result {
 		if change.OldPath != "" {
 			absOld, res, bad := resolve(t.WS, change.OldPath)
 			if bad {
+				refusedByWorkspace(t.Approver, "patch", res)
 				return res
 			}
 			resolvedChanges[i].OldPath = absOld

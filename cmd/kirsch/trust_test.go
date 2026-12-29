@@ -154,6 +154,7 @@ func (r *recordingApprover) Request(context.Context, tool.ApprovalRequest) polic
 	return policy.DecisionDeny
 }
 func (r *recordingApprover) Resolve(int64, policy.Decision) {}
+func (r *recordingApprover) Refused(string, string)         {}
 
 // runCommandAsks invokes run_command through a's registry with argv, after
 // swapping the tool's approver for a recording one. The tool, and so its policy,

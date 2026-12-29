@@ -1082,6 +1082,9 @@ func (d *FileDecider) folderReason(cwd string, budget *pathsBudget) string {
 // a candidate (wordParts), in every spelling, and the first failure denies:
 //
 //   - a word past pathsWordMaxBytes or pathsWordMaxSeparators;
+//   - a word that holds a percent escape (`%` and two hex digits), and a part
+//     that starts with "file:" in any case: a URL reader decodes the first and
+//     opens the second, so neither can be matched as written;
 //   - a ".." in the word or any part, as a component or glued after other text
 //     (hasGluedDotDot: `-cvC..`, `-xC../x`). Resolve and path.Clean cut a ".."
 //     as text before the disk is walked, so `alias/../key` would read as `key`
@@ -1105,7 +1108,20 @@ func (d *FileDecider) wordReason(cwd, w string, budget *pathsBudget) string {
 	if countPartSeparators(w) > pathsWordMaxSeparators {
 		return fmt.Sprintf(`%s holds more than %d of "=", ":", "@" and ",", which paths_deny does not read`, label, pathsWordMaxSeparators)
 	}
+	// A program that reads a URL decodes it, so a path written in percent
+	// escapes (`file:///work/proj/ws/%73ecrets/key`, `%2e%2e` for "..") reaches a
+	// folder no glob and no `..` test sees as written. No spelling of the word
+	// can be matched without decoding as that program would, so the word is
+	// denied (review 5-s2, W2).
+	if holdsPercentEscape(w) {
+		return label + " holds a percent-encoded byte, which paths_deny cannot read"
+	}
 	parts := wordParts(w)
+	for _, p := range parts {
+		if hasFileURLPrefix(p) {
+			return label + ` is or holds a "file:" URL, which paths_deny cannot read`
+		}
+	}
 	for _, p := range parts {
 		if hasGluedDotDot(p) {
 			return label + " has a \"..\" part, which paths_deny cannot place"
@@ -1249,23 +1265,36 @@ func hasDotDotPart(s string) bool {
 }
 
 // hasGluedDotDot reports whether w holds a ".." that a program may read as the
-// parent folder, glued to other text or not. w is cut into pieces at every "/"
-// and at every separator wordParts reads (`=`, `:`, `@`, `,`), and a piece
-// counts when it ends with ".." and is not made of dots alone. So it catches
-// "..", "../x", "a/..", "--dir=a/../..", and a ".." glued after any number
-// of flag letters ("-cvC..", "-xC../x", "-Wl,-L..,-lz"), where no reading of
-// the cluster can tell that the letters end before the dots. A piece of three
-// or more dots alone ("...", "./...") names a plain file and does not count,
-// and neither does ".." with text after it in the same piece ("a..b",
-// "HEAD~5..HEAD").
+// parent folder, glued to other text or not. w is cut into pieces at every byte
+// that is not an ASCII letter, a digit, ".", "_", "~" or "-" (isDotDotPieceByte),
+// and a piece counts when it ends with ".." and is not made of dots alone. So it
+// catches "..", "../x", "a/..", "--dir=a/../..", and a ".." glued after any
+// number of flag letters ("-cvC..", "-xC../x", "-Wl,-L..,-lz"), where no reading
+// of the cluster can tell that the letters end before the dots. It also catches
+// a ".." that a program reads from inside a longer value, which the cuts at "/",
+// "=", ":", "@" and "," alone missed: whatever follows it in the value, a space,
+// a tab, a newline, ";", "|", "+", "&", ")" or any other byte, ends the piece
+// (`-ldflags=-extldflags -L.. -lz`, `VPATH=.. src`, `+cd ..|w ws/secrets/k`).
+// A piece of three or more dots alone ("...", "./...") names a plain file and
+// does not count, and neither does ".." with piece bytes after it in the same
+// piece ("a..b", "HEAD~5..HEAD").
+//
+// Why the cut set is the complement of a short allow set and not a list of
+// separators: a list of the characters a program may treat as a break is never
+// complete (reviews 5-s2, W1), so every byte that is not plainly part of a name
+// or a flag ends the piece, and the rule errs toward denying. A byte of 0x80 or
+// more cuts as well.
 //
 // Cost: a false denial, while paths_deny is set, for a piece that only ends
-// with ".." as text: a git range open on the right ("HEAD~5..", "main..."),
-// and a file or folder name that ends with "..".
+// with ".." as text: a git range open on the right ("HEAD~5..", "main..."), a
+// file or folder name that ends with "..", and any word that holds a "..", an
+// ellipsis ("..." after a letter) or a run of dots at the end of a piece, as
+// prose does: a commit message "wait.. what" or "loading..." under `git commit
+// -m`. Each has a spelling that avoids the rule.
 func hasGluedDotDot(w string) bool {
 	start := 0
 	for i := 0; i <= len(w); i++ {
-		if i < len(w) && w[i] != '/' && !isPartSeparator(w[i]) {
+		if i < len(w) && isDotDotPieceByte(w[i]) {
 			continue
 		}
 		piece := w[start:i]
@@ -1275,6 +1304,40 @@ func hasGluedDotDot(w string) bool {
 		start = i + 1
 	}
 	return false
+}
+
+// holdsPercentEscape reports whether w holds a "%" followed by two hex digits,
+// the escape a URL reader decodes.
+func holdsPercentEscape(w string) bool {
+	for i := 0; i+2 < len(w); i++ {
+		if w[i] == '%' && isHexDigit(w[i+1]) && isHexDigit(w[i+2]) {
+			return true
+		}
+	}
+	return false
+}
+
+// isHexDigit reports whether b is an ASCII hex digit, either case.
+func isHexDigit(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+// hasFileURLPrefix reports whether the part p starts with "file:", in any case.
+// Parts come from wordParts, so a URL given as a flag value (`--url=file:///x`),
+// after another separator or after a `-X` prefix is read too.
+func hasFileURLPrefix(p string) bool {
+	return len(p) >= len("file:") && strings.EqualFold(p[:len("file:")], "file:")
+}
+
+// isDotDotPieceByte reports whether b stays inside a piece of hasGluedDotDot:
+// an ASCII letter or digit, ".", "_", "~" or "-". Every other byte, "/" and the
+// four part separators among them, ends the piece.
+func isDotDotPieceByte(b byte) bool {
+	switch {
+	case b >= 'a' && b <= 'z', b >= 'A' && b <= 'Z', b >= '0' && b <= '9':
+		return true
+	}
+	return b == '.' || b == '_' || b == '~' || b == '-'
 }
 
 // wordParts returns the parts of one argv element that can carry a path inside

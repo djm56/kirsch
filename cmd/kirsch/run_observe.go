@@ -199,21 +199,46 @@ func (o *observer) Emits(msg any) bool {
 	return o.inner.Emits(msg)
 }
 
-// Decide asks the inner frontend, and counts the answer when it is a denial of a
-// request Send saw. That is the rule jsonfe uses for writing an approval_denied
-// line (an ID it never saw is an orphan denial and writes none), so the count
-// equals the number of approval_denied lines.
-func (o *observer) Decide(req event.ApprovalRequested) event.ApprovalDecision {
-	d := o.inner.Decide(req)
+// Decide hands the App's answer to the inner frontend, says what came back, and
+// counts the result when it is a denial of a request Send saw. That is the rule
+// jsonfe uses for writing an approval_denied line (an ID it never saw is an
+// orphan denial and writes none), so the count equals the number of
+// approval_denied lines. A denial is any verdict other than ApprovalOnce, not
+// only ApprovalDeny: the App treats an unknown value as a denial, so it counts as
+// one here. The progress line follows the request's own line: "approval granted
+// (<source>)" or "approval denied (<source>): <reason>".
+func (o *observer) Decide(req event.ApprovalRequested, answer event.ApprovalDecision) event.ApprovalDecision {
+	d := o.inner.Decide(req, answer)
 	o.mu.Lock()
-	if _, seen := o.requests[req.ID]; seen {
+	_, seen := o.requests[req.ID]
+	if seen {
 		delete(o.requests, req.ID)
-		if d.Verdict == event.ApprovalDeny {
+		if d.Verdict != event.ApprovalOnce {
 			o.out.Denied++
 		}
 	}
 	o.mu.Unlock()
+	if seen {
+		src := string(d.Source)
+		if src == "" {
+			src = string(event.ApprovalSourceDecider)
+		}
+		if d.Verdict == event.ApprovalOnce {
+			o.say("approval granted (" + src + ")")
+		} else {
+			o.say("approval denied (" + src + "): " + d.Reason)
+		}
+	}
 	return d
+}
+
+// Refused says on the progress stream that a tool refused something by policy
+// before it asked for an approval (design 8.4): "approval refused (<source>):
+// <reason>". The App calls it, through an optional interface, only when an
+// approval file is loaded. The count is the App's (RefusedApprovals); this only
+// writes the line.
+func (o *observer) Refused(source, reason string) {
+	o.say("approval refused (" + source + "): " + reason)
 }
 
 // Outcome returns a copy of what has been observed so far.
@@ -232,7 +257,7 @@ func (o *observer) observe(msg any) {
 		o.mu.Lock()
 		o.requests[m.ID] = struct{}{}
 		o.mu.Unlock()
-		o.say("approval requested, denied by default: " + m.Description)
+		o.say("approval requested: " + m.Description)
 	case event.TurnComplete:
 		o.update(func(r *runOutcome) { r.Completed = true })
 	case event.TurnCancelled:

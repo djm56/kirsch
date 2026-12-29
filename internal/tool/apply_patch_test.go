@@ -25,6 +25,13 @@ type fakeApprover struct {
 	unblockChan chan struct{}
 	// panicOnRequest, if set to true, causes Request to panic.
 	panicOnRequest bool
+	// refusals records each Refused call as "kind: reason", in order.
+	refusals []string
+}
+
+// Refused records the refusal, for a test of what a tool reports before it asks.
+func (fa *fakeApprover) Refused(kind, reason string) {
+	fa.refusals = append(fa.refusals, kind+": "+reason)
 }
 
 func newFakeApprover(decision policy.Decision) *fakeApprover {
@@ -317,6 +324,8 @@ func (c cancellingApprover) Request(context.Context, ApprovalRequest) policy.Dec
 }
 
 func (cancellingApprover) Resolve(int64, policy.Decision) {}
+
+func (cancellingApprover) Refused(string, string) {}
 
 // TestApplyPatchCancelledAfterApprovalWritesNothing is the reader for W-2 of
 // the step 2d review at the tool layer. Entry point ApplyPatch.Invoke. The
