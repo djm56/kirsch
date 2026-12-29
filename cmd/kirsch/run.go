@@ -1,0 +1,380 @@
+package main
+
+// `kirsch run`: one task, no TUI.
+//
+//	kirsch run [--json] [--max-turns N] [--budget-usd X] [--agent P] [--model E/M]
+//	           [--task-file F] [--workspace W] [--offline] ["task"]
+//
+// The task is the one argument, or the contents of --task-file (- is stdin), or,
+// with neither, standard input. Exactly one of the three.
+//
+// Output. With --json, standard output carries only the event stream, one JSON
+// object per line (internal/jsonfe). Without it, standard output carries only the
+// final report, the text of the last "text" event, followed by a newline, so
+// `kirsch run "task" > report.md` holds the report and nothing else; one line per
+// notable event (tool started, notice, warning, error, a denied approval) and a
+// closing status line go to standard error, each prefixed "kirsch: ". The plain
+// form is chosen to be scriptable and is not a stable format; --json is the
+// contract. Neither form imports the TUI: the arch test keeps jsonfe clear of it.
+//
+// Exit codes: 0 done; 1 any other failure (usage, config, session start, a turn
+// that failed in a way no other code names, an output stream that failed or lost
+// lines); 2 max turns; 3 budget; 4 a request was denied by policy; 5 provider;
+// 129, 130 and 143 interrupted by SIGHUP, SIGINT or SIGTERM. Their precedence is
+// in run_driver.go (drive) and run_observe.go (exitCodeFor).
+//
+// Until the approval policy file exists (m8-d3), every approval request is denied
+// by the frontend, so a task that needs a patch or a command ends with exit 4.
+
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+
+	"github.com/djm56/kirsch/internal/config"
+	"github.com/djm56/kirsch/internal/jsonfe"
+	"github.com/djm56/kirsch/internal/model"
+	"github.com/djm56/kirsch/internal/telemetry"
+	"github.com/djm56/kirsch/internal/workspace"
+)
+
+// maxTaskBytes caps the task text, from an argument, a file or stdin. A task
+// larger than this is refused instead of truncated.
+const maxTaskBytes = 1 << 20
+
+// maxTurnsCeiling is the upper end of the range config gives agent.max_tool_rounds
+// (1 to 200), which --max-turns replaces for one run. The app counts tool rounds
+// of the one turn a run starts; "turns" is the milestone's word.
+const maxTurnsCeiling = 200
+
+// runUsageText is the help text of `kirsch run -h`, written to stdout.
+const runUsageText = `Usage:
+  kirsch run [flags] "task"
+  kirsch run [flags] --task-file <path>     (- reads standard input)
+  kirsch run [flags] < task.txt             (no task: read standard input)
+
+Flags (before the task):
+  --json              write the event stream to standard output, one JSON object per line
+  --max-turns <n>     stop after n tool rounds (1 to 200); replaces agent.max_tool_rounds
+  --budget-usd <n>    cap the session cost in US dollars; 0 means no cap
+  --agent <name>      use this agent profile; "none" means no profile
+  --model <name>      use this endpoint (or endpoint/model) as main
+  --task-file <path>  read the task from a file
+  --workspace <path>  workspace root (defaults to the enclosing Git repository)
+  --offline           call only endpoints on this machine (loopback); refuse the rest
+  -h, --help          show this help and exit
+
+Without --json, standard output is the final report and standard error has progress lines.
+Every approval request is denied until a policy file exists.
+
+Exit codes:
+  0    done
+  1    any other failure (usage, config, session start, output stream)
+  2    max turns reached
+  3    budget cap reached
+  4    a request was denied by policy
+  5    provider error
+  129  interrupted by SIGHUP
+  130  interrupted by SIGINT
+  143  interrupted by SIGTERM
+`
+
+// runFlags is the parsed command line of `kirsch run`.
+type runFlags struct {
+	json      bool
+	maxTurns  int
+	budget    string
+	agent     string
+	model     string
+	taskFile  string
+	workspace string
+	offline   bool
+
+	// maxTurnsSet, budgetSet, agentSet and modelSet say the flag was given, so an
+	// empty or zero value is an error and not "unset", as in the TUI's flags.
+	maxTurnsSet, budgetSet, agentSet, modelSet bool
+
+	// args are the arguments after the flags: the task, when it was not given
+	// another way.
+	args []string
+}
+
+// parseRunFlags parses the arguments after `run`. Help goes to stdout and
+// returns done true with a nil error; a bad flag writes the flag package's
+// message and usage to stderr and returns the error. A bad --max-turns is
+// refused here, before anything starts.
+func parseRunFlags(args []string, stdout, stderr io.Writer) (f runFlags, done bool, err error) {
+	fs := flag.NewFlagSet("kirsch run", flag.ContinueOnError)
+	fs.BoolVar(&f.json, "json", false, "")
+	fs.IntVar(&f.maxTurns, "max-turns", 0, "")
+	fs.StringVar(&f.budget, "budget-usd", "", "")
+	fs.StringVar(&f.agent, "agent", "", "")
+	fs.StringVar(&f.model, "model", "", "")
+	fs.StringVar(&f.taskFile, "task-file", "", "")
+	fs.StringVar(&f.workspace, "workspace", "", "")
+	fs.BoolVar(&f.offline, "offline", false, "")
+
+	var buf strings.Builder
+	fs.SetOutput(&buf)
+	fs.Usage = func() { _, _ = io.WriteString(fs.Output(), runUsageText) }
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			_, werr := io.WriteString(stdout, buf.String())
+			return f, true, werr
+		}
+		_, _ = io.WriteString(stderr, buf.String())
+		return f, false, err
+	}
+	fs.Visit(func(fl *flag.Flag) {
+		switch fl.Name {
+		case "max-turns":
+			f.maxTurnsSet = true
+		case "budget-usd":
+			f.budgetSet = true
+		case "agent":
+			f.agentSet = true
+		case "model":
+			f.modelSet = true
+		}
+	})
+	if f.maxTurnsSet && (f.maxTurns < 1 || f.maxTurns > maxTurnsCeiling) {
+		return f, false, fmt.Errorf("--max-turns: %d is not between 1 and %d", f.maxTurns, maxTurnsCeiling)
+	}
+	f.args = fs.Args()
+	return f, false, nil
+}
+
+// readTask returns the task text: the one argument, or --task-file, or standard
+// input when neither is given. Giving two of them, more than one argument, an
+// empty task, or one over maxTaskBytes is an error. A terminal on standard input
+// is an error too, not a wait: `kirsch run` with nothing to read would otherwise
+// sit silent.
+func readTask(f runFlags, stdin io.Reader) (string, error) {
+	if len(f.args) > 1 {
+		return "", fmt.Errorf("expected one task argument, got %d (quote the task, and give flags before it)", len(f.args))
+	}
+	if len(f.args) == 1 && f.taskFile != "" {
+		return "", errors.New("give the task as an argument or with --task-file, not both")
+	}
+	var text string
+	switch {
+	case len(f.args) == 1:
+		text = f.args[0]
+		if len(text) > maxTaskBytes {
+			return "", fmt.Errorf("the task is over %d bytes", maxTaskBytes)
+		}
+	case f.taskFile != "" && f.taskFile != "-":
+		file, err := os.Open(f.taskFile)
+		if err != nil {
+			return "", fmt.Errorf("--task-file: %w", err)
+		}
+		defer func() { _ = file.Close() }() // read only: a close error loses nothing
+		b, err := readCapped(file)
+		if err != nil {
+			return "", fmt.Errorf("--task-file: %w", err)
+		}
+		text = b
+	default:
+		if stdinIsTerminal(stdin) {
+			return "", errors.New("no task: give one as an argument, with --task-file, or on standard input")
+		}
+		b, err := readCapped(stdin)
+		if err != nil {
+			return "", fmt.Errorf("standard input: %w", err)
+		}
+		text = b
+	}
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return "", errors.New("the task is empty")
+	}
+	return text, nil
+}
+
+// readCapped reads r up to maxTaskBytes and fails when there is more.
+func readCapped(r io.Reader) (string, error) {
+	b, err := io.ReadAll(io.LimitReader(r, maxTaskBytes+1))
+	if err != nil {
+		return "", err
+	}
+	if len(b) > maxTaskBytes {
+		return "", fmt.Errorf("the task is over %d bytes", maxTaskBytes)
+	}
+	return string(b), nil
+}
+
+// stdinIsTerminal reports whether r is a character device (a terminal). A failed
+// Stat, or a reader that is not a file, counts as not a terminal.
+func stdinIsTerminal(r io.Reader) bool {
+	f, ok := r.(*os.File)
+	if !ok {
+		return false
+	}
+	fi, err := f.Stat()
+	return err == nil && fi.Mode()&os.ModeCharDevice != 0
+}
+
+// runCommand is `kirsch run`: it parses args (everything after "run"), reads the
+// task, starts the session and returns the process exit code. main calls it and
+// exits with the result. Usage and configuration errors are written to stderr
+// as "kirsch run: <error>" and return 1; help returns 0.
+func runCommand(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	f, done, err := parseRunFlags(args, stdout, stderr)
+	if err != nil {
+		return failRun(stderr, err)
+	}
+	if done {
+		return exitDone
+	}
+	task, err := readTask(f, stdin)
+	if err != nil {
+		return failRun(stderr, err)
+	}
+
+	// Installed before the start so a signal during it is held, not fatal; drive
+	// reads it from the first moment it can act on one.
+	sigs := make(chan os.Signal, 4)
+	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	defer signal.Stop(sigs)
+
+	return startRun(f, task, sigs, stdout, stderr)
+}
+
+// startRun builds the App as `kirsch` does (workspace, config, flags, catalog,
+// policy, agent profiles, offline check), connects the JSON frontend and hands
+// over to drive. Everything that can fail before the session starts returns 1
+// with a "kirsch run: <error>" line, after closing the App if it was built.
+func startRun(f runFlags, task string, sigs <-chan os.Signal, stdout, stderr io.Writer) int {
+	ver := buildVersion()
+	ws, err := workspace.Detect(f.workspace)
+	if err != nil {
+		return failRun(stderr, err)
+	}
+	home, _ := os.UserHomeDir()
+	cfg, warnings, err := loadStartConfig(ws, home)
+	if err != nil {
+		return failRun(stderr, err)
+	}
+	// --offline can only turn offline mode on, as in the TUI.
+	config.ApplyFlags(&cfg, &config.Config{Provider: config.ProviderConfig{Offline: f.offline}})
+	if f.budgetSet {
+		if err := config.ApplyBudgetFlag(&cfg, f.budget); err != nil {
+			return failRun(stderr, err)
+		}
+	}
+	modelEndpoint := ""
+	if f.modelSet {
+		if modelEndpoint, err = config.ResolveModelFlag(cfg, f.model); err != nil {
+			return failRun(stderr, err)
+		}
+	}
+	catalog, err := model.Load(config.ModelsPath(os.Getenv("XDG_CONFIG_HOME"), home))
+	if err != nil {
+		return failRun(stderr, err)
+	}
+	debug := os.Getenv("KIRSCH_DEBUG") == "1" || cfg.Telemetry.DebugLog
+	log, err := telemetry.New(telemetry.Options{
+		Path:    telemetry.DefaultPath(os.Getenv("XDG_STATE_HOME"), home),
+		Enabled: debug,
+	})
+	if err != nil {
+		log = telemetry.Disabled()
+	}
+
+	// --max-turns is applied after the limits are resolved, which would otherwise
+	// rebuild the value from the config layers.
+	var adjust []func(*config.Config)
+	if f.maxTurnsSet {
+		adjust = append(adjust, func(c *config.Config) { c.Agent.MaxToolRounds = f.maxTurns })
+	}
+	a, _, policyNotices := buildApp(ws, &cfg, warnings, log, adjust...)
+	a.SetCatalog(catalog)
+	a.SetGetenv(os.Getenv)
+	// From here the App is closed by drive on every path, and by failApp before it.
+	failApp := func(err error) int {
+		a.Close()
+		return failRun(stderr, err)
+	}
+	if f.modelSet {
+		if err := a.SetStartupMainEndpoint(modelEndpoint); err != nil {
+			return failApp(err)
+		}
+	}
+	agentWarnings, err := startAgents(a, ws.Root, os.Getenv("XDG_CONFIG_HOME"), home, f.agentSet, f.agent)
+	if err != nil {
+		return failApp(err)
+	}
+	if err := a.CheckOffline(); err != nil {
+		return failApp(err)
+	}
+
+	// Without --json the stream goes to a sink that keeps the last text line, and
+	// progress lines go to stderr. The observer reads the events either way.
+	sink := stdout
+	var progress io.Writer
+	var report *reportSink
+	if !f.json {
+		report = &reportSink{}
+		sink, progress = report, stderr
+	}
+	fe := jsonfe.New(sink)
+	obs := newObserver(fe, cfg.Session.MaxCostUSD, progress)
+
+	info := a.ActiveModelInfo()
+	res := drive(driveConfig{
+		App:       a,
+		Obs:       obs,
+		Failed:    fe.Failed(),
+		Sigs:      sigs,
+		Task:      task,
+		Getenv:    os.Getenv,
+		Version:   ver,
+		SessionID: newSessionID(),
+		Endpoint:  info.Endpoint,
+		Model:     info.Model,
+		CapUSD:    cfg.Session.MaxCostUSD,
+		Announce: func() {
+			announcePolicyNotices(a, log, policyNotices)
+			announceAgentWarnings(a, log, agentWarnings)
+		},
+		Stderr: stderr,
+	})
+
+	if report != nil {
+		return emitReport(res, report.Report(), stdout, stderr)
+	}
+	return res.Code
+}
+
+// emitReport is the end of a plain (no --json) run: it writes the final report
+// to stdout and the closing status line to stderr, and returns the exit code. An
+// interrupted run has no final report, only whatever text had come so far. A
+// failed write of the report is an output failure: exit 1, which beats the run's
+// own result as drive's precedence does (a signal never reaches here with a
+// report, so it keeps its code).
+func emitReport(res driveResult, text string, stdout, stderr io.Writer) int {
+	code, status := res.Code, res.Status
+	if text != "" && res.Status != statusInterrupted {
+		if !strings.HasSuffix(text, "\n") {
+			text += "\n"
+		}
+		if _, err := io.WriteString(stdout, text); err != nil {
+			_, _ = fmt.Fprintf(stderr, "kirsch run: writing the report: %v\n", err)
+			code, status = exitFailure, statusError
+		}
+	}
+	_, _ = fmt.Fprintf(stderr, "kirsch: %s (exit %d)\n", status, code)
+	return code
+}
+
+// failRun writes err as "kirsch run: <err>" and returns exit code 1. A failed
+// write to stderr is ignored: there is nowhere left to report it.
+func failRun(stderr io.Writer, err error) int {
+	_, _ = fmt.Fprintln(stderr, "kirsch run:", err)
+	return exitFailure
+}

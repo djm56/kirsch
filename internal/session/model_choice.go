@@ -61,6 +61,50 @@ func LoadModelChoice(path string) (choice ModelChoice, ok bool, err error) {
 	return choice, ok, nil
 }
 
+// HoldsNoTurns reports whether the JSONL session log at path holds no turn:
+// true for a file with no lines or with only model_changed, agent_changed,
+// hook_ran and read_only lines, false as soon as a line has any other type. A
+// line that is not valid JSON counts as another type, so a torn or damaged file
+// is reported as holding turns and is never skipped. It is wider than
+// HoldsOnlyChoices, which a file with a hook_ran or read_only line fails: the
+// caller removes a choices-only file, but keeps a file that holds hook lines
+// and points resume away from it (plan D9).
+func HoldsNoTurns(path string) (bool, error) {
+	// #nosec G304 -- path is caller-supplied; containment is the caller's
+	// responsibility, matching HoldsOnlyChoices.
+	f, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = f.Close() }()
+
+	// The scanner keeps bufio's default 64 KiB line limit: a longer line (a turn
+	// record, never a choice or hook line, which are short) makes Scan fail, and
+	// the error below tells the caller to leave the file alone.
+	scanner := bufio.NewScanner(f)
+	for scanner.Scan() {
+		line := scanner.Bytes()
+		if len(line) == 0 {
+			continue
+		}
+		var base struct {
+			Type string `json:"type"`
+		}
+		if err := json.Unmarshal(line, &base); err != nil {
+			return false, nil
+		}
+		switch base.Type {
+		case eventTypeModelChanged, eventTypeAgentChanged, eventTypeHookRan, eventTypeReadOnly:
+		default:
+			return false, nil
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return false, fmt.Errorf("read session log: %w", err)
+	}
+	return true, nil
+}
+
 // HoldsOnlyChoices reports whether the JSONL session log at path holds no
 // event other than model_changed and agent_changed, the two lines a session
 // writes to say which endpoint and which agent profile it opened under: true for
