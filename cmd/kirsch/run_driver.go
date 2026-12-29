@@ -51,6 +51,20 @@ type headlessApp interface {
 	// approval while a file was loaded (design 8.4); zero with no file. The driver
 	// adds it to the run's denials.
 	RefusedApprovals() int
+	// RunSessionStart fires the session_start hooks (m85-d9). The driver calls it
+	// once, after StartNewSession and before StartSession, in a run that is not
+	// shadow, with a context derived from RootContext that a signal also ends, and a
+	// nil writer so the hooks' running status goes out as activity lines. It returns
+	// *app.SessionStartBlockedError when a block hook failed.
+	RunSessionStart(ctx context.Context, status io.Writer) error
+	// HasSessionStartHook reports whether a session_start hook is configured. The
+	// driver reads it to decide whether a signal during the start cuts the run short
+	// (see driveConfig.startSession).
+	HasSessionStartHook() bool
+	// WaitHookRuns waits, at most bound, for the hook runs still being recorded.
+	WaitHookRuns(bound time.Duration) bool
+	// RootContext is the App's root context, the parent of the start hook context.
+	RootContext() context.Context
 }
 
 // The defaults of driveConfig's bounds. interruptWaitBound is Lane A's suggested
@@ -304,9 +318,24 @@ func drive(c driveConfig) driveResult {
 	c.App.SetSessionID(c.SessionID)
 	c.App.SetVersion(c.Version)
 	c.sendEvent(event.SessionStarted{SessionID: c.SessionID, Endpoint: c.Endpoint, Model: c.Model, Version: c.Version, Shadow: c.Shadow})
-	startErr := c.startSession()
+	start := c.startSession(stopCtx)
+	startErr := start.Err
+	// blocked is true for a block failure of a session_start hook: the run ends with
+	// exit 4 (D13), not 1, and before any model call.
+	blocked := false
 	if startErr != nil {
 		_, _ = fmt.Fprintf(c.Stderr, "kirsch run: %v\n", startErr)
+		if start.FromHook {
+			// One error line before session_ended: the stream says why the run
+			// stopped. Only RunSessionStart's own failures get one (lock and session
+			// errors keep today's stderr-only report).
+			kind := "session_start"
+			var sb *app.SessionStartBlockedError
+			if errors.As(startErr, &sb) {
+				kind, blocked = "hook_blocked", true
+			}
+			c.sendEvent(event.Error{Kind: kind, Message: startErr.Error()})
+		}
 	}
 
 	submitted := false
@@ -341,9 +370,9 @@ func drive(c driveConfig) driveResult {
 	var closeErr error
 	var result driveResult
 	if stopCtx.Err() != nil {
-		result = c.endInterrupted(hurryCtx, closeApp, &closeErr, sigCode.Load() != 0, submitted)
+		result = c.endInterrupted(hurryCtx, closeApp, &closeErr, sigCode.Load() != 0, submitted, start.Cut)
 	} else {
-		result = c.endNormally(stopCtx, hurryCtx, closeApp, &closeErr, startErr, submitted)
+		result = c.endNormally(stopCtx, hurryCtx, closeApp, &closeErr, startErr, submitted, blocked)
 	}
 	// Plain-mode progress lines still queued get a short, bounded chance to reach
 	// stderr before the closing diagnostics below.
@@ -384,11 +413,15 @@ func (c driveConfig) outcome() runOutcome {
 // CloseFrontend's drain is bounded by NormalCloseBound, but a first signal
 // (stopCtx) during it shortens that to CloseBound counted from the signal, so
 // the exit bound drive documents holds here too.
-func (c driveConfig) endNormally(stopCtx, hurryCtx context.Context, closeApp func(), closeErr *error, startErr error, submitted bool) driveResult {
+//
+// blocked is true when startErr is a block failure of a session_start hook: the
+// code is then 4, not 1, and so the reason EndSession gets is "exit" (the session
+// is unadmitted, so no hook receives it either way).
+func (c driveConfig) endNormally(stopCtx, hurryCtx context.Context, closeApp func(), closeErr *error, startErr error, submitted, blocked bool) driveResult {
 	out := c.outcome()
 	code := exitCodeFor(out, c.CapUSD)
 	if startErr != nil {
-		code = exitFailure
+		code = startErrCode(blocked)
 	}
 	reason := "exit"
 	if code == exitProvider || code == exitFailure {
@@ -411,7 +444,7 @@ func (c driveConfig) endNormally(stopCtx, hurryCtx context.Context, closeApp fun
 	// the drain delivered after session_ended was queued.
 	final := exitCodeFor(c.outcome(), c.CapUSD)
 	if startErr != nil {
-		final = exitFailure
+		final = startErrCode(blocked)
 	}
 	return driveResult{Code: final}
 }
@@ -420,8 +453,12 @@ func (c driveConfig) endNormally(stopCtx, hurryCtx context.Context, closeApp fun
 // CancelTurn, a bounded WaitTurns, EndSession, session_ended, a bounded
 // CloseFrontend, App.Close. Its result is overwritten by drive's precedence
 // switch; only the status written to session_ended is chosen here: "interrupted"
-// when signalled is true, "error" for an output failure.
-func (c driveConfig) endInterrupted(hurryCtx context.Context, closeApp func(), closeErr *error, signalled, submitted bool) driveResult {
+// when signalled is true, "error" for an output failure, never "denied".
+//
+// startCut is true when the signal or output failure cut a session_start hook
+// short (see startSession): the run then ends without EndSession, as the TUI's
+// start does, and everything else runs as before.
+func (c driveConfig) endInterrupted(hurryCtx context.Context, closeApp func(), closeErr *error, signalled, submitted, startCut bool) driveResult {
 	c.App.CancelTurn()
 
 	waitCtx, cancelWait := context.WithTimeout(hurryCtx, c.WaitBound)
@@ -439,7 +476,9 @@ func (c driveConfig) endInterrupted(hurryCtx context.Context, closeApp func(), c
 	if !signalled {
 		reason, status, code = "error", statusError, exitFailure
 	}
-	c.endSession(hurryCtx, reason)
+	if !startCut {
+		c.endSession(hurryCtx, reason)
+	}
 	turns := 0
 	if submitted {
 		turns = c.outcome().turnsRan()
@@ -475,21 +514,72 @@ func (c driveConfig) normalCloseContext(stopCtx, hurryCtx context.Context) (cont
 	}
 }
 
+// startErrCode is the exit code of a run whose session did not start: 4 for a
+// block failure of a session_start hook (D13), 1 for every other start error.
+func startErrCode(blocked bool) int {
+	if blocked {
+		return exitDenied
+	}
+	return exitFailure
+}
+
+// startResult is how startSession ended.
+type startResult struct {
+	// Err is why the session did not start; nil when it started or was cut.
+	Err error
+	// FromHook is true when Err is RunSessionStart's own error, as opposed to a
+	// lock or session error.
+	FromHook bool
+	// Cut is true when a first signal or an output failure ended the session_start
+	// hook context while a session_start hook was configured. Err is nil then: a
+	// failure a signal caused is a signal, not a block.
+	Cut bool
+}
+
 // startSession acquires the workspace lock, starts a fresh session (a headless
 // run never resumes one: the more restrictive reading, a run starts from nothing
-// but its task), assembles the session prompt and runs Announce.
-func (c driveConfig) startSession() error {
+// but its task), runs the session_start hooks, assembles the session prompt and
+// runs Announce.
+//
+// The hooks run in a run that is not shadow (a shadow run has no hooks: this is a
+// third layer beside the two that clear the list). Their context descends from
+// the App's root, as D6 has it for the TUI, and is also ended by stopCtx, the
+// first signal or an output failure: the runner then kills the hook's process
+// group, and RunSessionStart returns only after it is dead.
+//
+// The start is cut (result.Cut) only when a session_start hook is configured and
+// stopCtx ended by the time RunSessionStart returned, the rule the TUI applies
+// (main.go startSessionHooks). It waits for the cut hook's record, then returns
+// before StartSession, Announce and Submit. With no start hook a signal is not a
+// cut: it takes the interrupted path that ends with session_end, as before.
+func (c driveConfig) startSession(stopCtx context.Context) startResult {
 	if err := c.App.AcquireLock(); err != nil {
-		return err
+		return startResult{Err: err}
 	}
 	if err := c.App.StartNewSession(); err != nil {
-		return err
+		return startResult{Err: err}
+	}
+	if !c.Shadow {
+		hasStart := c.App.HasSessionStartHook()
+		hookCtx, cancel := context.WithCancel(c.App.RootContext())
+		defer cancel()
+		defer context.AfterFunc(stopCtx, cancel)()
+		err := c.App.RunSessionStart(hookCtx, nil)
+		if hasStart && stopCtx.Err() != nil {
+			// RunSessionStart has returned, so the group is dead; the wait only covers
+			// a record still being posted.
+			c.App.WaitHookRuns(app.HookKillGrace)
+			return startResult{Cut: true}
+		}
+		if err != nil {
+			return startResult{Err: err, FromHook: true}
+		}
 	}
 	c.App.StartSession(c.Getenv)
 	if c.Announce != nil {
 		c.Announce()
 	}
-	return nil
+	return startResult{}
 }
 
 // proposed is session_ended.proposed: the proposals the App recorded and reported

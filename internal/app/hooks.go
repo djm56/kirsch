@@ -2153,9 +2153,8 @@ func (h *hookHost) contextBlock() string {
 // which kills the running hook's process group, and it is what the hooks run under
 // (D6). status is where each hook's running status is written, as one plain line,
 // while the call runs, because the TUI is not drawn yet (D12); nil sends the status
-// as an event.Activity instead. No headless caller exists yet: `kirsch run` does not
-// call RunSessionStart until m85-d9 wires it, and that is the caller that passes
-// nil. The writer is dropped when the call returns. A failed hook is one warning
+// as an event.Activity instead. `kirsch run` is the caller that passes nil (m85-d9);
+// the TUI passes a writer. The writer is dropped when the call returns. A failed hook is one warning
 // line, queued as a notice that the TUI shows when it starts.
 //
 // A hook with on_error = "block" that fails stops the start (D7): the session is
@@ -2168,7 +2167,8 @@ func (h *hookHost) contextBlock() string {
 // none of them has a hook_ran line (m85-d6 review W2, open question H46).
 //
 // It returns an error when there is no session to start, and when a `block` hook
-// failed. It does nothing, and returns nil, when no hook is configured, and nothing
+// failed; the second is a *SessionStartBlockedError (`errors.As`), the first is not.
+// It does nothing, and returns nil, when no hook is configured, and nothing
 // when none is for session_start. It must be called once, from the start goroutine,
 // before p.Run.
 func (a *App) RunSessionStart(ctx context.Context, status io.Writer) error {
@@ -2193,10 +2193,27 @@ func (a *App) RunSessionStart(ctx context.Context, status io.Writer) error {
 	}()
 	if f := firstBlock(h.fireSessionStart(ctx, sess, a.Resumed())); f != nil {
 		sess.unadmit()
-		return fmt.Errorf("session_start hook %q failed and its on_error is \"block\", so the session did not start: %s",
-			f.hook.Name, quoteUnprintable(f.reason))
+		return &SessionStartBlockedError{Hook: f.hook.Name, Reason: quoteUnprintable(f.reason)}
 	}
 	return nil
+}
+
+// SessionStartBlockedError is the error RunSessionStart returns when a
+// session_start hook with on_error = "block" failed and so stopped the start. It
+// is a type, not a plain error, so `kirsch run` can tell it from "no session is
+// open" and end with exit 4 (D13); the TUI only prints it, and its text is the
+// text RunSessionStart returned before the type existed.
+type SessionStartBlockedError struct {
+	// Hook is the failed hook's name.
+	Hook string
+	// Reason is why it failed, with unprintable characters already quoted.
+	Reason string
+}
+
+// Error returns the message: the hook, and the reason the session did not start.
+func (e *SessionStartBlockedError) Error() string {
+	return fmt.Sprintf("session_start hook %q failed and its on_error is \"block\", so the session did not start: %s",
+		e.Hook, e.Reason)
 }
 
 // HasSessionStartHook reports whether at least one session_start hook is

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 )
@@ -36,6 +37,16 @@ type modelTurn struct {
 type fakeModel struct {
 	srv      *httptest.Server
 	requests atomic.Int32
+
+	mu     sync.Mutex
+	bodies []string // the body of each request, in order (m85-d9: the canary control)
+}
+
+// requestBodies returns a copy of the bodies of the requests received so far.
+func (m *fakeModel) requestBodies() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]string(nil), m.bodies...)
 }
 
 // sseChunk renders one chat-completions stream chunk.
@@ -53,7 +64,10 @@ func newFakeModel(t *testing.T, script ...modelTurn) *fakeModel {
 	t.Helper()
 	m := &fakeModel{}
 	m.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.Copy(io.Discard, r.Body)
+		body, _ := io.ReadAll(r.Body)
+		m.mu.Lock()
+		m.bodies = append(m.bodies, string(body))
+		m.mu.Unlock()
 		n := int(m.requests.Add(1))
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)

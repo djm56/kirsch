@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/djm56/kirsch/internal/app"
 	"github.com/djm56/kirsch/internal/event"
 	"github.com/djm56/kirsch/internal/jsonfe"
 	"github.com/djm56/kirsch/internal/policy"
@@ -42,22 +43,28 @@ type spyApp struct {
 	calls []string
 	gids  map[string]uint64 // call name to the goroutine of its last call
 
-	onSubmit       func(s *spyApp)
-	submitGate     chan struct{} // when set, Submit waits for it to close
-	submitEntered  chan struct{} // when set, Submit closes it on entry
-	waitTurns      func(call int, ctx context.Context) error
-	waitTurnsCalls int
-	waitEntered    chan struct{} // when set, WaitTurns closes it on its first call
-	acquireErr     error
-	closeFEErr     error
-	setHeadlessErr error
-	setFileErr     error                           // what SetApprovalFile returns
-	dropBarrier    bool                            // SendEvent swallows the barrier, so it never reaches the observer
-	closeFE        func(ctx context.Context) error // when set, CloseFrontend calls it with its context
-	refused        int                             // what RefusedApprovals reports: refusals a loaded file counted
-	fileSet        *policy.File                    // what SetApprovalFile was given
-	setShadowErr   error                           // what SetShadow returns
-	proposed       int                             // what ProposedCount reports
+	onSubmit          func(s *spyApp)
+	submitGate        chan struct{} // when set, Submit waits for it to close
+	submitEntered     chan struct{} // when set, Submit closes it on entry
+	waitTurns         func(call int, ctx context.Context) error
+	waitTurnsCalls    int
+	waitEntered       chan struct{} // when set, WaitTurns closes it on its first call
+	acquireErr        error
+	closeFEErr        error
+	setHeadlessErr    error
+	setFileErr        error                           // what SetApprovalFile returns
+	dropBarrier       bool                            // SendEvent swallows the barrier, so it never reaches the observer
+	closeFE           func(ctx context.Context) error // when set, CloseFrontend calls it with its context
+	refused           int                             // what RefusedApprovals reports: refusals a loaded file counted
+	fileSet           *policy.File                    // what SetApprovalFile was given
+	setShadowErr      error                           // what SetShadow returns
+	proposed          int                             // what ProposedCount reports
+	hasStartHook      bool                            // what HasSessionStartHook reports
+	rootCtx           context.Context                 // what RootContext returns; nil means a background context
+	runStart          func(ctx context.Context) error // when set, RunSessionStart calls it with its context
+	startStatus       io.Writer                       // the writer RunSessionStart was given
+	startCtxNil       bool                            // RunSessionStart was given a nil context
+	onStartNewSession func()                          // when set, StartNewSession calls it
 
 	// closing is set by Close and by CloseFrontend, as the real App's outbox is
 	// when Close runs before CloseFrontend: SendEvent then refuses, as it does with
@@ -123,9 +130,42 @@ func (s *spyApp) SetVersion(string)   { s.rec("SetVersion") }
 func (s *spyApp) AcquireLock() error  { s.rec("AcquireLock"); return s.acquireErr }
 func (s *spyApp) StartNewSession() error {
 	s.rec("StartNewSession")
+	if s.onStartNewSession != nil {
+		s.onStartNewSession()
+	}
 	return nil
 }
 func (s *spyApp) StartSession(func(string) string) { s.rec("StartSession") }
+
+// RunSessionStart records the call and the writer it got, then runs runStart.
+func (s *spyApp) RunSessionStart(ctx context.Context, status io.Writer) error {
+	s.rec("RunSessionStart")
+	s.startCtxNil = ctx == nil
+	s.startStatus = status
+	if s.runStart != nil {
+		return s.runStart(ctx)
+	}
+	return nil
+}
+
+// HasSessionStartHook reports what the test set. It is not recorded: it is a
+// question, not a step of the run.
+func (s *spyApp) HasSessionStartHook() bool { return s.hasStartHook }
+
+// WaitHookRuns records the call and reports the hook runs over.
+func (s *spyApp) WaitHookRuns(time.Duration) bool {
+	s.rec("WaitHookRuns")
+	return true
+}
+
+// RootContext is the context the test owns, or a background context.
+func (s *spyApp) RootContext() context.Context {
+	if s.rootCtx != nil {
+		return s.rootCtx
+	}
+	return context.Background()
+}
+
 func (s *spyApp) Submit(text string, _ func(string) string) {
 	s.rec("Submit")
 	if s.submitEntered != nil {
@@ -316,7 +356,7 @@ func TestDriveCallOrder(t *testing.T) {
 	res := h.run(t)
 	want := []string{
 		"SetHeadless", "SetSessionID", "SetVersion", "SendEvent:session_started",
-		"AcquireLock", "StartNewSession", "StartSession",
+		"AcquireLock", "StartNewSession", "RunSessionStart", "StartSession",
 		"Submit", "WaitTurns", "SendEvent:barrier",
 		"SendEvent:session_ended", "CloseFrontend", "Close",
 	}
@@ -823,4 +863,328 @@ func countOf(s []string, v string) int {
 		}
 	}
 	return n
+}
+
+// runUntil calls drive, runs ready once drive is under way, and fails the test if
+// drive does not return within 10s. ready is where a test sends a signal or
+// cancels a context while the spy is blocked in a call.
+func (h *harness) runUntil(t *testing.T, ready func()) driveResult {
+	t.Helper()
+	done := make(chan driveResult, 1)
+	go func() { done <- drive(h.cfg) }()
+	ready()
+	select {
+	case r := <-done:
+		return r
+	case <-time.After(10 * time.Second):
+		t.Fatalf("drive did not return; calls so far: %v", h.spy.Calls())
+		return driveResult{}
+	}
+}
+
+// recordEnd sets the EndSession seam to one that records its reasons, and returns
+// where it records them. They are safe to read once drive has returned.
+func (h *harness) recordEnd() *[]string {
+	var reasons []string
+	h.cfg.EndSession = func(_ context.Context, reason string) {
+		reasons = append(reasons, reason)
+		h.spy.rec("EndSession")
+	}
+	return &reasons
+}
+
+// streamLines is what harness.lines returns: the stream's lines, type and data.
+type streamLines = []struct {
+	Type string
+	Data map[string]any
+}
+
+// typeIndex is the position of the first line of the given type in the stream, or
+// -1.
+func typeIndex(ls streamLines, typ string) int {
+	for i, l := range ls {
+		if l.Type == typ {
+			return i
+		}
+	}
+	return -1
+}
+
+// TestDriveSessionStartOrder (m85-d9 step A): the session_start hooks run after the
+// lock and the new session, before the prompt is assembled and before Submit, with
+// a context and a nil writer (so the status goes out as activity lines). It fails if
+// RunSessionStart moves before StartNewSession (no session yet) or after Submit (a
+// model call would precede the hooks). The control is a run with no approval file,
+// which has the same order minus SetApprovalFile.
+func TestDriveSessionStartOrder(t *testing.T) {
+	for _, withFile := range []bool{true, false} {
+		h := newHarness(t, 0)
+		want := []string{"SetHeadless"}
+		if withFile {
+			h.cfg.ApprovalFile = testFile(t)
+			want = append(want, "SetApprovalFile")
+		}
+		want = append(want, "SetSessionID", "SetVersion", "SendEvent:session_started",
+			"AcquireLock", "StartNewSession", "RunSessionStart", "StartSession", "Submit")
+		h.spy.onSubmit = func(s *spyApp) { s.obs.Send(event.TurnComplete{}) }
+		h.run(t)
+		calls := h.spy.Calls()
+		if len(calls) < len(want) || !slices.Equal(calls[:len(want)], want) {
+			t.Errorf("file %v: calls:\n got %v\nwant a start of %v", withFile, calls, want)
+		}
+		if h.spy.startCtxNil || h.spy.startStatus != nil {
+			t.Errorf("file %v: RunSessionStart got ctx nil %v, writer %v; want a context and a nil writer",
+				withFile, h.spy.startCtxNil, h.spy.startStatus)
+		}
+	}
+}
+
+// TestDriveSessionStartBlockExits4 (m85-d9 step A): a block failure of a
+// session_start hook ends the run with exit 4 and status denied, one error line of
+// kind hook_blocked before session_ended, and no StartSession, Announce or Submit
+// (no model call). Its EndSession reason is "exit": it follows the code, which is 4
+// (S-b). The control is a plain start error, which stays exit 1 with kind
+// session_start and reason "error". It fails if the driver stops telling the typed
+// error from a plain one (the code would be 1 for both).
+func TestDriveSessionStartBlockExits4(t *testing.T) {
+	cases := []struct {
+		name   string
+		err    error
+		code   int
+		status string
+		kind   string
+		reason string
+	}{
+		{"block", &app.SessionStartBlockedError{Hook: "gate", Reason: "exit status 3"}, exitDenied, "denied", "hook_blocked", "exit"},
+		{"plain error (control)", errors.New("session_start: no session is open"), exitFailure, "error", "session_start", "error"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, 0)
+			stderr := &syncBuf{}
+			h.cfg.Stderr = stderr
+			h.cfg.Announce = func() { h.spy.rec("Announce") }
+			reasons := h.recordEnd()
+			h.spy.hasStartHook = true
+			h.spy.runStart = func(context.Context) error { return tc.err }
+			res := h.run(t)
+
+			if res.Code != tc.code || res.Status != tc.status {
+				t.Errorf("result = %+v, want code %d status %s", res, tc.code, tc.status)
+			}
+			calls := h.spy.Calls()
+			for _, banned := range []string{"StartSession", "Announce", "Submit"} {
+				if slices.Contains(calls, banned) {
+					t.Errorf("%s was called after a failed start: %v", banned, calls)
+				}
+			}
+			if !slices.Equal(*reasons, []string{tc.reason}) {
+				t.Errorf("EndSession reasons = %v, want [%s]", *reasons, tc.reason)
+			}
+			ls := h.lines(t)
+			ei, si := typeIndex(ls, "error"), typeIndex(ls, "session_ended")
+			if ei < 0 || si != len(ls)-1 || ei > si {
+				t.Fatalf("stream = %+v, want an error line before the last line session_ended", ls)
+			}
+			if n := countOf(lineTypes(ls), "error"); n != 1 {
+				t.Errorf("%d error lines, want 1", n)
+			}
+			if k := ls[ei].Data["kind"]; k != tc.kind {
+				t.Errorf("error kind = %v, want %s", k, tc.kind)
+			}
+			if s := ls[si].Data["status"]; s != tc.status {
+				t.Errorf("session_ended status = %v, want %s", s, tc.status)
+			}
+			if !strings.Contains(stderr.String(), "kirsch run: "+tc.err.Error()) {
+				t.Errorf("stderr = %q, want the error line", stderr.String())
+			}
+		})
+	}
+}
+
+// lineTypes is the type of each line of the stream, in order.
+func lineTypes(ls streamLines) []string {
+	var out []string
+	for _, l := range ls {
+		out = append(out, l.Type)
+	}
+	return out
+}
+
+// TestDriveShadowSkipsSessionStart (m85-d9 step A): a shadow run never calls
+// RunSessionStart, whatever the App reports about hooks: the third layer beside the
+// two that clear the hook list. The control is the same run without shadow, which
+// calls it once.
+func TestDriveShadowSkipsSessionStart(t *testing.T) {
+	for _, shadow := range []bool{true, false} {
+		h := newHarness(t, 0)
+		h.cfg.Shadow = shadow
+		h.spy.hasStartHook = true
+		h.spy.onSubmit = func(s *spyApp) { s.obs.Send(event.TurnComplete{}) }
+		h.run(t)
+		want := 1
+		if shadow {
+			want = 0
+		}
+		if n := countOf(h.spy.Calls(), "RunSessionStart"); n != want {
+			t.Errorf("shadow %v: RunSessionStart called %d times, want %d", shadow, n, want)
+		}
+	}
+}
+
+// TestDriveSignalDuringSessionStart (m85-d9 step A, Q9): with a session_start hook
+// configured, a first signal while it runs ends its context while the root is
+// alive, waits for the hook records, calls no StartSession or Submit, and does
+// NOT call EndSession: exit 130, status interrupted, and no error line even when
+// the cut hook then reports a block failure (a signal, not a block). The control is
+// a run with no signal, which calls EndSession. A second case shows that the hook
+// context descends from the root: the root is cancelled, the hook context ends, but
+// stopCtx does not, so it is not a cut but a plain start error (code 1, kind
+// session_start, EndSession with reason "error").
+func TestDriveSignalDuringSessionStart(t *testing.T) {
+	t.Run("first signal cuts the start", func(t *testing.T) {
+		h := newHarness(t, 0)
+		root, cancelRoot := context.WithCancel(context.Background())
+		defer cancelRoot()
+		h.spy.rootCtx = root
+		h.spy.hasStartHook = true
+		reasons := h.recordEnd()
+		entered := make(chan struct{})
+		var rootAlive bool
+		h.spy.runStart = func(ctx context.Context) error {
+			close(entered)
+			<-ctx.Done()
+			rootAlive = root.Err() == nil
+			return &app.SessionStartBlockedError{Hook: "gate", Reason: "killed"}
+		}
+		res := h.runUntil(t, func() {
+			<-entered
+			h.sigs <- syscall.SIGINT
+		})
+		if res.Code != exitInterrupted || res.Status != statusInterrupted {
+			t.Errorf("result = %+v, want 130 interrupted", res)
+		}
+		if !rootAlive {
+			t.Error("the root was cancelled: the signal must end the hook context only")
+		}
+		calls := h.spy.Calls()
+		if !slices.Contains(calls, "WaitHookRuns") {
+			t.Errorf("WaitHookRuns not called: %v", calls)
+		}
+		for _, banned := range []string{"StartSession", "Submit", "EndSession"} {
+			if slices.Contains(calls, banned) {
+				t.Errorf("%s called after a cut start: %v", banned, calls)
+			}
+		}
+		if len(*reasons) != 0 {
+			t.Errorf("EndSession reasons = %v, want none", *reasons)
+		}
+		ls := h.lines(t)
+		if typeIndex(ls, "error") >= 0 {
+			t.Errorf("stream has an error line for a signal: %+v", ls)
+		}
+		if last := ls[len(ls)-1]; last.Type != "session_ended" || last.Data["status"] != "interrupted" {
+			t.Errorf("last line = %+v, want session_ended interrupted", last)
+		}
+	})
+
+	t.Run("no signal (control)", func(t *testing.T) {
+		h := newHarness(t, 0)
+		h.spy.hasStartHook = true
+		reasons := h.recordEnd()
+		h.spy.onSubmit = func(s *spyApp) { s.obs.Send(event.TurnComplete{}) }
+		res := h.run(t)
+		if res.Code != exitDone || !slices.Equal(*reasons, []string{"exit"}) {
+			t.Errorf("code %d, EndSession reasons %v; want 0 and [exit]", res.Code, *reasons)
+		}
+	})
+
+	t.Run("root cancel is a start error", func(t *testing.T) {
+		h := newHarness(t, 0)
+		root, cancelRoot := context.WithCancel(context.Background())
+		defer cancelRoot()
+		h.spy.rootCtx = root
+		h.spy.hasStartHook = true
+		reasons := h.recordEnd()
+		entered := make(chan struct{})
+		h.spy.runStart = func(ctx context.Context) error {
+			close(entered)
+			<-ctx.Done() // ends only because it descends from the root
+			return ctx.Err()
+		}
+		res := h.runUntil(t, func() {
+			<-entered
+			cancelRoot()
+		})
+		if res.Code != exitFailure || res.Status != statusError {
+			t.Errorf("result = %+v, want 1 error", res)
+		}
+		calls := h.spy.Calls()
+		for _, banned := range []string{"StartSession", "Submit", "WaitHookRuns"} {
+			if slices.Contains(calls, banned) {
+				t.Errorf("%s called: %v", banned, calls)
+			}
+		}
+		if !slices.Equal(*reasons, []string{"error"}) {
+			t.Errorf("EndSession reasons = %v, want [error]", *reasons)
+		}
+		ls := h.lines(t)
+		if i := typeIndex(ls, "error"); i < 0 || ls[i].Data["kind"] != "session_start" {
+			t.Errorf("stream = %+v, want one error line of kind session_start", ls)
+		}
+	})
+}
+
+// TestDriveSignalWithoutStartHookTakesInterruptedPath (m85-d9 step A, W-B): the cut
+// rule needs a configured session_start hook and a run that is not shadow. A signal
+// that lands during the start of a run with no start hook, or of a shadow run, takes
+// today's interrupted path: EndSession IS called (reason cancel), exit 130. A run
+// that has only session_end hooks therefore keeps its session_end on an early
+// SIGINT. The control reports a start hook and gets the cut path: no EndSession.
+func TestDriveSignalWithoutStartHookTakesInterruptedPath(t *testing.T) {
+	cases := []struct {
+		name     string
+		hasStart bool
+		shadow   bool
+		wantEnd  bool
+	}{
+		{"no start hook", false, false, true},
+		{"shadow run", true, true, true},
+		{"start hook (control)", true, false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, 0)
+			h.cfg.Shadow = tc.shadow
+			h.spy.hasStartHook = tc.hasStart
+			reasons := h.recordEnd()
+			// The signal lands during the start. WaitTurns blocks until the first
+			// signal has been handled, so a signal the watcher has not yet seen when
+			// Submit would be reached still ends in the interrupted path: the
+			// outcome does not depend on timing.
+			h.spy.waitTurns = func(call int, ctx context.Context) error {
+				if call == 1 {
+					<-ctx.Done()
+					return ctx.Err()
+				}
+				return nil
+			}
+			h.spy.onStartNewSession = func() { h.sigs <- syscall.SIGINT }
+			h.spy.runStart = func(ctx context.Context) error {
+				<-ctx.Done() // a signal during a start hook, or during none
+				return nil
+			}
+			res := h.run(t)
+			if res.Code != exitInterrupted || res.Status != statusInterrupted {
+				t.Errorf("result = %+v, want 130 interrupted", res)
+			}
+			wantReasons := []string(nil)
+			if tc.wantEnd {
+				wantReasons = []string{"cancel"}
+			}
+			if !slices.Equal(*reasons, wantReasons) {
+				t.Errorf("EndSession reasons = %v, want %v", *reasons, wantReasons)
+			}
+		})
+	}
 }

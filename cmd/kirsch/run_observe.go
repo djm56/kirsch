@@ -302,6 +302,10 @@ func (o *observer) observe(msg any) {
 		o.say("tool " + m.Name + " " + m.Target)
 	case event.SessionUsage:
 		o.update(func(r *runOutcome) { r.CostUSD, r.PerToken = m.CostUSD, m.CostState == "per_token" })
+	case event.ContextAdded:
+		// Hook context. The line names the source and the hooks and counts bytes; the
+		// text itself is never printed, here or in the event stream.
+		o.say("context added: " + m.Summary + " (" + strconv.Itoa(m.Bytes) + " bytes)")
 	case event.PatchProposed:
 		// The App sends it after the session file holds the line. The diff is the exact
 		// text here; the frontend scrubs its own copy and the report scrubs again.

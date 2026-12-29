@@ -539,6 +539,39 @@ func TestBlockSessionStartStopsTheStart(t *testing.T) {
 	})
 }
 
+// TestSessionStartBlockedErrorType (m85-d9): the error of a failed `block`
+// session_start is a *SessionStartBlockedError that names the hook, and its text is
+// the text RunSessionStart returned before the type existed, so the TUI message does
+// not change. "No session is open" is a different error: `kirsch run` ends with exit
+// 4 for the first only.
+func TestSessionStartBlockedErrorType(t *testing.T) {
+	e := newHKEnv(t, "ask", hkBlock("gate", hook.EventSessionStart))
+	e.behave = hkFail
+	err := e.RunSessionStart(context.Background(), nil)
+	var blocked *SessionStartBlockedError
+	if !errors.As(err, &blocked) {
+		t.Fatalf("error %v (%T) is not a *SessionStartBlockedError", err, err)
+	}
+	if blocked.Hook != "gate" {
+		t.Errorf("Hook = %q, want gate", blocked.Hook)
+	}
+	// The exact text of today: the hook, the block rule, and the quoted reason.
+	want := `session_start hook "gate" failed and its on_error is "block", so the session did not start: exit status 3`
+	if err.Error() != want {
+		t.Errorf("Error() = %q\nwant %q", err.Error(), want)
+	}
+
+	// Control: with no session open the call fails with another error.
+	cfg := e.cfg
+	cfg.Hooks = config.HookList{hkBlock("gate", hook.EventSessionStart)}
+	bare := New(e.ws, cfg, telemetry.Disabled())
+	t.Cleanup(bare.Close)
+	err = bare.RunSessionStart(context.Background(), nil)
+	if err == nil || errors.As(err, &blocked) {
+		t.Errorf("no session open: error = %v (%T), want a plain error", err, err)
+	}
+}
+
 // TestResumeAfterBlockedStartOpensLastRealSession (carried in from m85-d5): after a
 // start that a `block` session_start stopped, `kirsch resume` opens the last session
 // that holds turns. The blocked start's file is kept on disk as the audit record and
