@@ -28,9 +28,9 @@ const (
 
 	// MaxDiscoveredIDBytes is the longest discovered model id Kirsch offers: 256
 	// bytes. Real ids are a few dozen bytes; the bound exists because an id is
-	// server text that is written whole into a model_changed line of the session
-	// log when it is picked, and a log line past 64 KiB cannot be read back by
-	// resume. It also keeps a hostile id from filling the picker's label.
+	// server text that is shown in the picker's label and written whole into a
+	// model_changed line of the session log when it is picked. It keeps a hostile
+	// id from filling the label and keeps that log line small.
 	MaxDiscoveredIDBytes = 256
 
 	// SkippedIDsReason is why ids are skipped, as the notices for them say: one

@@ -3,8 +3,11 @@ package patch
 import (
 	"os"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strings"
 	"testing"
+	"time"
 )
 
 // appendLine is a modify change that adds a line "d" after "a\nb\nc\n".
@@ -64,8 +67,101 @@ func requireRefused(t *testing.T, err error, dir string, want []string, keep ...
 	for _, e := range entries {
 		names = append(names, e.Name())
 	}
-	if len(names) != len(keep) {
-		t.Errorf("directory holds %v, want only %v (a temp file was left)", names, keep)
+	wantNames := append([]string(nil), keep...)
+	sort.Strings(names)
+	sort.Strings(wantNames)
+	if !slices.Equal(names, wantNames) {
+		t.Errorf("directory holds %v, want only %v (a temp file was left)", names, wantNames)
+	}
+}
+
+// bigFile creates a sparse file one byte over maxHashedSnapshotBytes at path, so
+// the test stays fast: no 8 MiB of data is written.
+func bigFile(t *testing.T, path string) {
+	t.Helper()
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(maxHashedSnapshotBytes + 1); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestSnapshotFileHashesUpToCap: entry point snapshotFile. A file at the cap is
+// hashed, one byte over is not unless the patch reads it in full.
+func TestSnapshotFileHashesUpToCap(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "big.bin")
+	bigFile(t, p)
+	if st := snapshotFile(p, false); st.hashed {
+		t.Error("file over the cap was hashed, want size/mtime/identity only")
+	}
+	if st := snapshotFile(p, true); !st.hashed {
+		t.Error("file read in full was not hashed")
+	}
+	if err := os.Truncate(p, maxHashedSnapshotBytes); err != nil {
+		t.Fatal(err)
+	}
+	if st := snapshotFile(p, false); !st.hashed {
+		t.Error("file at the cap was not hashed")
+	}
+}
+
+// TestCommitLargeFileDeleteAndRename: entry points Stage and Commit. A file over
+// the hash cap is judged by size, mtime and identity: an unchanged one still
+// deletes and renames, one whose mtime or size changed is refused and kept.
+func TestCommitLargeFileDeleteAndRename(t *testing.T) {
+	ops := map[string]func(src, dst string) FileChange{
+		"delete": func(src, _ string) FileChange { return FileChange{Op: OpDelete, Path: src} },
+		"rename": func(src, dst string) FileChange { return FileChange{Op: OpRename, OldPath: src, Path: dst} },
+	}
+	touches := map[string]func(t *testing.T, p string){
+		"mtime": func(t *testing.T, p string) {
+			later := time.Now().Add(time.Hour)
+			if err := os.Chtimes(p, later, later); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"size": func(t *testing.T, p string) {
+			if err := os.Truncate(p, maxHashedSnapshotBytes+2); err != nil {
+				t.Fatal(err)
+			}
+		},
+	}
+	for opName, mk := range ops {
+		t.Run(opName+" unchanged", func(t *testing.T) {
+			dir := t.TempDir()
+			src, dst := filepath.Join(dir, "big.bin"), filepath.Join(dir, "moved.bin")
+			bigFile(t, src)
+			h, err := Stage([]FileChange{mk(src, dst)})
+			if err != nil {
+				t.Fatalf("Stage: %v", err)
+			}
+			if err := h.Commit(); err != nil {
+				t.Fatalf("Commit: %v", err)
+			}
+			if _, err := os.Stat(src); err == nil {
+				t.Error("source still exists")
+			}
+		})
+		for touchName, touch := range touches {
+			t.Run(opName+" "+touchName+" changed", func(t *testing.T) {
+				dir := t.TempDir()
+				src, dst := filepath.Join(dir, "big.bin"), filepath.Join(dir, "moved.bin")
+				bigFile(t, src)
+				h, err := Stage([]FileChange{mk(src, dst)})
+				if err != nil {
+					t.Fatalf("Stage: %v", err)
+				}
+				touch(t, src)
+				requireRefused(t, h.Commit(), dir, []string{src}, "big.bin")
+			})
+		}
 	}
 }
 

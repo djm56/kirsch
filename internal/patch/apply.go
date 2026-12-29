@@ -72,14 +72,40 @@ type pendingRename struct {
 	expect []fileState
 }
 
+// maxHashedSnapshotBytes is the largest file whose content snapshotFile hashes
+// when the patch does not read that file anyway: 8 MiB. A delete target, a pure
+// rename's source and a rename's existing target are only stat'ed by the apply
+// step, so hashing them would add two full reads (Stage and Commit) that the
+// patch itself never needed; for a multi-GB data file that is a real cost, paid
+// after the user has approved. Above the cap such a file is judged by size,
+// mode, mtime and file identity alone. A modify target is read in full by
+// applyModify regardless, so it is always hashed.
+const maxHashedSnapshotBytes = 8 << 20
+
 // fileState is what Stage saw at one path: whether it existed, and for a regular
-// file its mode, size and a SHA-256 of its bytes. Two states are equal when the
-// file is, for the purposes of the patch, unchanged. The struct is comparable.
+// file its mode, size, mtime, file identity and, where the patch policy asks for
+// it, a SHA-256 of its bytes. Two states are the same file when sameAs says so;
+// the struct is not compared with ==, since the identity is an os.FileInfo.
+//
+// What a file above the hash cap can slip past: an edit that keeps the size, the
+// mode and the mtime (for example one that restores the mtime afterwards, or a
+// write inside the filesystem's timestamp resolution) and leaves the same inode.
+// Such a file is treated as unchanged. Content is only compared at or below the
+// cap, or for a file the patch reads in full.
 type fileState struct {
 	path   string
 	exists bool
 	mode   os.FileMode
 	size   int64
+	// mtime is the modification time in UnixNano.
+	mtime int64
+	// info is the file's identity, compared with os.SameFile.
+	info os.FileInfo
+	// full is set when the patch reads this file in full, so its content is
+	// hashed whatever its size. Re-snapshots at Commit reuse it.
+	full bool
+	// hashed is set when sum holds a SHA-256 of the content.
+	hashed bool
 	sum    [sha256.Size]byte
 	// unreadable is set for a file that exists but could not be read to hash it;
 	// two unreadable states of one path compare equal, so such a file is not
@@ -87,12 +113,33 @@ type fileState struct {
 	unreadable bool
 }
 
+// sameAs reports whether two states of one path describe an unchanged file:
+// existence, mode, size, mtime and identity all agree, and so does the content
+// hash when both states hold one.
+func (s fileState) sameAs(o fileState) bool {
+	if s.exists != o.exists {
+		return false
+	}
+	if !s.exists {
+		return true
+	}
+	if s.mode != o.mode || s.size != o.size || s.mtime != o.mtime ||
+		s.unreadable != o.unreadable || s.hashed != o.hashed || s.sum != o.sum {
+		return false
+	}
+	return os.SameFile(s.info, o.info)
+}
+
 // snapshotFile returns the current state of path. Any stat error counts as
 // "does not exist", the same reading applyCreate gives it, so a file that
-// appears where Stage found none is a change. It reads the whole file to hash
-// it; it writes nothing.
-func snapshotFile(path string) fileState {
-	st := fileState{path: path}
+// appears where Stage found none is a change. It reads the file to hash it only
+// when full is set or the file is at most maxHashedSnapshotBytes; it writes
+// nothing.
+//
+// full says the patch reads this file in full anyway (a modify target, or the
+// source of a rename with edits), so the hash costs nothing extra.
+func snapshotFile(path string, full bool) fileState {
+	st := fileState{path: path, full: full}
 	info, err := os.Stat(path)
 	if err != nil {
 		return st
@@ -100,9 +147,15 @@ func snapshotFile(path string) fileState {
 	st.exists = true
 	st.mode = info.Mode()
 	st.size = info.Size()
+	st.mtime = info.ModTime().UnixNano()
+	st.info = info
 	if !info.Mode().IsRegular() {
 		return st
 	}
+	if !full && st.size > maxHashedSnapshotBytes {
+		return st
+	}
+	st.hashed = true
 	// #nosec G304 -- path is workspace-resolved by resolve(t.WS, …) in internal/tool/apply_patch.go before Stage, as for every other read in this file.
 	f, err := os.Open(path)
 	if err != nil {
@@ -125,11 +178,23 @@ func snapshotFile(path string) fileState {
 // Stage calls it before it reads those files to build the new content, so a file
 // edited in between makes Commit refuse the patch; the other order would let the
 // patch be built from newer bytes than the ones Commit checks.
+//
+// Content is hashed in full only for files the patch reads in full: a modify
+// target and the source of a rename with edits. Everything else (delete target,
+// pure rename source, existing rename target, create target) is hashed only up to
+// maxHashedSnapshotBytes; see fileState for what that can miss.
 func expectedStates(change *FileChange) []fileState {
-	if change.Op == OpRename {
-		return []fileState{snapshotFile(change.OldPath), snapshotFile(change.Path)}
+	switch change.Op {
+	case OpRename:
+		return []fileState{
+			snapshotFile(change.OldPath, len(change.Hunks) > 0),
+			snapshotFile(change.Path, false),
+		}
+	case OpModify:
+		return []fileState{snapshotFile(change.Path, true)}
+	default:
+		return []fileState{snapshotFile(change.Path, false)}
 	}
-	return []fileState{snapshotFile(change.Path)}
 }
 
 // changedSince returns the paths whose state on disk now differs from the state
@@ -139,7 +204,7 @@ func changedSince(pending []pendingRename) []string {
 	seen := make(map[string]bool)
 	for _, p := range pending {
 		for _, want := range p.expect {
-			if seen[want.path] || snapshotFile(want.path) == want {
+			if seen[want.path] || snapshotFile(want.path, want.full).sameAs(want) {
 				continue
 			}
 			seen[want.path] = true
@@ -538,7 +603,8 @@ func Stage(changes []FileChange) (*StageHandle, error) {
 // to call Commit after the handle has been used (committed or discarded).
 //
 // Before it changes anything, Commit checks that every file the patch reads or
-// replaces is still as Stage found it (existence, mode, size and content hash).
+// replaces is still as Stage found it (existence, mode, size, mtime, file identity and, up to a size cap or for a
+// file the patch reads in full, content hash).
 // If any is not, it returns an ErrTargetChanged error naming the files, removes
 // the staged temp files and writes nothing; the handle is then in StateFailed.
 func (h *StageHandle) Commit() error {
