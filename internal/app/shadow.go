@@ -1,0 +1,411 @@
+package app
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"strconv"
+	"sync"
+	"sync/atomic"
+
+	"github.com/djm56/kirsch/internal/event"
+	"github.com/djm56/kirsch/internal/pathkey"
+	"github.com/djm56/kirsch/internal/session"
+	"github.com/djm56/kirsch/internal/tool"
+)
+
+// This file is the App's side of shadow mode (m8-d4, design note sections 3 to 6):
+// the closed tool set, the read-only git reads, no hooks, and the recording of
+// proposals. The shadow tools themselves are in internal/tool; the proposal's
+// session line and its caps are in internal/session.
+
+// ErrShadowSet is returned by SetShadow when shadow mode is already set. SetShadow
+// is not idempotent, as SetApprovalFile is not.
+var ErrShadowSet = errors.New("shadow mode is already set")
+
+// shadowState is the App's shadow-mode state. The zero value is a normal run.
+type shadowState struct {
+	// on is set by SetShadow. It is the one flag every shadow-only behaviour reads
+	// (the touched-files guard, RefusedApproval, the call-id context value).
+	on atomic.Bool
+
+	// mu is held across a whole Propose, store write and stream line included, so
+	// proposals are numbered, recorded and sent in one order. It guards every field
+	// below that is not atomic.
+	mu sync.Mutex
+	// lastN is the last proposal number the Store consumed: the next proposal is
+	// numbered lastN+1. It moves on whenever the Store may have used the number,
+	// even when the record then failed (see Propose).
+	lastN int
+	// consumed and diffBytes mirror the Store's own counts of what it posted
+	// (session.MaxProposals, session.MaxProposedTotalBytes), so the App refuses
+	// before the Store would. They include a proposal whose flush failed, because
+	// the Store counted it.
+	consumed  int
+	diffBytes int64
+	// byKey maps the pathkey of every path a recorded proposal touched (targets and
+	// rename sources) to the numbers of the proposals that touched it. Only
+	// proposals reported to the model as proposed are in it.
+	byKey map[string][]int
+
+	// proposed counts the proposals recorded and reported as proposed: the number
+	// that session_ended.proposed and the report carry. unconfirmed counts the
+	// proposals whose record failed after the Store may have written the line.
+	proposed    atomic.Int64
+	unconfirmed atomic.Int64
+
+	// wrapRecorder, when set by a test, wraps the Store each Propose writes to, so
+	// a test can make a write fail after the Store consumed its number. Production
+	// leaves it nil.
+	wrapRecorder func(proposalRecorder) proposalRecorder
+}
+
+// proposalRecorder is the part of session.Store that Propose writes through. It is
+// an interface only so a test can make the write fail the way a flush error does.
+type proposalRecorder interface {
+	RecordPatchProposed(p session.Proposal) error
+}
+
+// callIDKey is the context key under which toolExecutor.Invoke hands Propose the
+// provider's id for the call, in a shadow run only.
+type callIDKey struct{}
+
+// SetShadow turns the App into a shadow App (m8-d4): patches are validated and
+// recorded as proposals and never applied, every command is refused, no hook runs
+// and every git read is the read-only form. The driver calls it right after
+// SetHeadless and before SetApprovalFile, the lock and the session start, so no
+// tool has run in the full set and the first branch and dirty read is already the
+// read-only one (design note section 7, call order).
+//
+// It returns ErrNotHeadless on an App SetHeadless has not connected, so a TUI App
+// can never hold it, and ErrShadowSet when it was already called. A refused call
+// changes nothing. On success it:
+//
+//   - sets the workspace's git status reads read-only (Workspace.SetMetaReadOnly);
+//   - replaces every registered tool: read_file, list_files and search_code stay,
+//     git_status becomes its read-only form, apply_patch becomes ShadowApplyPatch,
+//     run_command and every other name become a refusing tool of the same name, and
+//     the real types are not kept anywhere. apply_patch and run_command are
+//     registered in their shadow forms whether or not the App had them;
+//   - drops the hook host and clears the App's own copy of the hook list, so no hook
+//     runs and the two agree (layer 1 of design note section 6).
+//
+// It must run before the first turn, like SetHeadless, so the plain writes to the
+// hook fields cannot race a reader.
+func (a *App) SetShadow() error {
+	if a.hfe == nil {
+		return ErrNotHeadless
+	}
+	if !a.shadow.on.CompareAndSwap(false, true) {
+		return ErrShadowSet
+	}
+	if a.ws != nil {
+		a.ws.SetMetaReadOnly()
+	}
+
+	approver := &approvalAdapter{app: a}
+	runSchema := json.RawMessage(nil)
+	for _, t := range a.reg.List() {
+		switch t.Name() {
+		case "apply_patch":
+			continue // replaced below, always
+		case "run_command":
+			runSchema = t.Schema()
+			continue // replaced below, always
+		case "git_status":
+			if _, ok := t.(*tool.GitStatus); ok {
+				a.reg.Register(&tool.GitStatus{WS: a.ws, ReadOnly: true})
+				continue
+			}
+		case "read_file":
+			if _, ok := t.(*tool.ReadFile); ok {
+				continue
+			}
+		case "list_files":
+			if _, ok := t.(*tool.ListFiles); ok {
+				continue
+			}
+		case "search_code":
+			if _, ok := t.(*tool.SearchCode); ok {
+				continue
+			}
+		}
+		// Anything else, including a tool registered under a shadow-list name that is
+		// not the expected type, is refused. Only its name and schema are kept.
+		a.reg.Register(tool.NewRefusingTool(t.Name(), t.Schema(), approver))
+	}
+	a.reg.Register(&tool.ShadowApplyPatch{WS: a.ws, Approver: approver, Proposer: a})
+	a.reg.Register(tool.NewRefusingTool("run_command", runSchema, approver))
+
+	// Layer 1 of the hook stop. New built a host from cfg.Hooks when the list was not
+	// empty; a nil host is the state of a run with no hook, and every entry point
+	// returns at once on it. Clearing the App's copy of the list keeps the two in
+	// agreement (today the host is nil exactly when the list is empty). a.cfg is
+	// otherwise not written after New; this runs before any goroutine reads it.
+	a.hooks = nil
+	a.cfg.Hooks = nil
+	return nil
+}
+
+// ProposedCount is the number of proposals recorded and reported to the model as
+// proposed in this run: the figure for session_ended.proposed and the report. It
+// is zero outside a shadow run. A proposal whose record failed is not in it
+// (see Propose and UnconfirmedProposals).
+func (a *App) ProposedCount() int { return int(a.shadow.proposed.Load()) }
+
+// UnconfirmedProposals is the number of proposals whose record failed after the
+// Store may already have written the line (a flush error, a store closing under
+// the call). Each was reported to the model as not recorded and is not in
+// ProposedCount, but its line may be in the session file. It is zero in a normal
+// run. A report that wants to be exact about the file says this number.
+func (a *App) UnconfirmedProposals() int { return int(a.shadow.unconfirmed.Load()) }
+
+// The fixed texts of a patch that was not proposed (design note section 3.4). Each
+// begins "patch not proposed:" so a program can match them.
+func diffTooLargeMessage() string {
+	return fmt.Sprintf("patch not proposed: the diff is over %d KiB, which a proposal records in full; send smaller patches",
+		session.MaxProposedDiffBytes>>10)
+}
+
+func tooManyProposalsMessage() string {
+	return fmt.Sprintf("patch not proposed: this run holds the most proposals it records (%d)", session.MaxProposals)
+}
+
+func tooMuchDiffMessage() string {
+	return fmt.Sprintf("patch not proposed: this run holds the most diff text it records (%d MiB)", session.MaxProposedTotalBytes>>20)
+}
+
+// metaTooLargeMessage is for a patch whose fields other than the diff text (the
+// description, the paths, the file list) take more than session.MaxProposalMetaBytes
+// of JSON. It names what the model can shorten (amended in step C, review 5b-p, W1).
+func metaTooLargeMessage() string {
+	return fmt.Sprintf("patch not proposed: the description and file list of this patch take more than %d KiB to record; "+
+		"shorten the description, use shorter paths or send fewer files in one patch", session.MaxProposalMetaBytes>>10)
+}
+
+// notRecorded is the result for a patch the Store could not record: the model is
+// told it was not proposed, with the reason.
+func notRecorded(err error) *tool.ProposeError {
+	return &tool.ProposeError{
+		Kind:    tool.KindInternal,
+		Message: fmt.Sprintf("patch not proposed: could not record it: %v", err),
+	}
+}
+
+// storeRefusal maps an error of Store.RecordPatchProposed to what the model is
+// told. The two too-large cases are told apart by ErrInvalidProposal, which the
+// Store wraps only for a diff over its cap (and which the pre-check already
+// catches, so that case is defence in depth).
+func (a *App) storeRefusal(err error) *tool.ProposeError {
+	switch {
+	case errors.Is(err, session.ErrProposalTooLarge) && errors.Is(err, session.ErrInvalidProposal):
+		return &tool.ProposeError{Kind: tool.KindToolInputInvalid, Message: diffTooLargeMessage()}
+	case errors.Is(err, session.ErrProposalTooLarge):
+		return &tool.ProposeError{Kind: tool.KindToolInputInvalid, Message: metaTooLargeMessage()}
+	case errors.Is(err, session.ErrProposalLimit):
+		if a.shadow.consumed >= session.MaxProposals {
+			return &tool.ProposeError{Kind: tool.KindPolicyDenied, Message: tooManyProposalsMessage()}
+		}
+		return &tool.ProposeError{Kind: tool.KindPolicyDenied, Message: tooMuchDiffMessage()}
+	}
+	return notRecorded(err)
+}
+
+// storeConsumedNumber reports whether a failed RecordPatchProposed may have used
+// its proposal number. It is false only for the errors the Store returns before it
+// posts anything (a refused input, a size, a limit, a used file); every other
+// error, ErrClosed and a flush error among them, is taken to have consumed the
+// number. That is the restrictive reading: a number skipped in error is a gap, and
+// a number reused in error would make the Store refuse every later proposal.
+func storeConsumedNumber(err error) bool {
+	switch {
+	case errors.Is(err, session.ErrInvalidProposal),
+		errors.Is(err, session.ErrProposalTooLarge),
+		errors.Is(err, session.ErrProposalLimit),
+		errors.Is(err, session.ErrProposalFileUsed):
+		return false
+	}
+	return true
+}
+
+// Propose implements tool.Proposer: it records one validated and approved patch
+// as a patch_proposed line, then sends the stream event, and returns the proposal's
+// number and its overlaps. It runs the whole of one proposal under one mutex.
+//
+// In order it: refuses a diff over session.MaxProposedDiffBytes, a run at
+// session.MaxProposals, and a run whose diffs would pass session.MaxProposedTotalBytes,
+// each with a fixed message; numbers the proposal; finds the earlier proposals that
+// touch a file it touches (the pathkey of every path, rename sources included, so
+// case and Unicode spellings overlap too); writes the session line with
+// Store.RecordPatchProposed, which flushes and returns an error; and only then sends
+// event.PatchProposed, so the stream line follows the durable one. A shadow App with
+// no session file open refuses.
+//
+// The numbering and failure rule (design note section 3.3). The number goes up
+// whenever the Store may have used it: after a flush error, or an ErrClosed that
+// arrives after the line was posted, the Store has counted that number, and a
+// second proposal with it would get ErrInvalidProposal for ever. So on such an error
+// Propose moves its own counter on (and its caps counts with it, as the Store's
+// did), and the proposal is reported to the model as "could not record it", not as
+// proposed. It is not counted in ProposedCount, not sent to the stream and not an
+// overlap for later proposals, so the report, the count and what the model was told
+// agree with one another. What they cannot promise is the session file: the line may
+// be there. UnconfirmedProposals counts those, so the number of patch_proposed lines
+// on disk is ProposedCount plus at most UnconfirmedProposals, and numbers on disk
+// may skip. An error the Store returns before it posts anything uses no number.
+//
+// ctx is the tool call's context: it carries the turn's generation, which fences
+// the stream line, and the provider's call id when the executor set it.
+func (a *App) Propose(ctx context.Context, p tool.Proposal) (tool.Receipt, error) {
+	if !a.shadow.on.Load() {
+		return tool.Receipt{}, &tool.ProposeError{Kind: tool.KindInternal, Message: "patch not proposed: this is not a shadow run"}
+	}
+	st := &a.shadow
+	st.mu.Lock()
+	defer st.mu.Unlock()
+
+	if len(p.Diff) > session.MaxProposedDiffBytes {
+		return tool.Receipt{}, &tool.ProposeError{Kind: tool.KindToolInputInvalid, Message: diffTooLargeMessage()}
+	}
+	if st.consumed >= session.MaxProposals {
+		return tool.Receipt{}, &tool.ProposeError{Kind: tool.KindPolicyDenied, Message: tooManyProposalsMessage()}
+	}
+	if st.diffBytes+int64(len(p.Diff)) > session.MaxProposedTotalBytes {
+		return tool.Receipt{}, &tool.ProposeError{Kind: tool.KindPolicyDenied, Message: tooMuchDiffMessage()}
+	}
+
+	a.storeMu.Lock()
+	store := a.store
+	a.storeMu.Unlock()
+	if store == nil {
+		return tool.Receipt{}, notRecorded(errors.New("no session file is open"))
+	}
+	var rec proposalRecorder = store
+	if st.wrapRecorder != nil {
+		rec = st.wrapRecorder(rec)
+	}
+
+	n := st.lastN + 1
+	keys := proposalKeys(p)
+	overlaps := st.overlapsFor(keys)
+	sum := sha256.Sum256([]byte(p.Diff))
+	line := session.Proposal{
+		N:           n,
+		Description: p.Description,
+		Paths:       p.Paths,
+		Ops:         p.Ops,
+		OldPaths:    p.OldPaths,
+		AfterSHA256: p.AfterSHA256,
+		Added:       p.Added,
+		Removed:     p.Removed,
+		Moves:       p.Moves,
+		Overlaps:    overlaps,
+		Diff:        p.Diff,
+		DiffBytes:   len(p.Diff),
+		DiffSHA256:  hex.EncodeToString(sum[:]),
+	}
+	line.Call, _ = ctx.Value(callIDKey{}).(string)
+
+	if err := rec.RecordPatchProposed(line); err != nil {
+		if storeConsumedNumber(err) {
+			st.lastN = n
+			st.consumed++
+			st.diffBytes += int64(len(p.Diff))
+			st.unconfirmed.Add(1)
+		}
+		return tool.Receipt{}, a.storeRefusal(err)
+	}
+
+	st.lastN = n
+	st.consumed++
+	st.diffBytes += int64(len(p.Diff))
+	if st.byKey == nil {
+		st.byKey = make(map[string][]int)
+	}
+	for _, k := range keys {
+		st.byKey[k] = append(st.byKey[k], n)
+	}
+	st.proposed.Add(1)
+
+	// The session line is flushed: the stream line may follow it now.
+	a.send(a.turnGen(ctx), streamProposal(line))
+	return tool.Receipt{N: n, Overlaps: overlaps}, nil
+}
+
+// proposalKeys returns the distinct pathkeys of every path p touches, targets and
+// rename sources both. A key never decides placement, only the overlap flag, so
+// folding can add an overlap and never remove one.
+func proposalKeys(p tool.Proposal) []string {
+	seen := make(map[string]bool, len(p.Paths)+len(p.OldPaths))
+	var keys []string
+	for _, paths := range [][]string{p.Paths, p.OldPaths} {
+		for _, path := range paths {
+			if path == "" {
+				continue
+			}
+			if k := pathkey.Key(path); !seen[k] {
+				seen[k] = true
+				keys = append(keys, k)
+			}
+		}
+	}
+	return keys
+}
+
+// overlapsFor returns, in increasing order and without repeats, the numbers of the
+// recorded proposals that touched any of keys. The caller holds st.mu.
+func (st *shadowState) overlapsFor(keys []string) []int {
+	set := map[int]bool{}
+	for _, k := range keys {
+		for _, n := range st.byKey[k] {
+			set[n] = true
+		}
+	}
+	if len(set) == 0 {
+		return nil
+	}
+	out := make([]int, 0, len(set))
+	for n := range set {
+		out = append(out, n)
+	}
+	sort.Ints(out)
+	return out
+}
+
+// streamProposal is the stream event for a recorded proposal: the session line's
+// fields as the event's flat strings, ints and string slices. Every slice is
+// non-nil, so the frontend writes [] and not null for an empty one.
+func streamProposal(p session.Proposal) event.PatchProposed {
+	overlaps := make([]string, len(p.Overlaps))
+	for i, n := range p.Overlaps {
+		overlaps[i] = strconv.Itoa(n)
+	}
+	return event.PatchProposed{
+		N:           p.N,
+		Call:        p.Call,
+		Description: p.Description,
+		Paths:       nonNil(p.Paths),
+		Ops:         nonNil(p.Ops),
+		OldPaths:    nonNil(p.OldPaths),
+		AfterSHA256: nonNil(p.AfterSHA256),
+		Added:       p.Added,
+		Removed:     p.Removed,
+		Moves:       nonNil(p.Moves),
+		Overlaps:    overlaps,
+		Diff:        p.Diff,
+		DiffBytes:   p.DiffBytes,
+		DiffSHA256:  p.DiffSHA256,
+	}
+}
+
+// nonNil returns s, or an empty slice when s is nil.
+func nonNil(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
+}

@@ -73,11 +73,13 @@ func (a *App) SetApprovalFile(f *policy.File) error {
 // entry matches, a working folder or a patch path the workspace refuses). With an
 // approval file set the refusal is counted, so the run ends with exit 4 as for a
 // denial; without one it does nothing, and a run keeps m8-d2's behaviour exactly.
-// When the headless frontend can report it (a Refused(source, reason) method; the
+// A shadow run counts every refusal, with a file or without one (m8-d4, U2): its
+// refusing tools (every command, git_diff, any other tool) report here, and a
+// harness that reads exit 0 must be able to believe nothing was refused. When the headless frontend can report it (a Refused(source, reason) method; the
 // driver's observer has one) it is told, for a progress line. It never blocks and
 // writes no event, because there is no request ID to attach one to.
 func (a *App) RefusedApproval(kind, reason string) {
-	if a.approvalFile.Load() == nil {
+	if a.approvalFile.Load() == nil && !a.shadow.on.Load() {
 		return
 	}
 	a.refusedApprovals.Add(1)
@@ -87,7 +89,8 @@ func (a *App) RefusedApproval(kind, reason string) {
 }
 
 // RefusedApprovals is the number of refusals RefusedApproval counted. It is zero
-// without an approval file. The driver adds it to the run's denials.
+// without an approval file, except in a shadow run, which counts without one. The
+// driver adds it to the run's denials.
 func (a *App) RefusedApprovals() int {
 	return int(a.refusedApprovals.Load())
 }

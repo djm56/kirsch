@@ -121,9 +121,15 @@ type patchProposedEvent struct {
 // proposalState is what a Store keeps across RecordPatchProposed calls, to
 // enforce the rules that span lines. It counts only what this Store wrote, so the
 // counts are the file's only when the file was empty at New (a shadow run opens
-// a new session file). New records whether it was, and RecordPatchProposed
-// refuses with ErrProposalFileUsed when it was not, so the counts are never
-// wrong for the file; they are not read from it.
+// a new session file) and this Store is the only writer of it. New records
+// whether the file was empty, and RecordPatchProposed refuses with
+// ErrProposalFileUsed when it was not; the counts are not read from the file.
+//
+// The single-writer assumption is not enforced here: nothing in this type stops a
+// second Store, or another process, appending to the same file, and then the
+// counts would be too low. What keeps it true is the layer above. One App holds
+// one Store per session file, and session.Acquire's per-workspace lock keeps a
+// second Kirsch process from writing the same workspace's session folder.
 type proposalState struct {
 	// usedFile is true when the session file held lines after New repaired it. It
 	// is set once, in New, before any other goroutine can see the Store.
@@ -149,7 +155,9 @@ type proposalState struct {
 // MaxProposalMetaBytes; ErrProposalLimit when MaxProposals or MaxProposedTotalBytes is reached;
 // ErrClosed for a closed store; and the flush error otherwise. On an error before
 // the flush nothing was written; after ErrClosed or a flush error the line may
-// still be on disk, so the Store counts it.
+// still be on disk, so the Store counts it and has used that number: a caller that
+// numbers the proposals must move on to the next number after such an error, or
+// its next call gets ErrInvalidProposal (App.Propose does).
 //
 // Precondition: the session file was empty when New opened it (after New's
 // repair). The cross-line rules (the number, MaxProposals, MaxProposedTotalBytes)
@@ -265,9 +273,13 @@ func marshalProposalLine(p Proposal) ([]byte, error) {
 //     UTF-8: JSON cannot carry anything else byte for byte, so the reader would
 //     see other bytes than the writer was given and the digest would not match.
 //
-// Both RecordPatchProposed and LoadProposals call it, so the rules about one line
-// are the same for writer and reader. A diff over the cap also wraps
-// ErrProposalTooLarge.
+// Both RecordPatchProposed and LoadProposals call it, so the rules about what one
+// line may contain are the same for writer and reader. They differ in two things
+// it does not cover. Only the writer holds the fields other than the diff to
+// MaxProposalMetaBytes (a size rule, checked in RecordPatchProposed), and counts
+// the rules across lines itself (the number, MaxProposals, MaxProposedTotalBytes);
+// the reader puts no limit on a line's length and checks across lines only that
+// the numbers rise. A diff over the cap also wraps ErrProposalTooLarge.
 func validateProposal(p Proposal) error {
 	if p.N < 1 {
 		return fmt.Errorf("n %d is not 1 or more", p.N)

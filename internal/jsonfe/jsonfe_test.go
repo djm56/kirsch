@@ -261,11 +261,12 @@ func TestContextAddedWritesNoLines(t *testing.T) {
 	}
 }
 
-// TestPatchProposedLineShape: patch_proposed is a listed line type, and it,
-// session_started and session_ended write every field of the m8-d4 shape,
-// `shadow` and `proposed` included when false and zero. A nil slice is [], never
-// null. The golden lines are the contract for a harness reading the stream.
-func TestPatchProposedLineShape(t *testing.T) {
+// TestPatchProposedIsAListedLine (design note 11.2; named TestPatchProposedLineShape
+// before step C): patch_proposed is a listed line type, and it, session_started
+// and session_ended write every field of the m8-d4 shape, `shadow` and `proposed`
+// included when false and zero. A nil slice is [], never null. The golden lines
+// are the contract for a harness reading the stream.
+func TestPatchProposedIsAListedLine(t *testing.T) {
 	listed := false
 	for _, e := range Types {
 		if e.Type == "patch_proposed" && reflect.TypeOf(e.Event) == reflect.TypeOf(event.PatchProposed{}) {

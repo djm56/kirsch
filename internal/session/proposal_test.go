@@ -592,6 +592,64 @@ func TestRecordPatchProposedFitsAnyCappedDiff(t *testing.T) {
 	}
 }
 
+// TestRecordPatchProposedMetaAtTheCapWithWorstCaseDiff (review 5b-p, S2): entry
+// point RecordPatchProposed. The worst-case diff (every byte a control character,
+// six bytes each, at exactly MaxProposedDiffBytes) with the other fields at
+// exactly MaxProposalMetaBytes is recorded, and the line is exactly
+// MaxProposalLineBytes: the sum the constant claims, pinned from the top. One more
+// byte of the other fields is refused with ErrProposalTooLarge alone, and
+// nothing is written, so the pin holds from both sides.
+func TestRecordPatchProposedMetaAtTheCapWithWorstCaseDiff(t *testing.T) {
+	worst := strings.Repeat("\x01", MaxProposedDiffBytes)
+	// withMeta returns a proposal of the worst-case diff whose fields other than the
+	// diff marshal to exactly want bytes, newline included. The description is plain
+	// ASCII, one byte per byte in JSON, so padding it moves the size byte for byte.
+	withMeta := func(t *testing.T, want int) Proposal {
+		t.Helper()
+		p := sampleProposal(1, worst)
+		base, err := marshalProposalLine(withoutDiff(p))
+		if err != nil {
+			t.Fatal(err)
+		}
+		pad := want - len(base)
+		if pad < 0 {
+			t.Fatalf("the fixed fields take %d bytes, over %d", len(base), want)
+		}
+		p.Description += strings.Repeat("d", pad)
+		got, err := marshalProposalLine(withoutDiff(p))
+		if err != nil || len(got) != want {
+			t.Fatalf("the other fields take %d bytes (%v), want exactly %d", len(got), err, want)
+		}
+		return p
+	}
+
+	t.Run("at the cap: exactly MaxProposalLineBytes", func(t *testing.T) {
+		s, path := openTestStore(t)
+		p := withMeta(t, MaxProposalMetaBytes)
+		if err := s.RecordPatchProposed(p); err != nil {
+			t.Fatalf("RecordPatchProposed at the cap: %v", err)
+		}
+		if size := fileSize(t, path); size != MaxProposalLineBytes {
+			t.Errorf("line is %d bytes, want exactly MaxProposalLineBytes = %d", size, MaxProposalLineBytes)
+		}
+		got, err := LoadProposals(path)
+		if err != nil || len(got) != 1 || got[0].Diff != worst || got[0].Description != p.Description {
+			t.Fatalf("LoadProposals = %d proposals, %v; want the proposal back byte for byte", len(got), err)
+		}
+	})
+
+	t.Run("one byte over: refused, nothing written", func(t *testing.T) {
+		s, path := openTestStore(t)
+		err := s.RecordPatchProposed(withMeta(t, MaxProposalMetaBytes+1))
+		if !errors.Is(err, ErrProposalTooLarge) || errors.Is(err, ErrInvalidProposal) {
+			t.Fatalf("RecordPatchProposed one byte over = %v, want ErrProposalTooLarge alone", err)
+		}
+		if size := fileSize(t, path); size != 0 {
+			t.Errorf("a refused proposal wrote %d bytes", size)
+		}
+	})
+}
+
 // TestRecordPatchProposedRefusesInvalidUTF8: entry point RecordPatchProposed,
 // through validateProposal. A diff or any string field that is not valid UTF-8
 // is refused with ErrInvalidProposal, naming UTF-8, and nothing is written: the
