@@ -684,6 +684,12 @@ type App struct {
 	// turn's Add or runs entirely before the Submit starts, so an Add can
 	// never race a Wait at zero. It is never held by a turn goroutine.
 	opMu sync.Mutex
+	// undoMu guards undoDone: the channel an /undo restore (App.Undo) holds open
+	// while it runs, nil otherwise. Close waits on it before cancelling the root
+	// context, so a quit never cuts a restore partway (UndoRunning, waitUndo). It is
+	// a leaf lock: nothing is taken while it is held.
+	undoMu   sync.Mutex
+	undoDone chan struct{}
 	// sessionGen counts the sessions NewSession has installed (installSession
 	// bumps it). The fenced senders, send and sendAsyncSequenceFenced, deliver a
 	// message only if the generation they were given is still current; both go
@@ -1429,6 +1435,10 @@ func (a *App) AcquireLock() error {
 // enqueued after the cancel is left blocked or added to the drain's WaitGroup. It
 // does not close the frontend: the flush would be of discarded lines.
 func (a *App) Close() {
+	// A restore under way finishes first: a restore cut partway leaves the tree
+	// half undone, which is worse than a wait bounded by undoTimeout. Done before
+	// anything below changes, so the restore still holds the workspace lock.
+	a.waitUndo()
 	a.lockHeld.Store(false)
 	if a.headless.Load() && !a.cfStarted.Load() {
 		a.log.Warn("App.Close before CloseFrontend: queued events are discarded")

@@ -377,7 +377,13 @@ type fakeEndApp struct {
 
 	end        func(ctx context.Context, reason string) []string
 	waitHookFn func(bound time.Duration) bool
+	// undoRunning is what UndoRunning reports: an /undo restore in progress.
+	undoRunning bool
 }
+
+// UndoRunning reports the fake's undoRunning. It records no call, so the call
+// order the tests pin is unchanged.
+func (f *fakeEndApp) UndoRunning() bool { return f.undoRunning }
 
 func (f *fakeEndApp) rec(s string) {
 	f.mu.Lock()
@@ -557,6 +563,39 @@ func TestEndTUIPrintsCapturedWarnings(t *testing.T) {
 	}
 	if len(f2.waitedOn) != 0 {
 		t.Error("a normal return waited for hook runs")
+	}
+}
+
+// TestEndTUISaysItWaitsForAnUndo (m8-d6 / m85-d4 review W1): when an /undo restore
+// is running at the quit, the exit tail prints one `kirsch: ` line saying it is
+// finishing the undo before EndSession is called, so the blank wait is explained;
+// with none running it prints no such line.
+func TestEndTUISaysItWaitsForAnUndo(t *testing.T) {
+	var atEnd []string
+	var stderr bytes.Buffer
+	f := &fakeEndApp{ctx: context.Background(), undoRunning: true}
+	f.end = func(context.Context, string) []string {
+		atEnd = append(atEnd, stderr.String()) // what was on screen when EndSession began
+		return nil
+	}
+	if err := endTUI(f, reasonModel{tui.QuitExit}, nil, &stderr, notifyExitSignals); err != nil {
+		t.Fatalf("endTUI returned %v, want nil", err)
+	}
+	want := "kirsch: finishing an undo before exiting (up to 2 minutes)\n"
+	if stderr.String() != want {
+		t.Errorf("stderr = %q, want %q", stderr.String(), want)
+	}
+	if len(atEnd) != 1 || atEnd[0] != want {
+		t.Errorf("stderr when EndSession began = %q, want the line already printed", atEnd)
+	}
+
+	stderr.Reset()
+	f2 := &fakeEndApp{ctx: context.Background(), end: func(context.Context, string) []string { return nil }}
+	if err := endTUI(f2, reasonModel{tui.QuitExit}, nil, &stderr, notifyExitSignals); err != nil {
+		t.Fatalf("endTUI returned %v, want nil", err)
+	}
+	if stderr.Len() != 0 {
+		t.Errorf("stderr = %q with no undo running, want nothing", stderr.String())
 	}
 }
 

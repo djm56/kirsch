@@ -477,6 +477,10 @@ func run(args []string, stdout, stderr io.Writer) error {
 	return endTUI(a, finalModel, runErr, stderr, notifyExitSignals)
 }
 
+// undoExitNotice is the line a quit prints, in the `kirsch: <line>` style, when an
+// /undo restore is still running: the exit waits for it rather than cut it off.
+const undoExitNotice = "finishing an undo before exiting (up to 2 minutes)"
+
 // endApp is the part of *app.App the exit tail calls. It is an interface so a test
 // can stand in an App whose EndSession blocks the way a wait for opMu does, or
 // waits on a gate; *app.App satisfies it unchanged.
@@ -487,6 +491,7 @@ type endApp interface {
 	BeginEnd()
 	EndSession(ctx context.Context, reason string) []string
 	WaitHookRuns(bound time.Duration) bool
+	UndoRunning() bool
 }
 
 // exitSignals starts the signal handling of the exit tail. It returns a context,
@@ -568,6 +573,12 @@ func endTUI(a endApp, final tea.Model, runErr error, stderr io.Writer, sigs exit
 	// changes nothing when it had.
 	a.BeginWarningCapture()
 	a.BeginEnd()
+	// An /undo restore is let finish, at most two minutes, both by EndSession (which
+	// waits for opMu) and by Close (which waits before it cancels the root context).
+	// The TUI's screen is gone by now, so say why nothing moves.
+	if a.UndoRunning() {
+		_, _ = fmt.Fprintf(stderr, "kirsch: %s\n", undoExitNotice)
+	}
 	sig := endOnExit(a, reason, sigs)
 	// The capture, not EndSession's result, is what is printed, so the lines of hooks
 	// that failed on their own are shown whether EndSession returned, was cut short by

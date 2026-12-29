@@ -1071,7 +1071,8 @@ func (p *patchCheckpoint) Failed(ctx context.Context, cause error) string {
 
 // undoPrologue makes the checks every undo starts with (design note 4.1, check 1
 // of section 5): not headless, no other session operation or turn or compaction,
-// this Kirsch holds the workspace lock, and no patch is mid-apply. On success it
+// this Kirsch holds the workspace lock, no tool-side hook is running, and no patch
+// is mid-apply. On success it
 // holds opMu and the checkpointer's slot and returns release; on a refusal it
 // holds neither and returns the refusal text.
 func (a *App) undoPrologue() (release func(), refusal string) {
@@ -1094,6 +1095,19 @@ func (a *App) undoPrologue() (release func(), refusal string) {
 			return nil, undoRefusal("another Kirsch is running in this workspace")
 		}
 		return nil, undoRefusal("this Kirsch does not hold the workspace lock")
+	}
+	// A tool-side hook of a patch (patch_applied) runs in the workspace root after
+	// the checkpoint is sealed and the slot freed, on a goroutine a cancelled turn
+	// does not stop. Restoring beside it could let the hook write the patched
+	// content back over the restore, with the undo reported as done. So the undo
+	// is refused until the hook ends (an orchestrator decision under the
+	// restrictive-choice rule: refuse, do not wait). The check is under opMu, and a
+	// turn starts only under opMu, so no new tool call can register while the undo
+	// runs; Undo comes through here again, so a hook that began between UndoPlan
+	// and the confirmed Undo is caught too.
+	if a.toolHooksPending() {
+		a.opMu.Unlock()
+		return nil, undoRefusal("a tool hook is still running")
 	}
 	select {
 	case a.checkpoints.slot <- struct{}{}:
@@ -1146,6 +1160,10 @@ func (a *App) Undo(seq int, session string) UndoOutcome {
 	}
 	defer release()
 
+	// Mark the restore as running for UndoRunning and Close. The deferred end runs
+	// before release, while opMu and the slot are still held.
+	defer a.beginUndo()()
+
 	// A session that is not open has the empty id, and an empty session argument
 	// does not match an open one, so the caller must always pass what UndoPlan gave.
 	if live, _ := a.checkpointSession(); live.id != session {
@@ -1163,6 +1181,46 @@ func (a *App) Undo(seq int, session string) UndoOutcome {
 		return UndoOutcome{Refusal: undoRefusal("the last patch changed since the list was shown; run /undo again")}
 	}
 	return c.restorePlan(ctx, plan)
+}
+
+// beginUndo marks a restore as running and returns the function that ends the
+// mark. The caller holds opMu, so there is at most one at a time.
+func (a *App) beginUndo() (end func()) {
+	done := make(chan struct{})
+	a.undoMu.Lock()
+	a.undoDone = done
+	a.undoMu.Unlock()
+	return func() {
+		a.undoMu.Lock()
+		a.undoDone = nil
+		a.undoMu.Unlock()
+		close(done)
+	}
+}
+
+// UndoRunning reports whether an /undo restore is in progress. The exit tail
+// reads it to say why a quit is waiting (the restore is let finish, up to
+// undoTimeout, and is not cancelled by Close).
+func (a *App) UndoRunning() bool {
+	a.undoMu.Lock()
+	defer a.undoMu.Unlock()
+	return a.undoDone != nil
+}
+
+// waitUndo blocks until a restore in progress has ended, at most undoTimeout plus
+// closeGrace (the restore's own context ends at undoTimeout). It returns at once
+// when none is running. Close calls it before cancelling the root context.
+func (a *App) waitUndo() {
+	a.undoMu.Lock()
+	done := a.undoDone
+	a.undoMu.Unlock()
+	if done == nil {
+		return
+	}
+	select {
+	case <-done:
+	case <-time.After(undoTimeout + closeGrace):
+	}
 }
 
 // undoItem is one file of an undo plan.

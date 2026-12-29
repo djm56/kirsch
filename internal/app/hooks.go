@@ -993,8 +993,8 @@ func (h *hookHost) runEvent(ctx context.Context, sess *hookSession, run *hookRun
 // run`'s session_end, which runs under the child context the driver's seam gives
 // EndSession (a child of drive's hurry context, not of the root): its wait is
 // bounded by the step-8 deadline EndSession builds (endHookBound), and by the seam
-// ending that child, instead. Every caller of WaitHookRuns also passes a bound of its own. It
-// returns the failure, or nil when the hook ran clean.
+// ending that child, instead. Every caller of WaitHookRuns also passes a bound of
+// its own. It returns the failure, or nil when the hook ran clean.
 //
 // One warning per hook run, whichever path writes its line (D7). A tool-side
 // line the session dropped because it was sealed was written, and warned for, by
@@ -1395,7 +1395,10 @@ func (a *App) CapturedWarnings() []string {
 // The order, each step bounded: set `closing` (BeginEnd); cancel the turn and both
 // hook contexts, before any lock is taken, so a hook still running is killed and
 // recorded `cancelled`; take opMu with a blocking Lock (a /new that holds it has
-// just had its hooks cancelled and gives up); wait for in-flight turns at most
+// just had its hooks cancelled and gives up; an /undo that holds it does not give
+// up, because a restore cut partway leaves the tree half undone, so the Lock
+// waits for it, up to undoTimeout, and the exit tail prints a line saying so
+// first: UndoRunning); wait for in-flight turns at most
 // endGrace; end the live session's tool-side hooks with what is left of that
 // grace, which seals it; and, unless the session already had its session_end,
 // fire it. A session gets at most one. M85-d6 adds the refused-session stop after
@@ -1503,6 +1506,39 @@ func (a *App) EndBound() time.Duration {
 // true at once when no hook is configured.
 func (a *App) WaitHookRuns(bound time.Duration) bool {
 	return a.hooks.waitRuns(bound)
+}
+
+// toolHooksPending reports whether a tool-side hook may still touch the workspace:
+// a hook record unit is in progress (WaitHookRuns' count), or the live session
+// has a registered tool call that fires an event a hook is configured for. The
+// second test closes the gap between a patch freeing the checkpointer's slot
+// (Applied) and its patch_applied unit beginning, which a turn cancelled in
+// between leaves with no turn to count it. It is what /undo checks, under opMu,
+// so a restore never runs beside a hook (for instance a formatter) that reads
+// the patched files and writes them back. It makes no session when there is none,
+// and is false when no hook is configured.
+func (a *App) toolHooksPending() bool {
+	h := a.hooks
+	if h == nil {
+		return false
+	}
+	h.mu.Lock()
+	units, live := h.units, h.live
+	h.mu.Unlock()
+	if units > 0 {
+		return true
+	}
+	if live == nil {
+		return false
+	}
+	live.mu.Lock()
+	defer live.mu.Unlock()
+	for _, run := range live.runs {
+		if run.event != "" && len(h.byEvent[run.event]) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // TakeNewSessionMessages returns the hook messages the last NewSession buffered,
