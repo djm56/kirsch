@@ -742,9 +742,11 @@ func TestFileSpellingsGuarantees(t *testing.T) {
 		{"link to a folder outside", "", "out", nil, false},
 		{"file below a link outside", "", "out/x", nil, false},
 		{"link with an absolute target outside", "", "abs", nil, false},
-		// Refused too, though the target lies inside: the walk restarts at "/" and
-		// its containment check refuses the first folder above the root. Review 7b,
-		// W3, expected "sub"; the row pins what Resolve does.
+		// Refused too, though the target lies inside: the walk restarts at "/" and,
+		// with this root two or more levels deep, its containment check refuses the
+		// first folder above the root. A one-component root differs; see
+		// TestFileSpellingsAbsoluteLinkOneComponentRoot. Review 7b, W3, expected
+		// "sub"; the row pins what Resolve does.
 		{"link with an absolute target inside", "", "inabs", nil, false},
 		{"file below a link with an absolute target inside", "", "inabs/x.txt", nil, false},
 		{"link whose target climbs", "", "climb", nil, false},
@@ -779,6 +781,46 @@ func TestFileSpellingsGuarantees(t *testing.T) {
 	// A nil workspace passes nothing.
 	if got, ok := (&App{}).fileSpellings("", "a.go"); ok || got != nil {
 		t.Errorf("no workspace: %q, %v", got, ok)
+	}
+}
+
+// TestFileSpellingsAbsoluteLinkOneComponentRoot pins the other half of the
+// `inabs` guarantee (review 7 W-1). With a canonical root one component deep
+// (/workspace in a container) the walk of an absolute link target starts with the
+// root itself, which is contained, so a link to a place inside the root resolves,
+// while a link to a place outside it is still refused. A real one-component folder
+// cannot be made without privileges, so the test uses /tmp as the root where it is
+// its own canonical path (Linux) and skips elsewhere (macOS, where /tmp is a link).
+func TestFileSpellingsAbsoluteLinkOneComponentRoot(t *testing.T) {
+	ws, err := workspace.Detect("/tmp")
+	if err != nil || ws.CanonicalRoot != "/tmp" {
+		t.Skipf("/tmp is not a one-component canonical root here (%v)", err)
+	}
+	dir, err := os.MkdirTemp("/tmp", "kirsch-onecomp-")
+	if err != nil {
+		t.Skipf("cannot write under /tmp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	if err := os.MkdirAll(filepath.Join(dir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, target := range map[string]string{
+		"inabs": filepath.Join(dir, "sub"),
+		"abs":   "/usr", // a one-component folder that is not the root
+	} {
+		if err := os.Symlink(target, filepath.Join(dir, name)); err != nil {
+			t.Skipf("symlinks are not available: %v", err)
+		}
+	}
+	base := filepath.Base(dir)
+	a := &App{ws: ws}
+
+	got, ok := a.fileSpellings("", base+"/inabs")
+	if !ok || strings.Join(got, "|") != base+"/sub" {
+		t.Errorf("absolute link inside a one-component root: %q, %v, want [%s/sub] true", got, ok, base)
+	}
+	if got, ok := a.fileSpellings("", base+"/abs"); ok {
+		t.Errorf("absolute link outside a one-component root: %q, true, want false", got)
 	}
 }
 

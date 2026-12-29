@@ -262,18 +262,19 @@ func (a *App) filePatch(file *policy.File, changes []patch.FileChange) policy.Fi
 //   - ok is false for a word whose resolution leaves the workspace by any
 //     spelling. Resolve refuses a link to a folder outside, and a link whose
 //     target climbs above the root, whether or not the target exists, because it
-//     checks containment at every hop. It refuses every link whose target is
-//     absolute, outside the root or not: resolveWithin restarts the walk at "/",
-//     and its containment check on each step then refuses the first folder above
-//     the root (workspace.go, the step that follows `cur = next`), so
-//     `inabs -> <canonical root>/sub` is refused as well, and `in -> sub` is the
-//     way to write a link that stays inside. That is a property of the walk and not
-//     a rule written for absolute targets (the comment at the restart says "unless
-//     the target happens to lie inside the workspace", which the walk cannot
-//     satisfy), so TestFileSpellingsGuarantees pins the `inabs` row: a Resolve that
-//     began following such a link would change this guarantee, and the test fails
-//     first. A link that stays inside by a relative target (`up -> .`) resolves to
-//     ".". Resolve never answers by file identity, so a word that reaches the
+//     checks containment at every hop. For a link whose target is absolute,
+//     resolveWithin restarts the walk at "/" and applies that same check to each
+//     component, so the answer depends on how deep the canonical root is. With a
+//     root two or more levels deep (/home/me/ws) the first component is a folder
+//     above the root and is refused, so `inabs -> <canonical root>/sub` is
+//     refused, as is every other absolute target. With a one-component root
+//     (/workspace) the first component is the root itself and passes, so the same
+//     link resolves to `sub`. Either way `in -> sub` is the way to write a link
+//     that stays inside. That is a property of the walk and not a rule written
+//     for absolute targets, so TestFileSpellingsGuarantees pins the `inabs` row
+//     for both root depths: a Resolve that changed this would fail it first. A
+//     link that stays inside by a relative target (`up -> .`) resolves to ".".
+//     Resolve never answers by file identity, so a word that reaches the
 //     workspace by an outside spelling is refused, never approved.
 //   - every spelling is relative to the root and slash-separated: a result that
 //     is absolute, or that is ".." or starts "../" after the relative walk from the

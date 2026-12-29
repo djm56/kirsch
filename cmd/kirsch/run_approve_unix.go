@@ -11,12 +11,12 @@ import (
 // A Unix build can (O_NOFOLLOW, O_NONBLOCK and a link count), so it never refuses.
 func approveSupported() error { return nil }
 
-// openApprovalFile opens the approval file read only, without following a link
-// (O_NOFOLLOW) and without blocking (O_NONBLOCK, which returns at once for a pipe
-// and changes nothing for a regular file; the caller checks the open handle is a
-// regular file). A final component that became a symlink since the Lstat is an
-// error here.
-func openApprovalFile(path string) (*os.File, error) {
+// openApprovalFileOS is this platform's openApprovalFile (run_approve.go): it opens
+// the approval file read only, without following a link (O_NOFOLLOW) and without
+// blocking (O_NONBLOCK, which returns at once for a pipe and changes nothing for a
+// regular file; the caller checks the open handle is a regular file). A final
+// component that became a symlink since the Lstat is an error here.
+func openApprovalFileOS(path string) (*os.File, error) {
 	return os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0) // #nosec G304 -- the operator's --approve path, checked with Lstat by the caller
 }
 

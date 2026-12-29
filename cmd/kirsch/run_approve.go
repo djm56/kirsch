@@ -75,20 +75,21 @@ type approveSeams struct {
 	// lstat, when set, replaces os.Lstat for the repository-marker tests of the
 	// location walk, so a test can make one fail the way a permission error does.
 	lstat func(name string) (os.FileInfo, error)
-	// open, when set, replaces openApprovalFile. Every open the loader makes goes
-	// through it (the approval file, and the walk's handle, which opens nothing), so
-	// a test can record each path that is opened and assert that no repository
-	// marker is among them.
-	open func(path string) (*os.File, error)
 }
 
-// approveIO is what the loader's steps use to touch the disk: lstat for the checks
-// that only look at a name, open for every open of a file. checkApprovalLocation
-// receives it so its walk has no way to open anything except through the same seam;
-// the walk itself uses lstat only (design 5.1: a marker is never opened).
+// openApprovalFile is how the loader opens a file: the platform's open
+// (openApprovalFileOS, in run_approve_unix.go or run_approve_other.go). It is a
+// variable so that a test can replace it and record every path the loader opens,
+// and so that a call to it written anywhere in the loader, in the location walk
+// included, is seen by that test. The loader opens nothing except through it.
+var openApprovalFile = openApprovalFileOS
+
+// approveIO is what checkApprovalLocation uses to touch the disk: lstat, for the
+// checks that only look at a name. The walk opens nothing (design 5.1: a marker is
+// never opened); TestApproveFileMarkerNeverOpened proves it by replacing
+// openApprovalFile.
 type approveIO struct {
 	lstat func(name string) (os.FileInfo, error)
-	open  func(path string) (*os.File, error)
 }
 
 // loadApprovalFile reads and parses the approval file at path for a run in ws. It
@@ -148,11 +149,7 @@ func loadApprovalFileWith(path string, ws *workspace.Workspace, seams approveSea
 		seams.afterLstat()
 	}
 
-	open := seams.open
-	if open == nil {
-		open = openApprovalFile
-	}
-	f, err := open(abs)
+	f, err := openApprovalFile(abs)
 	if err != nil {
 		return nil, fmt.Errorf("cannot be opened: %w", err)
 	}
@@ -189,7 +186,7 @@ func loadApprovalFileWith(path string, ws *workspace.Workspace, seams approveSea
 	if lstat == nil {
 		lstat = os.Lstat
 	}
-	if err := checkApprovalLocation(resolved, ws, approveIO{lstat: lstat, open: open}); err != nil {
+	if err := checkApprovalLocation(resolved, ws, approveIO{lstat: lstat}); err != nil {
 		return nil, err
 	}
 
@@ -215,9 +212,9 @@ func loadApprovalFileWith(path string, ws *workspace.Workspace, seams approveSea
 // filesystem root and refuses when any folder on the way is the workspace root (by
 // file identity), holds a repository marker, or is named .kirsch. Each test errs
 // toward refusing: a stat error, other than a marker that does not exist, refuses
-// the file. fsys.lstat is os.Lstat, or a test's stand-in for it. The walk never
-// calls fsys.open; the field is there so the seam covers every open the loader could
-// make, and a test proves that none reaches a marker.
+// the file. fsys.lstat is os.Lstat, or a test's stand-in for it. The walk opens
+// nothing; a test proves that no open reaches a marker by replacing
+// openApprovalFile.
 func checkApprovalLocation(resolved string, ws *workspace.Workspace, fsys approveIO) error {
 	lstat := fsys.lstat
 	// By identity, not by text: dataRootInsideWorkspace stats the workspace and each

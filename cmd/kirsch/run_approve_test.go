@@ -56,7 +56,7 @@ func plainFolder(t *testing.T) string {
 		t.Fatal(err)
 	}
 	probe := filepath.Join(canon, "probe.toml")
-	if err := checkApprovalLocation(probe, literalWS(t, t.TempDir()), approveIO{lstat: os.Lstat, open: openApprovalFile}); err != nil {
+	if err := checkApprovalLocation(probe, literalWS(t, t.TempDir()), approveIO{lstat: os.Lstat}); err != nil {
 		t.Skipf("the temporary folder is itself refused by the location rule: %v", err)
 	}
 	return dir
@@ -378,34 +378,43 @@ func TestApproveFileGitEntryKinds(t *testing.T) {
 }
 
 // TestApproveFileMarkerNeverOpened (10.3, TestApproveFileGitEntryKinds "never
-// opened"): every open the loader makes goes through the approveSeams.open seam,
-// which records the path and then opens as production does (openApprovalFile). For
-// each marker name, made as a regular file next to the approval file so the walk
-// meets it, the load is refused naming the marker and the only path ever opened is
-// the approval file itself; a control with no marker opens that one path and
-// loads. It proves "no marker path reaches an open the loader makes", whatever the
-// flags of the open (blocking or O_NONBLOCK) and whatever is read after it. It does
-// not see an os.Open written outside the seam: the seam is the one way to open
-// something in the loader, which a reader of run_approve.go can check, and the
-// named-pipe test in run_approve_unix_test.go still catches a blocking open made
-// by any route.
+// opened"): the test replaces the package variable openApprovalFile with a
+// recorder that notes the path and then opens as production does. For each marker
+// name, made as a regular file next to the approval file so the walk meets it, the
+// load is refused naming the marker and the only path ever opened is the approval
+// file itself; a control with no marker opens that one path and loads. It proves
+// "no marker path reaches an open the loader makes through openApprovalFile",
+// whatever the flags of the open (blocking or O_NONBLOCK) and whatever is read
+// after it, and it sees a direct call to openApprovalFile anywhere in the loader,
+// the location walk included, since there is no other name to call. It does not
+// see an os.Open written outside that variable; the named-pipe test in
+// run_approve_unix_test.go still catches a blocking open made by any route. The
+// replacement is not safe for t.Parallel, and the tests of this package are not
+// parallel.
 func TestApproveFileMarkerNeverOpened(t *testing.T) {
 	other := literalWS(t, t.TempDir())
-	recording := func(opened *[]string) func(string) (*os.File, error) {
-		return func(p string) (*os.File, error) {
-			*opened = append(*opened, p)
-			return openApprovalFile(p)
+	// recording replaces openApprovalFile until the test ends and returns the
+	// slice that collects the paths opened.
+	recording := func(t *testing.T) *[]string {
+		t.Helper()
+		var opened []string
+		real := openApprovalFile
+		openApprovalFile = func(p string) (*os.File, error) {
+			opened = append(opened, p)
+			return real(p)
 		}
+		t.Cleanup(func() { openApprovalFile = real })
+		return &opened
 	}
 
 	t.Run("control", func(t *testing.T) {
 		path := writeIn(t, plainFolder(t), "p.toml", approveValid)
-		var opened []string
-		if _, err := loadApprovalFileWith(path, other, approveSeams{open: recording(&opened)}); err != nil {
+		opened := recording(t)
+		if _, err := loadApprovalFileWith(path, other, approveSeams{}); err != nil {
 			t.Fatalf("control: %v", err)
 		}
-		if len(opened) != 1 || opened[0] != path {
-			t.Errorf("opened %q, want only the approval file %q", opened, path)
+		if len(*opened) != 1 || (*opened)[0] != path {
+			t.Errorf("opened %q, want only the approval file %q", *opened, path)
 		}
 	})
 
@@ -414,12 +423,12 @@ func TestApproveFileMarkerNeverOpened(t *testing.T) {
 			dir := plainFolder(t)
 			makeMarker(t, dir, name, "file")
 			path := writeIn(t, dir, "p.toml", approveValid)
-			var opened []string
-			_, err := loadApprovalFileWith(path, other, approveSeams{open: recording(&opened)})
+			opened := recording(t)
+			_, err := loadApprovalFileWith(path, other, approveSeams{})
 			if err == nil || !strings.Contains(err.Error(), "("+name+")") {
 				t.Errorf("err = %v, want a refusal naming (%s)", err, name)
 			}
-			for _, p := range opened {
+			for _, p := range *opened {
 				if p != path {
 					t.Errorf("the loader opened %q; only the approval file %q may be opened", p, path)
 				}
