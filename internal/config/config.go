@@ -46,6 +46,17 @@ type Config struct {
 	Compaction CompactionConfig `toml:"compaction"`
 	Tools      ToolsConfig      `toml:"tools"`
 
+	// Hooks is the effective [[hooks]] list (hooks.go): the global file's hooks,
+	// and the project file's only after ResolveHooks(true). Load leaves it at the
+	// global list, so a project hook is applied by nothing until the caller passes
+	// the trust state. It is nil when no file sets a hook.
+	Hooks HookList `toml:"hooks"`
+
+	// hooks are the layers behind Hooks, kept so that ResolveHooks and HookEntries
+	// can answer for any trust state. It is the zero value when no file sets a
+	// hook. No file sets it.
+	hooks hookLayers
+
 	// limits are the layers behind the fifteen tunable limits (limits.go). They
 	// let ResolveLimits rebuild the effective values once the caller knows the
 	// trust state. No file sets it.
@@ -484,6 +495,10 @@ const (
 	// sends neither, so the key has no effect. Key names the key, as
 	// "provider.<endpoint>.<key>", and Msg says so.
 	WarnEndpointKeyIgnored
+	// WarnHookIgnored: a project file's [[hooks]] list is not applied: it did not
+	// validate, so every hook in the file is ignored (Msg names the problem), or it
+	// is valid and the project's files are not trusted (hooks.go). Key is "hooks".
+	WarnHookIgnored
 )
 
 // Warning is a non-fatal configuration problem. Unknown keys produce these;
@@ -503,7 +518,7 @@ func (w Warning) String() string {
 			return fmt.Sprintf("%s: %s", w.File, w.Msg)
 		}
 		return fmt.Sprintf("%s: key %q ignored (a project config may set only [context].project_files, policy.allow and tightening [policy] values, and the tunable limits other than [ui])", w.File, w.Key)
-	case WarnModelsMainOverridesDefault, WarnAllowRefused, WarnProjectFileIgnored, WarnLimitIgnored, WarnPatchIgnored:
+	case WarnModelsMainOverridesDefault, WarnAllowRefused, WarnProjectFileIgnored, WarnLimitIgnored, WarnPatchIgnored, WarnHookIgnored:
 		return fmt.Sprintf("%s: %s", w.File, w.Msg)
 	case WarnEndpointKeyIgnored:
 		// The check runs on the merged config, so there may be no single file to
@@ -711,6 +726,10 @@ func Load(o Options) (Config, []Warning, error) {
 	// real trust state; the warnings of this untrusted pass are dropped, because
 	// they would be wrong for a trusted project and that call returns them.
 	_ = cfg.ResolveLimits(false)
+	// The same for hooks: a project hook is applied by nothing until the caller
+	// passes the real trust state to ResolveHooks. The warning of this pass is
+	// dropped for the reason given above.
+	_ = cfg.ResolveHooks(false)
 	if cfg.Provider.defaultSet && cfg.Models.Main != "" && cfg.Models.Main != cfg.Provider.Default {
 		warns = append(warns, Warning{
 			File: o.GlobalPath, Key: "models.main", Kind: WarnModelsMainOverridesDefault,
@@ -794,6 +813,12 @@ func mergeFile(cfg *Config, path string) ([]Warning, error) {
 
 	var warns []Warning
 	for _, key := range md.Undecoded() {
+		// HookList.UnmarshalTOML checked every key of every hook, and an unknown one
+		// is an error there. The decoder marks keys decoded only for [[hooks]] tables,
+		// not for the inline form `hooks = [{...}]`, so skip both here.
+		if k := key.String(); k == "hooks" || strings.HasPrefix(k, "hooks.") {
+			continue
+		}
 		warns = append(warns, Warning{File: path, Key: key.String(), Kind: WarnUnknownKey})
 	}
 
@@ -802,6 +827,9 @@ func mergeFile(cfg *Config, path string) ([]Warning, error) {
 
 	// Check the patch approval keys this file set; see patch.go.
 	warns = append(warns, cfg.notePatchGlobal(md, path)...)
+
+	// Record the [[hooks]] list the decode above validated; see hooks.go.
+	cfg.noteGlobalHooks(path)
 
 	// Keep only the allow entries policy.ParseAllow accepts; warn for the rest.
 	var allowWarns []Warning
@@ -910,6 +938,11 @@ func readProjectConfig(path string) (data []byte, refused string, err error) {
 // A value of those three that would loosen the global policy gets a warning, as
 // do the other [policy] keys (env_passthrough, default_command_timeout_seconds).
 //
+// [[hooks]] is validated whole by the rules of the global file and recorded in
+// cfg.hooks, applied by nothing: Config.ResolveHooks(true) applies it, and only
+// the caller knows the trust state. A list that does not validate is ignored whole
+// with a WarnHookIgnored warning and the load goes on (H1).
+//
 // The thirteen tunable limits a project file may set (every key of limitSpecs
 // except ui.*) are range-checked and recorded in cfg.limits.project, not applied:
 // whether one applies depends on its direction rule and on trust, which the
@@ -968,6 +1001,7 @@ func mergeProjectFile(cfg *Config, path string) ([]Warning, error) {
 		"agent":      true,
 		"compaction": true,
 		"tools":      true,
+		"hooks":      true, // handled as one unit below; an old [hooks] table is refused there
 	}
 
 	// Walk every leaf key of the project file. context.project_files is merged
@@ -975,8 +1009,19 @@ func mergeProjectFile(cfg *Config, path string) ([]Warning, error) {
 	// mergeProjectPolicyKey, which merges the ones the doc comment above names
 	// and warns about the rest. Every other key is warned about and ignored,
 	// except Hash-type keys, which are table headers.
+	hooksDone := false
 	for _, keyPath := range md.Keys() {
 		keyStr := keyPath.String()
+
+		// hooks and every hooks.* key are one unit: the array is validated whole
+		// and recorded, once, however many keys it has (hooks.go).
+		if keyStr == "hooks" || strings.HasPrefix(keyStr, "hooks.") {
+			if !hooksDone {
+				hooksDone = true
+				warns = append(warns, mergeProjectHooks(cfg, decoded["hooks"], path)...)
+			}
+			continue
+		}
 
 		// Skip if it's the allowed key
 		if keyStr == "context.project_files" {
