@@ -129,15 +129,73 @@ func pinDirs(t *testing.T, roots ...string) {
 
 // ---- The environment ------------------------------------------------------------
 
+// gitEnvFor is the environment gitIn runs git in: the test process's own, without
+// the variables that point git at another repository, work tree, index or object
+// store (workspace.RepoEnvVars; git lets GIT_DIR and the rest win over -C, so one
+// inherited from the caller would make a setup call, or a hooksPath write, act on
+// the wrong repository), and with the machine's global and system git config
+// switched off, as internal/app's checkpoint helpers do.
+func gitEnvFor() []string {
+	drop := map[string]bool{}
+	for _, name := range workspace.RepoEnvVars() {
+		drop[name] = true
+	}
+	env := make([]string, 0, len(os.Environ())+2)
+	for _, kv := range os.Environ() {
+		if name, _, _ := strings.Cut(kv, "="); drop[name] {
+			continue
+		}
+		env = append(env, kv)
+	}
+	return append(env, "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1")
+}
+
 // gitIn runs git in dir with a fixed identity and fails the test on an error.
 func gitIn(t *testing.T, dir string, args ...string) string {
 	t.Helper()
 	full := append([]string{"-C", dir, "-c", "user.email=t@example.com", "-c", "user.name=T", "-c", "commit.gpgsign=false"}, args...)
-	out, err := exec.Command("git", full...).CombinedOutput() // #nosec G204 -- literal binary, test arguments
+	cmd := exec.Command("git", full...) // #nosec G204 -- literal binary, test arguments
+	cmd.Env = gitEnvFor()
+	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("git %v: %v\n%s", args, err, out)
 	}
 	return string(out)
+}
+
+// TestGitInIgnoresRepositoryEnvironment (review 5d-p, W-c): gitIn acts on the folder
+// it is given even when the test process has GIT_DIR (and its kin) set to another
+// repository, which git would otherwise let win over -C. A decoy repository is made
+// first; GIT_DIR then names it; a config write through gitIn must land in the target
+// repository and leave the decoy's config file byte for byte as it was.
+func TestGitInIgnoresRepositoryEnvironment(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not installed")
+	}
+	decoy, target := t.TempDir(), t.TempDir()
+	gitIn(t, decoy, "init", "-q")
+	gitIn(t, target, "init", "-q")
+	decoyConfig := filepath.Join(decoy, ".git", "config")
+	before, err := os.ReadFile(decoyConfig) // #nosec G304 -- a path under a test temp dir
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("GIT_DIR", filepath.Join(decoy, ".git"))
+	t.Setenv("GIT_WORK_TREE", decoy)
+	gitIn(t, target, "config", "kirsch.canary", "yes")
+
+	after, err := os.ReadFile(decoyConfig) // #nosec G304 -- a path under a test temp dir
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Errorf("gitIn followed GIT_DIR and wrote the decoy repository's config:\n%s", after)
+	}
+	got := strings.TrimSpace(gitIn(t, target, "config", "--local", "kirsch.canary"))
+	if got != "yes" {
+		t.Errorf("the target repository's config holds %q for kirsch.canary, want yes", got)
+	}
 }
 
 // shadowRepoFiles are the files a shadow end-to-end workspace holds.
@@ -234,7 +292,7 @@ func newShadowE2E(t *testing.T, mode, extraConfig string, script ...modelTurn) *
 }
 
 // gitHookNames are the git hooks the planted canary scripts stand in for.
-var gitHookNames = []string{"pre-commit", "post-checkout", "post-merge", "reference-transaction"}
+var gitHookNames = []string{"pre-commit", "post-checkout", "post-merge", "post-index-change", "reference-transaction"}
 
 // writeCanaryHooks writes one executable script per name of gitHookNames into dir,
 // each touching canary.
@@ -579,11 +637,13 @@ func TestShadowStartupWritesNothing(t *testing.T) {
 }
 
 // TestShadowGlobalHooksNeverRun (layers 1 and 2 together, through startRun): a global
-// config with hooks for session_start, session_end, patch_applied and command_finished,
-// each writing a canary outside the workspace and one inside it. A shadow run whose
-// model tries an approved patch and a command ends with no canary anywhere. The
-// control run without --shadow writes the session_start and session_end canaries
-// (the events kirsch run fires), so the test can fail.
+// config with hooks for session_end, patch_applied and command_finished, each writing
+// a canary outside the workspace and one inside it. A shadow run whose model tries an
+// approved patch and a command ends with no canary anywhere. The control run without
+// --shadow writes the session_end canary, so the test can fail. A session_start hook
+// is not configured: kirsch run does not fire that event (design note section 0,
+// Hooks), so a canary for it could not tell a stopped hook from one that never ran;
+// TestShadowRunsNoHooks covers it at the App.
 func TestShadowGlobalHooksNeverRun(t *testing.T) {
 	touch, err := exec.LookPath("touch")
 	if err != nil {

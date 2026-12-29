@@ -14,7 +14,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"os"
 	"sync"
 	"unicode/utf8"
@@ -185,7 +184,11 @@ func (s *Store) RecordPatchProposed(p Proposal) error {
 	// makes any in-cap diff fit. The line then cannot pass MaxProposalLineBytes.
 	// ProposalMetaBytes is the measure the App's check before approval uses too, so
 	// one rule decides both.
-	if n := ProposalMetaBytes(p); n > MaxProposalMetaBytes {
+	n, err := ProposalMetaBytes(p)
+	if err != nil {
+		return err
+	}
+	if n > MaxProposalMetaBytes {
 		return fmt.Errorf("%w: fields other than the diff take %d bytes, limit %d", ErrProposalTooLarge, n, MaxProposalMetaBytes)
 	}
 	line, err := marshalProposalLine(p)
@@ -224,16 +227,17 @@ func (s *Store) RecordPatchProposed(p Proposal) error {
 // a copy of it.
 //
 // It writes nothing. A proposal that cannot be marshalled (not possible for this
-// struct, whose fields are strings, ints and slices of them) is measured as
-// math.MaxInt, so a caller that compares the result with the cap refuses it.
-func ProposalMetaBytes(p Proposal) int {
+// struct, whose fields are strings, ints and slices of them) gives a non-nil error
+// that wraps ErrInvalidProposal and no size, so the caller refuses it as a failure
+// to measure and not as a patch over the cap.
+func ProposalMetaBytes(p Proposal) (int, error) {
 	rest := p
 	rest.Diff = ""
 	line, err := marshalProposalLine(rest)
 	if err != nil {
-		return math.MaxInt
+		return 0, fmt.Errorf("%w: cannot measure the fields other than the diff: %w", ErrInvalidProposal, err)
 	}
-	return len(line)
+	return len(line), nil
 }
 
 // postAndFlush posts one line to the writer and waits for the flush. posted is

@@ -81,6 +81,14 @@ type proposalRecorder interface {
 // provider's id for the call, in a shadow run only.
 type callIDKey struct{}
 
+// callIDFrom returns the provider's call id that toolExecutor.Invoke put in ctx, or
+// "" when there is none. Propose and CheckProposal both read it, so both measure
+// the line with the same id.
+func callIDFrom(ctx context.Context) string {
+	id, _ := ctx.Value(callIDKey{}).(string)
+	return id
+}
+
 // SetShadow turns the App into a shadow App (m8-d4): patches are validated and
 // recorded as proposals and never applied, every command is refused, no hook runs
 // and every git read is the read-only form. The driver calls it right after
@@ -335,8 +343,7 @@ func (a *App) Propose(ctx context.Context, p tool.Proposal) (tool.Receipt, error
 	n := st.lastN + 1
 	keys := proposalKeys(p)
 	overlaps := st.overlapsFor(keys)
-	line := proposalLine(n, p, overlaps)
-	line.Call, _ = ctx.Value(callIDKey{}).(string)
+	line := proposalLine(n, p, overlaps, callIDFrom(ctx))
 
 	if err := rec.RecordPatchProposed(line); err != nil {
 		if storeConsumedNumber(err) {
@@ -381,14 +388,15 @@ func (st *shadowState) capRefusal(p tool.Proposal) *tool.ProposeError {
 	return nil
 }
 
-// proposalLine builds the session line of proposal n for p with the given overlaps:
-// the fields Propose records, except the call id, which only the tool call's
-// context holds. CheckProposal measures this same line, so the size it checks is
+// proposalLine builds the session line of proposal n for p with the given overlaps
+// and the provider's call id (call, "" when the context holds none): every field
+// Propose records. CheckProposal measures this same line, so the size it checks is
 // the size Propose writes.
-func proposalLine(n int, p tool.Proposal, overlaps []int) session.Proposal {
+func proposalLine(n int, p tool.Proposal, overlaps []int, call string) session.Proposal {
 	sum := sha256.Sum256([]byte(p.Diff))
 	return session.Proposal{
 		N:           n,
+		Call:        call,
 		Description: p.Description,
 		Paths:       p.Paths,
 		Ops:         p.Ops,
@@ -410,14 +418,14 @@ func proposalLine(n int, p tool.Proposal, overlaps []int) session.Proposal {
 // patch_proposed after it. It records nothing, uses no number and sends nothing. It
 // checks the three caps the App counts and the fields-other-than-the-diff cap
 // (session.MaxProposalMetaBytes, review 5d W2), the last with the Store's own
-// measure (session.ProposalMetaBytes) on the line Propose would write. One thing it
-// cannot see is the provider's call id, which only the call's context holds and
-// which is not part of the measure here (an id is a few dozen bytes); a patch that
-// passes this check and is then stopped by the Store for that reason is refused
-// after approval, and the tool reports that refusal too. Propose checks again,
-// because another proposal can land between the two calls. It returns a
-// *tool.ProposeError, or nil.
-func (a *App) CheckProposal(p tool.Proposal) error {
+// measure (session.ProposalMetaBytes) on the line Propose would write, call id
+// included (ctx is the tool call's context, which holds it), so the two measures
+// agree exactly. The one thing that can differ is the overlaps: a proposal that
+// lands between the check and Propose can add a few bytes to them, and the Store
+// then stops the patch after approval, which the tool reports as a refusal too.
+// Propose checks again, because another proposal can land between the two calls.
+// It returns a *tool.ProposeError, or nil.
+func (a *App) CheckProposal(ctx context.Context, p tool.Proposal) error {
 	if !a.shadow.on.Load() {
 		return &tool.ProposeError{Kind: tool.KindInternal, Message: "patch not proposed: this is not a shadow run"}
 	}
@@ -430,8 +438,13 @@ func (a *App) CheckProposal(p tool.Proposal) error {
 	// The overlaps are part of the line, so they are measured as Propose will write
 	// them now; one that lands in between can only add a few bytes, and the Store
 	// still holds the cap.
-	line := proposalLine(st.lastN+1, p, st.overlapsFor(proposalKeys(p)))
-	if session.ProposalMetaBytes(line) > session.MaxProposalMetaBytes {
+	line := proposalLine(st.lastN+1, p, st.overlapsFor(proposalKeys(p)), callIDFrom(ctx))
+	n, err := session.ProposalMetaBytes(line)
+	if err != nil {
+		// Not a cap: the measure failed, so say so and do not report a refusal.
+		return notRecorded(err)
+	}
+	if n > session.MaxProposalMetaBytes {
 		return &tool.ProposeError{Kind: tool.KindToolInputInvalid, Message: metaTooLargeMessage(), Cap: true}
 	}
 	return nil

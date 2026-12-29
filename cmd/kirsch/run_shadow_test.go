@@ -375,12 +375,17 @@ func TestShadowReportCountsEveryRecordedProposal(t *testing.T) {
 	got := run(t, []int{1, 3})
 	for _, want := range []string{
 		"Shadow run: 3 patches proposed, none applied.",
-		"1 patch recorded in the session file but not listed here",
+		"1 patch recorded in the session file but not listed here: the output stream did not carry them to the end of the run.",
 		"[1] f1.go (modify)", "[3] f3.go (modify)",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("report lacks %q:\n%s", want, got)
 		}
+	}
+	// The root-cancel fallback also runs when the output stream fails, so the line
+	// names no single cause (review 5d-p, W-a).
+	if strings.Contains(got, "signal") {
+		t.Errorf("the report names a signal as the one cause:\n%s", got)
 	}
 	if strings.Contains(got, "[2] f2.go") {
 		t.Errorf("report lists the proposal whose line was dropped:\n%s", got)
@@ -452,6 +457,30 @@ func TestShadowReportCap(t *testing.T) {
 	}
 	if n := strings.Count(got, "(diff not shown here"); n != 1 {
 		t.Errorf("%d diffs hidden, want 1", n)
+	}
+}
+
+// TestShadowReportCapMeasuresScrubbedText (review 5d, S2): the cap is on what is
+// printed. A diff of control characters is 100 KiB in the session file and takes two
+// bytes a character (a bullet) once scrubbed, so with the plain diff before it the
+// printed text passes the 256 KiB cap though the raw sizes (200 KiB in all) do not;
+// the report hides it whole. The plain diff of the same raw size is shown.
+func TestShadowReportCapMeasuresScrubbedText(t *testing.T) {
+	controls := strings.Repeat("\x01", 100<<10)
+	plain := strings.Repeat("x", 100<<10)
+	f := shadowFacts{proposals: []event.PatchProposed{
+		proposalOf(1, "a.go", "modify", "", plain),
+		proposalOf(2, "b.go", "modify", "", controls),
+	}}
+	got := shadowReport(f, true, 2, 0)
+	if !strings.Contains(got, "diffs of 1 patch not shown (report cap 256 KiB)") {
+		t.Errorf("the scrubbed diff was measured by its raw size:\n%.400s", got)
+	}
+	if !strings.Contains(got, "[2] b.go (modify)  +1 -0\n    (diff not shown here: 102400 bytes;") || !strings.Contains(got, plain) {
+		t.Errorf("the control-character diff is not the one hidden")
+	}
+	if len(got) > reportDiffCap+10<<10 {
+		t.Errorf("the report is %d bytes, over the cap plus its headers", len(got))
 	}
 }
 

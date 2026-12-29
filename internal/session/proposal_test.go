@@ -666,19 +666,21 @@ func TestProposalMetaBytesIsTheStoresMeasure(t *testing.T) {
 	// holds diff_bytes and diff_sha256), so the other diff has the same length.
 	other := small
 	other.Diff = "e\n"
-	if a, b := ProposalMetaBytes(small), ProposalMetaBytes(other); a != b {
-		t.Errorf("the measure moved with the diff text: %d and %d", a, b)
+	a, errA := ProposalMetaBytes(small)
+	b, errB := ProposalMetaBytes(other)
+	if errA != nil || errB != nil || a != b {
+		t.Errorf("the measure moved with the diff text: %d and %d (%v, %v)", a, b, errA, errB)
 	}
 	base, err := marshalProposalLine(withoutDiff(small))
-	if err != nil || ProposalMetaBytes(small) != len(base) {
-		t.Fatalf("ProposalMetaBytes = %d, want %d (%v)", ProposalMetaBytes(small), len(base), err)
+	if got, mErr := ProposalMetaBytes(small); err != nil || mErr != nil || got != len(base) {
+		t.Fatalf("ProposalMetaBytes = %d, want %d (%v, %v)", got, len(base), mErr, err)
 	}
 
 	for _, over := range []int{0, 1} {
 		p := small
 		p.Description = "x" + strings.Repeat("d", MaxProposalMetaBytes-len(base)+over)
-		if got := ProposalMetaBytes(p); got != MaxProposalMetaBytes+over {
-			t.Fatalf("over %d: ProposalMetaBytes = %d, want %d", over, got, MaxProposalMetaBytes+over)
+		if got, mErr := ProposalMetaBytes(p); mErr != nil || got != MaxProposalMetaBytes+over {
+			t.Fatalf("over %d: ProposalMetaBytes = %d, want %d (%v)", over, got, MaxProposalMetaBytes+over, mErr)
 		}
 		s, _ := openTestStore(t)
 		err := s.RecordPatchProposed(p)

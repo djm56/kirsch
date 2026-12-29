@@ -121,17 +121,22 @@ func TestShadowMetaCapIsCheckedBeforeApprovalAndRefused(t *testing.T) {
 	// The boundary, by the shared measure: a proposal exactly at the cap passes the
 	// check, one byte over is refused, and the Store would say the same.
 	// The description is omitted from the line when empty, so measure with one byte.
+	// The call id is in the line, so the context carries one, as a real call's does.
+	ctx := context.WithValue(context.Background(), callIDKey{}, "call")
 	withX := smallProposal("a.go", "d")
 	withX.Description = "x"
-	base := session.ProposalMetaBytes(proposalLine(1, withX, nil))
+	base, err := session.ProposalMetaBytes(proposalLine(1, withX, nil, "call"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	atCap := smallProposal("a.go", "d")
 	atCap.Description = "x" + strings.Repeat("d", session.MaxProposalMetaBytes-base)
-	if err := e.CheckProposal(atCap); err != nil {
+	if err := e.CheckProposal(ctx, atCap); err != nil {
 		t.Errorf("a proposal at exactly the cap was refused: %v", err)
 	}
 	atCap.Description += "d"
 	var pe *tool.ProposeError
-	if err := e.CheckProposal(atCap); !errors.As(err, &pe) || pe.Message != metaTooLargeMessage() || !pe.Cap {
+	if err := e.CheckProposal(ctx, atCap); !errors.As(err, &pe) || pe.Message != metaTooLargeMessage() || !pe.Cap {
 		t.Errorf("one byte over the cap: %v, want the meta message with Cap set", err)
 	}
 
@@ -148,26 +153,33 @@ func TestShadowMetaCapIsCheckedBeforeApprovalAndRefused(t *testing.T) {
 	}
 }
 
-// TestShadowMetaCapAfterApprovalIsRefused (review 5d, W2): the one thing the check
-// before approval cannot measure is the provider's call id, which only the call's
-// context holds. A patch that passes the check and passes the cap only without that
-// id is stopped by the Store after approval was granted; it is still a refusal: the
-// model is told the cap's message, the refusal is counted and nothing is recorded.
-func TestShadowMetaCapAfterApprovalIsRefused(t *testing.T) {
+// TestShadowMetaCapCountsTheCallID (review 5d-p, S-a): the provider's call id is part
+// of the line, and the check before approval reads it from the call's context, so a
+// patch that passes the cap only without its id is refused before approval is asked,
+// like any other patch over the cap: the model is told the cap's message, the refusal
+// is counted, no approval is asked and nothing is recorded. The control, the same
+// patch with an ordinary call id, is proposed and not refused.
+func TestShadowMetaCapCountsTheCallID(t *testing.T) {
 	e := newShadowEnv(t, shadowOpts{File: allowAll})
 	nearCap := strings.Repeat("d", session.MaxProposalMetaBytes-2500)
 	res := patchCallWith(t, e.App, modifyA, nearCap, strings.Repeat("c", 5000))
 	if res.OK || !strings.Contains(res.Content, metaTooLargeMessage()) {
 		t.Fatalf("result = %+v, want the meta-too-large refusal", res)
 	}
-	if got := e.answered(); len(got) != 1 {
-		t.Errorf("approval answers = %d, want 1: the cap is met after approval here", len(got))
+	if got := e.answered(); len(got) != 0 {
+		t.Errorf("approval was asked %d times, want 0: the call id is measured before approval", len(got))
+	}
+	for _, m := range e.fe.received() {
+		switch m.(type) {
+		case event.ApprovalRequested, event.ApprovalGranted, event.ApprovalDenied:
+			t.Errorf("an approval event %T was sent for a patch over the meta cap", m)
+		}
 	}
 	if got := e.RefusedApprovals(); got != 1 {
 		t.Errorf("refusals = %d, want 1", got)
 	}
 	if len(e.proposalsOnDisk(t)) != 0 || e.ProposedCount() != 0 {
-		t.Error("a patch the Store refused was recorded or counted")
+		t.Error("a patch over the meta cap was recorded or counted")
 	}
 	// Control: the same patch with an ordinary call id is proposed and not refused.
 	res = patchCallWith(t, e.App, modifyA, nearCap, "call")
@@ -176,6 +188,34 @@ func TestShadowMetaCapAfterApprovalIsRefused(t *testing.T) {
 	}
 	if got := e.RefusedApprovals(); got != 1 {
 		t.Errorf("control: refusals = %d, want still 1", got)
+	}
+}
+
+// TestShadowStoreCapStopAfterApprovalIsRefused: the check before approval and the
+// Store measure one line, so a cap stop after approval is rare (an overlap that
+// lands between the two calls adds bytes). When the Store does stop a patch with a
+// cap after approval was granted, here a recorder that answers as the Store does for
+// a line over the cap, the patch is still a refusal: the model is told the cap's
+// message, the refusal is counted, nothing is recorded and no number is used.
+func TestShadowStoreCapStopAfterApprovalIsRefused(t *testing.T) {
+	e := newShadowEnv(t, shadowOpts{File: allowAll})
+	e.shadow.wrapRecorder = func(proposalRecorder) proposalRecorder {
+		return recorderFunc(func(session.Proposal) error {
+			return fmt.Errorf("%w: fields other than the diff take too much", session.ErrProposalTooLarge)
+		})
+	}
+	res := applyPatchCall(t, e.App, modifyA)
+	if res.OK || !strings.Contains(res.Content, metaTooLargeMessage()) {
+		t.Fatalf("result = %+v, want the meta-too-large refusal", res)
+	}
+	if got := e.answered(); len(got) != 1 {
+		t.Errorf("approval answers = %d, want 1: the stop is after approval here", len(got))
+	}
+	if got := e.RefusedApprovals(); got != 1 {
+		t.Errorf("refusals = %d, want 1", got)
+	}
+	if e.ProposedCount() != 0 || e.UnconfirmedProposals() != 0 || e.shadow.lastN != 0 {
+		t.Errorf("counts = %d proposed, %d unconfirmed, lastN %d, want 0, 0, 0", e.ProposedCount(), e.UnconfirmedProposals(), e.shadow.lastN)
 	}
 }
 
@@ -218,10 +258,11 @@ func TestShadowCheckProposalMatchesPropose(t *testing.T) {
 		}
 		return err.Error()
 	}
-	if err := e.CheckProposal(smallProposal("a.go", "d")); err != nil {
+	bg := context.Background()
+	if err := e.CheckProposal(bg, smallProposal("a.go", "d")); err != nil {
 		t.Fatalf("a small proposal: %v", err)
 	}
-	if got := messageOf(e.CheckProposal(smallProposal("a.go", strings.Repeat("x", session.MaxProposedDiffBytes+1)))); got != diffTooLargeMessage() {
+	if got := messageOf(e.CheckProposal(bg, smallProposal("a.go", strings.Repeat("x", session.MaxProposedDiffBytes+1)))); got != diffTooLargeMessage() {
 		t.Errorf("a diff over the cap: %q", got)
 	}
 	for i := 1; i <= session.MaxProposals; i++ {
@@ -230,7 +271,7 @@ func TestShadowCheckProposalMatchesPropose(t *testing.T) {
 		}
 	}
 	p := smallProposal("one-more.go", "d")
-	if got := messageOf(e.CheckProposal(p)); got != tooManyProposalsMessage() {
+	if got := messageOf(e.CheckProposal(bg, p)); got != tooManyProposalsMessage() {
 		t.Errorf("the 257th proposal: %q, want %q", got, tooManyProposalsMessage())
 	}
 	_, err := e.Propose(context.Background(), p)
@@ -249,14 +290,14 @@ func TestShadowCheckProposalMatchesPropose(t *testing.T) {
 				t.Fatalf("proposal %d: %v", i, err)
 			}
 		}
-		if got := messageOf(e.CheckProposal(smallProposal("over.go", "x"))); got != tooMuchDiffMessage() {
+		if got := messageOf(e.CheckProposal(bg, smallProposal("over.go", "x"))); got != tooMuchDiffMessage() {
 			t.Errorf("past the run total: %q, want %q", got, tooMuchDiffMessage())
 		}
 	})
 
 	t.Run("not a shadow App", func(t *testing.T) {
 		n := newShadowEnv(t, shadowOpts{Normal: true})
-		if err := n.CheckProposal(smallProposal("a.go", "d")); err == nil {
+		if err := n.CheckProposal(bg, smallProposal("a.go", "d")); err == nil {
 			t.Error("a normal App passed CheckProposal")
 		}
 	})

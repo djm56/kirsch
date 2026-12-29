@@ -47,7 +47,7 @@ type fakeProposer struct {
 	checked  []Proposal
 }
 
-func (p *fakeProposer) CheckProposal(prop Proposal) error {
+func (p *fakeProposer) CheckProposal(_ context.Context, prop Proposal) error {
 	p.log.calls = append(p.log.calls, "check")
 	p.checked = append(p.checked, prop)
 	return p.checkErr
@@ -136,7 +136,7 @@ func TestShadowCapsAreCheckedBeforeApproval(t *testing.T) {
 		t.Errorf("calls = %q, want only check", got)
 	}
 	// A patch stopped by a cap is a refusal: the approver is told (review 5d, W2).
-	if want := []string{"patch: patch not proposed: the diff is over 256 KiB"}; !reflect.DeepEqual(ap.refusals, want) {
+	if want := []string{"patch: the diff is over 256 KiB"}; !reflect.DeepEqual(ap.refusals, want) {
 		t.Errorf("refusals = %q, want %q", ap.refusals, want)
 	}
 
@@ -170,7 +170,7 @@ func TestShadowCapAfterApprovalIsRefused(t *testing.T) {
 	if got := strings.Join(pr.log.calls, ","); got != "check,approve,propose" {
 		t.Errorf("calls = %q, want the cap to be met after approval", got)
 	}
-	if want := []string{"patch: " + msg}; !reflect.DeepEqual(ap.refusals, want) {
+	if want := []string{"patch: " + strings.TrimPrefix(msg, "patch not proposed: ")}; !reflect.DeepEqual(ap.refusals, want) {
 		t.Errorf("refusals = %q, want %q", ap.refusals, want)
 	}
 

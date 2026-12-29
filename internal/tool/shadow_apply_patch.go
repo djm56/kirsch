@@ -31,10 +31,12 @@ type Proposer interface {
 	// besides the diff, the number of proposals, the diff text of the run). A
 	// non-nil error means Propose would
 	// refuse it now, and is a *ProposeError carrying the text the model is told.
-	// It records nothing and uses no proposal number. It is a courtesy to the
-	// approval trail, not a guarantee: another proposal may land before Propose, so
-	// Propose checks again and its answer is the one that counts.
-	CheckProposal(p Proposal) error
+	// It records nothing and uses no proposal number. ctx is the tool call's
+	// context, the one Propose gets: it carries the provider's call id, which is part
+	// of what Propose records, so the check measures the same line. It is a courtesy
+	// to the approval trail, not a guarantee: another proposal may land before
+	// Propose, so Propose checks again and its answer is the one that counts.
+	CheckProposal(ctx context.Context, p Proposal) error
 	// Propose records one validated and approved patch and returns its number and
 	// the earlier proposals of this run that touch a file it touches. An error
 	// means the patch was not recorded and must not be reported as proposed. An
@@ -173,7 +175,7 @@ func (t *ShadowApplyPatch) Invoke(ctx context.Context, raw json.RawMessage) Resu
 		return Fail(KindInternal, "patch not proposed: no proposal recorder is set")
 	}
 	proposal := t.buildProposal(in, changes, resolved, val)
-	if err := t.Proposer.CheckProposal(proposal); err != nil {
+	if err := t.Proposer.CheckProposal(ctx, proposal); err != nil {
 		return t.proposeFailure(ctx, err)
 	}
 
@@ -274,10 +276,13 @@ func moveTexts(changes []patch.FileChange, moves []patch.HunkMove) []string {
 // *ProposeError stopped by a cap (Cap), it tells the approver the patch was refused
 // ("patch", the model's own text), so the run counts it, lists it and exits 4. A
 // patch is refused this way whether the cap stopped it before approval or after.
+// The fixed "patch not proposed: " lead of the text is left off the reason: the kind
+// already says "patch", and the progress line would read "patch: patch not
+// proposed: ..." with it (review 5d-p, S-b). The model still reads the whole text.
 func (t *ShadowApplyPatch) proposeFailure(ctx context.Context, err error) Result {
 	var pe *ProposeError
 	if errors.As(err, &pe) && pe.Cap {
-		refused(t.Approver, "patch", pe.Message)
+		refused(t.Approver, "patch", strings.TrimPrefix(pe.Message, "patch not proposed: "))
 	}
 	return proposeFailure(ctx, err)
 }

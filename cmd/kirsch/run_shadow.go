@@ -67,14 +67,20 @@ func shadowStartCheck(ws *workspace.Workspace, cfg config.Config, home string) e
 	if log := telemetry.DefaultPath(os.Getenv("XDG_STATE_HOME"), home); log != "" {
 		paths = append(paths, struct{ what, path string }{"the debug log", log})
 	}
-	places := []struct{ what, dir string }{
-		{"the workspace", ws.CanonicalRoot},
-		{"the git directory", gitDir},
-		{"the common directory", commonDir},
+	places := []struct {
+		what, dir string
+		// gitPlace is set for the two git directories, which are "" when the folder is
+		// not a repository. The workspace is always checked: an empty root is an
+		// error, not a skip.
+		gitPlace bool
+	}{
+		{"the workspace", ws.CanonicalRoot, false},
+		{"the git directory", gitDir, true},
+		{"the common directory", commonDir, true},
 	}
 	for _, p := range paths {
 		for _, place := range places {
-			if place.dir == "" { // not a repository: no git directory
+			if place.gitPlace && place.dir == "" { // not a repository: no git directory
 				continue
 			}
 			inside, err := dataRootInsideWorkspace(p.path, place.dir)
@@ -182,10 +188,11 @@ func indent(text string) string {
 // given: with none and no proposals the report repeats the start notice's hint.
 // recorded is App.ProposedCount, the proposals the run recorded in the session file
 // and reported as proposed; the header gives it. The list holds what the observer
-// saw on the event stream, and the stream can hold fewer: after a signal that
-// reaches the root-cancel fallback the outbox discards the lines still queued
-// (review 5d, W1). When the stream saw fewer, the report says how many are in the
-// session file and not listed here. unconfirmed is App.UnconfirmedProposals, the
+// saw on the event stream, and the stream can hold fewer: when the run falls back
+// to cancelling the root (after a signal, or when the output stream fails, see
+// run_driver.go) the outbox discards the lines still queued (review 5d, W1). When
+// the stream saw fewer, the report says how many are in the session file and not
+// listed here, and names no single cause for it. unconfirmed is App.UnconfirmedProposals, the
 // proposals whose record failed after the session file may have been written; when
 // it is not zero the report says the file may hold that many more patch_proposed
 // lines than are listed.
@@ -193,8 +200,9 @@ func indent(text string) string {
 // Every string of the report goes through textsafe.Scrub: a diff and a description
 // are model text and standard output may be a terminal. Scrub turns CRLF into LF, so
 // the printed diff is for reading; the exact bytes are in the session file. At most
-// reportDiffCap bytes of diff are printed in all; a diff that would pass it is left
-// out whole, with a line saying so, because a diff cut in the middle would mislead.
+// reportDiffCap bytes of diff are printed in all, measured on the scrubbed text that
+// is printed; a diff that would pass it is left out whole, with a line saying so,
+// because a diff cut in the middle would mislead.
 func shadowReport(f shadowFacts, haveApprovalFile bool, recorded, unconfirmed int) string {
 	// The App counts a proposal before it queues the stream line, so recorded is never
 	// below what the stream carried; max keeps the header honest if a caller passes less.
@@ -210,13 +218,17 @@ func shadowReport(f shadowFacts, haveApprovalFile bool, recorded, unconfirmed in
 	b.WriteString("Each patch was checked against the tree as it stood when it was proposed. The working tree and repository were not changed.\n")
 
 	// Decide which diffs fit before the heading line is written, so it can say how
-	// many do not.
+	// many do not. The cap is on what is printed, so it is measured on the scrubbed
+	// text: Scrub can make a diff longer than the bytes in the session file (review
+	// 5d, S2).
 	shown := make([]bool, len(f.proposals))
+	diffs := make([]string, len(f.proposals))
 	budget, hidden := reportDiffCap, 0
 	for i, p := range f.proposals {
-		if p.DiffBytes <= budget {
+		diffs[i] = textsafe.Scrub(p.Diff)
+		if len(diffs[i]) <= budget {
 			shown[i] = true
-			budget -= p.DiffBytes
+			budget -= len(diffs[i])
 		} else {
 			hidden++
 		}
@@ -225,7 +237,7 @@ func shadowReport(f shadowFacts, haveApprovalFile bool, recorded, unconfirmed in
 		fmt.Fprintf(&b, "diffs of %s not shown (report cap %d KiB)\n", plural(hidden, "patch"), reportDiffCap>>10)
 	}
 	if unlisted > 0 {
-		fmt.Fprintf(&b, "%s recorded in the session file but not listed here: the output stream lost them after a signal.\n",
+		fmt.Fprintf(&b, "%s recorded in the session file but not listed here: the output stream did not carry them to the end of the run.\n",
 			plural(unlisted, "patch"))
 	}
 	if unconfirmed > 0 {
@@ -242,15 +254,16 @@ func shadowReport(f shadowFacts, haveApprovalFile bool, recorded, unconfirmed in
 
 	for i, p := range f.proposals {
 		b.WriteString("\n")
-		writeProposal(&b, p, shown[i])
+		writeProposal(&b, p, diffs[i], shown[i])
 	}
 	b.WriteString("== end of shadow report ==\n")
 	return b.String()
 }
 
 // writeProposal writes one patch of the report: its header, description, notes and,
-// when showDiff is set, the fenced diff.
-func writeProposal(b *strings.Builder, p event.PatchProposed, showDiff bool) {
+// when showDiff is set, the fenced diff. diff is p.Diff after textsafe.Scrub, which
+// shadowReport has already made to measure it against the report cap.
+func writeProposal(b *strings.Builder, p event.PatchProposed, diff string, showDiff bool) {
 	files := make([]string, len(p.Paths))
 	for i, path := range p.Paths {
 		op := ""
@@ -281,7 +294,6 @@ func writeProposal(b *strings.Builder, p event.PatchProposed, showDiff bool) {
 		fmt.Fprintf(b, "    (diff not shown here: %d bytes; the full diff is in the session file)\n", p.DiffBytes)
 		return
 	}
-	diff := textsafe.Scrub(p.Diff)
 	fence := fenceFor(diff)
 	b.WriteString("    " + fence + "diff\n")
 	b.WriteString(indent(diff) + "\n")
