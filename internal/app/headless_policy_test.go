@@ -56,6 +56,11 @@ func newPolicyEnv(t *testing.T, headless bool) *policyEnv {
 	e := &policyEnv{repo: repo}
 	e.a = New(ws, cfg, telemetry.Disabled())
 	t.Cleanup(e.a.Close)
+	// A patch is checkpointed before it is applied (m8-d6), which needs an open
+	// session file; a real run has one by the time a tool runs.
+	if err := e.a.StartNewSession(); err != nil {
+		t.Fatalf("StartNewSession: %v", err)
+	}
 	e.a.lockHeld.Store(true)
 	if headless {
 		e.fe = newStubFE()

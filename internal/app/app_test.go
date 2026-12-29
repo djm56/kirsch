@@ -3401,8 +3401,15 @@ func TestToolExecutorRecordsTouchedFilesOnlyForSuccessfulPatches(t *testing.T) {
 		t.Fatalf("workspace.Detect: %v", err)
 	}
 	a := New(ws, config.Config{
-		Policy: config.PolicyConfig{RequireApprovalForPatches: true},
+		Policy:  config.PolicyConfig{RequireApprovalForPatches: true},
+		Session: config.SessionConfig{StorageDir: filepath.Join(t.TempDir(), "sessions")},
 	}, telemetry.Disabled())
+	t.Cleanup(a.Close)
+	// A patch is checkpointed before it is applied (m8-d6), which needs an open
+	// session file, as a real run has by the time a tool runs.
+	if err := a.StartNewSession(); err != nil {
+		t.Fatalf("StartNewSession: %v", err)
+	}
 	// This config sets no patch_approval, so the level is ask and every patch asks
 	// (amendment 119; before it apply_patch always asked). The test answers "once"
 	// on the way the TUI would, so a patch that reaches approval is committed.

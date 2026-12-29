@@ -63,11 +63,19 @@ const (
 	CheckpointBaseHead = "head"
 )
 
+// The phases of a checkpoint event, and the values CheckpointLineBytes accepts.
 const (
-	// checkpointPhaseBefore is the phase written before a patch is committed.
-	checkpointPhaseBefore = "before"
-	// checkpointPhaseApplied is the phase written after a patch was committed.
-	checkpointPhaseApplied = "applied"
+	// CheckpointPhaseBefore is the phase written before a patch is committed.
+	CheckpointPhaseBefore = "before"
+	// CheckpointPhaseApplied is the phase written after a patch was committed.
+	CheckpointPhaseApplied = "applied"
+)
+
+const (
+	// checkpointPhaseBefore and checkpointPhaseApplied are the package's own
+	// spellings of the exported phases.
+	checkpointPhaseBefore  = CheckpointPhaseBefore
+	checkpointPhaseApplied = CheckpointPhaseApplied
 	// checkpointsDirSuffix is appended to the session file name, without its
 	// extension, to name the folder of saved copies.
 	checkpointsDirSuffix = ".checkpoints"
@@ -228,10 +236,11 @@ func (s *Store) RecordUndo(seq int, ok bool) error {
 // a patch against MaxCheckpointEventBytes before it copies anything. It uses the
 // same marshalling as recordDurable, so the measure is the written length.
 //
-// phase is "before" or "applied"; commit and base are used by "before" only, as
-// for RecordCheckpointBefore. It does no validation: a line that would be
-// refused as invalid is measured all the same. It returns an error only when
-// the event cannot be marshalled or phase is unknown.
+// phase is CheckpointPhaseBefore or CheckpointPhaseApplied; commit and base are
+// used by CheckpointPhaseBefore only, as for RecordCheckpointBefore. It does no
+// validation: a line that would be refused as invalid is measured all the same.
+// It returns an error only when the event cannot be marshalled or phase is
+// unknown.
 func CheckpointLineBytes(phase string, seq int, commit, base string, files []CheckpointFile) (int, error) {
 	var ev checkpointEvent
 	switch phase {
@@ -807,10 +816,22 @@ func allDigits(s string) bool {
 // 0700 under the session's checkpoint folder, creating that folder if needed,
 // and returns its path. Each Begin uses its own, so a lock a killed git left in
 // one can never block a later Begin. The caller removes it whole when done.
+//
+// When this call creates the checkpoint folder itself it fsyncs the session
+// folder, so the folder's name is durable. In the usual order, with git capture,
+// this call creates the folder before SaveCheckpointCopy does, and a "before"
+// event names copies inside it: without this sync a crash could lose the folder's
+// name and every copy in it.
 func NewCheckpointTmpDir(sessionPath string) (string, error) {
 	root := checkpointsRoot(sessionPath)
+	rootMissing := !pathExists(root)
 	if err := os.MkdirAll(root, 0o700); err != nil {
 		return "", fmt.Errorf("create checkpoint folder: %w", err)
+	}
+	if rootMissing {
+		if err := syncDirFunc(filepath.Dir(root)); err != nil {
+			return "", fmt.Errorf("sync session folder: %w", err)
+		}
 	}
 	dir, err := os.MkdirTemp(root, checkpointTmpPrefix)
 	if err != nil {

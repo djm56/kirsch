@@ -3,6 +3,7 @@ package tool
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -17,10 +18,49 @@ import (
 // A context done by the time approval returns stops the patch before commit,
 // with nothing written. So does a target file that changed while the patch
 // waited for approval: Commit refuses the whole patch and the user's edit stays.
+//
+// Checkpoints, when set, is asked to save the state of every touched file after
+// approval and immediately before Commit (m8-d6). A patch whose checkpoint
+// cannot be saved is not applied.
 type ApplyPatch struct {
 	WS       *workspace.Workspace
 	Approver Approver
+	// Checkpoints saves a checkpoint before each commit. Nil means none is
+	// taken: the tool's own tests build the tool without one. The app always
+	// sets it.
+	Checkpoints Checkpointer
 }
+
+// Checkpointer saves the state of the files a patch will change, so the patch
+// can be undone later. It is a narrow interface for the same reason Approver
+// is: the implementation lives in internal/app, which imports this package.
+type Checkpointer interface {
+	// Begin saves the state of every file the patch will touch and returns the
+	// open checkpoint. changes holds the resolved (absolute, symlink-free) paths
+	// that patch.Stage was given. A non-nil error means no checkpoint was saved
+	// and the patch must not be applied; nothing is left open then.
+	//
+	// A returned PatchCheckpoint is open: the caller must call exactly one of its
+	// Applied or Failed, because Begin may hold a lock that only they release.
+	Begin(ctx context.Context, changes []patch.FileChange) (PatchCheckpoint, error)
+}
+
+// PatchCheckpoint is a checkpoint that Begin saved and that the patch's commit
+// has not yet sealed or abandoned.
+type PatchCheckpoint interface {
+	// Applied seals the checkpoint after a successful Commit. It returns a note
+	// for the tool result: "" when sealed, else why it was not.
+	Applied(ctx context.Context) string
+	// Failed abandons the checkpoint after Commit returned cause, or after the
+	// patch stopped some other way (a panic). It returns a note for the tool
+	// result, "" when there is nothing to add; the note names where the saved
+	// state is when the tree may be half changed.
+	Failed(ctx context.Context, cause error) string
+}
+
+// errPatchAbandoned is the cause given to PatchCheckpoint.Failed when Invoke
+// leaves after Begin without reaching a Commit result, which only a panic does.
+var errPatchAbandoned = errors.New("the patch stopped before it finished")
 
 // Approver is the narrow interface for requesting patch approval.
 // It is not the full app.Approver to avoid a compile cycle (app imports tool).
@@ -158,12 +198,58 @@ func (t *ApplyPatch) Invoke(ctx context.Context, raw json.RawMessage) Result {
 		return Fail(KindCancelled, "patch not applied: the turn was cancelled before it was written")
 	}
 
-	commitErr := handle.Commit()
-	if commitErr != nil {
-		return t.mapApplyError(commitErr)
+	// Step 6: save the checkpoint. It comes after approval, because approval can
+	// wait minutes and the checkpoint must hold what Commit is about to replace,
+	// and after the ctx check, so a cancelled patch never takes one.
+	var cp PatchCheckpoint
+	closed := false // set once Applied or Failed has been called
+	if t.Checkpoints != nil {
+		var cpErr error
+		cp, cpErr = t.Checkpoints.Begin(ctx, resolvedChanges)
+		if cpErr != nil {
+			_ = handle.Discard()
+			return checkpointRefusal(ctx, cpErr)
+		}
+		// Begin may hold a lock that only Applied or Failed release, so exactly
+		// one of them runs on every path from here, a panic included. A normal
+		// path calls one itself and sets closed; only a panic reaches this.
+		defer func() {
+			if !closed {
+				cp.Failed(ctx, errPatchAbandoned)
+			}
+		}()
 	}
 
-	return OKResult(appliedMessage(changes, handle.Moves()), "applied", false)
+	commitErr := handle.Commit()
+	if commitErr != nil {
+		res := t.mapApplyError(commitErr)
+		if cp != nil {
+			closed = true
+			if note := cp.Failed(ctx, commitErr); note != "" && res.Error != nil {
+				res.Error.Message += note
+				res.DisplaySummary += note
+			}
+		}
+		return res
+	}
+
+	note := ""
+	if cp != nil {
+		closed = true
+		note = cp.Applied(ctx)
+	}
+	return OKResult(appliedMessage(changes, handle.Moves())+note, "applied", false)
+}
+
+// checkpointRefusal is the result of a patch whose checkpoint could not be
+// saved. The fixed prefix lets a program that reads `kirsch run` output tell it
+// from a patch conflict or a denial. A context that is done means the turn was
+// cancelled, which is reported as such.
+func checkpointRefusal(ctx context.Context, err error) Result {
+	if ctx.Err() != nil {
+		return Fail(KindCancelled, "patch not applied: the turn was cancelled while its checkpoint was being saved")
+	}
+	return Fail(KindInternal, "patch not applied: could not save a checkpoint: %v", err)
 }
 
 // appliedMessage is the success text the model reads. It is "patch applied"

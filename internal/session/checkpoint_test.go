@@ -98,15 +98,9 @@ func undoLine(t *testing.T, seq int, ok bool) string {
 	return eventJSONLine(t, undoEvent{baseEvent: baseEvent{Version: eventVersion, Type: eventTypeUndo}, Seq: seq, OK: ok})
 }
 
-// writeLog writes the given lines to a new session file and returns its path.
-func writeLog(t *testing.T, lines ...string) string {
-	t.Helper()
-	path := filepath.Join(t.TempDir(), "session.jsonl")
-	if err := os.WriteFile(path, []byte(strings.Join(lines, "")), 0o600); err != nil {
-		t.Fatalf("write log: %v", err)
-	}
-	return path
-}
+// writeLog, which writes the given lines to a new session file and returns its
+// path, is in long_lines_test.go; the two copies of it collided when the
+// session-reader fixes were merged in.
 
 // TestRecordCheckpointBeforeIsDurable: entry point Store.RecordCheckpointBefore.
 // The line is on disk when the call returns, with no Flush or Close by the test,
@@ -1147,5 +1141,66 @@ func TestSweepCheckpointTmpIsBestEffort(t *testing.T) {
 	}
 	if _, statErr := os.Lstat(locked); statErr != nil {
 		t.Errorf("the unremovable entry vanished: %v", statErr)
+	}
+}
+
+// TestCheckpointRootNameSyncedInGitFlow: entry points NewCheckpointTmpDir and
+// SaveCheckpointCopy, in the order the git flow runs them. NewCheckpointTmpDir
+// creates the <id>.checkpoints folder first, so SaveCheckpointCopy finds it and
+// would never sync its name; the session folder is therefore synced by
+// NewCheckpointTmpDir, once, when it creates the folder. A second call, with the
+// folder in place, syncs nothing. The earlier order, SaveCheckpointCopy alone,
+// still syncs the session folder (TestSaveCheckpointCopySyncsFolders).
+func TestCheckpointRootNameSyncedInGitFlow(t *testing.T) {
+	var synced []string
+	failOn := ""
+	old := syncDirFunc
+	syncDirFunc = func(d string) error {
+		synced = append(synced, d)
+		if d == failOn {
+			return errors.New("sync failed")
+		}
+		return nil
+	}
+	t.Cleanup(func() { syncDirFunc = old })
+
+	base := t.TempDir()
+	sessionPath := filepath.Join(base, "s.jsonl")
+
+	if _, err := NewCheckpointTmpDir(sessionPath); err != nil {
+		t.Fatalf("NewCheckpointTmpDir: %v", err)
+	}
+	if len(synced) != 1 || synced[0] != base {
+		t.Fatalf("NewCheckpointTmpDir synced %v, want only the session folder %v", synced, base)
+	}
+
+	// The copy now goes into a root that already exists: its own syncs are the
+	// copy folder and that folder's name in the root, and never the session
+	// folder again, which is why the first call had to do it.
+	synced = nil
+	dir := CheckpointDir(sessionPath, 1)
+	if _, _, err := SaveCheckpointCopy(dir, 0, strings.NewReader("x"), 10); err != nil {
+		t.Fatalf("SaveCheckpointCopy: %v", err)
+	}
+	want := []string{dir, filepath.Dir(dir)}
+	if strings.Join(synced, "|") != strings.Join(want, "|") {
+		t.Errorf("SaveCheckpointCopy synced %v, want %v", synced, want)
+	}
+
+	// A second tmp folder finds the root and syncs nothing.
+	synced = nil
+	if _, err := NewCheckpointTmpDir(sessionPath); err != nil {
+		t.Fatal(err)
+	}
+	if len(synced) != 0 {
+		t.Errorf("a second NewCheckpointTmpDir synced %v, want nothing", synced)
+	}
+
+	// A failed sync of the session folder is an error: Begin must not go on to
+	// write an event that names copies in a folder whose name may be lost.
+	other := filepath.Join(t.TempDir(), "t.jsonl")
+	failOn = filepath.Dir(other)
+	if _, err := NewCheckpointTmpDir(other); err == nil {
+		t.Error("a failed session folder sync was not reported")
 	}
 }
