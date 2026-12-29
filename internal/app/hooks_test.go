@@ -396,19 +396,49 @@ func TestCommandFinishedHookPayload(t *testing.T) {
 	}
 }
 
-// TestHeadlessApprovalOriginIsDeciderNeverManual (W1): a headless approval whose
-// Source is empty reads "decider" in command_finished and in patch_applied, never
-// "manual"; a policy-file Source reads "policy-file".
-func TestHeadlessApprovalOriginIsDeciderNeverManual(t *testing.T) {
+// TestReportApprovalOriginReadsTheDecisionItIsGiven: the helper reads Source from
+// the decision it is passed, and nothing else: empty and any value other than
+// policy-file read "decider", policy-file reads "policy-file", and a denial
+// reports nothing. askApproval passes it the App's own answer (the next test).
+func TestReportApprovalOriginReadsTheDecisionItIsGiven(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		d    event.ApprovalDecision
+		want string // "" is nothing reported
+	}{
+		{"empty source", event.ApprovalDecision{Verdict: event.ApprovalOnce}, tool.ApprovalDecider},
+		{"decider source", event.ApprovalDecision{Verdict: event.ApprovalOnce, Source: event.ApprovalSourceDecider}, tool.ApprovalDecider},
+		{"policy-file source", event.ApprovalDecision{Verdict: event.ApprovalOnce, Source: event.ApprovalSourcePolicyFile}, tool.ApprovalPolicyFile},
+		{"unknown source", event.ApprovalDecision{Verdict: event.ApprovalOnce, Source: "something-else"}, tool.ApprovalDecider},
+		{"a denial", event.ApprovalDecision{Verdict: event.ApprovalDeny, Source: event.ApprovalSourcePolicyFile}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := &approvalWait{}
+			reportApprovalOrigin(context.WithValue(context.Background(), approvalWaitKey{}, w), tc.d)
+			got, _ := w.origin.Load().(string)
+			if got != tc.want {
+				t.Errorf("origin = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestHeadlessApprovalOriginIsTheAnswersNeverTheFrontends (W1; review 7b, S4): the
+// origin a headless approval reports in command_finished and patch_applied is the
+// App's own answer's, "policy-file" for an approval the file made, whatever the
+// frontend writes in the Source of the decision it returns, and never "manual". A
+// frontend that returned an empty, "decider" or unknown Source cannot change what
+// the hook payload says.
+func TestHeadlessApprovalOriginIsTheAnswersNeverTheFrontends(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		source event.ApprovalSource
 		want   string
 	}{
-		{"empty source", "", tool.ApprovalDecider},
-		{"decider source", event.ApprovalSourceDecider, tool.ApprovalDecider},
+		{"empty source", "", tool.ApprovalPolicyFile},
+		{"decider source", event.ApprovalSourceDecider, tool.ApprovalPolicyFile},
 		{"policy-file source", event.ApprovalSourcePolicyFile, tool.ApprovalPolicyFile},
-		{"unknown source", "something-else", tool.ApprovalDecider},
+		{"unknown source", "something-else", tool.ApprovalPolicyFile},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := buildHKEnv(t, "ask", true, []config.HookConfig{
@@ -422,6 +452,9 @@ func TestHeadlessApprovalOriginIsDeciderNeverManual(t *testing.T) {
 				t.Fatal(err)
 			}
 
+			// The App approves only what its file allows; the stub frontend's
+			// Source is what this test pins, so the file must allow both calls.
+			setAllowFile(t, e.App, "[commands]\nallow = [\"echo *\"]\n[patches]\nlevel = \"all\"\npaths = [\"**\"]\n")
 			if res := e.runCommandCall(context.Background(), "echo", "hi"); !res.OK {
 				t.Fatalf("command failed: %s", res.Content)
 			}

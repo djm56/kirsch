@@ -30,10 +30,15 @@ type Frontend interface {
 // instead of showing a card.
 type ApprovalDecider interface {
 	// Decide is called after the ApprovalRequested event has been handed to Send,
-	// and returns the answer. It must never block on output, including while a
-	// Send is waiting for queue space. After Close it returns a denial and writes
-	// nothing.
-	Decide(req ApprovalRequested) ApprovalDecision
+	// and returns the answer. answer is what the App computed for the request
+	// (the approval policy file's answer, when a file is loaded). The frontend
+	// may keep it or tighten it, never loosen it: it returns ApprovalOnce only
+	// when answer.Verdict is ApprovalOnce. The zero answer is a denial, so a
+	// caller that computed nothing gets one. The App enforces the same rule
+	// itself and does not rely on the frontend. Decide must never block on
+	// output, including while a Send is waiting for queue space. After Close it
+	// returns a denial and writes nothing.
+	Decide(req ApprovalRequested, answer ApprovalDecision) ApprovalDecision
 }
 
 // HeadlessFrontend is a Frontend that also decides approvals and keeps the
@@ -76,11 +81,15 @@ const (
 	ApprovalSourceDecider ApprovalSource = "decider"
 )
 
-// ApprovalDecision is a headless frontend's answer to one approval: the Verdict,
-// and the Source that made it, so a later consumer (the hooks work) can tell a
-// policy-file answer from the frontend's own default. The zero value is a denial
-// with no source.
+// ApprovalDecision is an answer to one approval: the Verdict, the Source that
+// made it, so a later consumer (the hooks work) can tell a policy-file answer
+// from the frontend's own default, and the Reason, plain text that goes into the
+// approval_granted or approval_denied line. The App builds one as the answer it
+// hands Decide, and a frontend returns one. The zero value is a denial with no
+// source and no reason.
 type ApprovalDecision struct {
 	Verdict ApprovalVerdict
 	Source  ApprovalSource
+	// Reason says why. It may be empty. A frontend cleans it before writing it.
+	Reason string
 }

@@ -153,14 +153,19 @@ func (t *RunCommand) Invoke(ctx context.Context, raw json.RawMessage) Result {
 	}
 	absDir, res, bad := resolve(t.WS, in.Cwd)
 	if bad {
+		refusedByWorkspace(t.Approver, "command", in.Cwd, res)
 		return res
 	}
 
 	// Consult policy. The cwd goes with the argv because the allow-wildcard path
 	// check reads a relative word from where the command runs. It is cleaned the
-	// way Resolve cleans it, so it names the folder absDir was resolved from.
-	decision, reason := t.Policy.ForCommandIn(filepath.Clean(in.Cwd), in.Argv)
+	// way Resolve cleans it, so it names the folder absDir was resolved from. The
+	// same cleaned folder goes to the approver with the request, because the
+	// approval policy file decides on it.
+	cwd := filepath.Clean(in.Cwd)
+	decision, reason := t.Policy.ForCommandIn(cwd, in.Argv)
 	if decision == policy.DecisionDeny {
+		refused(t.Approver, "command", "command denied by policy: "+reason)
 		return Fail(KindPolicyDenied, "command denied by policy: %s", reason)
 	}
 
@@ -181,6 +186,7 @@ func (t *RunCommand) Invoke(ctx context.Context, raw json.RawMessage) Result {
 			Operation:   policy.OperationCommand,
 			Description: fmt.Sprintf("Run: %s", strings.Join(in.Argv, " ")),
 			Argv:        in.Argv,
+			Cwd:         cwd,
 		})
 		if appDecision != policy.DecisionAllow && appDecision != policy.DecisionSession {
 			return Fail(KindPolicyDenied, "command rejected")

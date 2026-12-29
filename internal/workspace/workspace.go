@@ -271,8 +271,10 @@ func (w *Workspace) resolveWithin(rel string) (string, error) {
 		}
 		parts := strings.Split(filepath.ToSlash(target), "/")
 		if filepath.IsAbs(target) {
-			// Restart from the filesystem root; containment then rejects it
-			// unless the target happens to lie inside the workspace.
+			// Restart from the filesystem root. Every absolute target is then
+			// refused by containment, whether or not it names a place inside the
+			// workspace; the one exception is a canonical root of "/", which
+			// contains everything.
 			cur = string(filepath.Separator)
 		}
 		todo = append(parts, todo...)

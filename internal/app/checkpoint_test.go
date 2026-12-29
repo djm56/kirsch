@@ -441,6 +441,7 @@ func TestHeadlessCheckpointFailureHasDistinctMessage(t *testing.T) {
 	if err := a.SetHeadless(fe); err != nil {
 		t.Fatal(err)
 	}
+	setAllowFile(t, a, "[patches]\nlevel = \"all\"\npaths = [\"**\"]\n")
 	res := e.applyOn(a, modifyDiff(`we\ird.txt`, "old\n", "new\n"))
 	if res.OK || !strings.Contains(res.Content, "patch not applied: could not save a checkpoint:") {
 		t.Errorf("result %+v, want the fixed prefix", res)
@@ -470,6 +471,7 @@ func TestHeadlessPatchStillCheckpointed(t *testing.T) {
 	if err := a.SetHeadless(fe); err != nil {
 		t.Fatal(err)
 	}
+	setAllowFile(t, a, "[patches]\nlevel = \"all\"\npaths = [\"**\"]\n")
 	if res := e.applyOn(a, modifyDiff("a.txt", "old\n", "new\n")); !res.OK {
 		t.Fatalf("headless patch failed: %s", res.Content)
 	}

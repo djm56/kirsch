@@ -126,6 +126,8 @@ func (a loggingApprover) Request(context.Context, ApprovalRequest) policy.Decisi
 
 func (loggingApprover) Resolve(int64, policy.Decision) {}
 
+func (loggingApprover) Refused(string, string) {}
+
 // cpFixture builds a workspace with file.txt holding cpOld and a fake
 // checkpointer watching it.
 func cpFixture(t *testing.T) (*ApplyPatch, *fakeCheckpointer, string) {

@@ -2079,13 +2079,14 @@ func (h *hookHost) waitInFlight(bound time.Duration) {
 	}
 }
 
-// reportApprovalOrigin is what a headless approver's answer reports about where
-// it came from (D12, A2): it passes the origin to the run_command outcome holder
+// reportApprovalOrigin is what an approval reports about where it came from (D12,
+// A2): it passes the origin to the run_command outcome holder
 // (tool.ReportApprovalOrigin) and keeps it on the call's approvalWait for a
 // patch. An empty Source reads as `decider`, as does any value other than
 // `policy-file`. It does nothing for a denial, since only an approval is
 // reported. Call it from the headless branch of askApproval, with the context
-// the approval was asked with.
+// the approval was asked with and the App's own answer to the request, never the
+// frontend's returned decision, so the origin does not depend on the frontend.
 func reportApprovalOrigin(ctx context.Context, d event.ApprovalDecision) {
 	if d.Verdict != event.ApprovalOnce && d.Verdict != event.ApprovalSession {
 		return

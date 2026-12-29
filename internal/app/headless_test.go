@@ -24,8 +24,10 @@ import (
 
 // stubFE is a recording event.HeadlessFrontend. Its Emits is true for the
 // internal/event types and false for everything else (the TUI-only messages), as
-// jsonfe's is. Its Decide records the request's ID and returns decide's answer, a
-// denial by default. It keeps no seen set, so it needs no prior Send.
+// jsonfe's is. Its Decide records the request's ID and the answer the App handed
+// it, and returns decide's decision, a denial by default. It keeps no seen set, so
+// it needs no prior Send. Unlike jsonfe it does not hold itself to the answer, so
+// a test can make it loosen one and see the App overrule it.
 type stubFE struct {
 	mu         sync.Mutex
 	got        []any    // messages recorded by Send
@@ -36,6 +38,7 @@ type stubFE struct {
 	closing    bool
 	closeErr   error
 	decided    []int64
+	answers    []event.ApprovalDecision // the answer the App handed Decide, per request
 	closedCh   chan struct{}
 
 	// onSend, when set, runs at the start of each Send with the 1-based count of
@@ -44,6 +47,9 @@ type stubFE struct {
 	onSend func(n int, msg any) bool
 	// decide, when set, answers Decide.
 	decide func(event.ApprovalRequested) event.ApprovalDecision
+	// keep, when set and decide is not, makes Decide return the answer it was
+	// handed unchanged: the frontend that records what the App decided.
+	keep bool
 }
 
 var _ event.HeadlessFrontend = (*stubFE)(nil)
@@ -80,13 +86,17 @@ func (s *stubFE) Close() error {
 	return s.closeErr
 }
 
-func (s *stubFE) Decide(req event.ApprovalRequested) event.ApprovalDecision {
+func (s *stubFE) Decide(req event.ApprovalRequested, answer event.ApprovalDecision) event.ApprovalDecision {
 	s.mu.Lock()
 	s.decided = append(s.decided, req.ID)
+	s.answers = append(s.answers, answer)
 	fn := s.decide
 	s.mu.Unlock()
 	if fn != nil {
 		return fn(req)
+	}
+	if s.keep {
+		return answer // a frontend that keeps the answer, as jsonfe does
 	}
 	return event.ApprovalDecision{Verdict: event.ApprovalDeny, Source: event.ApprovalSourceDecider}
 }
@@ -274,40 +284,58 @@ func TestSetHeadlessRejects(t *testing.T) {
 	})
 }
 
-// TestApprovalOutcomeForIsClosed: the three known verdicts map to their outcomes,
-// and every other value, including the zero decision, the first value past
-// ApprovalSession and 0xff, is a denial.
+// TestApprovalOutcomeForIsClosed: a request is approved once only when the App's
+// answer and the frontend's decision are both ApprovalOnce. Every other pair is a
+// denial: a frontend that loosens a denying answer, a frontend that denies an
+// allowing one, ApprovalSession in either place, and any unknown value, the zero
+// decision, the first value past ApprovalSession and 0xff included.
 func TestApprovalOutcomeForIsClosed(t *testing.T) {
-	for _, tc := range []struct {
+	verdicts := []struct {
 		name string
-		in   event.ApprovalDecision
-		want ApprovalOutcome
+		v    event.ApprovalVerdict
 	}{
-		{"once", event.ApprovalDecision{Verdict: event.ApprovalOnce}, ApprovalOutcomeOnce},
-		{"session", event.ApprovalDecision{Verdict: event.ApprovalSession}, ApprovalOutcomeSession},
-		{"deny", event.ApprovalDecision{Verdict: event.ApprovalDeny}, ApprovalOutcomeDeny},
-		{"zero", event.ApprovalDecision{}, ApprovalOutcomeDeny},
-		{"first past session", event.ApprovalDecision{Verdict: event.ApprovalVerdict(3)}, ApprovalOutcomeDeny},
-		{"0xff", event.ApprovalDecision{Verdict: event.ApprovalVerdict(0xff)}, ApprovalOutcomeDeny},
-		{"source does not matter", event.ApprovalDecision{Verdict: event.ApprovalOnce, Source: event.ApprovalSourcePolicyFile}, ApprovalOutcomeOnce},
-	} {
-		if got := approvalOutcomeFor(tc.in); got != tc.want {
-			t.Errorf("%s: approvalOutcomeFor(%+v) = %d, want %d", tc.name, tc.in, got, tc.want)
+		{"once", event.ApprovalOnce},
+		{"session", event.ApprovalSession},
+		{"deny", event.ApprovalDeny},
+		{"zero", 0},
+		{"first past session", event.ApprovalVerdict(3)},
+		{"0xff", event.ApprovalVerdict(0xff)},
+	}
+	for _, ans := range verdicts {
+		for _, dec := range verdicts {
+			want := ApprovalOutcomeDeny
+			if ans.v == event.ApprovalOnce && dec.v == event.ApprovalOnce {
+				want = ApprovalOutcomeOnce
+			}
+			got := approvalOutcomeFor(event.ApprovalDecision{Verdict: ans.v}, event.ApprovalDecision{Verdict: dec.v})
+			if got != want {
+				t.Errorf("answer %s, decision %s: outcome = %d, want %d", ans.name, dec.name, got, want)
+			}
 		}
+	}
+	// The source does not change the outcome.
+	once := event.ApprovalDecision{Verdict: event.ApprovalOnce, Source: event.ApprovalSourcePolicyFile}
+	if got := approvalOutcomeFor(once, once); got != ApprovalOutcomeOnce {
+		t.Errorf("once from the policy file = %d, want Once", got)
 	}
 }
 
 // TestHeadlessApprovalIsAnsweredByTheFrontend: Request, on a headless App, sends
 // the ApprovalRequested event to the frontend, then asks Decide, and returns its
-// answer without blocking. A denial gives ApprovalOutcomeDeny; Once gives Once.
+// outcome without blocking. A denial gives ApprovalOutcomeDeny. A frontend's Once
+// gives Once only when the App's own answer allows it, here an approval file that
+// allows "ls"; with no file the answer is a denial and the same frontend is
+// overruled.
 func TestHeadlessApprovalIsAnsweredByTheFrontend(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		verdict event.ApprovalVerdict
+		file    bool
 		want    ApprovalOutcome
 	}{
-		{"deny", event.ApprovalDeny, ApprovalOutcomeDeny},
-		{"once", event.ApprovalOnce, ApprovalOutcomeOnce},
+		{"deny", event.ApprovalDeny, true, ApprovalOutcomeDeny},
+		{"once with a file that allows it", event.ApprovalOnce, true, ApprovalOutcomeOnce},
+		{"once with no file is overruled", event.ApprovalOnce, false, ApprovalOutcomeDeny},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fe := newStubFE()
@@ -315,6 +343,9 @@ func TestHeadlessApprovalIsAnsweredByTheFrontend(t *testing.T) {
 				return event.ApprovalDecision{Verdict: tc.verdict, Source: event.ApprovalSourceDecider}
 			}
 			a := newHeadlessApp(t, fe)
+			if tc.file {
+				setAllowFile(t, a, `commands = { allow = ["ls"] }`)
+			}
 			type result struct {
 				out ApprovalOutcome
 				err error

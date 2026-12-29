@@ -13,6 +13,7 @@ import (
 
 	"github.com/djm56/kirsch/internal/app"
 	"github.com/djm56/kirsch/internal/event"
+	"github.com/djm56/kirsch/internal/policy"
 )
 
 // headlessApp is the part of *app.App the headless driver calls. It is an
@@ -32,6 +33,15 @@ type headlessApp interface {
 	SendEvent(msg any) error
 	CloseFrontend(ctx context.Context) error
 	Close()
+	// SetApprovalFile gives the App the approval policy file that answers the
+	// run's approval requests (design 8.2). The driver calls it, with a loaded
+	// file, right after SetHeadless and before AcquireLock, so no request can
+	// arrive before it. It is not called for a run with no file.
+	SetApprovalFile(f *policy.File) error
+	// RefusedApprovals is how many refusals tools made before asking for an
+	// approval while a file was loaded (design 8.4); zero with no file. The driver
+	// adds it to the run's denials.
+	RefusedApprovals() int
 }
 
 // The defaults of driveConfig's bounds. interruptWaitBound is Lane A's suggested
@@ -90,6 +100,12 @@ type driveConfig struct {
 	// session cost cap in force, 0 for none.
 	Version, SessionID, Endpoint, Model string
 	CapUSD                              float64
+
+	// ApprovalFile, when not nil, is the approval policy file loaded at start. drive
+	// gives it to the App right after SetHeadless and before AcquireLock and the
+	// first Submit. A nil file is a run with none: every request is denied, as m8-d2
+	// built it.
+	ApprovalFile *policy.File
 
 	// Announce, when not nil, runs once the session is initialised and before
 	// Submit: start-up notices go to the frontend there, after session_started.
@@ -199,6 +215,23 @@ func drive(c driveConfig) driveResult {
 		_, _ = fmt.Fprintf(c.Stderr, "kirsch run: %v\n", err)
 		return driveResult{exitFailure, statusError}
 	}
+	// The approval file goes in right after SetHeadless: SetApprovalFile needs the
+	// headless frontend SetHeadless connects, and it must be set before AcquireLock,
+	// the session start and Submit so no request can arrive without it (design 8.2).
+	// The App refuses it for a stricter agent profile (careful, read-only), which
+	// asks for every approval: the run then ends with exit 1 before any model call.
+	if c.ApprovalFile != nil {
+		if err := c.App.SetApprovalFile(c.ApprovalFile); err != nil {
+			// SetHeadless succeeded, so the frontend is connected and CloseFrontend
+			// must come before Close, as at every other end. Nothing was sent.
+			ctx, cancel := context.WithTimeout(context.Background(), c.CloseBound)
+			_ = c.App.CloseFrontend(ctx)
+			cancel()
+			closeApp()
+			_, _ = fmt.Fprintf(c.Stderr, "kirsch run: approval file: %v\n", err)
+			return driveResult{exitFailure, statusError}
+		}
+	}
 
 	// stopCtx ends on the first signal or an output failure; hurryCtx on a second
 	// signal. Neither is the App's root context, which the driver never cancels
@@ -301,6 +334,16 @@ func drive(c driveConfig) driveResult {
 	return result
 }
 
+// outcome is what the observer has seen, with the refusals that never reached
+// Decide counted as denials (design 8.4): a command a deny entry matched, or a
+// path the workspace refused, while an approval file was loaded. The App counts
+// them only with a file, so a run without one adds nothing.
+func (c driveConfig) outcome() runOutcome {
+	out := c.Obs.Outcome()
+	out.Denied += c.App.RefusedApprovals()
+	return out
+}
+
 // endNormally is the end of a run nobody interrupted: EndSession, session_ended,
 // CloseFrontend, App.Close, in that order. startErr and submitted say how far
 // the run got; a session that did not start, or a barrier that never came
@@ -310,7 +353,7 @@ func drive(c driveConfig) driveResult {
 // (stopCtx) during it shortens that to CloseBound counted from the signal, so
 // the exit bound drive documents holds here too.
 func (c driveConfig) endNormally(stopCtx, hurryCtx context.Context, closeApp func(), closeErr *error, startErr error, submitted bool) driveResult {
-	out := c.Obs.Outcome()
+	out := c.outcome()
 	code := exitCodeFor(out, c.CapUSD)
 	if startErr != nil {
 		code = exitFailure
@@ -334,7 +377,7 @@ func (c driveConfig) endNormally(stopCtx, hurryCtx context.Context, closeApp fun
 
 	// The code from what the observer saw by the end, which includes every event
 	// the drain delivered after session_ended was queued.
-	final := exitCodeFor(c.Obs.Outcome(), c.CapUSD)
+	final := exitCodeFor(c.outcome(), c.CapUSD)
 	if startErr != nil {
 		final = exitFailure
 	}
@@ -367,7 +410,7 @@ func (c driveConfig) endInterrupted(hurryCtx context.Context, closeApp func(), c
 	c.endSession(hurryCtx, reason)
 	turns := 0
 	if submitted {
-		turns = c.Obs.Outcome().turnsRan()
+		turns = c.outcome().turnsRan()
 	}
 	c.sendEvent(event.SessionEnded{Status: status, Turns: turns})
 

@@ -46,9 +46,12 @@ var (
 // or if a frontend is already connected (an earlier SetHeadless, or Attach). A
 // second frontend is refused, not replaced. Attach after SetHeadless panics.
 //
-// On success the App is headless: approvals are answered by fe.Decide with no
-// card; the policy is rebuilt from the strict flags (configPolicyFlags), which
-// drops every session grant and ignores the interactive auto-approval settings;
+// On success the App is headless: approvals are answered with no card, by the
+// App's own answer (the approval policy file's, once SetApprovalFile has set one,
+// and a denial until then) handed to fe.Decide, which records it and may only
+// tighten it; the policy is rebuilt from the strict flags (configPolicyFlags),
+// which drops every session grant and ignores the interactive auto-approval
+// settings;
 // patchAutoBlocked is always true; NewSession returns ErrHeadlessNewSession; and
 // App.Close expects CloseFrontend to have run. The type is event.HeadlessFrontend
 // so the compiler checks that fe can decide approvals and report what it emits: a
@@ -89,21 +92,23 @@ func isNilFrontend(fe event.HeadlessFrontend) bool {
 	return nilable[v.Kind()] && v.IsNil()
 }
 
-// approvalOutcomeFor maps a headless frontend's decision onto the app's outcome.
-// It is a switch with a denying default and no numeric cast: ApprovalOutcomeOnce
+// approvalOutcomeFor is the outcome of a headless request, from the answer the
+// App computed and the decision the frontend returned for it. It approves once
+// only when both are ApprovalOnce. Any other pair is a denial: a frontend that
+// returns allow-once for a denying answer is overruled, ApprovalSession is never
+// returned for any answer (a grant is a literal prefix that always extends, so
+// session grants stay off and a file cannot return one), and an unknown verdict
+// value is a denial. The App computed the answer, so it can hold every frontend
+// to it and does not rely on the frontend's own checks.
+//
+// The comparisons are explicit and there is no numeric cast: ApprovalOutcomeOnce
 // is the zero value of ApprovalOutcome and an allow, so an unmapped verdict that
 // fell through to a zero would allow.
-func approvalOutcomeFor(d event.ApprovalDecision) ApprovalOutcome {
-	switch d.Verdict {
-	case event.ApprovalOnce:
+func approvalOutcomeFor(answer, d event.ApprovalDecision) ApprovalOutcome {
+	if answer.Verdict == event.ApprovalOnce && d.Verdict == event.ApprovalOnce {
 		return ApprovalOutcomeOnce
-	case event.ApprovalSession:
-		return ApprovalOutcomeSession
-	case event.ApprovalDeny:
-		return ApprovalOutcomeDeny
-	default:
-		return ApprovalOutcomeDeny // any other value is a denial
 	}
+	return ApprovalOutcomeDeny
 }
 
 // SendEvent queues an event for the frontend through the outbox, so it stays in

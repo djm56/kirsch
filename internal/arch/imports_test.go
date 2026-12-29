@@ -45,6 +45,11 @@ var forbidden = map[string][]string{
 		"internal/tool",
 		"internal/workspace",
 		"internal/agent",
+		// The approval policy file belongs to `kirsch run` alone (m8-d3, design 8.3):
+		// the TUI never reads one, and the package that parses and applies it is
+		// out of its reach altogether. TestTUIImportsNoPolicy pins this entry and
+		// TestTUIDepsExcludePolicy checks it transitively.
+		"internal/policy",
 	},
 	// Doctor only reports. The rule forbids the UI, the app and the agent loop,
 	// and leaves session, tool and provider open for its probes. Because the
@@ -309,6 +314,58 @@ func TestGuardedPackagesAreReal(t *testing.T) {
 	}
 	if !exists["internal/hook"] {
 		t.Error("internal/hook not found; the rule table or the module path is wrong")
+	}
+}
+
+// TestTUIImportsNoPolicy pins the table entry that keeps internal/tui from
+// internal/policy (m8-d3, design 8.3 layer 3). TestImportRules enforces the table
+// only for what it lists, so dropping the entry would pass it silently; this test
+// fails when the entry is gone. It also runs the one edge through the same
+// matching, so a dependency of the form "internal/policy/..." is covered too.
+func TestTUIImportsNoPolicy(t *testing.T) {
+	banned, ok := forbidden["internal/tui"]
+	if !ok {
+		t.Fatal("internal/tui has no rule in the forbidden table")
+	}
+	found := false
+	for _, b := range banned {
+		if b == "internal/policy" {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("the forbidden table does not keep internal/tui from internal/policy (m8-d3: the TUI never reads the approval file)")
+	}
+	if isAllowed("internal/tui", "internal/policy") {
+		t.Error("internal/tui is allowed to import internal/policy")
+	}
+}
+
+// TestTUIDepsExcludePolicy fails if the TUI can reach internal/policy, directly or
+// through a dependency. TestImportRules checks direct imports only; the claim that
+// the TUI never reads the approval file is the transitive one (m8-d3, design 8.3
+// layer 3), in the style of TestJSONFrontendDepsExcludeTUI. Today it holds with no
+// code change: the TUI's dependencies are event, textsafe, command and clipboard.
+func TestTUIDepsExcludePolicy(t *testing.T) {
+	out, err := exec.Command("go", "list", "-deps", "-f", "{{.ImportPath}}", "../tui").Output()
+	if err != nil {
+		t.Fatalf("go list -deps: %v", err)
+	}
+	deps := strings.Fields(string(out))
+	if len(deps) == 0 {
+		t.Fatal("go list -deps returned nothing; the invocation is probably wrong")
+	}
+	sawEvent := false
+	for _, dep := range deps {
+		switch {
+		case dep == modulePrefix+"internal/event":
+			sawEvent = true
+		case dep == modulePrefix+"internal/policy" || strings.HasPrefix(dep, modulePrefix+"internal/policy/"):
+			t.Errorf("the TUI reaches %s through its dependencies", dep)
+		}
+	}
+	if !sawEvent {
+		t.Error("internal/event is missing from the TUI's dependencies; the listing is probably wrong")
 	}
 }
 

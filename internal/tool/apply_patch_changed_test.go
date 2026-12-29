@@ -22,6 +22,8 @@ func (e editingApprover) Request(context.Context, ApprovalRequest) policy.Decisi
 
 func (editingApprover) Resolve(int64, policy.Decision) {}
 
+func (editingApprover) Refused(string, string) {}
+
 // TestApplyPatchRefusesFileEditedDuringApproval: entry point ApplyPatch.Invoke.
 // A file the user edits while the approval card is open is not overwritten by
 // the approved patch: the result is a failure that names the file and says it

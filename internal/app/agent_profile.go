@@ -92,9 +92,11 @@ func (a *App) policy() *policy.Policy {
 //
 // A headless App gets the strict set instead, the one Profile.Tighten gives the
 // careful and read-only presets: every patch and every command asks, session
-// grants are off and the allowlist is off. Until the approval policy file exists
-// (m8-d3) the headless frontend denies every request, so the interactive
-// auto-approval settings, which assume a person watching a card, have no effect.
+// grants are off and the allowlist is off. A request that asks is answered by the
+// approval policy file when the run has one (SetApprovalFile) and denied when it
+// has none, so the interactive auto-approval settings, which assume a person
+// watching a card, have no effect: the file replaces what approves and keeps what
+// refuses (design m8-d3 section 2.5).
 // Deny entries still apply: buildPolicy adds them whatever the flags say. Every
 // later policy build starts from this set, and Tighten only tightens, so an agent
 // profile cannot loosen it.
