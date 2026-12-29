@@ -32,9 +32,10 @@ type ValidatedFile struct {
 
 // Validate checks that changes would apply to the files as they are now, and
 // reports what they would produce. It runs the same checks and the same hunk
-// placement as Stage and returns the same errors for the same input, but it
-// writes nothing: no temp file, no backup, no directory. It only reads (stat,
-// open, read), so it works in a read-only tree.
+// placement as Stage and returns the same errors for the same input (except as
+// set out below, and except the write errors only Stage can hit, such as an
+// unwritable folder), but it writes nothing: no temp file, no backup, no
+// directory. It only reads (stat, open, read), so it works in a read-only tree.
 //
 // Paths must be resolved exactly as Stage requires: absolute, cleaned, symlinks
 // followed.
