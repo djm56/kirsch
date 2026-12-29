@@ -505,6 +505,54 @@ func (w *Workspace) gitReadOnly(args ...string) (string, error) {
 	return w.git(full...)
 }
 
+// repoEnvVars are the environment variables that change which repository, work
+// tree, index or object store git reads. It is the list the git tools remove from
+// every call (internal/tool, repoEnv, which this package cannot import);
+// TestRepoEnvVarsMatchTheGitTools in that package keeps the two equal.
+var repoEnvVars = []string{
+	"GIT_DIR",
+	"GIT_WORK_TREE",
+	"GIT_INDEX_FILE",
+	"GIT_OBJECT_DIRECTORY",
+	"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+	"GIT_COMMON_DIR",
+	"GIT_NAMESPACE",
+}
+
+// RepoEnvVars returns a copy of the names of the environment variables that point
+// git at another repository, work tree, index or object store.
+func RepoEnvVars() []string { return append([]string(nil), repoEnvVars...) }
+
+// envWithoutRepoVars returns env without the variables of repoEnvVars.
+func envWithoutRepoVars(env []string) []string {
+	kept := make([]string, 0, len(env))
+	for _, kv := range env {
+		name, _, _ := strings.Cut(kv, "=")
+		drop := false
+		for _, v := range repoEnvVars {
+			if name == v {
+				drop = true
+				break
+			}
+		}
+		if !drop {
+			kept = append(kept, kv)
+		}
+	}
+	return kept
+}
+
+// gitOwnRepo is git for a read of this workspace's own repository layout: the same
+// literal binary and `-C w.Root` as git, with the repository variables removed from
+// the environment, as the git tools do (tool.RunGit). A GIT_DIR or GIT_COMMON_DIR
+// inherited from the caller therefore cannot point the read at another repository.
+func (w *Workspace) gitOwnRepo(args ...string) (string, error) {
+	cmd := exec.Command("git", append([]string{"-C", w.Root}, args...)...) // #nosec G204 -- literal binary, literal subcommands
+	cmd.Env = envWithoutRepoVars(os.Environ())
+	out, err := cmd.Output()
+	return string(out), err
+}
+
 // GitDirs returns the repository's git directory and its common directory, both
 // absolute and cleaned, read with `git rev-parse --absolute-git-dir
 // --git-common-dir` in the workspace root. The two differ in a linked worktree.
@@ -521,11 +569,20 @@ func (w *Workspace) gitReadOnly(args ...string) (string, error) {
 // not exactly two non-empty lines, or when a path is still not absolute after the
 // join, and the caller must then refuse to go on. Used by the shadow run's start
 // check (m8-d4, design note section 2.1).
+//
+// Unlike Branch, IsDirty and DirtyCount, which read through w.git with the caller's
+// environment as the TUI always has, GitDirs removes the repository variables
+// (GIT_DIR, GIT_COMMON_DIR and the rest, see RepoEnvVars) before it runs git, as the
+// git tools do. Otherwise a GIT_DIR pointing at another repository would make the
+// start check measure that repository's directories, and a data root inside the
+// workspace's real git directory could pass (review 5c, S1). It is not done in w.git
+// itself because w.git feeds the TUI's header and /status, whose behaviour this
+// mission does not change.
 func (w *Workspace) GitDirs() (gitDir, commonDir string, err error) {
 	if !w.IsGit {
 		return "", "", nil
 	}
-	out, err := w.git("rev-parse", "--absolute-git-dir", "--git-common-dir")
+	out, err := w.gitOwnRepo("rev-parse", "--absolute-git-dir", "--git-common-dir")
 	if err != nil {
 		return "", "", fmt.Errorf("read git directories: %w", err)
 	}

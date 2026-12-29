@@ -279,3 +279,52 @@ func TestGitDirsResolvesAndFailsClosed(t *testing.T) {
 		}
 	})
 }
+
+// TestGitDirsIgnoresRepositoryEnvironment (review 5c, S1): with the repository
+// variables of the caller's environment pointing at another repository, GitDirs
+// still answers for the workspace's own. Without the filter the answer would be the
+// other repository's, and a data root inside the workspace's real git directory
+// could pass the shadow start check.
+func TestGitDirsIgnoresRepositoryEnvironment(t *testing.T) {
+	own := staleIndexRepo(t)
+	other := staleIndexRepo(t)
+	otherGit := filepath.Join(other.Root, ".git")
+	wantOwn, _ := filepath.EvalSymlinks(filepath.Join(own.Root, ".git"))
+
+	for _, name := range RepoEnvVars() {
+		t.Run(name, func(t *testing.T) {
+			switch name {
+			case "GIT_DIR", "GIT_COMMON_DIR":
+				t.Setenv(name, otherGit)
+			case "GIT_WORK_TREE":
+				t.Setenv(name, other.Root)
+			case "GIT_INDEX_FILE":
+				t.Setenv(name, filepath.Join(otherGit, "index"))
+			case "GIT_OBJECT_DIRECTORY":
+				t.Setenv(name, filepath.Join(otherGit, "objects"))
+			default:
+				t.Setenv(name, "x")
+			}
+			gitDir, common, err := own.GitDirs()
+			if err != nil {
+				t.Fatalf("GitDirs: %v", err)
+			}
+			for label, got := range map[string]string{"git dir": gitDir, "common dir": common} {
+				if real, _ := filepath.EvalSymlinks(got); real != wantOwn {
+					t.Errorf("with %s set, %s = %q, want the workspace's own %q", name, label, real, wantOwn)
+				}
+			}
+		})
+	}
+}
+
+// TestRepoEnvVarsAreDropped pins the helper that GitDirs uses: the repository
+// variables go, every other variable stays, in order.
+func TestRepoEnvVarsAreDropped(t *testing.T) {
+	in := []string{"A=1", "GIT_DIR=/x", "PATH=/bin", "GIT_COMMON_DIR=/y", "GIT_CONFIG_COUNT=0", "GIT_NAMESPACE=n"}
+	got := envWithoutRepoVars(in)
+	want := []string{"A=1", "PATH=/bin", "GIT_CONFIG_COUNT=0"}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Errorf("envWithoutRepoVars = %v, want %v", got, want)
+	}
+}

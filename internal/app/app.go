@@ -488,12 +488,15 @@ func (te *toolExecutor) Invoke(ctx context.Context, c agent.ToolCall) agent.Tool
 		// A registered tool the active profile withholds: nothing runs, and the
 		// model is told why in the profile's own words.
 		res = tool.Fail(tool.KindPolicyDenied, "%s", text)
-	} else if t, ok := te.app.reg.Get(c.Name); ok && te.app.shadow.on.Load() && !tool.IsShadowForm(t) {
-		// A shadow run runs only the six shadow forms. SetShadow already replaced
-		// every tool registered by then; this catches one registered afterwards, so
-		// the closed set holds whenever a tool is added (m8-d4, review 5c W2). Nothing
-		// of the tool runs, and the refusal is counted like any other shadow refusal.
-		res = tool.RefuseShadow(&approvalAdapter{app: te.app}, c.Name)
+	} else if te.app.shadow.on.Load() {
+		// A shadow run runs only the six shadow forms, over this App's own workspace.
+		// SetShadow already replaced every tool registered by then; this catches one
+		// registered afterwards, so the closed set holds whenever a tool is added
+		// (m8-d4, review 5c W2). The registry looks the name up once and hands that
+		// tool to the gate, then runs that same value, so a tool registered between
+		// the check and the call cannot be run unchecked (review 5c-p W-a). A refused
+		// tool does not run, and the refusal is counted like any other shadow refusal.
+		res = te.app.reg.InvokeIf(ctx, c.Name, c.Input, te.app.shadowAllow(c.Name))
 	} else {
 		res = te.app.reg.Invoke(ctx, c.Name, c.Input)
 	}

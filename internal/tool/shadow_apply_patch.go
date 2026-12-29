@@ -26,6 +26,14 @@ import (
 // the same reason Checkpointer is: the implementation lives in internal/app, which
 // imports this package.
 type Proposer interface {
+	// CheckProposal reports, before approval is asked, whether the proposal would
+	// pass the caps Propose enforces (the size of one diff, the number of
+	// proposals, the diff text of the run). A non-nil error means Propose would
+	// refuse it now, and is a *ProposeError carrying the text the model is told.
+	// It records nothing and uses no proposal number. It is a courtesy to the
+	// approval trail, not a guarantee: another proposal may land before Propose, so
+	// Propose checks again and its answer is the one that counts.
+	CheckProposal(p Proposal) error
 	// Propose records one validated and approved patch and returns its number and
 	// the earlier proposals of this run that touch a file it touches. An error
 	// means the patch was not recorded and must not be reported as proposed. An
@@ -78,8 +86,8 @@ type ProposeError struct {
 func (e *ProposeError) Error() string { return e.Message }
 
 // ShadowApplyPatch is apply_patch for a shadow run. It runs, in this order:
-// parse, resolve every path, patch.Validate, approval, a context check, and
-// Proposer.Propose. A parse or resolve failure is returned exactly as ApplyPatch
+// parse, resolve every path, patch.Validate, Proposer.CheckProposal (the caps),
+// approval, a context check, and Proposer.Propose. A parse or resolve failure is returned exactly as ApplyPatch
 // returns it, so the model sees the same errors in both modes.
 //
 // It has no Checkpoints field: a proposal takes no checkpoint (m8-d6), and the
@@ -149,6 +157,17 @@ func (t *ShadowApplyPatch) Invoke(ctx context.Context, raw json.RawMessage) Resu
 		return mapper.mapApplyError(err)
 	}
 
+	// Step 3b: refuse a patch over a cap before approval is asked, so a patch that
+	// can never be recorded leaves no approval_granted line with no patch_proposed
+	// behind it (review 5c, S2). Propose checks the caps again after approval.
+	if t.Proposer == nil {
+		return Fail(KindInternal, "patch not proposed: no proposal recorder is set")
+	}
+	proposal := t.buildProposal(in, changes, resolved, val)
+	if err := t.Proposer.CheckProposal(proposal); err != nil {
+		return proposeFailure(ctx, err)
+	}
+
 	// Step 4: ask for approval with the original changes, as ApplyPatch sends them.
 	decision := t.Approver.Request(ctx, ApprovalRequest{
 		ID:          ToolIDFrom(ctx),
@@ -168,10 +187,7 @@ func (t *ShadowApplyPatch) Invoke(ctx context.Context, raw json.RawMessage) Resu
 	}
 
 	// Step 7: record the proposal. An error means nothing was recorded.
-	if t.Proposer == nil {
-		return Fail(KindInternal, "patch not proposed: no proposal recorder is set")
-	}
-	rcpt, err := t.Proposer.Propose(ctx, t.buildProposal(in, changes, resolved, val))
+	rcpt, err := t.Proposer.Propose(ctx, proposal)
 	if err != nil {
 		return proposeFailure(ctx, err)
 	}

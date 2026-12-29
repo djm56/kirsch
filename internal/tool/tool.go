@@ -126,7 +126,27 @@ func (r *Registry) List() []Tool {
 // tool has to, converts a panic into a result so a bug in one tool cannot kill
 // the program, and turns an unknown name into tool_input_invalid so a model
 // that hallucinates a tool can read the error and correct itself.
-func (r *Registry) Invoke(ctx context.Context, name string, raw json.RawMessage) (res Result) {
+func (r *Registry) Invoke(ctx context.Context, name string, raw json.RawMessage) Result {
+	return r.invoke(ctx, name, raw, nil)
+}
+
+// InvokeIf is Invoke with a gate on the tool that is about to run. It looks name
+// up once, hands that tool to allow, and runs that same value only when allow says
+// yes. When allow says no, the Result it returned is the call's result and the
+// tool is not run. A caller that checked a tool with Get and then called Invoke
+// would look the name up twice, and a Register in between could swap the tool
+// that was checked for another; InvokeIf has no such gap, because the value
+// checked is the value run. It keeps everything Invoke does: the unknown-name
+// failure, the cancelled-context check (made after allow, so a refusal is
+// answered whatever the context), the panic recovery and DurationMS. A panic in
+// allow is recovered like one in the tool. allow must not be nil.
+func (r *Registry) InvokeIf(ctx context.Context, name string, raw json.RawMessage, allow func(Tool) (Result, bool)) Result {
+	return r.invoke(ctx, name, raw, allow)
+}
+
+// invoke is the one wrapper Invoke and InvokeIf share, so the timing, the panic
+// recovery and the unknown-name answer are written once. allow is nil for Invoke.
+func (r *Registry) invoke(ctx context.Context, name string, raw json.RawMessage, allow func(Tool) (Result, bool)) (res Result) {
 	start := time.Now()
 	defer func() {
 		if rec := recover(); rec != nil {
@@ -139,6 +159,11 @@ func (r *Registry) Invoke(ctx context.Context, name string, raw json.RawMessage)
 	if !ok {
 		return Fail(KindToolInputInvalid,
 			"unknown tool %q; available tools are: %s", name, strings.Join(r.Names(), ", "))
+	}
+	if allow != nil {
+		if refusal, ok := allow(t); !ok {
+			return refusal
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return Fail(KindCancelled, "cancelled before %s started", name)

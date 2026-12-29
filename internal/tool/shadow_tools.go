@@ -3,6 +3,8 @@ package tool
 import (
 	"context"
 	"encoding/json"
+
+	"github.com/djm56/kirsch/internal/workspace"
 )
 
 // The refusing tools of a shadow run (m8-d4, design note sections 4 and 5). A
@@ -13,12 +15,21 @@ import (
 // does not depend on when a tool is registered. Nothing here starts a process or
 // touches a file. TestShadowApplyPatchSourceWritesNothing reads this source and
 // fails on any call that could.
+//
+// What this closed set does not cover (review 5c-p, S-3): the executor's check
+// guards the calls the model makes, through toolExecutor.Invoke. App.Registry()
+// hands out the registry itself, and a caller that invokes a tool through it
+// skips that check. Within this process only the App's own wiring and tests do;
+// the model never does. Code added later that calls through Registry() in a
+// shadow run must not run a tool the executor would refuse.
 
 // IsShadowForm reports whether t is one of the six forms a shadow run may run:
 // ReadFile, ListFiles, SearchCode, a read-only GitStatus, ShadowApplyPatch and
 // RefusingTool. It decides on the type, never the name, so a tool registered
 // under a shadow-list name is not let through by its name. The App's tool
-// executor asks it before every call of a shadow run.
+// executor asks it before every call of a shadow run. It looks at the type and,
+// for GitStatus, the ReadOnly flag, and not at the workspace a tool holds: the
+// executor adds that check with ShadowWorkspace.
 func IsShadowForm(t Tool) bool {
 	switch v := t.(type) {
 	case *ReadFile, *ListFiles, *SearchCode, *ShadowApplyPatch, *RefusingTool:
@@ -27,6 +38,28 @@ func IsShadowForm(t Tool) bool {
 		return v.ReadOnly
 	}
 	return false
+}
+
+// ShadowWorkspace returns the workspace a shadow-form tool holds, and carries is
+// true when the type holds one at all (RefusingTool holds none, and any other type
+// is not a shadow form). The App's executor requires a tool that carries a
+// workspace to carry its own, so a read tool registered late over another
+// repository is refused (m8-d4, review 5c-p S-2). A nil workspace in a tool that
+// carries one is returned as nil, so it differs from an App's real workspace.
+func ShadowWorkspace(t Tool) (ws *workspace.Workspace, carries bool) {
+	switch v := t.(type) {
+	case *ReadFile:
+		return v.WS, true
+	case *ListFiles:
+		return v.WS, true
+	case *SearchCode:
+		return v.WS, true
+	case *GitStatus:
+		return v.WS, true
+	case *ShadowApplyPatch:
+		return v.WS, true
+	}
+	return nil, false
 }
 
 // RefuseShadow reports the refusal of a call of name to a, as RefusingTool does,

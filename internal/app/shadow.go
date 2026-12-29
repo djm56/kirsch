@@ -106,6 +106,19 @@ type callIDKey struct{}
 //
 // It must run before the first turn, like SetHeadless, so the plain writes to the
 // hook fields cannot race a reader.
+//
+// What the ErrShadowLate guard is and is not (review 5c-p, S-1). It catches a wrong
+// call order in one goroutine: a session open, a turn begun, or the workspace read
+// before the call. It does not catch concurrent misuse: a goroutine that starts a
+// turn or reads the workspace while SetShadow runs can pass the check and then race
+// the tool swap. The driver calls SetShadow on one goroutine before anything else
+// can run, and that sequential order is what the guard enforces.
+//
+// What the closed tool set does not cover (review 5c-p, S-3). The registry's
+// replacements and the executor's call-time check (shadowAllow) hold for every call
+// the model makes, through toolExecutor.Invoke. App.Registry() returns the registry
+// itself, and a caller that runs a tool through it skips the executor's check. No
+// code on the run path does; later code must not.
 func (a *App) SetShadow() error {
 	if a.hfe == nil {
 		return ErrNotHeadless
@@ -287,6 +300,13 @@ func storeConsumedNumber(err error) bool {
 // on disk is ProposedCount plus at most UnconfirmedProposals, and numbers on disk
 // may skip. An error the Store returns before it posts anything uses no number.
 //
+// Lock held while waiting (review 5c, S4). Propose holds the shadow mutex for the
+// whole call, and that includes the send of the stream line to the frontend (the
+// outbox may block when the consumer is slow). A concurrent Propose or
+// CheckProposal therefore waits for it. That is intended: it keeps the numbers, the
+// session lines and the stream lines in one order. Tool calls of one turn run one at
+// a time, so in practice nothing waits.
+//
 // ctx is the tool call's context: it carries the turn's generation, which fences
 // the stream line, and the provider's call id when the executor set it.
 func (a *App) Propose(ctx context.Context, p tool.Proposal) (tool.Receipt, error) {
@@ -297,14 +317,8 @@ func (a *App) Propose(ctx context.Context, p tool.Proposal) (tool.Receipt, error
 	st.mu.Lock()
 	defer st.mu.Unlock()
 
-	if len(p.Diff) > session.MaxProposedDiffBytes {
-		return tool.Receipt{}, &tool.ProposeError{Kind: tool.KindToolInputInvalid, Message: diffTooLargeMessage()}
-	}
-	if st.consumed >= session.MaxProposals {
-		return tool.Receipt{}, &tool.ProposeError{Kind: tool.KindPolicyDenied, Message: tooManyProposalsMessage()}
-	}
-	if st.diffBytes+int64(len(p.Diff)) > session.MaxProposedTotalBytes {
-		return tool.Receipt{}, &tool.ProposeError{Kind: tool.KindPolicyDenied, Message: tooMuchDiffMessage()}
+	if pe := st.capRefusal(p); pe != nil {
+		return tool.Receipt{}, pe
 	}
 
 	a.storeMu.Lock()
@@ -363,6 +377,62 @@ func (a *App) Propose(ctx context.Context, p tool.Proposal) (tool.Receipt, error
 	// The session line is flushed: the stream line may follow it now.
 	a.send(a.turnGen(ctx), streamProposal(line))
 	return tool.Receipt{N: n, Overlaps: overlaps}, nil
+}
+
+// capRefusal returns the refusal for a proposal that would pass one of the App's
+// three caps (the size of one diff, the number of proposals, the diff text of the
+// run), or nil. The caller holds st.mu. Propose and CheckProposal share it, so the
+// check before approval and the check after it are one rule.
+func (st *shadowState) capRefusal(p tool.Proposal) *tool.ProposeError {
+	if len(p.Diff) > session.MaxProposedDiffBytes {
+		return &tool.ProposeError{Kind: tool.KindToolInputInvalid, Message: diffTooLargeMessage()}
+	}
+	if st.consumed >= session.MaxProposals {
+		return &tool.ProposeError{Kind: tool.KindPolicyDenied, Message: tooManyProposalsMessage()}
+	}
+	if st.diffBytes+int64(len(p.Diff)) > session.MaxProposedTotalBytes {
+		return &tool.ProposeError{Kind: tool.KindPolicyDenied, Message: tooMuchDiffMessage()}
+	}
+	return nil
+}
+
+// CheckProposal implements tool.Proposer. It is the cap check of Propose, made
+// before the approval is asked (m8-d4, review 5c S2): a patch over a cap is refused
+// with the same fixed text, and no approval_granted line is left behind with no
+// patch_proposed after it. It records nothing, uses no number and sends nothing. It
+// checks the three caps the App counts; the fields-other-than-the-diff cap
+// (session.MaxProposalMetaBytes) is the Store's and is still enforced only when
+// Propose writes the line. Propose checks again, because another proposal can land
+// between the two calls. It returns a *tool.ProposeError, or nil.
+func (a *App) CheckProposal(p tool.Proposal) error {
+	if !a.shadow.on.Load() {
+		return &tool.ProposeError{Kind: tool.KindInternal, Message: "patch not proposed: this is not a shadow run"}
+	}
+	st := &a.shadow
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if pe := st.capRefusal(p); pe != nil {
+		return pe
+	}
+	return nil
+}
+
+// shadowAllow is the gate of a shadow run's tool calls, for Registry.InvokeIf: it
+// is handed the one tool the registry looked up for name and says whether that tool
+// may run. A tool runs only when it is one of the six shadow forms (tool.IsShadowForm,
+// by type) and, where its type holds a workspace, that workspace is this App's own
+// (tool.ShadowWorkspace). Anything else is refused: nothing of it runs, and the
+// refusal is counted like any other shadow refusal. The check and the run use the
+// same value, so a tool registered between a check and a call cannot slip through.
+func (a *App) shadowAllow(name string) func(tool.Tool) (tool.Result, bool) {
+	return func(t tool.Tool) (tool.Result, bool) {
+		if tool.IsShadowForm(t) {
+			if ws, carries := tool.ShadowWorkspace(t); !carries || ws == a.ws {
+				return tool.Result{}, true
+			}
+		}
+		return tool.RefuseShadow(&approvalAdapter{app: a}, name), false
+	}
 }
 
 // proposalKeys returns the distinct pathkeys of every path p touches, targets and

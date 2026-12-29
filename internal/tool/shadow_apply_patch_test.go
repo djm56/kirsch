@@ -42,6 +42,15 @@ type fakeProposer struct {
 	got     []Proposal
 	receipt Receipt
 	err     error
+	// checkErr is what CheckProposal returns; checked holds the proposals it saw.
+	checkErr error
+	checked  []Proposal
+}
+
+func (p *fakeProposer) CheckProposal(prop Proposal) error {
+	p.log.calls = append(p.log.calls, "check")
+	p.checked = append(p.checked, prop)
+	return p.checkErr
 }
 
 func (p *fakeProposer) Propose(_ context.Context, prop Proposal) (Receipt, error) {
@@ -96,8 +105,8 @@ func TestShadowPatchValidatesThenAsksThenRecords(t *testing.T) {
 	if !res.OK {
 		t.Fatalf("valid patch result = %+v", res)
 	}
-	if got := strings.Join(pr.log.calls, ","); got != "approve,propose" {
-		t.Errorf("call order = %q, want approve,propose", got)
+	if got := strings.Join(pr.log.calls, ","); got != "check,approve,propose" {
+		t.Errorf("call order = %q, want check,approve,propose", got)
 	}
 	if !ap.called || ap.lastReq.Operation != policy.OperationPatch || ap.lastReq.Description != "uppercase two" {
 		t.Errorf("approval request = %+v", ap.lastReq)
@@ -105,6 +114,35 @@ func TestShadowPatchValidatesThenAsksThenRecords(t *testing.T) {
 	// The approver is sent the original changes, with the paths as the diff gave them.
 	if len(ap.lastReq.Changes) != 1 || ap.lastReq.Changes[0].Path != "a.go" {
 		t.Errorf("approval changes = %+v, want the relative change", ap.lastReq.Changes)
+	}
+}
+
+// TestShadowCapsAreCheckedBeforeApproval (review 5c, S2): a patch the proposer says
+// is over a cap is refused with the proposer's own words before the approver is
+// asked, so no approval is requested and nothing is proposed. The control, a proposer
+// that passes the check, reaches the approver and the proposer, and sees the very
+// proposal that is then proposed.
+func TestShadowCapsAreCheckedBeforeApproval(t *testing.T) {
+	tl, pr, ap, _ := shadowFixture(t, policy.DecisionAllow)
+	pr.checkErr = &ProposeError{Kind: KindToolInputInvalid, Message: "patch not proposed: the diff is over 256 KiB"}
+	res := shadowInvoke(tl, shadowModifyA, "")
+	if res.OK || res.Error == nil || res.Error.Kind != KindToolInputInvalid || res.Error.Message != "patch not proposed: the diff is over 256 KiB" {
+		t.Fatalf("result = %+v, want the proposer's refusal", res)
+	}
+	if ap.called {
+		t.Error("the approver was asked about a patch over a cap")
+	}
+	if got := strings.Join(pr.log.calls, ","); got != "check" {
+		t.Errorf("calls = %q, want only check", got)
+	}
+
+	pr.checkErr = nil
+	pr.log.calls = nil
+	if res := shadowInvoke(tl, shadowModifyA, ""); !res.OK {
+		t.Fatalf("control result = %+v", res)
+	}
+	if !ap.called || len(pr.got) != 1 || len(pr.checked) != 2 || !reflect.DeepEqual(pr.checked[1], pr.got[0]) {
+		t.Errorf("control: approved %v, proposed %d, checked %d; the checked proposal must be the proposed one", ap.called, len(pr.got), len(pr.checked))
 	}
 }
 
