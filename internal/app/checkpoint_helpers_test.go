@@ -6,7 +6,13 @@ package app
 // git command of a test, the checkpointer's own calls included, goes through
 // guardGitDir, which refuses any directory that is not under os.TempDir() or that
 // is inside the module root: a test can never run `git stash create` or any other
-// ref-writing command in the kirsch checkout or one of its worktrees.
+// ref-writing command in the kirsch checkout or one of its worktrees. The
+// checkpointer's calls are guarded by default, package-wide, because TestMain sets
+// defaultGitRunner to guardedRunner.
+//
+// What the guard does not cover: git run by code other than the checkpointer
+// (the workspace's footer reads, tool.RunGit in the diff capture, and the tests'
+// own tool.RunGit calls on a temporary repository).
 
 import (
 	"bytes"
@@ -79,8 +85,20 @@ func guardGitDir(dir string) error {
 	return nil
 }
 
-// guardedRunner is the checkpointer's git seam in every test: it refuses, with a
-// panic, to run git anywhere guardGitDir refuses, then runs the real thing.
+// TestMain makes guardedRunner the default git runner of every checkpointer in
+// this package's tests, so a test that takes a real checkpoint without setting
+// the seam, the older app tests that open a session first included, still cannot
+// run git outside a temporary folder. It does not make git's configuration
+// hermetic package-wide: a test of the diff capture depends on a HOME of its own
+// (TestCaptureGitIsolationIgnoresUserConfig), and a repository from newGitRepo
+// still sees the machine's git config. Only newTempRepo does that, per test.
+func TestMain(m *testing.M) {
+	defaultGitRunner = guardedRunner
+	os.Exit(m.Run())
+}
+
+// guardedRunner is the checkpointer's git runner in every test: it refuses, with
+// a panic, to run git anywhere guardGitDir refuses, then runs the real thing.
 func guardedRunner(ctx context.Context, dir string, opts tool.GitOptions, args ...string) (string, error) {
 	if err := guardGitDir(dir); err != nil {
 		panic("a test tried to run git outside a temporary repository: " + err.Error())
@@ -177,6 +195,37 @@ func TestHelperRefusesNonTempDirectory(t *testing.T) {
 	}()
 }
 
+// TestNewCheckpointerRefusesGitOutsideTemp: entry point New. A checkpointer built
+// by New in a test, with no seam set, runs git through the package default, which
+// refuses the module root, a folder inside it and a folder outside the temp
+// folder. This is what keeps the older app tests that open a session, and so take
+// real checkpoints, away from a real checkout.
+func TestNewCheckpointerRefusesGitOutsideTemp(t *testing.T) {
+	mod := moduleRoot()
+	dirs := []string{mod, filepath.Join(mod, "internal", "app")}
+	if home, err := os.UserHomeDir(); err == nil {
+		if resolved, err := filepath.EvalSymlinks(home); err == nil && !within(resolved, realPath(t, os.TempDir())) {
+			dirs = append(dirs, home)
+		}
+	}
+	for _, dir := range dirs {
+		a := New(&workspace.Workspace{Root: dir}, config.Defaults(), telemetry.Disabled())
+		t.Cleanup(a.Close)
+		if a.checkpoints.gitRunner != nil {
+			t.Fatal("New set a git seam, so this test would not show the package default")
+		}
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("a checkpointer built by New ran git in %s", dir)
+				}
+			}()
+			// A read-only call, in case the guard is ever missing.
+			_, _ = a.checkpoints.git(context.Background(), tool.GitOptions{}, gitArgs("status")...)
+		}()
+	}
+}
+
 // ── the environment of a checkpoint test ───────────────────────────────────
 
 // cpEnv is an App over a workspace folder (a temporary git repository or a plain
@@ -231,7 +280,6 @@ func (e *cpEnv) newApp() *App {
 	a := New(ws, e.cfg, telemetry.Disabled())
 	e.t.Cleanup(a.Close)
 	a.lockHeld.Store(true)
-	a.checkpoints.gitRunner = guardedRunner
 	a.sendFn = func(msg any) {
 		switch m := msg.(type) {
 		case tui.ApprovalRequestedMsg:

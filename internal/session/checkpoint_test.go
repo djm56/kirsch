@@ -762,10 +762,9 @@ func TestSaveCheckpointCopyLimitsAndModes(t *testing.T) {
 }
 
 // TestSaveCheckpointCopySyncsFolders: entry point SaveCheckpointCopy. After the
-// copy file it syncs the copy folder, and also the folder holding it and the
-// session's checkpoint folder when the call created them; a later copy in an
-// existing folder syncs only the copy folder; a failed sync is an error and
-// leaves no copy.
+// copy file it syncs the copy folder, the checkpoint folder holding it and the
+// session folder holding that, on every call and not only when the call created
+// a folder; a failed sync, of any of the three, is an error and leaves no copy.
 func TestSaveCheckpointCopySyncsFolders(t *testing.T) {
 	var synced []string
 	failOn := ""
@@ -789,20 +788,24 @@ func TestSaveCheckpointCopySyncsFolders(t *testing.T) {
 		t.Errorf("synced %v, want %v", synced, want)
 	}
 
+	// A later copy in folders that all exist syncs the same three names.
 	synced = nil
 	if _, _, err := SaveCheckpointCopy(dir, 1, strings.NewReader("y"), 10); err != nil {
 		t.Fatal(err)
 	}
-	if len(synced) != 1 || synced[0] != dir {
-		t.Errorf("second copy synced %v, want only %v", synced, dir)
+	if strings.Join(synced, "|") != strings.Join(want, "|") {
+		t.Errorf("second copy synced %v, want %v", synced, want)
 	}
 
-	failOn = dir
-	if _, _, err := SaveCheckpointCopy(dir, 2, strings.NewReader("z"), 10); err == nil {
-		t.Error("a failed folder sync was not reported")
-	}
-	if _, err := os.Lstat(filepath.Join(dir, "2")); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("copy left behind after a failed sync: %v", err)
+	for i, failing := range want {
+		failOn = failing
+		idx := 2 + i
+		if _, _, err := SaveCheckpointCopy(dir, idx, strings.NewReader("z"), 10); err == nil {
+			t.Errorf("a failed sync of %s was not reported", failing)
+		}
+		if _, err := os.Lstat(filepath.Join(dir, strconv.Itoa(idx))); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("copy left behind after a failed sync of %s: %v", failing, err)
+		}
 	}
 }
 
@@ -1146,11 +1149,12 @@ func TestSweepCheckpointTmpIsBestEffort(t *testing.T) {
 
 // TestCheckpointRootNameSyncedInGitFlow: entry points NewCheckpointTmpDir and
 // SaveCheckpointCopy, in the order the git flow runs them. NewCheckpointTmpDir
-// creates the <id>.checkpoints folder first, so SaveCheckpointCopy finds it and
-// would never sync its name; the session folder is therefore synced by
-// NewCheckpointTmpDir, once, when it creates the folder. A second call, with the
-// folder in place, syncs nothing. The earlier order, SaveCheckpointCopy alone,
-// still syncs the session folder (TestSaveCheckpointCopySyncsFolders).
+// creates the <id>.checkpoints folder first and syncs nothing, so
+// SaveCheckpointCopy finds the folder present. It still syncs the session
+// folder, so a copy named by an event never rests on a folder name that was not
+// made durable. When that sync fails the copy is refused; the retry that follows,
+// with the folder now present, syncs the session folder again and succeeds only
+// if the sync does.
 func TestCheckpointRootNameSyncedInGitFlow(t *testing.T) {
 	var synced []string
 	failOn := ""
@@ -1170,37 +1174,30 @@ func TestCheckpointRootNameSyncedInGitFlow(t *testing.T) {
 	if _, err := NewCheckpointTmpDir(sessionPath); err != nil {
 		t.Fatalf("NewCheckpointTmpDir: %v", err)
 	}
-	if len(synced) != 1 || synced[0] != base {
-		t.Fatalf("NewCheckpointTmpDir synced %v, want only the session folder %v", synced, base)
-	}
-
-	// The copy now goes into a root that already exists: its own syncs are the
-	// copy folder and that folder's name in the root, and never the session
-	// folder again, which is why the first call had to do it.
-	synced = nil
-	dir := CheckpointDir(sessionPath, 1)
-	if _, _, err := SaveCheckpointCopy(dir, 0, strings.NewReader("x"), 10); err != nil {
-		t.Fatalf("SaveCheckpointCopy: %v", err)
-	}
-	want := []string{dir, filepath.Dir(dir)}
-	if strings.Join(synced, "|") != strings.Join(want, "|") {
-		t.Errorf("SaveCheckpointCopy synced %v, want %v", synced, want)
-	}
-
-	// A second tmp folder finds the root and syncs nothing.
-	synced = nil
-	if _, err := NewCheckpointTmpDir(sessionPath); err != nil {
-		t.Fatal(err)
-	}
 	if len(synced) != 0 {
-		t.Errorf("a second NewCheckpointTmpDir synced %v, want nothing", synced)
+		t.Fatalf("NewCheckpointTmpDir synced %v, want nothing", synced)
 	}
 
-	// A failed sync of the session folder is an error: Begin must not go on to
-	// write an event that names copies in a folder whose name may be lost.
-	other := filepath.Join(t.TempDir(), "t.jsonl")
-	failOn = filepath.Dir(other)
-	if _, err := NewCheckpointTmpDir(other); err == nil {
-		t.Error("a failed session folder sync was not reported")
+	// The first copy goes into a root that already exists, and the sync of the
+	// session folder fails: the copy is refused and removed.
+	dir := CheckpointDir(sessionPath, 1)
+	failOn = base
+	if _, _, err := SaveCheckpointCopy(dir, 0, strings.NewReader("x"), 10); err == nil {
+		t.Fatal("a failed session folder sync was not reported")
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "0")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("copy left behind after a failed session folder sync: %v", err)
+	}
+
+	// The retry finds every folder present. It must sync the session folder
+	// again, since the earlier attempt never made its name durable.
+	failOn = ""
+	synced = nil
+	if _, _, err := SaveCheckpointCopy(dir, 0, strings.NewReader("x"), 10); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	want := []string{dir, filepath.Dir(dir), base}
+	if strings.Join(synced, "|") != strings.Join(want, "|") {
+		t.Errorf("the retry synced %v, want %v", synced, want)
 	}
 }

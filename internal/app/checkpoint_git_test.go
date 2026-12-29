@@ -641,7 +641,8 @@ func TestCheckpointWritesOnlyObjects(t *testing.T) {
 // calls. The control then runs the same `stash create` on a private index copy
 // with the identity flags and without the hooksPath override, and its markers
 // show the scripts do run and the setup could have caught one. Hooks defined in
-// config are not covered (see the file comment in checkpoint.go).
+// config are TestCheckpointRunsNoConfigHooks (see the file comment in
+// checkpoint.go).
 func TestCheckpointRunsNoHooks(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("the hook scripts are shell scripts")
@@ -694,7 +695,7 @@ func TestCheckpointRunsNoHooks(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.write("a.txt", "dirtier\n")
-	_, err = tool.RunGitWith(context.Background(), e.repo, tool.GitOptions{IndexFile: private},
+	_, err = guardedRunner(context.Background(), e.repo, tool.GitOptions{IndexFile: private},
 		"--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "commit.gpgsign=false",
 		"-c", "user.name=Kirsch", "-c", "user.email=kirsch@localhost",
 		"-c", "core.splitIndex=false", "stash", "create")
@@ -706,8 +707,65 @@ func TestCheckpointRunsNoHooks(t *testing.T) {
 	}
 }
 
-// TestCheckpointRunsNoConfigHooks documents, as a skipped test, what is not
-// covered: hooks defined in config.
+// TestCheckpointRunsNoConfigHooks: entry point apply_patch through the app. A hook
+// defined in config for post-index-change (hook.<name>.event and .command) is not
+// run by the checkpoint's `stash create`, which passes
+// hook.post-index-change.enabled=false. Only a git that has config hooks can show
+// this, so the control runs the same call without the switch and the test is
+// skipped when the control shows the hook does not run either (git 2.48 has no
+// hook.* variables).
 func TestCheckpointRunsNoConfigHooks(t *testing.T) {
-	t.Skip("config-defined hooks (hook.<name>.command) are not in the installed git's documentation (2.48) and have no per-call off switch in newer ones; the design note lists them with clean filters as writes and runs Kirsch cannot rule out")
+	if runtime.GOOS == "windows" {
+		t.Skip("the hook command is a shell command")
+	}
+	e := newCPEnv(t, true, map[string]string{"a.txt": "one\n"})
+	marker := filepath.Join(t.TempDir(), "config-hook")
+	repoGit(t, e.repo, "config", "hook.probe.event", "post-index-change")
+	repoGit(t, e.repo, "config", "hook.probe.command", "echo ran >> '"+marker+"'")
+
+	e.write("a.txt", "dirty\n")
+	cp := gitCheckpointOf(t, e, modifyDiff("a.txt", "dirty\n", "two\n"))
+	if cp.Commit == "" {
+		t.Fatal("git capture was not used, so the test proved nothing")
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("a config hook ran during the checkpoint")
+	}
+
+	// Control: the same call on a private index copy, without the switch.
+	private := filepath.Join(t.TempDir(), "index")
+	b, err := os.ReadFile(filepath.Join(e.repo, ".git", "index"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(private, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.write("a.txt", "dirtier\n")
+	if _, err := guardedRunner(context.Background(), e.repo, tool.GitOptions{IndexFile: private},
+		"--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath="+os.DevNull,
+		"-c", "commit.gpgsign=false", "-c", "user.name=Kirsch", "-c", "user.email=kirsch@localhost",
+		"-c", "core.splitIndex=false", "stash", "create"); err != nil {
+		t.Fatalf("the control git call failed: %v", err)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Skip("the installed git does not run config-defined hooks (git 2.48 has no hook.* variables), so there is nothing for the switch to turn off")
+	}
+}
+
+// TestCheckpointUnknownConfigKeyIsHarmless: entry point git itself, in a
+// repository from newTempRepo. A `-c` key the installed git does not know
+// (hook.post-index-change.enabled on a git without hook.* variables) is ignored:
+// the call succeeds and prints what it would without the key.
+func TestCheckpointUnknownConfigKeyIsHarmless(t *testing.T) {
+	repo := newTempRepo(t)
+	writeTestFile(t, repo, "a.txt", "one\n", 0o644)
+	repoGit(t, repo, "add", "-A")
+	repoGit(t, repo, "commit", "-q", "-m", "init")
+	writeTestFile(t, repo, "a.txt", "dirty\n", 0o644)
+	plain := repoGit(t, repo, "--no-optional-locks", "status", "--porcelain")
+	with, err := repoGitErr(repo, "--no-optional-locks", "-c", "hook.post-index-change.enabled=false", "status", "--porcelain")
+	if err != nil || with != plain {
+		t.Fatalf("with the key: %q, %v; without: %q", with, err, plain)
+	}
 }

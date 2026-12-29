@@ -632,11 +632,16 @@ func CheckpointDir(sessionPath string, seq int) string {
 // dir is created with mode 0700 if missing and the file is created with O_EXCL
 // and mode 0600, so a copy is never overwritten. The file is fsynced before the
 // call returns. A source longer than limit bytes returns
-// ErrCheckpointCopyTooLarge; any error removes the partial file. The folder is
-// fsynced after the file, and so is its parent (and the session's checkpoint
-// folder) when this call created it, so that the name of a copy an event claims
-// survives a crash. dir is a CheckpointDir result and idx the 0-based position of the file in the event's
-// list, so the name is only ever an integer.
+// ErrCheckpointCopyTooLarge; any error removes the partial file. After the file,
+// every name on the way to it is fsynced, whether or not this call created it:
+// the copy folder, the session's checkpoint folder, and the session folder, so
+// that the name of a copy an event claims survives a crash. The sync is not
+// conditional on this call having created a folder, because an earlier call can
+// have created one and failed to sync it (or left it behind), and a later call
+// would then find it present and never sync its name. A sync that fails is an
+// error and the copy is removed, so no event can name it. dir is a CheckpointDir
+// result and idx the 0-based position of the file in the event's list, so the
+// name is only ever an integer.
 func SaveCheckpointCopy(dir string, idx int, r io.Reader, limit int64) (sum string, n int64, err error) {
 	if idx < 0 {
 		return "", 0, fmt.Errorf("checkpoint copy index %d is negative", idx)
@@ -644,11 +649,6 @@ func SaveCheckpointCopy(dir string, idx int, r io.Reader, limit int64) (sum stri
 	if limit < 0 {
 		return "", 0, fmt.Errorf("checkpoint copy limit %d is negative", limit)
 	}
-	// Note which folders MkdirAll is about to create: each new name must be
-	// fsynced in its parent, or a crash can lose the name of a copy that is
-	// itself on disk.
-	dirMissing := !pathExists(dir)
-	rootMissing := dirMissing && !pathExists(filepath.Dir(dir))
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", 0, fmt.Errorf("create checkpoint copy folder: %w", err)
 	}
@@ -681,17 +681,11 @@ func SaveCheckpointCopy(dir string, idx int, r io.Reader, limit int64) (sum stri
 	if err = f.Close(); err != nil {
 		return "", 0, fmt.Errorf("close checkpoint copy: %w", err)
 	}
-	// Make the names durable too: the copy's name in dir, then dir's name in its
-	// parent, then the parent's in the session folder, for each one just created.
-	// An event may only claim a copy whose name survives a crash (design 2.6).
-	toSync := []string{dir}
-	if dirMissing {
-		toSync = append(toSync, filepath.Dir(dir))
-	}
-	if rootMissing {
-		toSync = append(toSync, filepath.Dir(filepath.Dir(dir)))
-	}
-	for _, d := range toSync {
+	// Make the names durable too: the copy's name in dir, then dir's name in the
+	// checkpoint folder, then that folder's name in the session folder. An event
+	// may only claim a copy whose name survives a crash (design 2.6).
+	root := filepath.Dir(dir)
+	for _, d := range []string{dir, root, filepath.Dir(root)} {
 		if err = syncDirFunc(d); err != nil {
 			return "", 0, fmt.Errorf("sync checkpoint copy folder: %w", err)
 		}
@@ -715,12 +709,6 @@ func syncDirectory(dir string) error {
 		return err
 	}
 	return d.Close()
-}
-
-// pathExists reports whether anything, a dangling link included, is at p.
-func pathExists(p string) bool {
-	_, err := os.Lstat(p)
-	return err == nil
 }
 
 // OpenCheckpointCopy opens file number idx of the copy folder dir for reading.
@@ -817,21 +805,15 @@ func allDigits(s string) bool {
 // and returns its path. Each Begin uses its own, so a lock a killed git left in
 // one can never block a later Begin. The caller removes it whole when done.
 //
-// When this call creates the checkpoint folder itself it fsyncs the session
-// folder, so the folder's name is durable. In the usual order, with git capture,
-// this call creates the folder before SaveCheckpointCopy does, and a "before"
-// event names copies inside it: without this sync a crash could lose the folder's
-// name and every copy in it.
+// It does not fsync the session folder, although it may create the checkpoint
+// folder. The tmp folder is scratch and is never named by an event. The name of
+// the checkpoint folder matters only to a copy inside it, and SaveCheckpointCopy
+// fsyncs that name on every call, so the durability of a copy does not depend on
+// which of the two functions created the folder.
 func NewCheckpointTmpDir(sessionPath string) (string, error) {
 	root := checkpointsRoot(sessionPath)
-	rootMissing := !pathExists(root)
 	if err := os.MkdirAll(root, 0o700); err != nil {
 		return "", fmt.Errorf("create checkpoint folder: %w", err)
-	}
-	if rootMissing {
-		if err := syncDirFunc(filepath.Dir(root)); err != nil {
-			return "", fmt.Errorf("sync session folder: %w", err)
-		}
 	}
 	dir, err := os.MkdirTemp(root, checkpointTmpPrefix)
 	if err != nil {

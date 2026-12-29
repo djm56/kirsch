@@ -683,6 +683,43 @@ func TestCheckpointSeqContinuesAfterResume(t *testing.T) {
 	}
 }
 
+// TestMalformedCheckpointRecordRefusesPatchWithAdvice: entry point apply_patch
+// through the app, on a resumed session whose file holds a second "before" record
+// with an already used number. Every patch is refused, the refusal says to start
+// a new session with /new, and the file the patch named is not changed. The
+// refusal repeats on each call: the failure is not cached, and the check is not
+// skipped.
+func TestMalformedCheckpointRecordRefusesPatchWithAdvice(t *testing.T) {
+	e := newCPEnv(t, false, map[string]string{"a.txt": "0\n"})
+	e.mustApply(modifyDiff("a.txt", "0\n", "1\n"))
+	var before string
+	for _, l := range e.sessionLines() {
+		if strings.Contains(l, `"phase":"before"`) {
+			before = l
+		}
+	}
+	if before == "" {
+		t.Fatal("the session file has no before record")
+	}
+	if err := os.WriteFile(e.sessionPath(), append(e.sessionBytes(), []byte(before+"\n")...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	a2 := resumed(t, e)
+	for i := 0; i < 2; i++ {
+		res := e.applyOn(a2, modifyDiff("a.txt", "1\n", "2\n"))
+		if res.OK {
+			t.Fatal("a patch was applied over a malformed checkpoint record")
+		}
+		if !strings.Contains(res.Content, "/new") {
+			t.Errorf("the refusal gives no way out: %s", res.Content)
+		}
+		if got := e.read("a.txt"); got != "1\n" {
+			t.Errorf("a.txt = %q after a refused patch, want it unchanged", got)
+		}
+	}
+}
+
 // TestCheckpointSweepKeepsCopyFolders: entry point checkpointer.Begin. The sweep
 // at the start of Begin removes an aged tmp-* folder and leaves the numbered copy
 // folders of earlier checkpoints alone.

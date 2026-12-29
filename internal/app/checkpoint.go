@@ -20,11 +20,18 @@ package app
 // time. Hooks in the repository's hooks folder are not run, because
 // core.hooksPath points at the null device. Hooks defined in config
 // (hook.<name>.command, which git's current manual describes) are not covered by
-// that setting: the installed git of the build (2.48) has no such variables, so
-// this was not tested against one, and the manual's only switch for them is one
-// per hook name or event (hook.<name>.enabled, hook.<event>.enabled), which
-// cannot cover a name Kirsch does not know. They are therefore listed here with
-// the clean filters as writes and runs Kirsch cannot rule out.
+// that setting. The one event `stash create` can fire is post-index-change, when
+// it writes the private index, so that call also gets
+// -c hook.post-index-change.enabled=false, which git's current manual says
+// switches off all hooks for that event, configured ones and the traditional
+// one alike. The installed git of the build (2.48) has no hook.* variables: there
+// the key is ignored, which was observed, and there are no config hooks to
+// switch off. The git version that introduced the key was not determined. What
+// stays outside the switch is a config hook of an event Kirsch does not know
+// `stash create` can fire, and a git newer than the one the manual was read
+// against that fires another event: hook.<event>.enabled covers only a named
+// event. Those are listed here with the clean filters as writes and runs Kirsch
+// cannot fully rule out.
 
 import (
 	"context"
@@ -80,9 +87,15 @@ var ErrHeadlessUndo = errors.New("undo is not available in a headless run")
 // errGitTimedOut marks a git call that hit the total budget of one Begin.
 var errGitTimedOut = errors.New("git capture timed out")
 
-// gitRunnerFunc runs git for the checkpointer. Production uses tool.RunGitWith;
-// a test replaces it to watch, delay or fail a call.
+// gitRunnerFunc runs git for the checkpointer. Production uses tool.RunGitWith
+// (through defaultGitRunner); a test replaces it to watch, delay or fail a call.
 type gitRunnerFunc func(ctx context.Context, dir string, opts tool.GitOptions, args ...string) (string, error)
+
+// defaultGitRunner is the runner of a checkpointer whose gitRunner seam is nil,
+// which is every checkpointer in production. The package's tests replace it in
+// TestMain with a runner that refuses any directory outside a temporary folder, so
+// that no test that takes a real checkpoint can run git in a real checkout.
+var defaultGitRunner gitRunnerFunc = tool.RunGitWith
 
 // UndoPlanInfo is what UndoPlan reports: the checkpoint that /undo would undo
 // and the files it would restore, or the reason it will not.
@@ -190,16 +203,17 @@ func (c *checkpointer) root() string {
 //
 //   - --no-optional-locks: kept as belt and braces; nothing relies on it.
 //   - core.fsmonitor=false: no file system monitor is started or asked.
-//   - core.hooksPath at the null device: no hook of the repository is found, in
+//   - core.hooksPath at the null device: no hook of the hooks folder is found, in
 //     the parent git or in a child that inherits -c through GIT_CONFIG_PARAMETERS.
-//     Hooks defined in config are not covered (see the file comment).
+//     Hooks defined in config are not covered by it (see the file comment);
+//     the `stash create` call adds a per-event switch for them.
 //   - commit.gpgsign=false: nothing is signed.
 //   - user.name and user.email: git versions that find no identity exit 128 in
 //     `stash create`; a recent git may not need them, and they cost nothing.
 //
 // Only `stash create` adds core.splitIndex=false (at its call site), so that the
 // private index is written as one file and no shared-index file is written or
-// expired.
+// expired, and hook.post-index-change.enabled=false.
 func gitArgs(rest ...string) []string {
 	args := []string{
 		"--no-optional-locks",
@@ -212,13 +226,13 @@ func gitArgs(rest ...string) []string {
 	return append(args, rest...)
 }
 
-// git runs one git call through the seam or tool.RunGitWith. args are the full
-// arguments after `git -C <root>` (use gitArgs).
+// git runs one git call through the seam or defaultGitRunner (tool.RunGitWith
+// outside tests). args are the full arguments after `git -C <root>` (use gitArgs).
 func (c *checkpointer) git(ctx context.Context, opts tool.GitOptions, args ...string) (string, error) {
 	opts.WaitDelay = c.waitDelay
 	run := c.gitRunner
 	if run == nil {
-		run = tool.RunGitWith
+		run = defaultGitRunner
 	}
 	return run(ctx, c.root(), opts, args...)
 }
@@ -544,7 +558,7 @@ func (c *checkpointer) nextSeq(sess sessionRef) (int, error) {
 	}
 	cps, err := session.LoadCheckpoints(sess.path)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return 0, fmt.Errorf("the checkpoint records in the session file are inconsistent: %w", err)
+		return 0, fmt.Errorf("the checkpoint records in the session file are inconsistent, so apply_patch is off for this session, resumed or not; start a new session with /new to go on: %w", err)
 	}
 	highest := 0
 	for _, cp := range cps {
@@ -662,7 +676,10 @@ func (c *checkpointer) stashCommit(gc *gitCapture, sessionPath string) (commit, 
 		return "", "", err
 	}
 
-	out, err := gc.run(c, tool.GitOptions{IndexFile: private}, "-c", "core.splitIndex=false", "stash", "create")
+	// post-index-change is the only hook event this call can fire (it writes the
+	// private index). A git without hook.* variables ignores the switch.
+	out, err := gc.run(c, tool.GitOptions{IndexFile: private},
+		"-c", "core.splitIndex=false", "-c", "hook.post-index-change.enabled=false", "stash", "create")
 	if err != nil {
 		return "", "", err
 	}
@@ -1526,8 +1543,10 @@ func (c *checkpointer) restorePlan(ctx context.Context, plan *undoPlan) UndoOutc
 		return out
 	}
 	_ = session.RemoveCheckpointCopies(plan.sess.path, plan.cp.Seq)
+	// The footer re-reads the branch and dirty flag, with git calls that cannot
+	// write the index: an undo causes no write to the user's index (note 4.4).
 	if c.app.ws.IsGit {
-		c.app.ws.RefreshMeta()
+		c.app.ws.RefreshMetaReadOnly()
 	}
 	return out
 }

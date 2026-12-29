@@ -229,59 +229,60 @@ func TestUndoRestoresOnlyPatchFiles(t *testing.T) {
 // TestUndoLeavesGitAsBefore: entry point App.Undo in a repository with a dirty,
 // partly staged tree. Apply and undo leave the working tree as it was and HEAD,
 // the refs, the stash list, the staged side and every file under .git outside
-// objects/ unchanged.
+// objects/ unchanged, the index file included. This is the production path:
+// the workspace is a git tree, so the footer refresh after the undo runs, with
+// git calls that cannot write the index (Workspace.RefreshMetaReadOnly).
 func TestUndoLeavesGitAsBefore(t *testing.T) {
-	// After a successful undo App calls Workspace.RefreshMeta, which runs a plain
-	// `git status` for the footer. That is existing Kirsch behaviour, not part of
-	// the checkpoint, and git may rewrite the user's index with refreshed stat
-	// data (its content, not its entries). So the strict comparison runs with that
-	// refresh off, and the run with it on may differ in the index file only.
-	for _, refresh := range []bool{false, true} {
-		name := map[bool]string{false: "undo's own work", true: "with the footer refresh"}[refresh]
-		t.Run(name, func(t *testing.T) {
-			e := newCPEnv(t, true, map[string]string{"a.txt": "one\n", "b.txt": "b\n"})
-			e.write("a.txt", "dirty\n")
-			e.write("staged.txt", "s\n")
-			repoGit(t, e.repo, "add", "staged.txt")
-			e.write("untracked.txt", "u\n")
+	e := newCPEnv(t, true, map[string]string{"a.txt": "one\n", "b.txt": "b\n"})
+	e.write("a.txt", "dirty\n")
+	e.write("staged.txt", "s\n")
+	repoGit(t, e.repo, "add", "staged.txt")
+	e.write("untracked.txt", "u\n")
 
-			tree := treeSnapshot(t, e)
-			status := repoGit(t, e.repo, "--no-optional-locks", "status", "--porcelain=v2")
-			refs := repoGit(t, e.repo, "for-each-ref")
-			snap := snapshotGitDir(t, e.repo)
+	tree := treeSnapshot(t, e)
+	status := repoGit(t, e.repo, "--no-optional-locks", "status", "--porcelain=v2")
+	refs := repoGit(t, e.repo, "for-each-ref")
+	snap := snapshotGitDir(t, e.repo)
 
-			e.mustApply(modifyDiff("a.txt", "dirty\n", "two\n") + modifyDiff("staged.txt", "s\n", "t\n") + modifyDiff("untracked.txt", "u\n", "v\n"))
-			if !refresh {
-				e.a.ws.IsGit = false
-			}
-			undoOK(t, e)
-			e.a.ws.IsGit = true
+	e.mustApply(modifyDiff("a.txt", "dirty\n", "two\n") + modifyDiff("staged.txt", "s\n", "t\n") + modifyDiff("untracked.txt", "u\n", "v\n"))
+	if !e.a.ws.IsGit {
+		t.Fatal("the workspace is not a git tree, so the footer refresh would not run")
+	}
+	undoOK(t, e)
 
-			sameTree(t, "after undo", tree, treeSnapshot(t, e))
-			// The .git comparison comes before the test's own git calls below.
-			d := diffGitDir(snap, snapshotGitDir(t, e.repo))
-			if refresh {
-				var rest []string
-				for _, x := range d {
-					if x != "content changed index" && x != "mtime changed index" {
-						rest = append(rest, x)
-					}
-				}
-				d = rest
-			}
-			if len(d) != 0 {
-				t.Errorf(".git changed: %v", d)
-			}
-			if got := repoGit(t, e.repo, "--no-optional-locks", "status", "--porcelain=v2"); got != status {
-				t.Errorf("status changed:\n%s\nwas:\n%s", got, status)
-			}
-			if got := repoGit(t, e.repo, "for-each-ref"); got != refs {
-				t.Errorf("refs changed:\n%s\nwas:\n%s", got, refs)
-			}
-			if got := repoGit(t, e.repo, "stash", "list"); got != "" {
-				t.Errorf("stash list = %q", got)
-			}
-		})
+	sameTree(t, "after undo", tree, treeSnapshot(t, e))
+	// The .git comparison comes before the test's own git calls below.
+	if d := diffGitDir(snap, snapshotGitDir(t, e.repo)); len(d) != 0 {
+		t.Errorf(".git changed: %v", d)
+	}
+	if got := repoGit(t, e.repo, "--no-optional-locks", "status", "--porcelain=v2"); got != status {
+		t.Errorf("status changed:\n%s\nwas:\n%s", got, status)
+	}
+	if got := repoGit(t, e.repo, "for-each-ref"); got != refs {
+		t.Errorf("refs changed:\n%s\nwas:\n%s", got, refs)
+	}
+	if got := repoGit(t, e.repo, "stash", "list"); got != "" {
+		t.Errorf("stash list = %q", got)
+	}
+}
+
+// TestUndoFooterStillRefreshes: entry point App.Undo. The refresh after an undo
+// is read-only but still correct: a tree the patch made dirty reads clean once the
+// undo has put the files back.
+func TestUndoFooterStillRefreshes(t *testing.T) {
+	e := newCPEnv(t, true, map[string]string{"a.txt": "one\n"})
+	e.a.ws.RefreshMetaReadOnly()
+	if e.a.ws.IsDirty() {
+		t.Fatal("the fresh repository reads dirty")
+	}
+	e.mustApply(modifyDiff("a.txt", "one\n", "two\n"))
+	e.a.ws.RefreshMetaReadOnly()
+	if !e.a.ws.IsDirty() {
+		t.Fatal("the patched tree reads clean")
+	}
+	undoOK(t, e)
+	if e.a.ws.IsDirty() {
+		t.Error("the footer still reads dirty after the undo restored the file")
 	}
 }
 
