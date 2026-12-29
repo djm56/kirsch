@@ -77,10 +77,11 @@ type Approver interface {
 	// Refused tells the approver that a tool refused something by policy before
 	// it asked for an approval: a command a deny entry matches, a working folder
 	// or a patch path the workspace refuses (its denylist or its containment). No
-	// request exists for it, so nothing else records it. kind is "command" or
-	// "patch" and reason is the tool's own text. It must never block and has no
-	// result. An approver that counts refusals (the App, when an approval policy
-	// file is loaded) counts this one; any other ignores it.
+	// request exists for it, so nothing else records it. kind is "command", "patch"
+	// or "tool" (a shadow run's refusing tool, m8-d4) and reason is the tool's own
+	// text. It must never block and has no result. An approver that counts refusals
+	// (the App, when an approval policy file is loaded, or always in a shadow run)
+	// counts this one; any other ignores it.
 	Refused(kind, reason string)
 }
 

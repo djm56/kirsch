@@ -44,6 +44,7 @@ var all = []any{
 	Activity{},
 	ContextAdded{},
 	ReadOnly{},
+	PatchProposed{},
 }
 
 // snake matches a snake_case json tag name.
@@ -124,8 +125,8 @@ func TestAllIsComplete(t *testing.T) {
 			t.Errorf("the test's list names %s, which the package does not declare", n)
 		}
 	}
-	if len(declared) != 28 {
-		t.Errorf("package declares %d exported struct types, want 28 (20 moved, 8 new, ApprovalGranted of m8-d3 the latest)", len(declared))
+	if len(declared) != 29 {
+		t.Errorf("package declares %d exported struct types, want 29 (20 moved, 9 new, PatchProposed of m8-d4 the latest)", len(declared))
 	}
 }
 
@@ -200,8 +201,8 @@ func TestPlainKindRejects(t *testing.T) {
 	}
 }
 
-// TestJSONShape pins the wire shape of two events, one with every kind of field,
-// so a tag cannot change by accident.
+// TestJSONShape pins the wire shape of several events, one with every kind of
+// field, so a tag cannot change by accident.
 func TestJSONShape(t *testing.T) {
 	cases := []struct {
 		name string
@@ -216,6 +217,13 @@ func TestJSONShape(t *testing.T) {
 		{"turn complete", TurnComplete{}, `{}`},
 		{"notice", Notice{Text: "x", BeforeTool: 2}, `{"text":"x","before_tool":2}`},
 		{"context added", ContextAdded{Source: "hook:a", Lines: []string{"l"}}, `{"source":"hook:a","summary":"","bytes":0,"lines":["l"]}`},
+		{"session started", SessionStarted{SessionID: "s", Shadow: true}, `{"session_id":"s","endpoint":"","model":"","version":"","shadow":true}`},
+		{"session ended", SessionEnded{Status: "done", Turns: 2, Proposed: 1}, `{"status":"done","turns":2,"proposed":1}`},
+		{
+			"patch proposed",
+			PatchProposed{N: 2, Paths: []string{"a.go"}, Ops: []string{"modify"}, OldPaths: []string{""}, AfterSHA256: []string{"h"}, Added: 1, Overlaps: []string{"1"}, Diff: "d", DiffBytes: 1, DiffSHA256: "x"},
+			`{"n":2,"call":"","description":"","paths":["a.go"],"ops":["modify"],"old_paths":[""],"after_sha256":["h"],"added":1,"removed":0,"moves":null,"overlaps":["1"],"diff":"d","diff_bytes":1,"diff_sha256":"x"}`,
+		},
 	}
 	for _, c := range cases {
 		got, err := json.Marshal(c.v)

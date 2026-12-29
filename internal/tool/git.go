@@ -23,7 +23,15 @@ const MaxDiffBytes = 200 << 10
 // ── git_status ──────────────────────────────────────────────────────────────
 
 // GitStatus reports the working tree state.
-type GitStatus struct{ WS *workspace.Workspace }
+//
+// ReadOnly selects the read-only form used by a shadow run (m8-d4): git runs with
+// --no-optional-locks and core.fsmonitor=false, so it does not rewrite the index
+// with refreshed stat data and starts no file system monitor. The default form is
+// a plain `git status`, which may do both.
+type GitStatus struct {
+	WS       *workspace.Workspace
+	ReadOnly bool
+}
 
 // Name implements Tool.
 func (t *GitStatus) Name() string { return "git_status" }
@@ -50,7 +58,13 @@ func (t *GitStatus) Invoke(ctx context.Context, raw json.RawMessage) Result {
 		return Fail(KindToolInputInvalid,
 			"this workspace is not a Git repository, so there is no status to report")
 	}
-	out, err := RunGit(ctx, t.WS.Root, "status", "--porcelain")
+	args := []string{"status", "--porcelain"}
+	if t.ReadOnly {
+		// Global options come before the subcommand. The same two flags as
+		// workspace.gitReadOnly.
+		args = append([]string{"--no-optional-locks", "-c", "core.fsmonitor=false"}, args...)
+	}
+	out, err := RunGit(ctx, t.WS.Root, args...)
 	if err != nil {
 		return gitFailure(ctx, "git status", err, out)
 	}

@@ -470,6 +470,10 @@ func (te *toolExecutor) Invoke(ctx context.Context, c agent.ToolCall) agent.Tool
 	// carries it and the tui links the approval to the card
 	// (ui-spec §3.4 and §3.8: an approved approval folds into its tool card).
 	ctx = tool.WithToolID(ctx, id)
+	// A shadow run records the provider's call id with each proposal (App.Propose).
+	if te.app.shadow.on.Load() {
+		ctx = context.WithValue(ctx, callIDKey{}, c.ID)
+	}
 	// Wire a progress sink so a streaming tool (run_command) sends its output
 	// chunks to this card through the same turn-generation path as the other
 	// messages here. A tool that streams nothing never calls it.
@@ -494,6 +498,15 @@ func (te *toolExecutor) Invoke(ctx context.Context, c agent.ToolCall) agent.Tool
 		// A registered tool the active profile withholds: nothing runs, and the
 		// model is told why in the profile's own words.
 		res = tool.Fail(tool.KindPolicyDenied, "%s", text)
+	} else if te.app.shadow.on.Load() {
+		// A shadow run runs only the six shadow forms, over this App's own workspace.
+		// SetShadow already replaced every tool registered by then; this catches one
+		// registered afterwards, so the closed set holds whenever a tool is added
+		// (m8-d4, review 5c W2). The registry looks the name up once and hands that
+		// tool to the gate, then runs that same value, so a tool registered between
+		// the check and the call cannot be run unchecked (review 5c-p W-a). A refused
+		// tool does not run, and the refusal is counted like any other shadow refusal.
+		res = te.app.reg.InvokeIf(ctx, c.Name, c.Input, te.app.shadowAllow(c.Name))
 	} else if text, refused := te.app.hooks.readOnlyRefusal(c.Name); refused {
 		// The read-only latch is set (D7): only the read tools run. Nothing runs and
 		// no hook fires, since a refused call neither succeeded nor started. The
@@ -504,8 +517,9 @@ func (te *toolExecutor) Invoke(ctx context.Context, c agent.ToolCall) agent.Tool
 	}
 	elapsed := max(time.Since(start)-time.Duration(wait.ns.Load()), 0)
 
-	// Track touched files when apply_patch succeeds.
-	if res.OK && c.Name == "apply_patch" {
+	// Track touched files when apply_patch succeeds. A shadow run's apply_patch only
+	// records a proposal and changes nothing, so it touches no file (m8-d4).
+	if res.OK && c.Name == "apply_patch" && !te.app.shadow.on.Load() {
 		te.app.recordTouchedFilesFromDiff(c.Input)
 	}
 	// The tool-side hooks run here, on this goroutine, under the hook session the
@@ -653,6 +667,9 @@ type App struct {
 	// (RefusedApproval); it stays zero while approvalFile is nil.
 	approvalFile     atomic.Pointer[policy.File]
 	refusedApprovals atomic.Int64
+	// shadow is the state of shadow mode (m8-d4): set once by SetShadow on a
+	// headless App, and never set on the TUI path. See shadow.go.
+	shadow shadowState
 	// cfStarted is set when CloseFrontend begins. cfOnce and cfErr make the whole
 	// of CloseFrontend run once and give every caller its result.
 	cfStarted atomic.Bool
@@ -1090,7 +1107,8 @@ func New(ws *workspace.Workspace, cfg config.Config, log *telemetry.Logger) *App
 
 // limits returns the fifteen effective limits from the App's config, with any
 // unset value (a Config not built by config.Load or config.Defaults) read as its
-// built-in default. It reads a.cfg, which is never written after New.
+// built-in default. It reads a.cfg, which is never written after New, except that
+// SetShadow clears cfg.Hooks before the first turn.
 func (a *App) limits() config.Limits { return a.cfg.Limits().WithDefaults() }
 
 // compactionLimits returns the two compaction turn counts the session package

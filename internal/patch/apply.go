@@ -884,12 +884,68 @@ func ApplyToAbsPath(changes []FileChange) error {
 
 // ── Operation-Specific Handlers (Phase 1) ───────────────────────────────────
 
+// writeStagedTemp writes content to a new temp file in the directory of target
+// and returns the temp file's path. The caller sets the mode. On a failed write
+// the temp file is removed. It is the one place Stage's apply functions create a
+// temp file; Validate never reaches it.
+func writeStagedTemp(target string, content []byte) (string, error) {
+	dir := filepath.Dir(target)
+	if dir == "" {
+		dir = "."
+	}
+	tmpFile, err := os.CreateTemp(dir, ".patch-")
+	if err != nil {
+		return "", &ApplyError{
+			Kind:    "io_error",
+			Message: fmt.Sprintf("failed to create temp file: %v", err),
+		}
+	}
+
+	_, err = tmpFile.Write(content)
+	_ = tmpFile.Close()
+	if err != nil {
+		_ = os.Remove(tmpFile.Name())
+		return "", &ApplyError{
+			Kind:    "io_error",
+			Message: fmt.Sprintf("failed to write temp file: %v", err),
+		}
+	}
+	return tmpFile.Name(), nil
+}
+
 // applyCreate applies a create operation, returning the path to the temp file.
+// It computes the content with createContent, then writes it to a temp file.
 func applyCreate(change *FileChange) (string, error) {
+	contentBytes, err := createContent(change)
+	if err != nil {
+		return "", err
+	}
+
+	// Write to temp file in same directory as target
+	tmpName, err := writeStagedTemp(change.Path, contentBytes)
+	if err != nil {
+		return "", err
+	}
+
+	// Apply mode: use specified mode or default to 0644 for consistency
+	// (CreateTemp creates at 0600, but created files should generally be readable)
+	if change.CreateMode != 0 {
+		_ = os.Chmod(tmpName, change.CreateMode)
+	} else {
+		_ = os.Chmod(tmpName, 0o644) // #nosec G302 -- created by CreateTemp in filepath.Dir(change.Path); change.Path is workspace-resolved by resolve(t.WS, …) in internal/tool/apply_patch.go before Stage; 0644 is the mode for a new source file
+	}
+
+	return tmpName, nil
+}
+
+// createContent is the pure half of applyCreate: it checks that the target does
+// not exist and returns the content a create would leave. It reads the disk (one
+// stat) and writes nothing; Validate calls it directly.
+func createContent(change *FileChange) ([]byte, error) {
 	// Check if file already exists - creates should fail on existing files
 	// (this check happens in Phase 2 backup, but let's catch it early)
 	if _, err := os.Stat(change.Path); err == nil {
-		return "", &ApplyError{
+		return nil, &ApplyError{
 			Kind:    "file_exists",
 			Message: fmt.Sprintf("cannot create file, already exists: %s", change.Path),
 		}
@@ -927,38 +983,7 @@ func applyCreate(change *FileChange) (string, error) {
 		contentBytes = contentBytes[:len(contentBytes)-1]
 	}
 
-	// Write to temp file in same directory as target
-	dir := filepath.Dir(change.Path)
-	if dir == "" {
-		dir = "."
-	}
-	tmpFile, err := os.CreateTemp(dir, ".patch-")
-	if err != nil {
-		return "", &ApplyError{
-			Kind:    "io_error",
-			Message: fmt.Sprintf("failed to create temp file: %v", err),
-		}
-	}
-
-	_, err = tmpFile.Write(contentBytes)
-	_ = tmpFile.Close()
-	if err != nil {
-		_ = os.Remove(tmpFile.Name())
-		return "", &ApplyError{
-			Kind:    "io_error",
-			Message: fmt.Sprintf("failed to write temp file: %v", err),
-		}
-	}
-
-	// Apply mode: use specified mode or default to 0644 for consistency
-	// (CreateTemp creates at 0600, but created files should generally be readable)
-	if change.CreateMode != 0 {
-		_ = os.Chmod(tmpFile.Name(), change.CreateMode)
-	} else {
-		_ = os.Chmod(tmpFile.Name(), 0o644) // #nosec G302 -- created by CreateTemp in filepath.Dir(change.Path); change.Path is workspace-resolved by resolve(t.WS, …) in internal/tool/apply_patch.go before Stage; 0644 is the mode for a new source file
-	}
-
-	return tmpFile.Name(), nil
+	return contentBytes, nil
 }
 
 // maxRelocation is how many lines a hunk may move from its expected position.
@@ -984,6 +1009,35 @@ func applyModify(change *FileChange) (string, []HunkMove, error) {
 		}
 	}
 
+	result, moves, err := modifyContent(change, content)
+	if err != nil {
+		return "", nil, err
+	}
+
+	// Write to temp file
+	tmpName, err := writeStagedTemp(change.Path, result)
+	if err != nil {
+		return "", nil, err
+	}
+
+	// Preserve permissions
+	if info, err := os.Stat(change.Path); err == nil {
+		_ = os.Chmod(tmpName, info.Mode())
+	}
+
+	// Apply mode change if specified
+	if change.NewMode != 0 {
+		_ = os.Chmod(tmpName, change.NewMode)
+	}
+
+	return tmpName, moves, nil
+}
+
+// modifyContent is the pure half of applyModify: it applies change's hunks to
+// content, the original file's bytes, and returns the new bytes and the hunks
+// that were placed away from their declared position. It touches no file, so
+// Validate calls it directly; the caller reads the original.
+func modifyContent(change *FileChange, content []byte) ([]byte, []HunkMove, error) {
 	// Detect line ending
 	le := detectLineEnding(content)
 
@@ -1022,7 +1076,7 @@ func applyModify(change *FileChange) (string, []HunkMove, error) {
 			declaredEnd = hunk.OldStart
 			applied = pos - resize
 			if pos > len(lines) {
-				return "", nil, &ApplyError{
+				return nil, nil, &ApplyError{
 					Kind:    ErrPatchConflict,
 					Message: fmt.Sprintf("hunk %d (old line %d): insertion runs past end of file (file has %d lines)", hunkNo, hunk.OldStart, len(lines)),
 					Hunk:    hunk,
@@ -1030,7 +1084,7 @@ func applyModify(change *FileChange) (string, []HunkMove, error) {
 				}
 			}
 			if pos < floor {
-				return "", nil, &ApplyError{
+				return nil, nil, &ApplyError{
 					Kind:    ErrPatchConflict,
 					Message: fmt.Sprintf("hunk %d (old line %d): insertion point is before the start of the file or inside the previous hunk", hunkNo, hunk.OldStart),
 					Hunk:    hunk,
@@ -1042,7 +1096,7 @@ func applyModify(change *FileChange) (string, []HunkMove, error) {
 			found, alt, status := locateHunk(lines, old, expected, floor, maxRelocation)
 			switch status {
 			case locateAmbiguous:
-				return "", nil, &ApplyError{
+				return nil, nil, &ApplyError{
 					Kind:    ErrPatchConflict,
 					Message: fmt.Sprintf("hunk %d (old line %d): ambiguous: the old lines match at lines %d and %d", hunkNo, hunk.OldStart, found+1, alt+1),
 					Hunk:    hunk,
@@ -1052,7 +1106,7 @@ func applyModify(change *FileChange) (string, []HunkMove, error) {
 				// Look past the window for the message only: a match found
 				// there is reported and never applied.
 				outside, _, _ := locateHunk(lines, old, expected, floor, noWindow)
-				return "", nil, &ApplyError{
+				return nil, nil, &ApplyError{
 					Kind:    ErrPatchConflict,
 					Message: missMessage(lines, old, expected, outside, hunkNo, hunk.OldStart),
 					Hunk:    hunk,
@@ -1134,13 +1188,13 @@ func applyModify(change *FileChange) (string, []HunkMove, error) {
 					}
 					hasEnding := strings.HasSuffix(line.Content, "\r")
 					if isCRLFFile && !hasEnding {
-						return "", nil, &ApplyError{
+						return nil, nil, &ApplyError{
 							Kind:    ErrLineEnding,
 							Message: fmt.Sprintf("patch adds line without CRLF ending to CRLF file: %q", line.Content),
 						}
 					}
 					if !isCRLFFile && hasEnding {
-						return "", nil, &ApplyError{
+						return nil, nil, &ApplyError{
 							Kind:    ErrLineEnding,
 							Message: fmt.Sprintf("patch adds line with CRLF ending to LF file: %q", line.Content),
 						}
@@ -1177,47 +1231,14 @@ func applyModify(change *FileChange) (string, []HunkMove, error) {
 		newLE := detectLineEnding(newContent)
 		// Report if the detected line ending has changed
 		if newLE != le {
-			return "", nil, &ApplyError{
+			return nil, nil, &ApplyError{
 				Kind:    ErrLineEnding,
 				Message: fmt.Sprintf("patch would change line ending style from %s to %s", leString(le), leString(newLE)),
 			}
 		}
 	}
 
-	// Write to temp file
-	dir := filepath.Dir(change.Path)
-	if dir == "" {
-		dir = "."
-	}
-	tmpFile, err := os.CreateTemp(dir, ".patch-")
-	if err != nil {
-		return "", nil, &ApplyError{
-			Kind:    "io_error",
-			Message: fmt.Sprintf("failed to create temp file: %v", err),
-		}
-	}
-
-	_, err = tmpFile.Write(result.Bytes())
-	_ = tmpFile.Close()
-	if err != nil {
-		_ = os.Remove(tmpFile.Name())
-		return "", nil, &ApplyError{
-			Kind:    "io_error",
-			Message: fmt.Sprintf("failed to write temp file: %v", err),
-		}
-	}
-
-	// Preserve permissions
-	if info, err := os.Stat(change.Path); err == nil {
-		_ = os.Chmod(tmpFile.Name(), info.Mode())
-	}
-
-	// Apply mode change if specified
-	if change.NewMode != 0 {
-		_ = os.Chmod(tmpFile.Name(), change.NewMode)
-	}
-
-	return tmpFile.Name(), moves, nil
+	return result.Bytes(), moves, nil
 }
 
 // applyDelete applies a delete operation.
@@ -1233,94 +1254,83 @@ func applyDelete(change *FileChange) (string, error) {
 	return "", nil
 }
 
+// checkRenameSource verifies that a pure rename's source exists. It is shared by
+// applyRename and Validate so both report the same file_not_found error.
+func checkRenameSource(change *FileChange) error {
+	if _, err := os.Stat(change.OldPath); err != nil {
+		return &ApplyError{
+			Kind:    "file_not_found",
+			Message: fmt.Sprintf("cannot rename file: %v", err),
+		}
+	}
+	return nil
+}
+
+// renameContent is the pure half of applyRename for a rename with edits: it
+// reads the source file and returns its bytes with change's hunks applied, and
+// the hunks placed away from their declared position. It writes nothing.
+// A rename with no hunks has no new content and does not come here.
+func renameContent(change *FileChange) ([]byte, []HunkMove, error) {
+	oldContent, err := os.ReadFile(change.OldPath)
+	if err != nil {
+		return nil, nil, &ApplyError{
+			Kind:    "file_not_found",
+			Message: fmt.Sprintf("cannot read old file for rename: %v", err),
+		}
+	}
+	return modifyContent(change, oldContent)
+}
+
 // applyRename applies a rename operation.
 func applyRename(change *FileChange) (string, []HunkMove, error) {
 	// For rename, we might have hunks to apply
 	if len(change.Hunks) == 0 {
 		// Pure rename: no hunks to apply
-		if _, err := os.Stat(change.OldPath); err != nil {
-			return "", nil, &ApplyError{
-				Kind:    "file_not_found",
-				Message: fmt.Sprintf("cannot rename file: %v", err),
-			}
+		if err := checkRenameSource(change); err != nil {
+			return "", nil, err
 		}
 		return "", nil, nil
 	}
 
-	// Rename with edits: apply hunks to temp file, then rename
-	// Create temp file in the target directory
-	dir := filepath.Dir(change.Path)
-	if dir == "" {
-		dir = "."
-	}
-	tmpFile, err := os.CreateTemp(dir, ".patch-")
+	// Rename with edits: compute the edited content from the source file, then
+	// write it to a temp file in the target directory.
+	edited, moves, err := renameContent(change)
 	if err != nil {
-		return "", nil, &ApplyError{
-			Kind:    "io_error",
-			Message: fmt.Sprintf("failed to create temp file: %v", err),
-		}
-	}
-	_ = tmpFile.Close()
-
-	// Copy old file to temp
-	oldContent, err := os.ReadFile(change.OldPath)
-	if err != nil {
-		_ = os.Remove(tmpFile.Name())
-		return "", nil, &ApplyError{
-			Kind:    "file_not_found",
-			Message: fmt.Sprintf("cannot read old file for rename: %v", err),
-		}
+		return "", nil, err
 	}
 
-	err = os.WriteFile(tmpFile.Name(), oldContent, 0o644) // #nosec G703,G306 -- tmpFile already exists (CreateTemp, 0600) so the perm argument is inert; path is CreateTemp in filepath.Dir(change.Path), workspace-resolved by resolve(t.WS, …) in internal/tool/apply_patch.go before Stage; the copy's mode is set explicitly below
+	tmpName, err := writeStagedTemp(change.Path, edited)
 	if err != nil {
-		_ = os.Remove(tmpFile.Name())
-		return "", nil, &ApplyError{
-			Kind:    "io_error",
-			Message: fmt.Sprintf("failed to write temp file: %v", err),
-		}
+		return "", nil, err
 	}
 
-	// CreateTemp makes the copy 0600, and applyModify copies whatever mode the
-	// copy has, so set the source file's permission bits on the copy first. Only
-	// Perm() is carried: an edit written through apply_patch does not carry
-	// setuid, setgid or sticky forward, unlike a plain modify or a pure rename.
+	// Carry the source file's permission bits onto the temp file (CreateTemp makes
+	// it 0600). Only Perm() is carried: an edit written through apply_patch does
+	// not carry setuid, setgid or sticky forward, unlike a plain modify or a pure
+	// rename.
 	info, err := os.Stat(change.OldPath)
 	if err != nil {
-		_ = os.Remove(tmpFile.Name())
+		_ = os.Remove(tmpName)
 		return "", nil, &ApplyError{
 			Kind:    "io_error",
 			Message: fmt.Sprintf("failed to stat old file for permissions: %v", err),
 		}
 	}
 
-	err = os.Chmod(tmpFile.Name(), info.Mode().Perm())
-	if err != nil {
-		_ = os.Remove(tmpFile.Name())
+	if err := os.Chmod(tmpName, info.Mode().Perm()); err != nil {
+		_ = os.Remove(tmpName)
 		return "", nil, &ApplyError{
 			Kind:    "io_error",
 			Message: fmt.Sprintf("failed to set file permissions: %v", err),
 		}
 	}
 
-	// Apply hunks to temp file
-	// Temporarily change change.Path to temp file path for applyModify logic
-	origPath := change.Path
-	change.Path = tmpFile.Name()
-	editedPath, moves, applyErr := applyModify(change)
-	change.Path = origPath
-
-	if applyErr != nil {
-		_ = os.Remove(tmpFile.Name())
-		if editedPath != "" {
-			_ = os.Remove(editedPath)
-		}
-		return "", nil, applyErr
+	// Apply mode change if specified
+	if change.NewMode != 0 {
+		_ = os.Chmod(tmpName, change.NewMode)
 	}
 
-	// Return the edited temp file path, clean up the unedited copy
-	_ = os.Remove(tmpFile.Name())
-	return editedPath, moves, nil
+	return tmpName, moves, nil
 }
 
 // ── Helper Functions ────────────────────────────────────────────────────────

@@ -654,6 +654,9 @@ var fencedCallers = map[string][]string{
 	"hookHost.notify":           {"gen"},          // gen is the generation of the session the message belongs to (hookSession.gen)
 	"App.sendFencedMsg":         {"gen"},          // the one-message form of sendAsyncSequenceFenced, for the hook host
 	"App.sendRefusedTurn":       {"currentGen()"}, // the refused turn error (m85-d6, D7): sent from Submit and RunTurn at entry, before any lock, to the current generation
+	// A shadow run's patch_proposed stream line, from the tool call's context, after
+	// the session line is flushed (m8-d4).
+	"App.Propose": {"turnGen()"},
 }
 
 // calleeName returns the name a call is made through: the selector for

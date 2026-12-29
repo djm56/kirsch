@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-git/go-git/v5/plumbing/format/gitignore"
@@ -59,6 +60,10 @@ type Workspace struct {
 	dirty     bool
 	metaAt    time.Time
 	metaValid bool
+
+	// metaReadOnly, once set by SetMetaReadOnly, makes every git status call of
+	// this workspace (refreshMeta and DirtyCount) the read-only form.
+	metaReadOnly atomic.Bool
 
 	ignore      gitignore.Matcher
 	ignoreValid bool
@@ -438,14 +443,39 @@ func (w *Workspace) IsDirty() bool {
 // mistake.
 func (w *Workspace) RefreshMetaReadOnly() { w.refreshMeta(true, true) }
 
+// SetMetaReadOnly makes every later git status read of this workspace the
+// read-only form (gitReadOnly: --no-optional-locks and core.fsmonitor=false), for
+// the life of the workspace value. Branch, IsDirty (through refreshMeta) and
+// DirtyCount all honour it, so no code path of a workspace with the flag set runs
+// a plain `git status`, which may rewrite the index. It is a one-way latch with
+// no way back, set by a shadow run before any session read (m8-d4, design note
+// section 5). It is safe to call at any time and from any goroutine.
+func (w *Workspace) SetMetaReadOnly() { w.metaReadOnly.Store(true) }
+
+// MetaRead reports whether the branch and dirty state have been read at least
+// once, by Branch, IsDirty or a refresh. SetShadow uses it to refuse a late call:
+// a read made before the read-only latch was set may already have run a plain
+// `git status`. It is false for a workspace outside a repository, which never
+// runs one.
+func (w *Workspace) MetaRead() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.metaValid
+}
+
 // DirtyCount returns the number of uncommitted changes in the workspace.
 // It counts the entries in git status --porcelain. Returns 0 outside a repo.
-// On git error, returns -1 and the error.
+// On git error, returns -1 and the error. After SetMetaReadOnly the status call
+// is the read-only form.
 func (w *Workspace) DirtyCount() (int, error) {
 	if !w.IsGit {
 		return 0, nil
 	}
-	out, err := w.git("status", "--porcelain")
+	run := w.git
+	if w.metaReadOnly.Load() {
+		run = w.gitReadOnly
+	}
+	out, err := run("status", "--porcelain")
 	if err != nil {
 		return -1, err
 	}
@@ -475,12 +505,114 @@ func (w *Workspace) gitReadOnly(args ...string) (string, error) {
 	return w.git(full...)
 }
 
+// repoEnvVars are the environment variables that change which repository, work
+// tree, index or object store git reads. It is the list the git tools remove from
+// every call (internal/tool, repoEnv, which this package cannot import);
+// TestRepoEnvVarsMatchTheGitTools in that package keeps the two equal.
+var repoEnvVars = []string{
+	"GIT_DIR",
+	"GIT_WORK_TREE",
+	"GIT_INDEX_FILE",
+	"GIT_OBJECT_DIRECTORY",
+	"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+	"GIT_COMMON_DIR",
+	"GIT_NAMESPACE",
+}
+
+// RepoEnvVars returns a copy of the names of the environment variables that point
+// git at another repository, work tree, index or object store.
+func RepoEnvVars() []string { return append([]string(nil), repoEnvVars...) }
+
+// envWithoutRepoVars returns env without the variables of repoEnvVars.
+func envWithoutRepoVars(env []string) []string {
+	kept := make([]string, 0, len(env))
+	for _, kv := range env {
+		name, _, _ := strings.Cut(kv, "=")
+		drop := false
+		for _, v := range repoEnvVars {
+			if name == v {
+				drop = true
+				break
+			}
+		}
+		if !drop {
+			kept = append(kept, kv)
+		}
+	}
+	return kept
+}
+
+// gitOwnRepo is git for a read of this workspace's own repository layout: the same
+// literal binary and `-C w.Root` as git, with the repository variables removed from
+// the environment, as the git tools do (tool.RunGit). A GIT_DIR or GIT_COMMON_DIR
+// inherited from the caller therefore cannot point the read at another repository.
+func (w *Workspace) gitOwnRepo(args ...string) (string, error) {
+	cmd := exec.Command("git", append([]string{"-C", w.Root}, args...)...) // #nosec G204 -- literal binary, literal subcommands
+	cmd.Env = envWithoutRepoVars(os.Environ())
+	out, err := cmd.Output()
+	return string(out), err
+}
+
+// GitDirs returns the repository's git directory and its common directory, both
+// absolute and cleaned, read with `git rev-parse --absolute-git-dir
+// --git-common-dir` in the workspace root. The two differ in a linked worktree.
+// Either may lie outside the workspace root. For a workspace that is not a
+// repository there are none: it returns "", "" and a nil error. It is a read of
+// the repository's layout and writes nothing (rev-parse does not touch the
+// index).
+//
+// --absolute-git-dir always prints an absolute path, but --git-common-dir can
+// print one relative to the directory git ran in, so each printed path is joined
+// to w.Root when it is relative (git ran with -C w.Root), then cleaned. That does
+// not depend on a git version: --path-format=absolute needs git 2.31. The
+// function fails closed. It returns an error when git fails, when the output is
+// not exactly two non-empty lines, or when a path is still not absolute after the
+// join, and the caller must then refuse to go on. Used by the shadow run's start
+// check (m8-d4, design note section 2.1).
+//
+// Unlike Branch, IsDirty and DirtyCount, which read through w.git with the caller's
+// environment as the TUI always has, GitDirs removes the repository variables
+// (GIT_DIR, GIT_COMMON_DIR and the rest, see RepoEnvVars) before it runs git, as the
+// git tools do. Otherwise a GIT_DIR pointing at another repository would make the
+// start check measure that repository's directories, and a data root inside the
+// workspace's real git directory could pass (review 5c, S1). It is not done in w.git
+// itself because w.git feeds the TUI's header and /status, whose behaviour this
+// mission does not change.
+func (w *Workspace) GitDirs() (gitDir, commonDir string, err error) {
+	if !w.IsGit {
+		return "", "", nil
+	}
+	out, err := w.gitOwnRepo("rev-parse", "--absolute-git-dir", "--git-common-dir")
+	if err != nil {
+		return "", "", fmt.Errorf("read git directories: %w", err)
+	}
+	lines := strings.Split(strings.TrimRight(out, "\r\n"), "\n")
+	if len(lines) != 2 || strings.TrimSpace(lines[0]) == "" || strings.TrimSpace(lines[1]) == "" {
+		return "", "", fmt.Errorf("read git directories: unexpected git output %q", out)
+	}
+	resolved := make([]string, 2)
+	for i, p := range lines {
+		p = strings.TrimRight(p, "\r")
+		if !filepath.IsAbs(p) {
+			p = filepath.Join(w.Root, p)
+		}
+		p = filepath.Clean(p)
+		if !filepath.IsAbs(p) {
+			return "", "", fmt.Errorf("read git directories: %q is not an absolute path", p)
+		}
+		resolved[i] = p
+	}
+	return resolved[0], resolved[1], nil
+}
+
 // refreshMeta re-reads the branch and the dirty flag unless they are fresh and
-// force is false. readOnly makes every git call a gitReadOnly one.
+// force is false. readOnly makes every git call a gitReadOnly one, and so does
+// the workspace's own SetMetaReadOnly latch, whatever the caller passed.
 func (w *Workspace) refreshMeta(force, readOnly bool) {
 	if !w.IsGit {
 		return
 	}
+	readOnly = readOnly || w.metaReadOnly.Load()
 	w.mu.Lock()
 	fresh := w.metaValid && time.Since(w.metaAt) < metaTTL
 	w.mu.Unlock()

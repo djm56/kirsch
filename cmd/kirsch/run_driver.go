@@ -38,6 +38,15 @@ type headlessApp interface {
 	// file, right after SetHeadless and before AcquireLock, so no request can
 	// arrive before it. It is not called for a run with no file.
 	SetApprovalFile(f *policy.File) error
+	// SetShadow turns the App into a shadow App (m8-d4). The driver calls it, for a
+	// shadow run only, right after SetHeadless and before SetApprovalFile, the lock
+	// and the session start (design note section 7, call order). It returns
+	// app.ErrNotHeadless, app.ErrShadowSet or app.ErrShadowLate, three distinct
+	// sentinels, and a run that gets one of them ends with exit 1.
+	SetShadow() error
+	// ProposedCount is the number of proposals the run recorded and reported as
+	// proposed, for session_ended.proposed; zero outside a shadow run.
+	ProposedCount() int
 	// RefusedApprovals is how many refusals tools made before asking for an
 	// approval while a file was loaded (design 8.4); zero with no file. The driver
 	// adds it to the run's denials.
@@ -106,6 +115,11 @@ type driveConfig struct {
 	// first Submit. A nil file is a run with none: every request is denied, as m8-d2
 	// built it.
 	ApprovalFile *policy.File
+
+	// Shadow is true for `kirsch run --shadow`. drive then calls SetShadow right
+	// after SetHeadless and before SetApprovalFile, and writes shadow: true in
+	// session_started and the proposal count in session_ended.
+	Shadow bool
 
 	// Announce, when not nil, runs once the session is initialised and before
 	// Submit: start-up notices go to the frontend there, after session_started.
@@ -215,7 +229,25 @@ func drive(c driveConfig) driveResult {
 		_, _ = fmt.Fprintf(c.Stderr, "kirsch run: %v\n", err)
 		return driveResult{exitFailure, statusError}
 	}
-	// The approval file goes in right after SetHeadless: SetApprovalFile needs the
+	// Shadow mode goes in right after SetHeadless and before the approval file, the
+	// lock and the session start (design note section 7): after SetHeadless, because
+	// its ErrNotHeadless interlock is what keeps a TUI App out of shadow mode and it
+	// can only test the headless frontend SetHeadless connects; before the rest, so
+	// the first branch and dirty read is already the read-only one and no tool runs
+	// in the full set. A refusal ends the run as a refused approval file does:
+	// SetHeadless succeeded, so the frontend is closed before the App, nothing was
+	// sent, no model is called.
+	if c.Shadow {
+		if err := c.App.SetShadow(); err != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), c.CloseBound)
+			_ = c.App.CloseFrontend(ctx)
+			cancel()
+			closeApp()
+			_, _ = fmt.Fprintf(c.Stderr, "kirsch run: shadow: %v\n", err)
+			return driveResult{exitFailure, statusError}
+		}
+	}
+	// The approval file goes in right after SetHeadless (and SetShadow): SetApprovalFile needs the
 	// headless frontend SetHeadless connects, and it must be set before AcquireLock,
 	// the session start and Submit so no request can arrive without it (design 8.2).
 	// The App refuses it for a stricter agent profile (careful, read-only), which
@@ -271,7 +303,7 @@ func drive(c driveConfig) driveResult {
 	// them so it opens the stream.
 	c.App.SetSessionID(c.SessionID)
 	c.App.SetVersion(c.Version)
-	c.sendEvent(event.SessionStarted{SessionID: c.SessionID, Endpoint: c.Endpoint, Model: c.Model, Version: c.Version})
+	c.sendEvent(event.SessionStarted{SessionID: c.SessionID, Endpoint: c.Endpoint, Model: c.Model, Version: c.Version, Shadow: c.Shadow})
 	startErr := c.startSession()
 	if startErr != nil {
 		_, _ = fmt.Fprintf(c.Stderr, "kirsch run: %v\n", startErr)
@@ -367,7 +399,7 @@ func (c driveConfig) endNormally(stopCtx, hurryCtx context.Context, closeApp fun
 	if submitted {
 		turns = out.turnsRan()
 	}
-	c.sendEvent(event.SessionEnded{Status: statusFor(code), Turns: turns})
+	c.sendEvent(event.SessionEnded{Status: statusFor(code), Turns: turns, Proposed: c.proposed()})
 
 	// A context of its own for CloseFrontend (see drive).
 	ctx, cancel := c.normalCloseContext(stopCtx, hurryCtx)
@@ -412,7 +444,7 @@ func (c driveConfig) endInterrupted(hurryCtx context.Context, closeApp func(), c
 	if submitted {
 		turns = c.outcome().turnsRan()
 	}
-	c.sendEvent(event.SessionEnded{Status: status, Turns: turns})
+	c.sendEvent(event.SessionEnded{Status: status, Turns: turns, Proposed: c.proposed()})
 
 	// A context of its own for CloseFrontend (see drive).
 	closeCtx, cancelClose := context.WithTimeout(hurryCtx, c.CloseBound)
@@ -458,6 +490,15 @@ func (c driveConfig) startSession() error {
 		c.Announce()
 	}
 	return nil
+}
+
+// proposed is session_ended.proposed: the proposals the App recorded and reported
+// as proposed. It is 0 outside a shadow run without asking the App.
+func (c driveConfig) proposed() int {
+	if !c.Shadow {
+		return 0
+	}
+	return c.App.ProposedCount()
 }
 
 // endSession calls the EndSession seam when it is set, and does nothing when it
