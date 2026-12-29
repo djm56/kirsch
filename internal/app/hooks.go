@@ -389,8 +389,10 @@ func (s *hookSession) writeLine(run *hookRun, r hookRecord, latch *ReadOnlyInfo)
 // hook's process group, and waits at most cutGrace for those hooks to return and
 // record themselves; then it seals the session and writes a `cancelled: session
 // ended` line for each hook of each run still outstanding that has no line yet.
-// Those lines also get a warning each unless a quit has begun (a quit shows
-// none, D3). All of the session's lines are in its file when end returns, so
+// Those lines also get a warning each unless a quit has begun (quitBegun: BeginEnd
+// has set closing, or the root context is done, as a quit by the headless SIGINT
+// fallback or a cancelled root; a quit shows none, D3). All of the session's lines
+// are in its file when end returns, so
 // before its session_end and before installSession closes its store.
 //
 // end is one hook record unit (D6, unit (b)) from its first statement until its
@@ -446,8 +448,9 @@ func (s *hookSession) end(bound time.Duration) {
 // for each hook, of the event its tool would fire, that has no line yet, for each
 // run still outstanding. It drops those runs, and returns the hooks it wrote for;
 // end warns for them and sets the read-only latch for a `block` one (D3a, fail
-// closed). It is called only from end, inside end's record unit, so its lines are
-// counted until they are posted.
+// closed), unless a quit has begun (quitBegun, which also counts a cancelled root),
+// when end does neither. It is called only from end, inside end's record unit, so
+// its lines are counted until they are posted.
 func (s *hookSession) seal() []config.HookConfig {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -597,7 +600,10 @@ type hookHost struct {
 	// emptied by the hand-over to the TUI: it is what the exit tail prints when a quit
 	// stopped the TUI before it handled that hand-over (UndeliveredNewLines). captureAt
 	// is len(newLog) when the exit capture began, so newLog[:captureAt] are the items
-	// the capture missed. Both are replaced by beginNew and guarded by mu.
+	// the capture missed. newLog[captureAt:] are the items that came after it: the
+	// capture holds their notice text, but never an event.ReadOnly, so those entries
+	// are still wanted by UndeliveredNewLines. Both are replaced by beginNew and
+	// guarded by mu.
 	newLog    []NewLine
 	captureAt int
 
@@ -1159,13 +1165,18 @@ type NewLine struct {
 	ReadOnly *event.ReadOnly
 }
 
-// undeliveredNewLines returns the items the last /new produced before the exit
-// capture began, in order: the ones notify put in the /new buffer that the capture,
-// which started later, does not hold. They are items the TUI never showed when it
-// was stopped before it handled the /new hand-over; the caller decides whether that
-// is the case. Every later item is in the capture, so the two lists never share
-// one. The read-only state appears once, at the place of its first event, however
-// many events announced it. nil when there are none. It is safe on a nil host.
+// undeliveredNewLines returns the items the last /new produced that the exit
+// capture does not hold, in order: every warning line notify put in the /new buffer
+// before the capture began, and the read-only state if the /new entered or carried
+// it, whenever that came. The capture copies event.Notice text only, so a warning
+// after the capture began is in the capture and is not returned, but an
+// event.ReadOnly is in no capture, so one that came after it is returned too. They are
+// items the TUI never showed when it was stopped before it handled the /new
+// hand-over; the caller decides whether that is the case. The read-only state
+// appears once, at the place of its first event, however many events announced it
+// and wherever they fell relative to the capture. Its place is therefore ahead of
+// the capture's lines even when it came after some of them. nil when there are
+// none. It is safe on a nil host.
 func (h *hookHost) undeliveredNewLines() []NewLine {
 	if h == nil {
 		return nil
@@ -1178,13 +1189,18 @@ func (h *hookHost) undeliveredNewLines() []NewLine {
 	}
 	var out []NewLine
 	seenReadOnly := false
-	for _, l := range h.newLog[:n] {
-		if l.ReadOnly != nil {
-			if seenReadOnly {
-				continue
+	for i, l := range h.newLog {
+		if l.ReadOnly == nil {
+			// A warning line after the capture began is in the capture.
+			if i < n {
+				out = append(out, l)
 			}
-			seenReadOnly = true
+			continue
 		}
+		if seenReadOnly {
+			continue
+		}
+		seenReadOnly = true
 		out = append(out, l)
 	}
 	return out
@@ -1242,8 +1258,9 @@ func (h *hookHost) beginNew() error {
 	h.latchMu.Unlock()
 	h.mu.Lock()
 	h.window = true
-	// A capture that began before this /new holds every line it produces, so none is
-	// left for undeliveredNewLines; one that begins later records its own offset.
+	// A capture that began before this /new holds every warning line it produces, so
+	// none is left for undeliveredNewLines (only the read-only state, which no capture
+	// holds); one that begins later records its own offset.
 	h.newLog, h.captureAt = nil, 0
 	h.mu.Unlock()
 	return nil
@@ -2240,8 +2257,9 @@ type HookView struct {
 	// Source is where it came from: config.HookSourceGlobal or config.HookSourceProject.
 	Source string
 	// Taken is true when the hook runs. Reason is "" for a taken hook, and says why
-	// not otherwise (`not trusted`, or the problem that made a project list refused
-	// whole, in which case Name and Event are empty).
+	// not otherwise (`not trusted`, `not applied` for a hook the host was not given
+	// although the project is trusted, or the problem that made a project list
+	// refused whole, in which case Name and Event are empty).
 	Taken  bool
 	Reason string
 }
@@ -2251,27 +2269,50 @@ type HookView struct {
 // configuration the App was built from and starts nothing. It is nil when no hook
 // is configured, which is the TUI's cue not to register /hooks (H18).
 //
-// A project hook is listed as not taken whatever the project's trust state says:
-// buildApp resolves the hook list with ResolveHooks(false) until m85-d7 passes the
-// real trust state, and this uses the same value, so the view never says a hook
-// runs that the host does not run. M85-d7 changes both together.
+// A row is shown as taken if and only if the hook is in Config.Hooks, the list the
+// host was built from and runs (newHookHost reads nothing else; with an empty list
+// there is no host and nothing runs). Each entry is asked for with trusted true so
+// that a valid project hook is listed, and then checked against that list by source
+// and name, so the row cannot say a hook runs that the host does not run, whatever
+// removed it (buildApp not trusting the project, or an adjust function clearing the
+// list). The reason of a project hook that is not run is "not trusted" while the
+// project is not trusted, and hookNotApplied otherwise.
 func (a *App) HookViews() []HookView {
-	entries := a.cfg.HookEntries(false)
+	entries := a.cfg.HookEntries(true)
 	if len(entries) == 0 {
 		return nil
 	}
+	type key struct{ source, name string }
+	running := make(map[key]bool, len(a.cfg.Hooks))
+	for _, h := range a.cfg.Hooks {
+		running[key{h.Source, h.Name}] = true
+	}
+	a.mu.Lock()
+	projectTrusted := a.projectTrusted
+	a.mu.Unlock()
 	out := make([]HookView, len(entries))
 	for i, e := range entries {
-		out[i] = HookView{
+		v := HookView{
 			Name:   e.Hook.Name,
 			Event:  e.Hook.Event,
 			Source: e.Hook.Source,
-			Taken:  e.Taken,
+			Taken:  e.Taken && running[key{e.Hook.Source, e.Hook.Name}],
 			Reason: e.Reason,
 		}
+		if e.Taken && !v.Taken {
+			v.Reason = hookNotApplied
+			if e.Hook.Source == config.HookSourceProject && !projectTrusted {
+				v.Reason = config.HookEntryNotTrusted
+			}
+		}
+		out[i] = v
 	}
 	return out
 }
+
+// hookNotApplied is the reason a configured hook is not run although nothing marks
+// the project as untrusted: it is not in the list the host was given.
+const hookNotApplied = "not applied"
 
 // BeginEnd marks that the session is ending (D3, exit order step 1). It never
 // blocks and is safe to call twice. From then on a tool that finishes skips its
@@ -2314,14 +2355,16 @@ func (a *App) CapturedWarnings() []string {
 	return nil
 }
 
-// UndeliveredNewLines returns the items the last /new produced before the exit
-// capture began, in the order produced, or nil: its warning lines and, once, the
-// read-only state if it entered that state (NewLine). They went to the /new buffer and
-// travel to the TUI in the NewSessionDoneMsg; when a quit stopped the TUI before it
-// handled that message they were never shown and CapturedWarnings does not hold them,
-// so cmd/kirsch prints them first on the exit tail, but only when the model says the
-// message was never handled. Call it after BeginWarningCapture: the two lists then
-// never share an item. It does nothing when no hook is configured.
+// UndeliveredNewLines returns the items the last /new produced that the exit capture
+// does not hold, in the order produced, or nil: its warning lines from before the
+// capture began and, once, the read-only state if it entered or carried that state,
+// whether that came before or after the capture began (NewLine); the capture keeps
+// notice text only. They went to the /new buffer and travel to the TUI in the
+// NewSessionDoneMsg; when a quit stopped the TUI before it handled that message they
+// were never shown and CapturedWarnings does not hold them, so cmd/kirsch prints them
+// first on the exit tail, but only when the model says the message was never handled.
+// Call it after BeginWarningCapture: the two lists then never share an item. It does
+// nothing when no hook is configured.
 func (a *App) UndeliveredNewLines() []NewLine {
 	return a.hooks.undeliveredNewLines()
 }

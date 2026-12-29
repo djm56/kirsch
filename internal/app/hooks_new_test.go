@@ -16,6 +16,7 @@ import (
 	"errors"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -34,6 +35,44 @@ import (
 // newSess runs /new with an empty environment.
 func (e *hkEnv) newSess() error {
 	return e.NewSession(func(string) string { return "" })
+}
+
+// hkWaitBound is how long a test waits on one step of a hook choreography before it
+// fails naming the step. It is far above any real wait, so a pass never depends on it;
+// it exists so a missed signal fails the test at once instead of at the global go
+// test timeout.
+const hkWaitBound = 30 * time.Second
+
+// hkAwait receives from ch and returns the value, or fails the test, naming what,
+// when nothing arrives within hkWaitBound. Call it from the test goroutine only: it
+// uses t.Fatalf. A closed channel counts as arrived.
+func hkAwait[T any](t *testing.T, ch <-chan T, what string) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(hkWaitBound):
+		t.Fatalf("timed out after %v waiting for %s", hkWaitBound, what)
+		panic("unreachable")
+	}
+}
+
+// hkHookWait is what a fake hook body waits with: it returns when ch closes or
+// delivers, when ctx ends (a quit or the hook's own timeout cuts the hook, as for a
+// real one) or, failing the test with t.Errorf and naming what, after hkWaitBound. It
+// reports whether ch was the one that arrived. It uses t.Errorf, not Fatalf, because
+// a hook body does not run on the test goroutine.
+func hkHookWait(ctx context.Context, t *testing.T, ch <-chan struct{}, what string) bool {
+	t.Helper()
+	select {
+	case <-ch:
+		return true
+	case <-ctx.Done():
+		return false
+	case <-time.After(hkWaitBound):
+		t.Errorf("timed out after %v inside the fake hook waiting for %s", hkWaitBound, what)
+		return false
+	}
 }
 
 // readOnlyMsgs returns the event.ReadOnly values among msgs, in order.
@@ -867,22 +906,40 @@ func TestQuitChecksCountACancelledRoot(t *testing.T) {
 
 	// endOldSession's first check: after the stragglers are ended and before the old
 	// session's session_end. A quit there fires none, so the old file gets no line for
-	// it and it is not marked fired.
+	// it and it is not marked fired. The control, a live root, fires it.
 	t.Run("endOldSession before session_end", func(t *testing.T) {
-		e := newHKEnv(t, "ask", hkHook("se", hook.EventSessionEnd))
-		old, id := e.currentHookSession(), e.sessionID()
-		e.rootCancel()
-		if err := e.hooks.endOldSession(old); err != errAppClosing {
-			t.Fatalf("endOldSession = %v, want errAppClosing", err)
-		}
-		if e.hooks.isClosing() {
-			t.Fatal("control: closing is set")
-		}
-		if lines := e.hookLines(t, id); len(lines) != 0 {
-			t.Errorf("old file's hook_ran lines = %v, want none: the quit began before session_end", lines)
-		}
-		if old.markEndFired() {
-			t.Error("session_end was marked fired for a quit that began before it")
+		for _, cancelRoot := range []bool{true, false} {
+			e := newHKEnv(t, "ask", hkHook("se", hook.EventSessionEnd))
+			old, id := e.currentHookSession(), e.sessionID()
+			if cancelRoot {
+				e.rootCancel()
+			}
+			err := e.hooks.endOldSession(old)
+			if e.hooks.isClosing() {
+				t.Fatal("control: closing is set")
+			}
+			lines := e.hookLines(t, id)
+			if cancelRoot {
+				if err != errAppClosing {
+					t.Fatalf("endOldSession = %v, want errAppClosing", err)
+				}
+				if len(lines) != 0 {
+					t.Errorf("old file's hook_ran lines = %v, want none: the quit began before session_end", lines)
+				}
+				if old.markEndFired() {
+					t.Error("session_end was marked fired for a quit that began before it")
+				}
+				continue
+			}
+			if err != nil {
+				t.Fatalf("control: endOldSession with a live root = %v, want nil", err)
+			}
+			if len(lines) != 1 {
+				t.Errorf("control: old file's hook_ran lines = %v, want the one session_end run", lines)
+			}
+			if !old.markEndFired() {
+				t.Error("control: session_end was not marked fired with a live root")
+			}
 		}
 	})
 
@@ -975,12 +1032,12 @@ func TestQuitDuringNewKeepsReadOnlyForExitTail(t *testing.T) {
 		}
 		newDone := make(chan error, 1)
 		go func() { newDone <- e.newSess() }()
-		<-started
+		hkAwait(t, started, "/new's session_start hook to start")
 
 		// What cmd/kirsch's endTUI does first: the capture begins, then the exit runs.
 		e.BeginWarningCapture()
 		e.EndSession(context.Background(), EndReasonExit)
-		if err := <-newDone; err != errAppClosing {
+		if err := hkAwait(t, newDone, "NewSession to return after the quit"); err != errAppClosing {
 			t.Fatalf("block %v: NewSession = %v, want errAppClosing", block, err)
 		}
 
@@ -1001,6 +1058,66 @@ func TestQuitDuringNewKeepsReadOnlyForExitTail(t *testing.T) {
 				t.Errorf("second item = %+v, want the read-only state of the gate hook, once", got[1])
 			}
 		}
+	}
+}
+
+// TestQuitDuringNewReadOnlyWhenCaptureBeganFirst (m85-d6 review 7-p W-a, D7): the exit
+// capture begins while /new's old session_end hook still runs, before its `block`
+// failure latches read-only; a quit then cuts the new session's session_start. The
+// capture holds the failure's warning line, once, but no capture holds an
+// event.ReadOnly, so the read-only state must come back from UndeliveredNewLines, once
+// and alone: the warning is not returned a second time.
+func TestQuitDuringNewReadOnlyWhenCaptureBeganFirst(t *testing.T) {
+	ss := hkHook("ss", hook.EventSessionStart)
+	ss.Timeout = 60 * time.Second
+	e := newHKEnv(t, "ask", hkBlock("gate", hook.EventSessionEnd), ss)
+	endStarted := make(chan struct{})
+	endGo := make(chan struct{})
+	startStarted := make(chan struct{})
+	var endOnce sync.Once
+	e.behave = func(ctx context.Context, in hook.Input) hook.Result {
+		if in.Event == hook.EventSessionEnd {
+			// Only /new's session_end waits and fails. The quit's own EndSession fires one
+			// too, after endGo is closed; it succeeds, so the capture holds /new's warning
+			// alone.
+			first := false
+			endOnce.Do(func() { first = true; close(endStarted) })
+			// Ends on ctx too, so a quit or the hook's own timeout cuts it as it would a
+			// real hook, and on a bound, so a missed release fails the test by name.
+			hkHookWait(ctx, t, endGo, "endGo (the release of /new's session_end hook)")
+			if first {
+				return hkFail(ctx, in)
+			}
+			return hkOK()
+		}
+		close(startStarted)
+		<-ctx.Done()
+		return cancelledResult(ctx)
+	}
+	newDone := make(chan error, 1)
+	go func() { newDone <- e.newSess() }()
+	hkAwait(t, endStarted, "endStarted (/new's session_end hook to start)")
+	e.BeginWarningCapture() // before the failure: the latch is not set yet
+	if e.ReadOnly() != nil {
+		t.Fatal("precondition: the latch is already set")
+	}
+	close(endGo)
+	hkAwait(t, startStarted, "startStarted (the new session's session_start hook to start)")
+	e.EndSession(context.Background(), EndReasonExit)
+	if err := hkAwait(t, newDone, "NewSession to return after the quit"); err != errAppClosing {
+		t.Fatalf("NewSession = %v, want errAppClosing", err)
+	}
+
+	got := e.UndeliveredNewLines()
+	if len(got) != 1 || got[0].ReadOnly == nil {
+		t.Fatalf("undelivered = %+v, want the read-only state alone", got)
+	}
+	if ro := got[0].ReadOnly; !ro.Active || ro.Source != "gate" || ro.Event != hook.EventSessionEnd || ro.Reason != "exit status 3" {
+		t.Errorf("read-only item = %+v, want the state of the gate hook", ro)
+	}
+	captured := e.CapturedWarnings()
+	if len(captured) != 1 || !strings.Contains(captured[0], `hook "gate" (session_end) failed: exit status 3`) {
+		t.Errorf("captured = %q, want the session_end warning once", captured)
 	}
 }
 

@@ -426,7 +426,10 @@ func TestEndTUIPrintsUndeliveredNewLines(t *testing.T) {
 		f := &fakeEndApp{ctx: context.Background(), undeliveredItems: items}
 		f.addCaptured("c1")
 		got := run(f, pendingModel{reasonModel: reasonModel{tui.QuitExit}, pending: true})
-		notice := tui.ReadOnlyExitNotice("ga\x1bte", "session_end", "exit status 3")
+		// The expected notice is a literal, not tui.ReadOnlyExitNotice (the function under
+		// test), so a change to the wording or the cleaning fails here: the cleaning shows
+		// the escape character in the source as a middle dot.
+		notice := `read-only: hook "ga·te" (session_end) failed: exit status 3. Patches and commands were refused from then on; read tools still worked.`
 		if want := "kirsch: u1\nkirsch: " + notice + "\nkirsch: u2\nkirsch: c1\n"; got != want {
 			t.Errorf("stderr = %q, want %q", got, want)
 		}
@@ -457,8 +460,20 @@ func TestEndTUIPrintsUndeliveredNewLines(t *testing.T) {
 // nothing first. The directory is returned too.
 func refusalApp(t *testing.T, endOnError string, startBody func(dir string) string) (a *app.App, dir string) {
 	t.Helper()
+	return refusalAppWithEnd(t, endOnError, nil, startBody)
+}
+
+// refusalAppWithEnd is refusalApp with a body for the session_end hook too: endBody,
+// like startBody, returns shell that runs before the hook prints `denied` and fails,
+// and nil runs nothing first.
+func refusalAppWithEnd(t *testing.T, endOnError string, endBody, startBody func(dir string) string) (a *app.App, dir string) {
+	t.Helper()
 	dir = t.TempDir()
-	endScript := "#!/bin/sh\ncat > /dev/null\necho denied >&2\nexit 3\n"
+	endShell := ""
+	if endBody != nil {
+		endShell = endBody(dir)
+	}
+	endScript := "#!/bin/sh\ncat > /dev/null\n" + endShell + "echo denied >&2\nexit 3\n"
 	body := ""
 	if startBody != nil {
 		body = startBody(dir)
@@ -526,6 +541,55 @@ func TestRefusedNewSessionPrintsReadOnlyNoticeOnce(t *testing.T) {
 
 	want := `kirsch: hook "endhook" (session_end) failed: exit status 3: denied
 kirsch: read-only: hook "endhook" (session_end) failed: exit status 3. Patches and commands were refused from then on; read tools still worked.
+kirsch: hook "startgate" (session_start) failed: exit status 4: nope
+kirsch: new session refused by hook "startgate": exit status 4
+`
+	if stderr.String() != want {
+		t.Errorf("stderr:\n%s\nwant:\n%s", stderr.String(), want)
+	}
+	if n := strings.Count(stderr.String(), "read-only:"); n != 1 {
+		t.Errorf("%d read-only lines, want 1", n)
+	}
+}
+
+// TestReadOnlyNoticeWhenCaptureBeginsBeforeTheLatch (review 7-p W-a, D7): a quit's
+// exit capture begins while /new's old session_end hook is still running, so before
+// that `block` failure latches read-only; the program never handles the done message.
+// The capture holds the warning lines but never the read-only state, so the notice
+// comes from App.UndeliveredNewLines, once, ahead of the capture's lines, and the
+// refusal line main prints follows. Without it the notice would be lost.
+func TestReadOnlyNoticeWhenCaptureBeginsBeforeTheLatch(t *testing.T) {
+	endBody := func(dir string) string {
+		return "touch " + filepath.Join(dir, "endstarted") + "\n" +
+			"while [ ! -e " + filepath.Join(dir, "endgo") + " ]; do sleep 0.05; done\n"
+	}
+	a, dir := refusalAppWithEnd(t, config.HookOnErrorBlock, endBody, nil)
+	tm, cmd := newModelFor(t, a)
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		if dones := doneMessages(cmd); len(dones) != 1 {
+			t.Errorf("/new produced %d done messages, want 1", len(dones))
+		}
+	}()
+	waitForFile(t, filepath.Join(dir, "endstarted"))
+	a.BeginWarningCapture() // the hook has not failed yet: the latch is not set
+	if a.ReadOnly() != nil {
+		t.Fatal("precondition: the read-only latch is already set")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "endgo"), nil, 0o600); err != nil {
+		t.Fatalf("write endgo: %v", err)
+	}
+	<-finished
+
+	var stderr bytes.Buffer
+	got := endTUI(a, tm, nil, &stderr, notifyExitSignals)
+	if got == nil || exitStatus(got) != 1 {
+		t.Fatalf("endTUI = %v, want the refusal and status 1", got)
+	}
+	_, _ = fmt.Fprintln(&stderr, "kirsch:", got)
+	want := `kirsch: read-only: hook "endhook" (session_end) failed: exit status 3. Patches and commands were refused from then on; read tools still worked.
+kirsch: hook "endhook" (session_end) failed: exit status 3: denied
 kirsch: hook "startgate" (session_start) failed: exit status 4: nope
 kirsch: new session refused by hook "startgate": exit status 4
 `

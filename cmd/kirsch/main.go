@@ -527,8 +527,9 @@ type endApp interface {
 	RootContext() context.Context
 	BeginWarningCapture()
 	CapturedWarnings() []string
-	// UndeliveredNewLines are the /new's warning lines and read-only state from before
-	// the capture began, which the capture does not hold; read after BeginWarningCapture.
+	// UndeliveredNewLines are the /new's warning lines from before the capture began and
+	// its read-only state (once, whenever it came), which the capture does not hold; read
+	// after BeginWarningCapture.
 	UndeliveredNewLines() []app.NewLine
 	BeginEnd()
 	// Refused is the app's refused-session latch, read after BeginEnd, when it can no
@@ -630,10 +631,13 @@ func endReason(final tea.Model, runErr error) string {
 // A refused /new's own notice lines (tui.Model.RefusedNotices, read from final) are
 // printed first, before the capture's lines. When a quit stopped the program before
 // it handled a /new's result (tui.Model.NewSessionPending), the warning lines that
-// /new produced before the capture began (App.UndeliveredNewLines, which holds the
-// read-only notice too, once, when that /new entered the state) are printed after
-// those and before the capture's lines. The three lists are disjoint, so no line is
-// printed twice on any path, and each is in the order produced.
+// /new produced before the capture began, and the read-only notice, once, when that
+// /new entered or carried the state, whether before or after the capture began
+// (App.UndeliveredNewLines; the capture keeps notice text only, never the state), are
+// printed after those and before the capture's lines. The three lists are disjoint,
+// so no line is printed twice on any path, and each is in the order produced; the
+// read-only notice sits with the first list even when it came after some of the
+// capture's lines.
 //
 // A hook the quit cut off warns nothing. The lines come from the exit capture
 // (App.CapturedWarnings), which started at the quit, so they are printed on the
@@ -677,8 +681,11 @@ func endTUI(a endApp, final tea.Model, runErr error, stderr io.Writer, sigs exit
 	// to a hand-over nobody applied (review 5-p W-2). Print them, before the
 	// capture's lines, which came later. The model says the message was never
 	// handled; when it was, the transcript showed them or RefusedNotices printed
-	// them above, and printing here would show a line twice. A line produced after
-	// the capture began is in the capture only, so no line is in both lists.
+	// them above, and printing here would show a line twice. A warning line produced
+	// after the capture began is in the capture only, so none is in both lists. The
+	// read-only state is the exception to "later is in the capture": the capture
+	// holds notice text, never the state, so UndeliveredNewLines returns it, once,
+	// whenever it came (review 7-p W-a).
 	if p, ok := final.(interface{ NewSessionPending() bool }); ok && p.NewSessionPending() {
 		for _, l := range a.UndeliveredNewLines() {
 			if l.ReadOnly != nil {
@@ -910,12 +917,13 @@ func loadStartConfig(ws *workspace.Workspace, home string) (config.Config, []con
 // config that Load ignored whole (warnings, see projectIgnoredNotices), then the
 // trust notices, then the limit warnings Load gave (a value out of range or of
 // the wrong type, see limitIgnoredNotices), then one for each refused policy.deny
-// entry (denyRefusedNotices) and one for each project policy.deny dropped whole for
-// its type (denyListIgnoredNotices), then the warnings of
+// entry (denyRefusedNotices), one for each project policy.deny dropped whole for
+// its type (denyListIgnoredNotices) and one for each project [[hooks]] list refused
+// whole (hookListIgnoredNotices), then the warnings of
 // cfg.ResolveLimits, which it calls with the trust state before the App copies
-// cfg. It also resolves the hook list with cfg.ResolveHooks(false), so the App
-// runs the global file's hooks and none of the project's (m85-d4; the trust state
-// is m85-d7's). run and the start-up tests share it: the order here is the order of
+// cfg. It also resolves the hook list with cfg.ResolveHooks(st.Trusted), so the App
+// runs the global file's hooks, and the project's only when the project is trusted
+// (m85-d7). run and the start-up tests share it: the order here is the order of
 // a real start.
 //
 // An adjust function, when one is given, runs on cfg after the limits are
@@ -935,6 +943,10 @@ func buildApp(ws *workspace.Workspace, cfg *config.Config, warnings []config.War
 	// A project policy.deny of the wrong type is dropped whole, which fails open for
 	// every entry in it; it is shown too (operator decision 2026-12-16).
 	notices = append(notices, denyListIgnoredNotices(warnings)...)
+	// A project [[hooks]] list Load refused whole is dropped, so no hook of it runs
+	// and the not-trusted notice does not count it; it is shown too (m85-d1 review 2,
+	// W2).
+	notices = append(notices, hookListIgnoredNotices(warnings)...)
 	// The tunable limits are resolved with the real trust state, before the App
 	// copies cfg: a project value that loosens a limit applies only when st.Trusted
 	// (Load left cfg with none of them). Their warnings (a value not applied, a pair
@@ -942,16 +954,13 @@ func buildApp(ws *workspace.Workspace, cfg *config.Config, warnings []config.War
 	for _, w := range cfg.ResolveLimits(st.Trusted) {
 		notices = append(notices, visible(w.String()))
 	}
-	// Hooks (m85-d4): the effective list the App runs is cfg.Hooks, which app.New
-	// copies. Only the global file's hooks are applied, so the call passes trusted =
-	// false whatever st.Trusted says; Load already did the same, and calling it here
-	// makes that the decision of this function, beside ResolveLimits. Its warning
-	// (a project file's hooks not applied) is not shown yet.
-	// Seam (m85-d7): pass st.Trusted, once `kirsch trust` records the covered bytes
-	// of the project's hooks and the start notice is built from this warning. The
-	// /hooks view lists hooks through App.HookViews, which reads HookEntries(false)
-	// for the same reason; it takes the trust state in the same change.
-	_ = cfg.ResolveHooks(false)
+	// Hooks (amendment 122): the effective list the App runs is cfg.Hooks, which
+	// app.New copies. The global file's hooks always run; the project file's run only
+	// when st.Trusted, the same trusted-bytes check that gates the allow entries. The
+	// hooks were parsed from cfg.ProjectConfigData, the bytes the check covers. The
+	// warning of the untrusted pass is dropped: the not-trusted notice above already
+	// names the hook count. The /hooks view reads the result (App.HookViews).
+	_ = cfg.ResolveHooks(st.Trusted)
 	for _, f := range adjust {
 		f(cfg)
 	}
@@ -1068,6 +1077,13 @@ type startApp interface {
 // them never does, and without this only the refusal line would be seen. With the
 // error main prints, a refused start and a refused /new then both show the failed
 // hook's own warning, then the refusal.
+//
+// A signal prints no warning lines at all, not even those of a hook that failed on
+// its own before the signal arrived: the signal check returns before the lines are
+// written, so the exit shows only the signal's status. The user asked to stop, the
+// hooks that remain are cut and warn nothing, and a partial list would suggest the
+// start had run its hooks to the end. This is the restrictive choice (no output the
+// user did not wait for); the lines are collected and dropped, never written.
 func startSessionHooks(a startApp, status io.Writer, sigs exitSignals) error {
 	if !a.HasSessionStartHook() {
 		return nil
