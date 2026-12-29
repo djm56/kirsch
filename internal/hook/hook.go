@@ -18,7 +18,9 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -49,12 +51,17 @@ const (
 	// was missing.
 	FailStart Failure = "start"
 	// FailExit means the hook exited non-zero, or was ended by a signal that
-	// neither the timeout nor the caller's context sent.
+	// neither the timeout nor the caller's context sent. A hook that exited on
+	// its own is FailExit even when the deadline or the context ended while Run
+	// was still draining its pipes.
 	FailExit Failure = "exit"
-	// FailTimeout means Spec.Timeout expired and the process group was killed.
+	// FailTimeout means Spec.Timeout expired before the hook ended, and the
+	// process group was killed. It is also reported, with no kill, when the
+	// deadline had already passed before the process could be started.
 	FailTimeout Failure = "timeout"
-	// FailCancelled means the caller's context ended the run, and the process
-	// group was killed.
+	// FailCancelled means the caller's context ended the run before the hook
+	// ended, and the process group was killed. It is also reported, with no kill,
+	// when the context was already done before the process could be started.
 	FailCancelled Failure = "cancelled"
 	// FailOutput is set by a caller that reads stdout when Result.StdoutTruncated
 	// is true.
@@ -135,9 +142,15 @@ type Result struct {
 //
 // A hook that exits 0 but leaves a background child holding its output pipes
 // is a clean run: the wait on those pipes is cut at 500 ms and what was read is
-// kept. A descendant that outlives a clean exit is not killed, because the
-// leader has been reaped and its process group id could by then belong to
-// something else.
+// kept. A descendant that outlives a clean exit is not killed: D6 asks for the
+// group kill only when the run expires or is cancelled, and by then the hook has
+// ended on its own.
+//
+// A run is graded FailTimeout or FailCancelled only when the group kill was
+// actually sent. os/exec can take the context result while it drains pipes
+// after the hook has already exited; the hook's own exit then decides the grade.
+// The kill can in principle land just after os/exec reaps the leader, a window
+// of microseconds; a kill that finds the group gone counts as not sent.
 //
 // The hook runs with the user's privileges; the argv comes from the user's own
 // config, or from a project config only after the user trusted it.
@@ -177,7 +190,17 @@ func Run(ctx context.Context, spec Spec, in Input) Result {
 	if err := configureGroup(cmd); err != nil {
 		return failedStart(res, err)
 	}
-	cmd.Cancel = func() error { return killGroup(cmd) }
+	// killed records that Cancel really sent the group kill. runCtx.Err() alone
+	// cannot say so: it can turn non-nil while Wait drains pipes after the hook
+	// exited by itself, and Cancel never runs then.
+	var killed atomic.Bool
+	cmd.Cancel = func() error {
+		err := killGroup(cmd)
+		if err == nil {
+			killed.Store(true)
+		}
+		return err
+	}
 	cmd.WaitDelay = waitDelay
 
 	began := time.Now()
@@ -192,11 +215,12 @@ func Run(ctx context.Context, spec Spec, in Input) Result {
 	res.Stderr, res.StderrTruncated = stderr.snapshot()
 
 	switch {
-	case runCtx.Err() != nil:
-		// The deadline or the caller ended the run. The caller's context wins when
-		// both are done, so a shutdown is never reported as a slow hook. A hook
-		// that finished at the very instant of the deadline is reported as failed,
-		// which errs toward the stricter reading.
+	case killed.Load() || (startErr != nil && runCtx.Err() != nil):
+		// The kill was sent, or the context was done before the process could
+		// start (os/exec then refuses to start it and never calls Cancel). The
+		// caller's context wins when both are done, so a shutdown is never
+		// reported as a slow hook. Cancel's own error does not matter here: a
+		// sent kill is the cause of the end whatever Wait returned.
 		if ctx.Err() != nil {
 			res.Failure, res.Err = FailCancelled, ctx.Err()
 		} else {
@@ -226,6 +250,8 @@ func (s Spec) validate() error {
 		return errors.New("hook: argv is empty")
 	case s.Dir == "":
 		return errors.New("hook: no working directory")
+	case !filepath.IsAbs(s.Dir):
+		return fmt.Errorf("hook: working directory %q is not absolute", s.Dir)
 	case s.Timeout <= 0:
 		return fmt.Errorf("hook: timeout %v must be above zero", s.Timeout)
 	}

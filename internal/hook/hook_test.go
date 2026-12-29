@@ -14,7 +14,9 @@ import (
 )
 
 // moduleRoot walks up from the test's working directory to the directory that
-// holds go.mod, where testdata/hooks lives.
+// holds go.mod, where testdata/hooks lives. It deliberately copies the helper in
+// internal/config/key_coverage_test.go, because helpers in a _test file cannot
+// be imported from another package.
 func moduleRoot(t *testing.T) string {
 	t.Helper()
 	dir, err := os.Getwd()
@@ -221,6 +223,11 @@ func TestRunStartErrors(t *testing.T) {
 			wantText: "no working directory",
 		},
 		{
+			name:     "relative directory",
+			spec:     Spec{Argv: []string{"printf", "x"}, Dir: "relative/dir", Timeout: time.Second},
+			wantText: "not absolute",
+		},
+		{
 			name:     "no timeout",
 			spec:     Spec{Argv: []string{"printf", "x"}, Dir: dir},
 			wantText: "must be above zero",
@@ -302,9 +309,11 @@ func TestRunEnvironment(t *testing.T) {
 // TestRunNilEnvironIsEmpty pins that a Spec with no Environ does not fall back
 // to the process environment.
 func TestRunNilEnvironIsEmpty(t *testing.T) {
-	t.Setenv("KIRSCH_TEST_HOOK_CANARY", "present")
+	// The canary's name must fit no ScrubEnv rule (not KIRSCH_, no secret-like
+	// word), or the scrub would hide a fallback to os.Environ() placed before it.
+	t.Setenv("HOOKTEST_CANARY", "present")
 	res := Run(context.Background(), Spec{
-		Argv:    []string{"sh", "-c", "printf %s \"${KIRSCH_TEST_HOOK_CANARY-unset}\""},
+		Argv:    []string{"sh", "-c", "printf %s \"${HOOKTEST_CANARY-unset}\""},
 		Dir:     t.TempDir(),
 		Timeout: 10 * time.Second,
 	}, Input{})
@@ -429,6 +438,34 @@ func TestRunCancelKillsProcessGroup(t *testing.T) {
 	waitPastMarkerDelay(began)
 	if exists(marker) {
 		t.Error("the background child outlived the cancel and wrote its marker")
+	}
+}
+
+// TestRunExitedHookIsNotGradedByDrainTimeout pins that a deadline ending inside
+// the wait for pipes, after the hook has exited on its own, does not turn its
+// own result into a timeout. orphan.sh exits at once and leaves a child holding
+// the pipes for 2 s; the 150 ms timeout ends well inside the 500 ms drain, so
+// Cancel never runs.
+func TestRunExitedHookIsNotGradedByDrainTimeout(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name         string
+		args         []string
+		wantFailure  Failure
+		wantExitCode int
+	}{
+		{"exit 0", nil, FailNone, 0},
+		{"exit 4", []string{"4"}, FailExit, 4},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			res := Run(context.Background(),
+				spec(t, t.TempDir(), 150*time.Millisecond, "orphan.sh", tc.args...), Input{})
+			if res.Failure != tc.wantFailure || res.ExitCode != tc.wantExitCode {
+				t.Fatalf("run = %+v, want failure %q and exit code %d", res, tc.wantFailure, tc.wantExitCode)
+			}
+		})
 	}
 }
 

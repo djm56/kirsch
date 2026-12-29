@@ -18,9 +18,13 @@ func configureGroup(cmd *exec.Cmd) error {
 }
 
 // killGroup sends SIGKILL to the hook's process group (D6, H14: no
-// terminate-first grace). It is the cmd.Cancel function, so os/exec calls it
-// while the leader is still unreaped and its pid cannot yet have been reused. A
-// group that is already gone is os.ErrProcessDone, which Wait ignores.
+// terminate-first grace). It is the cmd.Cancel function. os/exec normally calls
+// it while the leader is still unreaped, but does not promise that: if the
+// context ends just as the leader is reaped, Cancel can run a moment after it.
+// The window is tiny, and the group id stays reserved while any member of the
+// group is alive, so a kill then either reaches a survivor of our own group or
+// finds nothing. A group that is already gone is os.ErrProcessDone, which Wait
+// ignores.
 func killGroup(cmd *exec.Cmd) error {
 	if cmd.Process == nil {
 		return os.ErrProcessDone
