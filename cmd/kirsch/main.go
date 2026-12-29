@@ -527,8 +527,9 @@ type endApp interface {
 	RootContext() context.Context
 	BeginWarningCapture()
 	CapturedWarnings() []string
-	// UndeliveredNewLines are the /new's warning lines and read-only state from before
-	// the capture began, which the capture does not hold; read after BeginWarningCapture.
+	// UndeliveredNewLines are the /new's warning lines from before the capture began and
+	// its read-only state (once, whenever it came), which the capture does not hold; read
+	// after BeginWarningCapture.
 	UndeliveredNewLines() []app.NewLine
 	BeginEnd()
 	// Refused is the app's refused-session latch, read after BeginEnd, when it can no
@@ -630,10 +631,13 @@ func endReason(final tea.Model, runErr error) string {
 // A refused /new's own notice lines (tui.Model.RefusedNotices, read from final) are
 // printed first, before the capture's lines. When a quit stopped the program before
 // it handled a /new's result (tui.Model.NewSessionPending), the warning lines that
-// /new produced before the capture began (App.UndeliveredNewLines, which holds the
-// read-only notice too, once, when that /new entered the state) are printed after
-// those and before the capture's lines. The three lists are disjoint, so no line is
-// printed twice on any path, and each is in the order produced.
+// /new produced before the capture began, and the read-only notice, once, when that
+// /new entered or carried the state, whether before or after the capture began
+// (App.UndeliveredNewLines; the capture keeps notice text only, never the state), are
+// printed after those and before the capture's lines. The three lists are disjoint,
+// so no line is printed twice on any path, and each is in the order produced; the
+// read-only notice sits with the first list even when it came after some of the
+// capture's lines.
 //
 // A hook the quit cut off warns nothing. The lines come from the exit capture
 // (App.CapturedWarnings), which started at the quit, so they are printed on the
@@ -677,8 +681,11 @@ func endTUI(a endApp, final tea.Model, runErr error, stderr io.Writer, sigs exit
 	// to a hand-over nobody applied (review 5-p W-2). Print them, before the
 	// capture's lines, which came later. The model says the message was never
 	// handled; when it was, the transcript showed them or RefusedNotices printed
-	// them above, and printing here would show a line twice. A line produced after
-	// the capture began is in the capture only, so no line is in both lists.
+	// them above, and printing here would show a line twice. A warning line produced
+	// after the capture began is in the capture only, so none is in both lists. The
+	// read-only state is the exception to "later is in the capture": the capture
+	// holds notice text, never the state, so UndeliveredNewLines returns it, once,
+	// whenever it came (review 7-p W-a).
 	if p, ok := final.(interface{ NewSessionPending() bool }); ok && p.NewSessionPending() {
 		for _, l := range a.UndeliveredNewLines() {
 			if l.ReadOnly != nil {
@@ -1068,6 +1075,13 @@ type startApp interface {
 // them never does, and without this only the refusal line would be seen. With the
 // error main prints, a refused start and a refused /new then both show the failed
 // hook's own warning, then the refusal.
+//
+// A signal prints no warning lines at all, not even those of a hook that failed on
+// its own before the signal arrived: the signal check returns before the lines are
+// written, so the exit shows only the signal's status. The user asked to stop, the
+// hooks that remain are cut and warn nothing, and a partial list would suggest the
+// start had run its hooks to the end. This is the restrictive choice (no output the
+// user did not wait for); the lines are collected and dropped, never written.
 func startSessionHooks(a startApp, status io.Writer, sigs exitSignals) error {
 	if !a.HasSessionStartHook() {
 		return nil
