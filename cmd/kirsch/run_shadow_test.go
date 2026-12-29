@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
@@ -15,6 +16,7 @@ import (
 	"github.com/djm56/kirsch/internal/config"
 	"github.com/djm56/kirsch/internal/event"
 	"github.com/djm56/kirsch/internal/telemetry"
+	"github.com/djm56/kirsch/internal/workspace"
 )
 
 // Unit tests of `kirsch run --shadow` (m8-d4 step D, design note section 11.4): the
@@ -539,6 +541,46 @@ func TestShadowObserverCollectsProposalsAndRefusals(t *testing.T) {
 	}
 	if !strings.Contains(progress.String(), "kirsch: patch proposed #1: a.go\n") || !strings.Contains(progress.String(), "kirsch: patch proposed #2: b.go\n") {
 		t.Errorf("progress = %q", progress.String())
+	}
+}
+
+// TestShadowStartCheckEmptyWorkspaceRoot (review 7-c, S2) pins the split in
+// shadowStartCheck between the workspace, which is always checked, and the two git
+// directories, which are skipped when "" (not a repository). A workspace with an empty
+// canonical root is an error that refuses the start, not a skip; a folder that is not
+// a repository, with a real root and every path outside it, starts.
+func TestShadowStartCheckEmptyWorkspaceRoot(t *testing.T) {
+	cases := []struct {
+		name    string
+		root    func(t *testing.T) string
+		wantErr bool
+	}{
+		{"empty root", func(*testing.T) string { return "" }, true},
+		{"root that does not exist", func(t *testing.T) string { return filepath.Join(t.TempDir(), "gone") }, true},
+		{"control: a real root, not a repository", func(t *testing.T) string { return t.TempDir() }, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			isolatedEnv(t)
+			home, err := os.UserHomeDir()
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg := config.Defaults()
+			cfg.Session.StorageDir = filepath.Join(t.TempDir(), "state")
+			root := tc.root(t)
+			ws := &workspace.Workspace{Root: root, CanonicalRoot: root, IsGit: false}
+			err = shadowStartCheck(ws, cfg, home)
+			switch {
+			case tc.wantErr && err == nil:
+				t.Error("shadowStartCheck passed, want a refusal")
+			case tc.wantErr && !strings.Contains(err.Error(), "lies inside the workspace: stat "):
+				// The message names the workspace as the place it could not judge.
+				t.Errorf("error = %v, want one saying it cannot tell whether the path lies inside the workspace", err)
+			case !tc.wantErr && err != nil:
+				t.Errorf("shadowStartCheck = %v, want nil", err)
+			}
+		})
 	}
 }
 

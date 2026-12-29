@@ -77,9 +77,15 @@ type Receipt struct {
 	Overlaps []int
 }
 
+// PatchNotProposedLead begins the text of every patch a shadow run did not
+// propose, so a program can match it. internal/app builds its ProposeError
+// messages with it and ShadowApplyPatch trims it off the reason it reports to the
+// approver (review 7-c, S3); one constant keeps the two from drifting apart.
+const PatchNotProposedLead = "patch not proposed: "
+
 // ProposeError is the error a Proposer returns when it refuses or fails to
 // record a patch and wants the model told in fixed words. Message is the whole
-// text the model reads, including its "patch not proposed" prefix.
+// text the model reads, including its PatchNotProposedLead prefix.
 type ProposeError struct {
 	Kind    Kind
 	Message string
@@ -172,7 +178,7 @@ func (t *ShadowApplyPatch) Invoke(ctx context.Context, raw json.RawMessage) Resu
 	// behind it (review 5c, S2). Propose checks the caps again after approval. A stop
 	// by a cap, here or there, is reported as a refusal (review 5d, W2).
 	if t.Proposer == nil {
-		return Fail(KindInternal, "patch not proposed: no proposal recorder is set")
+		return Fail(KindInternal, PatchNotProposedLead+"no proposal recorder is set")
 	}
 	proposal := t.buildProposal(in, changes, resolved, val)
 	if err := t.Proposer.CheckProposal(ctx, proposal); err != nil {
@@ -194,7 +200,7 @@ func (t *ShadowApplyPatch) Invoke(ctx context.Context, raw json.RawMessage) Resu
 	// Step 6: a turn cancelled, or an App closing, while approval was decided
 	// records nothing.
 	if ctx.Err() != nil {
-		return Fail(KindCancelled, "patch not proposed: the turn was cancelled before it was recorded")
+		return Fail(KindCancelled, PatchNotProposedLead+"the turn was cancelled before it was recorded")
 	}
 
 	// Step 7: record the proposal. An error means nothing was recorded.
@@ -282,7 +288,7 @@ func moveTexts(changes []patch.FileChange, moves []patch.HunkMove) []string {
 func (t *ShadowApplyPatch) proposeFailure(ctx context.Context, err error) Result {
 	var pe *ProposeError
 	if errors.As(err, &pe) && pe.Cap {
-		refused(t.Approver, "patch", strings.TrimPrefix(pe.Message, "patch not proposed: "))
+		refused(t.Approver, "patch", strings.TrimPrefix(pe.Message, PatchNotProposedLead))
 	}
 	return proposeFailure(ctx, err)
 }
@@ -296,9 +302,9 @@ func proposeFailure(ctx context.Context, err error) Result {
 		return Fail(pe.Kind, "%s", pe.Message)
 	}
 	if ctx.Err() != nil {
-		return Fail(KindCancelled, "patch not proposed: the turn was cancelled before it was recorded")
+		return Fail(KindCancelled, PatchNotProposedLead+"the turn was cancelled before it was recorded")
 	}
-	return Fail(KindInternal, "patch not proposed: could not record it: %v", err)
+	return Fail(KindInternal, PatchNotProposedLead+"could not record it: %v", err)
 }
 
 // proposedMessage is the success text the model reads. Its prefix, "patch

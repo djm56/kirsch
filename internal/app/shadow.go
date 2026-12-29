@@ -215,25 +215,25 @@ func (a *App) ProposedCount() int { return int(a.shadow.proposed.Load()) }
 func (a *App) UnconfirmedProposals() int { return int(a.shadow.unconfirmed.Load()) }
 
 // The fixed texts of a patch that was not proposed (design note section 3.4). Each
-// begins "patch not proposed:" so a program can match them.
+// begins with tool.PatchNotProposedLead so a program can match them.
 func diffTooLargeMessage() string {
-	return fmt.Sprintf("patch not proposed: the diff is over %d KiB, which a proposal records in full; send smaller patches",
+	return fmt.Sprintf(tool.PatchNotProposedLead+"the diff is over %d KiB, which a proposal records in full; send smaller patches",
 		session.MaxProposedDiffBytes>>10)
 }
 
 func tooManyProposalsMessage() string {
-	return fmt.Sprintf("patch not proposed: this run holds the most proposals it records (%d)", session.MaxProposals)
+	return fmt.Sprintf(tool.PatchNotProposedLead+"this run holds the most proposals it records (%d)", session.MaxProposals)
 }
 
 func tooMuchDiffMessage() string {
-	return fmt.Sprintf("patch not proposed: this run holds the most diff text it records (%d MiB)", session.MaxProposedTotalBytes>>20)
+	return fmt.Sprintf(tool.PatchNotProposedLead+"this run holds the most diff text it records (%d MiB)", session.MaxProposedTotalBytes>>20)
 }
 
 // metaTooLargeMessage is for a patch whose fields other than the diff text (the
 // description, the paths, the file list) take more than session.MaxProposalMetaBytes
 // of JSON. It names what the model can shorten (amended in step C, review 5b-p, W1).
 func metaTooLargeMessage() string {
-	return fmt.Sprintf("patch not proposed: the description and file list of this patch take more than %d KiB to record; "+
+	return fmt.Sprintf(tool.PatchNotProposedLead+"the description and file list of this patch take more than %d KiB to record; "+
 		"shorten the description, use shorter paths or send fewer files in one patch", session.MaxProposalMetaBytes>>10)
 }
 
@@ -242,7 +242,7 @@ func metaTooLargeMessage() string {
 func notRecorded(err error) *tool.ProposeError {
 	return &tool.ProposeError{
 		Kind:    tool.KindInternal,
-		Message: fmt.Sprintf("patch not proposed: could not record it: %v", err),
+		Message: fmt.Sprintf(tool.PatchNotProposedLead+"could not record it: %v", err),
 	}
 }
 
@@ -319,7 +319,7 @@ func storeConsumedNumber(err error) bool {
 // the stream line, and the provider's call id when the executor set it.
 func (a *App) Propose(ctx context.Context, p tool.Proposal) (tool.Receipt, error) {
 	if !a.shadow.on.Load() {
-		return tool.Receipt{}, &tool.ProposeError{Kind: tool.KindInternal, Message: "patch not proposed: this is not a shadow run"}
+		return tool.Receipt{}, &tool.ProposeError{Kind: tool.KindInternal, Message: tool.PatchNotProposedLead + "this is not a shadow run"}
 	}
 	st := &a.shadow
 	st.mu.Lock()
@@ -427,7 +427,7 @@ func proposalLine(n int, p tool.Proposal, overlaps []int, call string) session.P
 // It returns a *tool.ProposeError, or nil.
 func (a *App) CheckProposal(ctx context.Context, p tool.Proposal) error {
 	if !a.shadow.on.Load() {
-		return &tool.ProposeError{Kind: tool.KindInternal, Message: "patch not proposed: this is not a shadow run"}
+		return &tool.ProposeError{Kind: tool.KindInternal, Message: tool.PatchNotProposedLead + "this is not a shadow run"}
 	}
 	st := &a.shadow
 	st.mu.Lock()

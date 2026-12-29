@@ -151,7 +151,9 @@ type proposalState struct {
 // not on disk must not be reported as proposed. It returns ErrInvalidProposal for
 // input that breaks a rule of validateProposal, or whose number is not above the
 // last one this Store wrote (ErrProposalTooLarge too, when the diff is over
-// MaxProposedDiffBytes); ErrProposalTooLarge for other fields over
+// MaxProposedDiffBytes), and for a proposal whose fields other than the diff cannot
+// be measured (ProposalMetaBytes fails to marshal them: the "cannot measure" case);
+// ErrProposalTooLarge for other fields over
 // MaxProposalMetaBytes; ErrProposalLimit when MaxProposals or MaxProposedTotalBytes is reached;
 // ErrClosed for a closed store; and the flush error otherwise. On an error before
 // the flush nothing was written; after ErrClosed or a flush error the line may

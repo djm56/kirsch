@@ -134,15 +134,25 @@ func pinDirs(t *testing.T, roots ...string) {
 // store (workspace.RepoEnvVars; git lets GIT_DIR and the rest win over -C, so one
 // inherited from the caller would make a setup call, or a hooksPath write, act on
 // the wrong repository), and with the machine's global and system git config
-// switched off, as internal/app's checkpoint helpers do.
+// switched off, as internal/app's checkpoint helpers do. It also drops the variables
+// that move where `git config` writes or add config to every call (GIT_CONFIG,
+// GIT_CONFIG_PARAMETERS, GIT_CONFIG_COUNT and the GIT_CONFIG_KEY_n / GIT_CONFIG_VALUE_n
+// pairs) and the one that changes what a new repository is seeded with
+// (GIT_TEMPLATE_DIR), so a setup call cannot write outside its own repository.
 func gitEnvFor() []string {
-	drop := map[string]bool{}
+	drop := map[string]bool{
+		"GIT_CONFIG":            true,
+		"GIT_CONFIG_PARAMETERS": true,
+		"GIT_CONFIG_COUNT":      true,
+		"GIT_TEMPLATE_DIR":      true,
+	}
 	for _, name := range workspace.RepoEnvVars() {
 		drop[name] = true
 	}
 	env := make([]string, 0, len(os.Environ())+2)
 	for _, kv := range os.Environ() {
-		if name, _, _ := strings.Cut(kv, "="); drop[name] {
+		name, _, _ := strings.Cut(kv, "=")
+		if drop[name] || strings.HasPrefix(name, "GIT_CONFIG_KEY_") || strings.HasPrefix(name, "GIT_CONFIG_VALUE_") {
 			continue
 		}
 		env = append(env, kv)
@@ -183,6 +193,13 @@ func TestGitInIgnoresRepositoryEnvironment(t *testing.T) {
 
 	t.Setenv("GIT_DIR", filepath.Join(decoy, ".git"))
 	t.Setenv("GIT_WORK_TREE", decoy)
+	// Review 7-c, W1: GIT_CONFIG makes a plain `git config` write to an outside file,
+	// and GIT_CONFIG_COUNT with its KEY/VALUE pair adds config to every call.
+	outside := filepath.Join(t.TempDir(), "outside-config")
+	t.Setenv("GIT_CONFIG", outside)
+	t.Setenv("GIT_CONFIG_COUNT", "1")
+	t.Setenv("GIT_CONFIG_KEY_0", "kirsch.injected")
+	t.Setenv("GIT_CONFIG_VALUE_0", "leaked")
 	gitIn(t, target, "config", "kirsch.canary", "yes")
 
 	after, err := os.ReadFile(decoyConfig) // #nosec G304 -- a path under a test temp dir
@@ -191,6 +208,12 @@ func TestGitInIgnoresRepositoryEnvironment(t *testing.T) {
 	}
 	if !bytes.Equal(before, after) {
 		t.Errorf("gitIn followed GIT_DIR and wrote the decoy repository's config:\n%s", after)
+	}
+	if _, err := os.Stat(outside); err == nil {
+		t.Errorf("gitIn followed GIT_CONFIG and wrote %s", outside)
+	}
+	if list := gitIn(t, target, "config", "--list"); strings.Contains(list, "kirsch.injected") {
+		t.Errorf("gitIn passed GIT_CONFIG_COUNT config through to git:\n%s", list)
 	}
 	got := strings.TrimSpace(gitIn(t, target, "config", "--local", "kirsch.canary"))
 	if got != "yes" {
