@@ -1,6 +1,8 @@
 package tui
 
 import (
+	tea "github.com/charmbracelet/bubbletea"
+
 	"github.com/djm56/kirsch/internal/clipboard"
 	"github.com/djm56/kirsch/internal/event"
 )
@@ -285,10 +287,19 @@ type ManualCompactMsg struct {
 }
 
 // NewSessionDoneMsg reports the end of the NewSession callback that /new runs
-// in a tea.Cmd. Err is non-nil when no new session was started; the old one
-// is then still in place.
+// in a tea.Cmd. Err is non-nil when no new session was started, in which case the
+// old one is still in place, or when the app refused the new session it did
+// start because a `block` hook failed (an Err with SessionRefused() true; the
+// process then ends, milestone 8.5, D7).
+//
+// Msgs are the hook messages /new produced while it ran (a warning line, the
+// read-only notice, the context-added card), in the order produced. The app holds
+// them back and the /new command hands them over here, so they are shown after the
+// reset that clears the transcript, not wiped by it (D3, What the user sees after
+// /new). Nil with no hook configured.
 type NewSessionDoneMsg struct {
-	Err error
+	Err  error
+	Msgs []tea.Msg
 }
 
 // UndoPlanMsg is the answer to the UndoPlan callback that /undo runs in a

@@ -261,7 +261,7 @@ func TestContextAddedWritesNoLines(t *testing.T) {
 	}
 }
 
-// TestPatchProposedIsAListedLine (design note 11.2; named TestPatchProposedLineShape
+// TestPatchProposedIsAListedLine(design note 11.2; named TestPatchProposedLineShape
 // before step C): patch_proposed is a listed line type, and it, session_started
 // and session_ended write every field of the m8-d4 shape, `shadow` and `proposed`
 // included when false and zero. A nil slice is [], never null. The golden lines
@@ -346,6 +346,22 @@ func TestPatchProposedStreamDiffIsScrubbed(t *testing.T) {
 	streamSum := sha256.Sum256([]byte(streamDiff))
 	if hex.EncodeToString(streamSum[:]) == wantHash {
 		t.Error("the hash of the stream diff equals diff_sha256, so a consumer cannot tell the text was changed")
+	}
+}
+
+// TestReadOnlyLineCarriesSourceAndEvent: the read_only line of m85-d6 holds the
+// hook's name as source and the event it was handling, beside active and reason
+// (D12). This is the golden for that line.
+func TestReadOnlyLineCarriesSourceAndEvent(t *testing.T) {
+	w := &testWriter{}
+	f := New(w)
+	f.Send(event.ReadOnly{Active: true, Reason: "exit status 3", Source: "gate", Event: "patch_applied"})
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	want := `{"type":"read_only","seq":1,"data":{"active":true,"reason":"exit status 3","source":"gate","event":"patch_applied"}}` + "\n"
+	if got := w.out.String(); got != want {
+		t.Errorf("got  %s\nwant %s", got, want)
 	}
 }
 

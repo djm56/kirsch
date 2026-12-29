@@ -279,26 +279,32 @@ func TestProjectLoadersUseTheBytesThatWereTrusted(t *testing.T) {
 }
 
 // TestNotTrustedNoticeWording: entry point notTrustedNotice. Each count is
-// singular for one and plural otherwise, a zero count is left out, the list joins
-// with commas and "and", and no counts give no notice.
+// singular for one and plural otherwise, a zero count is left out, the list is in
+// the order allow entries, hooks, commands, agent profiles, joined with commas and
+// "and", and no counts give no notice.
 func TestNotTrustedNoticeWording(t *testing.T) {
 	const pre = "project files not trusted: run kirsch trust to use "
 	const post = " from .kirsch"
 	for _, tc := range []struct {
-		allow, cmds, profiles int
-		want                  string
+		allow, hooks, cmds, profiles int
+		want                         string
 	}{
-		{2, 3, 1, pre + "2 allow entries, 3 commands and 1 agent profile" + post},
-		{1, 1, 2, pre + "1 allow entry, 1 command and 2 agent profiles" + post},
-		{0, 3, 1, pre + "3 commands and 1 agent profile" + post},
-		{1, 0, 1, pre + "1 allow entry and 1 agent profile" + post},
-		{2, 0, 0, pre + "2 allow entries" + post},
-		{0, 1, 0, pre + "1 command" + post},
-		{0, 0, 4, pre + "4 agent profiles" + post},
-		{0, 0, 0, ""},
+		{2, 0, 3, 1, pre + "2 allow entries, 3 commands and 1 agent profile" + post},
+		{1, 0, 1, 2, pre + "1 allow entry, 1 command and 2 agent profiles" + post},
+		{0, 0, 3, 1, pre + "3 commands and 1 agent profile" + post},
+		{1, 0, 0, 1, pre + "1 allow entry and 1 agent profile" + post},
+		{2, 0, 0, 0, pre + "2 allow entries" + post},
+		{0, 0, 1, 0, pre + "1 command" + post},
+		{0, 0, 0, 4, pre + "4 agent profiles" + post},
+		{2, 1, 3, 0, pre + "2 allow entries, 1 hook and 3 commands" + post},
+		{1, 2, 1, 1, pre + "1 allow entry, 2 hooks, 1 command and 1 agent profile" + post},
+		{0, 1, 0, 0, pre + "1 hook" + post},
+		{0, 2, 0, 0, pre + "2 hooks" + post},
+		{0, 3, 0, 1, pre + "3 hooks and 1 agent profile" + post},
+		{0, 0, 0, 0, ""},
 	} {
-		if got := notTrustedNotice(tc.allow, tc.cmds, tc.profiles); got != tc.want {
-			t.Errorf("notTrustedNotice(%d, %d, %d) = %q, want %q", tc.allow, tc.cmds, tc.profiles, got, tc.want)
+		if got := notTrustedNotice(tc.allow, tc.hooks, tc.cmds, tc.profiles); got != tc.want {
+			t.Errorf("notTrustedNotice(%d, %d, %d, %d) = %q, want %q", tc.allow, tc.hooks, tc.cmds, tc.profiles, got, tc.want)
 		}
 	}
 }

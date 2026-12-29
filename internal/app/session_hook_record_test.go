@@ -68,9 +68,10 @@ func requireResumeOpens(t *testing.T, e *compactionEnv, wantID string) {
 	}
 }
 
-// TestResumeAfterBlockedStartOpensLastRealSession is deferred to m85-d5 and
-// m85-d6, which build the blocked start and the refused /new that it needs; the
-// plan's Test plan row "Session file kept (C2, N4)" names it. The resume half is
+// The resume after a blocked start and after a refused /new is covered by
+// TestResumeAfterBlockedStartOpensLastRealSession (hooks_failure_test.go) and
+// TestResumeAfterRefusedNewSessionOpensLastRealSession (hooks_new_test.go); the
+// plan's Test plan row "Session file kept (C2, N4)" names them. The resume half is
 // covered here by requireResumeOpens in the tests below.
 
 // TestAbandonKeepsFileWithHookRanAndRestoresIndex: a /new session that holds

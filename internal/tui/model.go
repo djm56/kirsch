@@ -327,6 +327,21 @@ type Model struct {
 	// it is the unknown-command hint, so a session with no hooks reads as it did
 	// before hooks existed (H18). cmd/kirsch sets it only when a hook is configured.
 	Hooks func() HooksInfo
+	// ReadOnlyState reports the app's read-only latch (milestone 8.5, D7): the hook,
+	// the event and the reason of the failure that put the process in read-only
+	// state, and whether it is set. It is a read of App state and starts nothing, so
+	// the status bar calls it on every render and /hooks when it opens: the segment
+	// is computed from it, not stored from an event, so a cleared transcript or a
+	// dropped message cannot hide it. Nil means no hook is configured and the state
+	// is never read-only.
+	ReadOnlyState func() (hook, event, reason string, ok bool)
+	// TakeNewSessionMsgs returns the hook messages the last /new produced and clears
+	// them (milestone 8.5, D3, What the user sees after /new). The /new command's
+	// tea.Cmd calls it right after NewSession returns, on the same goroutine, and
+	// returns what it got in NewSessionDoneMsg.Msgs, so the messages are shown after
+	// the reset and not wiped by it. Nil means no hook is configured: Msgs is then
+	// always nil and /new reads as it did before hooks existed.
+	TakeNewSessionMsgs func() []tea.Msg
 
 	projectTypes []string
 	toolCards    map[int64]ItemID // app-side tool id → transcript card
@@ -368,6 +383,10 @@ type Model struct {
 	// hookAct is the running hook the status bar names, nil when none is (m85-d4).
 	quitReason string
 	hookAct    *hookActivity
+	// refusedNotices are the notice lines a refused /new handed over (build B, review
+	// 5 W-1), kept for the exit tail: the program quits at once, so the transcript
+	// they were applied to is never seen. Set only on that path; see RefusedNotices.
+	refusedNotices []string
 
 	pendingDiffSeq int // sequence number for /diff requests; ignored if stale. Only ever increases.
 	// pendingModelSeq is the sequence number of the latest /model discovery; a
@@ -402,6 +421,11 @@ type Model struct {
 	// has been appended in this session (ui-spec §7.5). resetForNewSession
 	// clears it along with the transcript that held the notice.
 	unknownModelNoticeShown bool
+
+	// readOnlyNoticeShown is set when the read-only notice has been appended to this
+	// transcript, so an event.ReadOnly that arrives again adds none: one notice per
+	// transcript (D7). resetForNewSession clears it with the transcript.
+	readOnlyNoticeShown bool
 }
 
 // itemRow records where an item landed in the flattened transcript, which is

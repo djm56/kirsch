@@ -1159,6 +1159,24 @@ supplied context; the second is the `/hooks` view opened over it (m85-d5).
  >
 ```
 
+The third is the state after a `block` hook failed on `patch_applied` or `command_finished`
+(m85-d6): one notice in the transcript and a `read-only` segment in the status row.
+
+```text 80×12
+ Kirsch ───────────────────────────────────────────────────────────────────────
+ my-project ─ main ●
+ ── you ───────────────────────────────────────────────────────────────────────│
+ │ Fix the Divide validation                                                   ┃
+                                                                               ┃
+ · read-only: hook "gate" (patch_applied) failed: exit status 3. Patches and   ┃
+ commands are refused until Kirsch exits; read tools still work.               ┃
+                                                                               ┃
+ ──────────────────────────────────────────────────────────────────────────────
+ anthropic/claude-sonnet-5-5 · read-only · idle · 0 tok
+ ──────────────────────────────────────────────────────────────────────────────
+ > ▌
+```
+
 **Colours**
 
 ```text
@@ -1201,6 +1219,16 @@ status+composer     unchanged, still live                    muted       248  #a
   delimiters and nonce included, or `hook-provided context: none`. The context is read from
   the App when the command runs. Names, events, reasons and the context are all cleaned
   before they are drawn (`TestHooksViewCleansHookText`).
+- Read-only state (m85-d6, third grid): a failed `block` hook on `patch_applied` or
+  `command_finished` appends one notice, the first time the transcript hears of it, and
+  never a second in the same transcript (`TestReadOnlyEventAddsOneNoticePerTranscript`).
+  The status row carries a `read-only` segment, drawn as `offline` is (muted, on every
+  width rung, after the state word's neighbours), computed on every render from the App's
+  latch, so a `/new` does not clear it and no message can lose it
+  (`TestReadOnlySegmentFromAppState`). `/hooks` adds one line after the hook rows,
+  `read-only: hook "NAME" (EVENT) failed: REASON`, only while the latch is set
+  (`TestHooksViewShowsReadOnlyLine`), so grid 17b is unchanged. The segment and the notice
+  are muted text like the card's detail; there is no new colour token.
 
 ---
 
