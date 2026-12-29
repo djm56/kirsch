@@ -114,6 +114,7 @@ var Types = []TypeEntry{
 	// summary and the size, and the lines stay in the TUI's view action.
 	{Type: "context_added", Event: event.ContextAdded{}, Omit: []string{"Lines"}},
 	{Type: "read_only", Event: event.ReadOnly{}},
+	{Type: "patch_proposed", Event: event.PatchProposed{}},
 }
 
 // NotEmitted lists zero values of the internal/event types the frontend

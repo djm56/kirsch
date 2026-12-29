@@ -73,6 +73,11 @@ const (
 	// and HoldsNoTurns and HoldsOnlyChoices count it as a turn, as for a
 	// checkpoint.
 	eventTypeUndo = "undo"
+	// eventTypePatchProposed is the JSONL type recording a patch a shadow run
+	// validated and had approved, and did not apply. The functions in proposal.go
+	// read and write it; Resume and repair ignore it, and HoldsNoTurns and
+	// HoldsOnlyChoices count it as a turn, as for a checkpoint.
+	eventTypePatchProposed = "patch_proposed"
 )
 
 // maxHookTextBytes is the longest error or reason text a hook line carries,

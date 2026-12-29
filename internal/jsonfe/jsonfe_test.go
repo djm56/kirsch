@@ -2,6 +2,8 @@ package jsonfe
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -189,7 +191,7 @@ func TestLineShape(t *testing.T) {
 		t.Fatalf("Close = %v", err)
 	}
 	want := []string{
-		`{"type":"session_started","seq":1,"data":{"session_id":"s1","endpoint":"e","model":"m","version":"v"}}`,
+		`{"type":"session_started","seq":1,"data":{"session_id":"s1","endpoint":"e","model":"m","version":"v","shadow":false}}`,
 		`{"type":"notice","seq":2,"data":{"text":"hi <b>","before_tool":2}}`,
 		`{"type":"tool_completed","seq":3,"data":{"id":3,"name":"run","target":"","ok":true,"summary":"","content":"","truncated":false,"error_kind":"","error_msg":"","elapsed_ns":1500}}`,
 		`{"type":"turn_complete","seq":4,"data":{}}`,
@@ -256,6 +258,93 @@ func TestContextAddedWritesNoLines(t *testing.T) {
 	want := `{"type":"context_added","seq":1,"data":{"source":"hook:a","summary":"added","bytes":9}}` + "\n"
 	if got := w.out.String(); got != want {
 		t.Errorf("got  %s\nwant %s", got, want)
+	}
+}
+
+// TestPatchProposedLineShape: patch_proposed is a listed line type, and it,
+// session_started and session_ended write every field of the m8-d4 shape,
+// `shadow` and `proposed` included when false and zero. A nil slice is [], never
+// null. The golden lines are the contract for a harness reading the stream.
+func TestPatchProposedLineShape(t *testing.T) {
+	listed := false
+	for _, e := range Types {
+		if e.Type == "patch_proposed" && reflect.TypeOf(e.Event) == reflect.TypeOf(event.PatchProposed{}) {
+			listed = true
+		}
+	}
+	if !listed {
+		t.Fatal(`Types has no "patch_proposed" entry for event.PatchProposed`)
+	}
+
+	w := &testWriter{}
+	f := New(w)
+	f.Send(event.SessionStarted{SessionID: "s1", Endpoint: "e", Model: "m", Version: "v", Shadow: true})
+	f.Send(event.PatchProposed{
+		N: 2, Call: "toolu_1", Description: "d",
+		Paths: []string{"a.go", "b.go"}, Ops: []string{"modify", "rename"},
+		OldPaths: []string{"", "old.go"}, AfterSHA256: []string{"h1", "h2"},
+		Added: 3, Removed: 1, Overlaps: []string{"1"},
+		Diff: "diff --git", DiffBytes: 10, DiffSHA256: "x",
+	})
+	f.Send(event.SessionEnded{Status: "done", Turns: 1, Proposed: 1})
+	if err := f.Close(); err != nil {
+		t.Fatalf("Close = %v", err)
+	}
+	want := []string{
+		`{"type":"session_started","seq":1,"data":{"session_id":"s1","endpoint":"e","model":"m","version":"v","shadow":true}}`,
+		`{"type":"patch_proposed","seq":2,"data":{"n":2,"call":"toolu_1","description":"d","paths":["a.go","b.go"],"ops":["modify","rename"],"old_paths":["","old.go"],"after_sha256":["h1","h2"],"added":3,"removed":1,"moves":[],"overlaps":["1"],"diff":"diff --git","diff_bytes":10,"diff_sha256":"x"}}`,
+		`{"type":"session_ended","seq":3,"data":{"status":"done","turns":1,"proposed":1}}`,
+	}
+	got := strings.Split(strings.TrimSuffix(w.out.String(), "\n"), "\n")
+	if len(got) != len(want) {
+		t.Fatalf("got %d lines, want %d:\n%s", len(got), len(want), w.out.String())
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("line %d:\n got %s\nwant %s", i+1, got[i], want[i])
+		}
+	}
+
+	// The zero values are written too, not omitted.
+	p, err := encodeEvent(event.SessionEnded{Status: "done"})
+	if err != nil || string(p.data) != `{"status":"done","turns":0,"proposed":0}` {
+		t.Errorf("zero session_ended = %s, %v; want proposed written as 0", p.data, err)
+	}
+}
+
+// TestPatchProposedStreamDiffIsScrubbed: a diff with CRLF and a terminal escape
+// comes out of the stream scrubbed, and diff_sha256 is still the hash of the
+// exact bytes the event carried in, so a consumer can tell the stream text is not
+// the exact diff.
+func TestPatchProposedStreamDiffIsScrubbed(t *testing.T) {
+	exact := "--- a\r\n+++ b\r\n+x\x1b[31mred\x1b[0m\x07\n"
+	sum := sha256.Sum256([]byte(exact))
+	wantHash := hex.EncodeToString(sum[:])
+
+	w := &testWriter{}
+	f := New(w)
+	f.Send(event.PatchProposed{N: 1, Diff: exact, DiffBytes: len(exact), DiffSHA256: wantHash})
+	if err := f.Close(); err != nil {
+		t.Fatalf("Close = %v", err)
+	}
+	lines := parseLines(t, w.out.String())
+	if len(lines) != 1 || lines[0].Type != "patch_proposed" {
+		t.Fatalf("lines = %v, want one patch_proposed", types(lines))
+	}
+	streamDiff, _ := lines[0].Data["diff"].(string)
+	requireClean(t, "diff", streamDiff)
+	if strings.Contains(streamDiff, "\x07") {
+		t.Errorf("the stream diff still holds a BEL: %q", streamDiff)
+	}
+	if streamDiff == exact {
+		t.Error("the stream diff equals the exact diff, so nothing was scrubbed")
+	}
+	if got := lines[0].Data["diff_sha256"]; got != wantHash {
+		t.Errorf("diff_sha256 = %v, want the hash of the exact diff %s", got, wantHash)
+	}
+	streamSum := sha256.Sum256([]byte(streamDiff))
+	if hex.EncodeToString(streamSum[:]) == wantHash {
+		t.Error("the hash of the stream diff equals diff_sha256, so a consumer cannot tell the text was changed")
 	}
 }
 

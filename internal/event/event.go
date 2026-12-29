@@ -298,12 +298,53 @@ type SessionStarted struct {
 	Endpoint  string `json:"endpoint"`
 	Model     string `json:"model"`
 	Version   string `json:"version"`
+	// Shadow is true for a shadow run, in which patches are recorded as
+	// PatchProposed events and never applied. It is always written, false
+	// included.
+	Shadow bool `json:"shadow"`
 }
 
 // SessionEnded closes a headless run's stream. Status says how the run ended
-// and Turns how many turns it ran. The driver, not the app, sends it, after
+// and Turns how many turns it ran. Proposed is the number of PatchProposed
+// events the run wrote, 0 outside a shadow run; a consumer that lost a line can
+// compare it with the count it saw. The driver, not the app, sends it, after
 // the last turn has finished.
 type SessionEnded struct {
-	Status string `json:"status"`
-	Turns  int    `json:"turns"`
+	Status   string `json:"status"`
+	Turns    int    `json:"turns"`
+	Proposed int    `json:"proposed"`
+}
+
+// PatchProposed records a patch a shadow run validated, had approved and did
+// not apply. N is the proposal's number in the run, from 1. Call is the
+// provider's id for the apply_patch call, empty when unknown. Description is the
+// model's description of the patch. Paths, Ops, OldPaths and AfterSHA256 hold
+// one entry per change, in patch order: the workspace-relative path, the
+// operation ("create", "modify", "delete" or "rename"), the rename source or "",
+// and the SHA-256 of the content the change would leave or "" for a delete.
+// Added and Removed count the diff's added and removed lines. Moves has one
+// text per hunk applied away from its declared position. Overlaps holds the
+// numbers of the earlier proposals that touch a file this one touches, each as a
+// decimal string, because an event holds no list of ints. Diff is the diff the
+// model sent, as the frontend writes it: scrubbed of terminal escapes, with CRLF
+// turned into LF and other control characters replaced, so it equals the exact
+// diff only when the diff held none. DiffBytes and DiffSHA256 are the size and
+// SHA-256 of the exact diff, so a consumer that finds the hash of Diff differs
+// reads the exact diff from the session file. Every field is always written. The
+// app sends it after the session file holds the line.
+type PatchProposed struct {
+	N           int      `json:"n"`
+	Call        string   `json:"call"`
+	Description string   `json:"description"`
+	Paths       []string `json:"paths"`
+	Ops         []string `json:"ops"`
+	OldPaths    []string `json:"old_paths"`
+	AfterSHA256 []string `json:"after_sha256"`
+	Added       int      `json:"added"`
+	Removed     int      `json:"removed"`
+	Moves       []string `json:"moves"`
+	Overlaps    []string `json:"overlaps"`
+	Diff        string   `json:"diff"`
+	DiffBytes   int      `json:"diff_bytes"`
+	DiffSHA256  string   `json:"diff_sha256"`
 }

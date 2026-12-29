@@ -81,6 +81,9 @@ type Store struct {
 
 	// wg waits for the writer goroutine.
 	wg sync.WaitGroup
+
+	// proposals is what RecordPatchProposed keeps across calls (proposal.go).
+	proposals proposalState
 }
 
 // New opens or creates a session store at path.
