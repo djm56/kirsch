@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -714,6 +715,137 @@ func TestStragglerOutstandingAtSealIsRecorded(t *testing.T) {
 	}
 }
 
+// TestNewSessionStragglerCutAtBound (real hook, `warn`): a command_finished hook
+// still sleeping at the straggler bound is killed with its process group and
+// recorded `cancelled` in the old file, before the old session's session_end. It
+// shows exactly one warning line, held for TakeNewSessionMessages and not sent
+// while NewSession ran. The bound is shortened through the host's stragglerCap
+// field. The hook's background child would create a marker 1 s after the hook
+// started; the check is made 1.5 s after NewSession returned, so a child the kill
+// missed would have written it by then. (The `block` read-only latch is m85-d6's;
+// the transcript wiring of TestNewSessionTranscriptAfterReset is m85-d6's too.)
+func TestNewSessionStragglerCutAtBound(t *testing.T) {
+	const bound = 300 * time.Millisecond
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "marker")
+	trace := filepath.Join(dir, "trace")
+	e := newHKEnv(t, "ask",
+		hkScriptHook(t, "cf", hook.EventCommandFinished, 30*time.Second, "sleep.sh", marker),
+		hkScriptHook(t, "se", hook.EventSessionEnd, 5*time.Second, "trace.sh", trace))
+	e.useRealRunner()
+	e.hooks.stragglerCap = bound
+	oldID := e.sessionID()
+
+	done := make(chan agent.ToolResult, 1)
+	go func() { done <- e.runCommandCall(context.Background(), "echo", "hi") }()
+	hkUntil(t, "the hook to start", e.hookRunning)
+
+	began := time.Now()
+	if err := e.NewSession(func(string) string { return "" }); err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	// The hook sleeps for 30 s and nothing but the cut ends it, so /new cannot have
+	// returned before the bound.
+	if d := time.Since(began); d < bound {
+		t.Errorf("NewSession returned after %v, before the bound %v", d, bound)
+	}
+	<-done
+
+	lines := e.hookLines(t, oldID)
+	if len(lines) != 2 || lines[0]["event"] != hook.EventCommandFinished || lines[1]["event"] != hook.EventSessionEnd {
+		t.Fatalf("old file's hook_ran lines = %v, want command_finished then session_end", lines)
+	}
+	if msg, _ := lines[0]["error"].(string); !strings.HasPrefix(msg, "cancelled") {
+		t.Errorf("the cut hook's error = %q, want cancelled", msg)
+	}
+	if got, want := hkTrace(t, trace), []string{hook.EventSessionEnd + " " + oldID}; strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Errorf("session_end trace = %v, want %v", got, want)
+	}
+
+	msgs := e.TakeNewSessionMessages()
+	if len(msgs) != 1 {
+		t.Fatalf("buffered messages = %v, want exactly one warning", msgs)
+	}
+	if n, ok := msgs[0].(event.Notice); !ok || !strings.HasPrefix(n.Text, `hook "cf" (command_finished) failed: cancelled`) {
+		t.Errorf("message = %#v, want the cancelled warning of hook cf", msgs[0])
+	}
+	if got := e.noticeTexts(t); len(got) != 0 {
+		t.Errorf("a warning was sent while NewSession ran: %v", got)
+	}
+
+	time.Sleep(1500 * time.Millisecond)
+	if _, err := os.Lstat(marker); err == nil {
+		t.Error("the hook's background child survived the cut and wrote its marker")
+	}
+}
+
+// TestStragglerWaitCapped: with the straggler bound shortened to a cap through the
+// host's stragglerCap field, two command_finished hooks sleep. At the cap the
+// running one is killed and recorded `cancelled`, the second never starts and is
+// recorded `cancelled: session ended`, and /new goes on to session_end within the
+// cap plus cutGrace. (The read-only latch the `block` hooks set is m85-d6's.)
+//
+// Timing: the hook returns only when it is cancelled, so /new cannot return before
+// the cap; the upper bound is 10 s, far past the cap plus cutGrace (1 s) that the
+// mechanism allows.
+func TestStragglerWaitCapped(t *testing.T) {
+	const bound = 300 * time.Millisecond
+	cf1 := hkHook("cf1", hook.EventCommandFinished)
+	cf1.OnError = config.HookOnErrorBlock
+	cf2 := hkHook("cf2", hook.EventCommandFinished)
+	cf2.OnError = config.HookOnErrorBlock
+	e := newHKEnv(t, "ask", cf1, cf2, hkHook("se", hook.EventSessionEnd))
+	e.hooks.stragglerCap = bound
+	oldID := e.sessionID()
+	var once sync.Once
+	started := make(chan struct{})
+	e.behave = func(ctx context.Context, in hook.Input) hook.Result {
+		if in.Event != hook.EventCommandFinished {
+			return hkOK()
+		}
+		once.Do(func() { close(started) })
+		<-ctx.Done()
+		return cancelledResult(ctx)
+	}
+
+	done := make(chan agent.ToolResult, 1)
+	go func() { done <- e.runCommandCall(context.Background(), "echo", "hi") }()
+	<-started
+
+	began := time.Now()
+	if err := e.NewSession(func(string) string { return "" }); err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	d := time.Since(began)
+	if d < bound {
+		t.Errorf("NewSession returned after %v, before the cap %v", d, bound)
+	}
+	if d > 10*time.Second {
+		t.Errorf("NewSession took %v, want within the cap %v plus cutGrace %v", d, bound, cutGrace)
+	}
+	<-done
+
+	lines := e.hookLines(t, oldID)
+	if len(lines) != 3 {
+		t.Fatalf("old file's hook_ran lines = %v, want cf1, cf2 and session_end", lines)
+	}
+	if lines[0]["name"] != "cf1" || lines[1]["name"] != "cf2" || lines[2]["event"] != hook.EventSessionEnd {
+		t.Errorf("lines are not in order cf1, cf2, session_end: %v", lines)
+	}
+	if msg, _ := lines[0]["error"].(string); !strings.HasPrefix(msg, "cancelled") || msg == errCancelledSessionEnded {
+		t.Errorf("the running hook's error = %q, want `cancelled` from the kill", msg)
+	}
+	if msg, _ := lines[1]["error"].(string); msg != errCancelledSessionEnded {
+		t.Errorf("the second hook's error = %q, want %q", msg, errCancelledSessionEnded)
+	}
+	if n := len(e.callsFor(hook.EventCommandFinished)); n != 1 {
+		t.Errorf("%d command_finished hooks started, want only the first", n)
+	}
+	if n := len(e.callsFor(hook.EventSessionEnd)); n != 1 {
+		t.Errorf("session_end ran %d times, want once", n)
+	}
+}
+
 // ---- The Close wait (D6) ------------------------------------------------------------
 
 // TestCloseWaitsForHookRecord: a hook record posted during Close's wait is in the
@@ -902,6 +1034,62 @@ func TestEndSessionReturnsItsWarnings(t *testing.T) {
 			t.Errorf("EndSession returned %q with no hook configured", got)
 		}
 	})
+}
+
+// TestEndSessionOverlappingCallsKeepTheirOwnWarnings: two EndSession calls that
+// overlap each return exactly the lines they produced themselves. The first call's
+// session_end hooks are two: the first fails at once, the second blocks. While it
+// blocks the second EndSession call starts, and then the second hook is released
+// and fails. The first call returns both lines, in order; the second call, which
+// finds the session already ended, returns none. A collector started before opMu
+// is taken would lose the first line when the second call started it, and would be
+// turned off by whichever call returned first.
+//
+// Timing: the 200 ms pause only gives the second call time to reach opMu, so the
+// old ordering would show. No result depends on it: with each call owning its
+// collector, no interleaving of the two changes what either returns.
+func TestEndSessionOverlappingCallsKeepTheirOwnWarnings(t *testing.T) {
+	e := newHKEnv(t, "ask", hkHook("s1", hook.EventSessionEnd), hkHook("s2", hook.EventSessionEnd))
+	var mu sync.Mutex
+	runs := 0
+	blocked := make(chan struct{})
+	release := make(chan struct{})
+	e.behave = func(ctx context.Context, _ hook.Input) hook.Result {
+		mu.Lock()
+		runs++
+		n := runs
+		mu.Unlock()
+		if n == 1 {
+			return hook.Result{ExitCode: 3, Failure: hook.FailExit, Stderr: []byte("first")}
+		}
+		close(blocked)
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return cancelledResult(ctx)
+		}
+		return hook.Result{ExitCode: 4, Failure: hook.FailExit, Stderr: []byte("second")}
+	}
+
+	first := make(chan []string, 1)
+	go func() { first <- e.EndSession(context.Background(), EndReasonExit) }()
+	<-blocked // the first hook's line has been produced and the second hook runs
+
+	second := make(chan []string, 1)
+	go func() { second <- e.EndSession(context.Background(), EndReasonExit) }()
+	time.Sleep(200 * time.Millisecond)
+	close(release)
+
+	want := []string{
+		`hook "s1" (session_end) failed: exit status 3: first`,
+		`hook "s2" (session_end) failed: exit status 4: second`,
+	}
+	if got := <-first; strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Errorf("the first call returned %q, want %q", got, want)
+	}
+	if got := <-second; len(got) != 0 {
+		t.Errorf("the second call returned %q, want none: it produced no line of its own", got)
+	}
 }
 
 // ---- session_end facts (W4, D4) -----------------------------------------------------

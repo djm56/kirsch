@@ -492,10 +492,10 @@ type hookHost struct {
 	// App.WaitHookRuns.
 	units int
 	zero  chan struct{}
-	// collecting is set while EndSession runs; notify then also copies each
-	// event.Notice text to collected, which EndSession returns to its caller.
-	collecting bool
-	collected  []string
+	// collector is the warning collector of the EndSession call that holds opMu, nil
+	// when none does; notify then also copies each event.Notice text to it, and
+	// EndSession returns what it holds to its caller.
+	collector *warningCollector
 	// window is open while NewSession runs, from its step 1 checks to its return.
 	// While it is open, notify appends to newMsgs; when it closes, what it holds
 	// moves to ready for App.TakeNewSessionMessages (D3, What the user sees after
@@ -721,14 +721,15 @@ func (h *hookHost) endHookBound() time.Duration {
 // is dropped (M85-d5 and m85-d6 send event.ContextAdded and event.ReadOnly this
 // way). event.Activity never comes here.
 //
-// While EndSession runs, each event.Notice text is also copied to the collector
-// EndSession returns (W3: a warning at TUI exit is sent after p.Run has returned,
-// where the program drops it, so the caller needs it handed back). The copy does
-// not replace the send: a headless frontend still gets its notice line.
+// While an EndSession call holds opMu, each event.Notice text is also copied to
+// that call's collector, which EndSession returns (W3: a warning at TUI exit is
+// sent after p.Run has returned, where the program drops it, so the caller needs
+// it handed back). The copy does not replace the send: a headless frontend still
+// gets its notice line.
 func (h *hookHost) notify(sess *hookSession, msg any) {
 	h.mu.Lock()
-	if n, ok := msg.(event.Notice); ok && h.collecting {
-		h.collected = append(h.collected, n.Text)
+	if n, ok := msg.(event.Notice); ok && h.collector != nil {
+		h.collector.lines = append(h.collector.lines, n.Text)
 	}
 	if h.window {
 		h.newMsgs = append(h.newMsgs, msg)
@@ -744,22 +745,35 @@ func (h *hookHost) notify(sess *hookSession, msg any) {
 	h.app.sendFencedMsg(gen, msg)
 }
 
-// collectWarnings starts (on) or stops (off) copying the warning lines notify
-// handles. Stopping returns what was copied, in order, and clears it. EndSession
-// is the only caller; two overlapping EndSession calls would share one
-// collector, which is harmless since the second blocks on opMu until the first
-// has returned.
-func (h *hookHost) collectWarnings(on bool) []string {
+// warningCollector holds the warning lines of one EndSession call, in the order
+// notify handled them. It is owned by that call: nothing else reads or clears it.
+// Its lines are guarded by hookHost.mu.
+type warningCollector struct {
+	lines []string
+}
+
+// startCollecting gives the calling EndSession its own collector and makes it the
+// one notify copies to. EndSession calls it only once it holds opMu, so at most
+// one collector is installed at a time; a second, overlapping call is still
+// blocked on opMu and has touched nothing of the first call's.
+func (h *hookHost) startCollecting() *warningCollector {
+	c := &warningCollector{}
+	h.mu.Lock()
+	h.collector = c
+	h.mu.Unlock()
+	return c
+}
+
+// stopCollecting stops copying to c and returns the lines it holds, in order, nil
+// when there are none. It uninstalls c only if c is still the installed collector,
+// so a call can never switch off another call's.
+func (h *hookHost) stopCollecting(c *warningCollector) []string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.collecting = on
-	if on {
-		h.collected = nil
-		return nil
+	if h.collector == c {
+		h.collector = nil
 	}
-	out := h.collected
-	h.collected = nil
-	return out
+	return c.lines
 }
 
 // activity tells the frontend a hook is running (active) or has stopped, at once
@@ -932,10 +946,14 @@ func (h *hookHost) runEvent(ctx context.Context, sess *hookSession, run *hookRun
 
 // runOne runs one hook and records it. It runs inside runEvent's record unit, so
 // the hook, its line and its warning are counted until runEvent returns (D6). The
-// wait for the one-hook slot ends with ctx and is inside that unit: every context
-// the host gives a hook is a descendant of the root, which Close cancels before
-// it waits, and the other waiters give WaitHookRuns a bound. It returns the
-// failure, or nil when the hook ran clean.
+// wait for the one-hook slot ends with ctx and is inside that unit, because a
+// per-hook count reads zero between two hooks of one event. That is safe for two
+// reasons. Most contexts the host gives a hook are descendants of the root, which
+// Close cancels before it waits, so the slot wait ends. The exception is `kirsch
+// run`'s session_end, which runs under context.WithoutCancel(a.RootContext()): its
+// wait is bounded by the step-8 deadline EndSession builds (endHookBound)
+// instead. Every caller of WaitHookRuns also passes a bound of its own. It
+// returns the failure, or nil when the hook ran clean.
 //
 // One warning per hook run, whichever path writes its line (D7). A tool-side
 // line the session dropped because it was sealed was written, and warned for, by
@@ -1324,7 +1342,10 @@ func (a *App) BeginEnd() {
 // It returns the warning lines of this call, in the order they were produced: the
 // one line of each hook that failed (the session_end hooks, and any tool-side hook
 // of the ending session that failed while it waited), as the TUI would have shown
-// them. The same lines are also sent to the frontend as notices, which a
+// them. The lines are collected from the moment the call holds opMu, in a
+// collector of its own, so overlapping calls never share or clear one: a second
+// call waits for opMu and returns only what it produced itself. The same lines are
+// also sent to the frontend as notices, which a
 // headless frontend delivers; the TUI has stopped by the time EndSession runs and
 // drops them, so cmd/kirsch prints the returned lines instead (the m85-d4
 // Done-when: a failure shows one warning line). A hook a quit cut off shows none.
@@ -1339,9 +1360,6 @@ func (a *App) EndSession(ctx context.Context, reason string) (warnings []string)
 	default:
 		reason = EndReasonError
 	}
-	h.collectWarnings(true)
-	defer func() { warnings = h.collectWarnings(false) }()
-
 	h.beginEnd() // step 1
 	a.CancelTurn()
 	h.hookCancel() // step 2, before any lock
@@ -1349,6 +1367,11 @@ func (a *App) EndSession(ctx context.Context, reason string) (warnings []string)
 
 	a.opMu.Lock() // step 3: a blocking Lock, not TryLock
 	defer a.opMu.Unlock()
+	// The collector starts after the lock is taken, so it is this call's own: a
+	// second call is still blocked above and cannot clear or stop it. The deferred
+	// stop runs before the deferred Unlock.
+	c := h.startCollecting()
+	defer func() { warnings = h.stopCollecting(c) }()
 	// Step 4, m85-d6: stop here when the sessionRefused latch is set.
 
 	began := time.Now()
