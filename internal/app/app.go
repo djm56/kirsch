@@ -31,6 +31,7 @@ import (
 	"github.com/djm56/kirsch/internal/agent"
 	"github.com/djm56/kirsch/internal/agent/prompt"
 	"github.com/djm56/kirsch/internal/config"
+	"github.com/djm56/kirsch/internal/event"
 	"github.com/djm56/kirsch/internal/model"
 	"github.com/djm56/kirsch/internal/patch"
 	"github.com/djm56/kirsch/internal/policy"
@@ -555,9 +556,30 @@ type App struct {
 	// session starts at the configured level (patch_level.go).
 	patchLevel policy.AtomicPatchLevel
 
-	program *tea.Program
+	// fe is where the outbox delivers: the TUI's frontend (Attach) or a headless
+	// one (SetHeadless). It is set once before the first turn, as the program was.
+	fe event.Frontend
+	// hfe is the headless frontend, when fe is one. SetHeadless stores it here so
+	// askApproval and the outbox need no type assertion on fe, which a wrapper
+	// frontend could defeat. It is nil on the TUI path.
+	hfe event.HeadlessFrontend
+	// headless is set by SetHeadless. It switches the policy to the strict flags
+	// (configPolicyFlags), blocks patch auto-approval (patchAutoBlocked), refuses
+	// NewSession and makes App.Close check that CloseFrontend ran first.
+	headless atomic.Bool
+	// cfStarted is set when CloseFrontend begins. cfOnce and cfErr make the whole
+	// of CloseFrontend run once and give every caller its result.
+	cfStarted atomic.Bool
+	cfOnce    sync.Once
+	cfErr     error
+	// waitTurnsHook, when set, is called by WaitTurns after its wait goroutine has
+	// started and before it blocks. afterClosingHook, when set, is called by
+	// CloseFrontend between setting the outbox's closing flag and waiting for the
+	// drain. Tests set them to force an interleaving; production leaves them nil.
+	waitTurnsHook    func()
+	afterClosingHook func()
 	// sendFn overrides delivery. Tests set it; production leaves it nil and
-	// goes through program.Send.
+	// goes through fe.Send.
 	sendFn func(any)
 	// quotaReadHook, when set, is called by mainQuotaUse just before it reads the
 	// quota ledger. Tests set it to hold a read where it is, to show which goroutine
@@ -1149,8 +1171,23 @@ func countDiffLines(out string) (added, removed int) {
 
 // Attach connects the Bubble Tea program. Results reach the TUI only through
 // program.Send — architecture.md §3 rule 4, since TUI state may be mutated
-// only inside Update.
-func (a *App) Attach(p *tea.Program) { a.program = p }
+// only inside Update. It does so through the TUI's event.Frontend
+// (tui.NewFrontend).
+//
+// A nil p leaves the App with no frontend, as before: messages are dropped.
+// Attach panics after SetHeadless: it has no error return, and replacing the
+// headless frontend would leave the approval decider and the strict policy set
+// against a TUI, so approvals would be answered with no card shown.
+func (a *App) Attach(p *tea.Program) {
+	if a.hfe != nil {
+		panic("app: Attach called after SetHeadless: a headless App has no TUI to attach")
+	}
+	if p == nil {
+		a.fe = nil
+		return
+	}
+	a.fe = tui.NewFrontend(p)
+}
 
 // SetSessionID sets the per-invocation session identifier required by the
 // opencode endpoint. Called once from cmd/kirsch/main.go before the first turn.
@@ -1329,8 +1366,20 @@ func (a *App) AcquireLock() error {
 // auto-approved by the patch level (lockForcesAsk), even by a straggler still
 // running when the lock is released below; such a straggler falls through to an
 // approval card, which the cancelled root context answers as cancelled.
+//
+// On a headless App, CloseFrontend must run first: the root context's
+// cancellation makes the outbox discard what is still queued. If it has not run,
+// Close logs a warning and sets the outbox's closing flag itself, so nothing
+// enqueued after the cancel is left blocked or added to the drain's WaitGroup. It
+// does not close the frontend: the flush would be of discarded lines.
 func (a *App) Close() {
 	a.lockHeld.Store(false)
+	if a.headless.Load() && !a.cfStarted.Load() {
+		a.log.Warn("App.Close before CloseFrontend: queued events are discarded")
+		a.out.mu.Lock()
+		a.out.closing = true
+		a.out.mu.Unlock()
+	}
 	a.rootCancel()
 
 	done := make(chan struct{})
@@ -1678,6 +1727,14 @@ func (a *App) discardFailedCreate(layout *session.Layout, origin *sessionOrigin)
 // too, so it cannot run in between and release the lock while the new file
 // exists unparked.
 func (a *App) NewSession(getenv func(string) string) error {
+	// A headless App never starts a new session. NewSession is the only caller of
+	// bumpGeneration, which takes genMu for writing, and a headless Send that waits
+	// on a slow consumer holds genMu for reading: allowing it would make every
+	// later delivery wait behind the writer for as long as the consumer stalls. It
+	// is the first statement, so it takes no lock and creates no file.
+	if a.headless.Load() {
+		return ErrHeadlessNewSession
+	}
 	a.opMu.Lock()
 	defer a.opMu.Unlock()
 
@@ -3141,8 +3198,28 @@ type outbox struct {
 	queue   []outboxItem
 	running bool
 	// wg counts the drain goroutine (zero or one). Tests wait on it to see that
-	// the goroutine has exited.
+	// the goroutine has exited, and CloseFrontend waits on it.
 	wg sync.WaitGroup
+
+	// The fields below serve headless shutdown (CloseFrontend); the TUI path never
+	// sets them. closing, abandon, delivering and deliveringMsg are protected by mu.
+	//
+	// closing is set once, under mu, by CloseFrontend (or by App.Close on a
+	// headless App that skipped it). From then on enqueue appends nothing and
+	// starts no drain goroutine, so every wg.Add that will ever happen has happened
+	// before a Wait begins.
+	closing bool
+	// abandon is set by CloseFrontend when its context ends with the drain still
+	// running: drainOutbox then takes the rest of the queue without delivering it.
+	abandon bool
+	// delivering is true while the drain goroutine is inside deliverItem, and
+	// deliveringMsg is the message it is delivering.
+	delivering    bool
+	deliveringMsg tea.Msg
+	// lost counts items the headless frontend emits (HeadlessFrontend.Emits) that
+	// were refused by enqueue after closing was set, or discarded by drainOutbox
+	// because the root context was cancelled. CloseFrontend reports it.
+	lost atomic.Int64
 }
 
 // rootDone returns the root context's Done channel, or nil (never ready) when
@@ -3158,8 +3235,32 @@ func (a *App) rootDone() <-chan struct{} {
 // the drain goroutine if none is running. It takes only the outbox's own mutex,
 // for the length of an append, and never waits for delivery, so it is safe to
 // call from the Bubble Tea event loop.
-func (a *App) enqueue(items []outboxItem) {
+//
+// It returns false when the outbox is closing (headless shutdown) and the items
+// were refused: nothing is appended, no goroutine starts, nothing is added to the
+// WaitGroup, and the done channel of each item that has one is closed, so a send
+// that races the shutdown returns at once and its tool goroutine does not stay
+// blocked. The items the headless frontend emits are counted in out.lost and
+// logged at Warn, outside the mutex: a drop after CloseFrontend has returned is
+// at least on record.
+func (a *App) enqueue(items []outboxItem) bool {
+	if a.tryEnqueue(items) {
+		return true
+	}
+	a.refuse(items)
+	return false
+}
+
+// tryEnqueue is enqueue's append. It returns false, doing nothing else, when the
+// outbox is closing; the check and the append are one hold of out.mu. SendEvent
+// calls it directly: it reports a refusal to its caller, so the item is not also
+// counted in out.lost.
+func (a *App) tryEnqueue(items []outboxItem) bool {
 	a.out.mu.Lock()
+	if a.out.closing {
+		a.out.mu.Unlock()
+		return false
+	}
 	a.out.queue = append(a.out.queue, items...)
 	start := !a.out.running
 	if start {
@@ -3170,6 +3271,28 @@ func (a *App) enqueue(items []outboxItem) {
 	if start {
 		go a.drainOutbox()
 	}
+	return true
+}
+
+// refuse accounts for items that tryEnqueue turned away: it releases each
+// waiting sender, and counts and logs those the headless frontend emits. It
+// calls the frontend's Emits, which takes no lock, and holds no mutex of ours.
+func (a *App) refuse(items []outboxItem) {
+	for _, it := range items {
+		if it.done != nil {
+			close(it.done)
+		}
+	}
+	h := a.hfe
+	if h == nil {
+		return
+	}
+	for _, it := range items {
+		if h.Emits(it.msg) {
+			a.out.lost.Add(1)
+			a.log.Warn("event refused: the frontend is closing", "type", fmt.Sprintf("%T", it.msg))
+		}
+	}
 }
 
 // drainOutbox delivers the outbox's items one at a time, in order. It exits
@@ -3179,10 +3302,29 @@ func (a *App) enqueue(items []outboxItem) {
 // is empty. Checking for empty and clearing running happen under the same
 // mutex that enqueue appends under, so an item enqueued after the last check
 // starts a new drain goroutine instead of being stranded.
+//
+// For a headless App it also keeps the books CloseFrontend reads. It sets
+// delivering under the mutex when it takes an item and clears it when the item's
+// delivery has returned. A discarded item (root context cancelled) that the
+// headless frontend emits is added to out.lost. When abandon is set it takes the
+// rest of the queue, closes each item's done and exits without delivering them
+// (CloseFrontend has counted them in ErrDrainIncomplete).
 func (a *App) drainOutbox() {
 	defer a.out.wg.Done()
 	for {
 		a.out.mu.Lock()
+		if a.out.abandon {
+			rest := a.out.queue
+			a.out.queue = nil
+			a.out.running = false
+			a.out.mu.Unlock()
+			for _, it := range rest {
+				if it.done != nil {
+					close(it.done)
+				}
+			}
+			return
+		}
 		if len(a.out.queue) == 0 {
 			a.out.queue = nil
 			a.out.running = false
@@ -3192,13 +3334,23 @@ func (a *App) drainOutbox() {
 		it := a.out.queue[0]
 		a.out.queue[0] = outboxItem{}
 		a.out.queue = a.out.queue[1:]
+		a.out.delivering = true
+		a.out.deliveringMsg = it.msg
 		a.out.mu.Unlock()
 
 		select {
 		case <-a.rootDone():
+			if h := a.hfe; h != nil && h.Emits(it.msg) {
+				a.out.lost.Add(1)
+			}
 		default:
 			a.deliverItem(it)
 		}
+
+		a.out.mu.Lock()
+		a.out.delivering = false
+		a.out.deliveringMsg = nil
+		a.out.mu.Unlock()
 		if it.done != nil {
 			close(it.done)
 		}
@@ -3233,7 +3385,7 @@ func (a *App) deliverItem(it outboxItem) {
 // send is called by the tool executor's Invoke and by Request, never from the
 // event loop.
 func (a *App) send(gen uint64, msg tea.Msg) {
-	if a.sendFn == nil && a.program == nil {
+	if a.sendFn == nil && a.fe == nil {
 		return
 	}
 	done := make(chan struct{})
@@ -3260,7 +3412,7 @@ func (a *App) send(gen uint64, msg tea.Msg) {
 //
 // The non-blocking guarantee holds unconditionally, including when sendFn is
 // set: sendAsyncSequence only appends to the outbox and returns, whether
-// delivery goes through sendFn (tests) or program.Send (production); the
+// delivery goes through sendFn (tests) or the frontend's Send (production); the
 // outbox's own goroutine does the delivering. An earlier version called sendFn
 // synchronously on the caller's goroutine when set, which was safe for the
 // mutex-and-append collector in app_test.go but not in general —
@@ -3301,7 +3453,7 @@ func (a *App) sendSequence(msgs []tea.Msg, gen uint64, fenced bool) {
 	if len(msgs) == 0 {
 		return
 	}
-	if a.sendFn == nil && a.program == nil {
+	if a.sendFn == nil && a.fe == nil {
 		return
 	}
 	items := make([]outboxItem, len(msgs))
@@ -3312,17 +3464,17 @@ func (a *App) sendSequence(msgs []tea.Msg, gen uint64, fenced bool) {
 }
 
 // deliverOne sends a single message via sendFn when a test has set one, or
-// via program.Send otherwise. It exists so deliverItem can call it uniformly
-// from the outbox goroutine without branching on the delivery path at the call
-// site, which is what let a synchronous sendFn branch creep in previously (see
-// sendAsyncSequence's docblock).
+// via the frontend's Send otherwise. It exists so deliverItem can call it
+// uniformly from the outbox goroutine without branching on the delivery path at
+// the call site, which is what let a synchronous sendFn branch creep in
+// previously (see sendAsyncSequence's docblock).
 func (a *App) deliverOne(msg tea.Msg) {
 	if a.sendFn != nil {
 		a.sendFn(msg)
 		return
 	}
-	if a.program != nil {
-		a.program.Send(msg)
+	if a.fe != nil {
+		a.fe.Send(msg)
 	}
 }
 
@@ -4073,6 +4225,15 @@ func (a *App) askApproval(ctx context.Context, app *approval, msg tui.ApprovalRe
 	a.approveMu.Unlock()
 
 	a.send(a.turnGen(ctx), msg)
+
+	// A headless frontend answers for itself: there is no card. send has returned,
+	// so the request has been delivered (or dropped), and Decide, which never
+	// blocks on output, answers through Resolve. Resolve is non-blocking and
+	// idempotent, and app.decision is registered above, so the select below
+	// returns at once. The TUI path leaves hfe nil and is unchanged.
+	if h := a.hfe; h != nil {
+		a.Resolve(id, approvalOutcomeFor(h.Decide(msg)))
+	}
 
 	select {
 	case outcome := <-app.decision:

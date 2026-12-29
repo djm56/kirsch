@@ -2372,7 +2372,7 @@ func TestSubmitStartsTurn(t *testing.T) {
 	// RunTurn queues each stream event's messages as the event arrives (the text
 	// delta, then the usage event's UsageMsg and SessionUsageMsg together), and
 	// TurnCompleteMsg once Turn has returned.
-	want := []string{"tui.BudgetMsg", "tui.AssistantTextDeltaMsg", "tui.UsageMsg", "tui.SessionUsageMsg", "tui.TurnCompleteMsg"}
+	want := []string{"event.Budget", "event.AssistantTextDelta", "event.Usage", "event.SessionUsage", "event.TurnComplete"}
 	got := make([]string, len(msgs))
 	for i, msg := range msgs {
 		got[i] = fmt.Sprintf("%T", msg)

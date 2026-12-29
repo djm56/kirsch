@@ -21,8 +21,9 @@ const MaxLineWidth = 2000
 // tabStop is the column interval the transcript expands a tab to. The checks
 // measure a line as the transcript will draw it, and Expand replaces each tab
 // with the spaces the transcript would draw for it, so both expand tabs the same
-// way as tui.expandTabs; TestExpandTabsMatchTranscript, in the tui package,
-// compares Expand's output with tui.expandTabs on lines holding tabs.
+// way as textsafe.ExpandTabs; TestExpandTabsMatchTranscript, in the tui package,
+// compares Expand's output with the transcript's tab expansion on lines holding
+// tabs.
 const tabStop = 4
 
 // MaxClusterRunes is the most code points one grapheme cluster may hold under

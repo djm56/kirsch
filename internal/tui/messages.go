@@ -1,18 +1,18 @@
 package tui
 
 import (
-	"time"
-
 	"github.com/djm56/kirsch/internal/clipboard"
+	"github.com/djm56/kirsch/internal/event"
 )
 
 // Typed messages the TUI receives from internal/app.
 //
-// They live here, in the TUI, rather than in app, because of architecture.md
-// §3 rule 2: internal/tui imports no provider, tool, workspace or agent
-// package. Everything it renders arrives as one of these, carrying plain
-// strings and numbers rather than a tool.Result — so the boundary is enforced
-// by what the types can hold, not by remembering not to import something.
+// They live here, in the TUI, or in internal/event, rather than in app, because
+// of architecture.md §3 rule 2: internal/tui imports no provider, tool,
+// workspace or agent package. Everything it renders arrives as one of these,
+// carrying plain strings and numbers rather than a tool.Result — so the
+// boundary is enforced by what the types can hold, not by remembering not to
+// import something.
 
 // DataFlowNotice is the ADR 0008 wording shared by the onboarding screen and
 // the /status command. Keeping the text in the TUI package means both renderers
@@ -27,97 +27,51 @@ type WorkspaceInfoMsg struct {
 	Types   []string
 }
 
-// ToolStartedMsg announces a tool invocation. The ID correlates it with the
-// ToolCompletedMsg that follows. Name and Target may hold model-written text and
-// are sanitised as single lines when the card is stored; a sender need not clean
-// them. A Name that is empty once sanitised is stored empty, as an empty Name is.
-type ToolStartedMsg struct {
-	ID     int64
-	Name   string
-	Target string
-}
+// The messages below carry only plain values, so they are defined in
+// internal/event and shared with the headless path. Each name here is a type
+// alias for the event type, not a new type: a tui.NoticeMsg is an event.Notice,
+// a literal of one is a literal of the other, and the type switches in update.go
+// match either spelling. Each alias keeps a short note on how the TUI renders the
+// message; what the event means is documented in event.
 
-// ToolTargetMsg gives a running tool card its target once the complete call is
-// known. A provider's start event can carry the call's name and no input, so a
-// card made from ToolStartedMsg may have no target until the call has been
-// received in full. ID is the one ToolStartedMsg carried. Target is sanitised
-// when it is stored, as ToolStartedMsg's and ToolCompletedMsg's are. A message for
-// a card that is not running, or whose Target is empty once sanitised, changes
-// nothing.
-type ToolTargetMsg struct {
-	ID     int64
-	Target string
-}
+// ToolStartedMsg announces a tool invocation. The model's text in Name and Target is
+// sanitised as single lines when the card is stored; a sender need not clean it. A
+// Name that is empty once sanitised is stored empty, as an empty Name is.
+type ToolStartedMsg = event.ToolStarted
 
-// ToolCompletedMsg carries a finished tool result, already flattened to
-// primitives. Name, Target, Summary and ErrorMsg may hold model-written text and
-// are sanitised as single lines when they are stored, and Content is sanitised line
-// by line; a sender need not clean them. Name is read only when the tui holds no
-// card for ID, to make one. A Target that is empty once sanitised leaves the card's
-// own target alone, as an empty Target does. ErrorKind is compared, never drawn.
-type ToolCompletedMsg struct {
-	ID        int64
-	Name      string
-	Target    string
-	OK        bool
-	Summary   string
-	Content   string
-	Truncated bool
-	ErrorKind string
-	ErrorMsg  string
-	Elapsed   time.Duration
-}
+// ToolTargetMsg gives a running tool card its target. It is sanitised when stored,
+// as ToolStartedMsg's and ToolCompletedMsg's are. A message for a card that is not
+// running, or whose Target is empty once sanitised, changes nothing.
+type ToolTargetMsg = event.ToolTarget
 
-// ErrorMsg is an infrastructure failure — not a tool error the model could
-// handle. architecture.md §8. Kind and Message are sanitised as single lines when the
-// card is stored; a sender need not clean them. Each line of the source text is cut
-// at MaxRenderedLineWidth columns with a "⋯" (ui-spec §7.1), before the lines are
-// joined with spaces.
-type ErrorMsg struct {
-	Kind    string
-	Message string
-	Detail  string
-}
+// ToolCompletedMsg carries a finished tool result. Name, Target, Summary and
+// ErrorMsg are sanitised as single lines when they are stored, and Content line by
+// line; a sender need not clean them. Name is read only when the tui holds no card
+// for ID, to make one. A Target that is empty once sanitised leaves the card's own
+// target alone. ErrorKind is compared, never drawn.
+type ToolCompletedMsg = event.ToolCompleted
 
-// NoticeMsg is a one-line system notice. Text is sanitised as a single line when it
-// is stored; a sender need not clean it. Each line of the source text
-// longer than MaxRenderedLineWidth columns is cut there with a "⋯" (ui-spec §7.1),
-// before the lines are joined with spaces.
-//
-// BeforeTool is optional. When it is the ID of a ToolStartedMsg whose card is in
-// the transcript, the notice is inserted directly before that card; otherwise,
-// including when it is zero, the notice is appended. The cut-off notice uses it:
-// the app learns the stop reason only at the end of the message, after the
-// message's tool cards have already been started.
-type NoticeMsg struct {
-	Text       string
-	BeforeTool int64
-}
+// ErrorMsg is an infrastructure failure card. architecture.md §8. Kind and Message
+// are sanitised as single lines when the card is stored, each line of the source
+// text cut at MaxRenderedLineWidth columns with a "⋯" (ui-spec §7.1) before the
+// lines are joined with spaces.
+type ErrorMsg = event.Error
+
+// NoticeMsg is a one-line system notice in the transcript. Text is sanitised as a
+// single line when it is stored, each line of the source cut at MaxRenderedLineWidth
+// columns with a "⋯" (ui-spec §7.1) before the lines are joined with spaces. A
+// BeforeTool that is the ID of a card in the transcript inserts the notice directly
+// before that card; otherwise it is appended.
+type NoticeMsg = event.Notice
 
 // ApprovalKindLoop is the Kind of an ApprovalRequestedMsg that asks whether a
 // repeated tool call may run again. It is never offered a session grant.
-const ApprovalKindLoop = "loop"
+const ApprovalKindLoop = event.ApprovalKindLoop
 
-// ApprovalRequestedMsg asks the user for approval on an action. The ID
-// correlates it with the Resolve call that answers it.
-type ApprovalRequestedMsg struct {
-	ID                   int64    // Unique approval ID
-	ToolID               int64    // App-side tool ID (non-zero if linked to a tool)
-	Description          string   // What is being asked for approval
-	Kind                 string   // "command", "patch", etc. for the renderer
-	CanApproveForSession bool     // Whether [a] button should be shown
-	Subject              string   // Collapsed form summary (e.g., "2 files changed" or "go test ...")
-	Detail               []string // Detailed lines for expansion
-	GrantScope           string   // argv prefix for session grant; empty for patches
-	Argv                 []string // Full command argv for session grant; nil for patches
-
-	// Diff data for patch approvals (empty for command approvals).
-	// For a patch touching multiple files, the modal shows the first file only.
-	DiffFilename string   // The path of the first file in the patch
-	DiffLines    []string // Diff lines starting from "@@ " hunks, no "diff --git", "---", "+++" headers
-	DiffAdded    int      // Number of added lines (lines with '+' prefix) in the first file
-	DiffRemoved  int      // Number of removed lines (lines with '-' prefix) in the first file
-}
+// ApprovalRequestedMsg asks the user for approval on an action, as an approval
+// card. The ID correlates it with the Resolve call that answers it. The modal shows
+// the first file of a patch only.
+type ApprovalRequestedMsg = event.ApprovalRequested
 
 // ApprovalResolvedMsg reports the actual outcome of an approval after validation.
 // It carries the approval ID and the confirmed outcome (which may differ from
@@ -153,50 +107,19 @@ type OnboardingStateMsg struct {
 type OnboardingClearMsg struct{}
 
 // AssistantTextDeltaMsg appends a fragment to a streaming assistant text block.
-// BlockID is an opaque int64 owned by the adapter; the TUI correlates it to a
-// transcript ItemID. ui-spec §3.2.
-type AssistantTextDeltaMsg struct {
-	BlockID int64
-	Delta   string
-}
+// The TUI correlates BlockID to a transcript ItemID. ui-spec §3.2.
+type AssistantTextDeltaMsg = event.AssistantTextDelta
 
-// ThinkingDeltaMsg appends a fragment to a thinking card. BlockID is opaque to
-// the TUI and owned by the adapter. ui-spec §3.5.
-type ThinkingDeltaMsg struct {
-	BlockID int64
-	Delta   string
-}
+// ThinkingDeltaMsg appends a fragment to a thinking card. ui-spec §3.5.
+type ThinkingDeltaMsg = event.ThinkingDelta
 
-// UsageMsg reports token consumption for the turn. It carries only plain ints
-// so the TUI can update the status bar without importing the agent package.
-type UsageMsg struct {
-	InputTokens      int
-	OutputTokens     int
-	CacheReadTokens  int
-	CacheWriteTokens int
-}
+// UsageMsg reports token consumption for the turn, for the status bar.
+type UsageMsg = event.Usage
 
-// SessionUsageMsg reports cumulative token and cost totals for the session.
-// It carries only plain ints, a float and strings so the status bar can show
-// real session totals without importing the provider package.
-//
-// CostState is one of: "unknown" (no pricing figures), "flat" (subscription),
-// or "per_token" (charged by the token). CostUSD is meaningful only for
-// per_token, and is the sum of each call priced at its own model's rates.
-//
-// ModelKnown reports whether the current model is in the model table. It is a
-// separate signal from CostState: a known model can have unknown pricing, and
-// only an unknown model runs on the conservative budget. The zero value reads
-// as unknown, so a sender that omits it asks for the notice.
-type SessionUsageMsg struct {
-	TokensIn   int
-	TokensOut  int
-	CacheRead  int
-	CacheWrite int
-	CostUSD    float64
-	CostState  string // "unknown", "flat", "per_token"
-	ModelKnown bool
-}
+// SessionUsageMsg carries the cumulative token and cost totals the status bar
+// shows. A sender that omits ModelKnown asks for the unknown-model notice, as its
+// zero value reads as unknown.
+type SessionUsageMsg = event.SessionUsage
 
 // QuotaGauge is the status bar's quota gauge (m7-d9): the fullest of the main
 // endpoint's quotas. internal/app computes it from the quota ledger and the
@@ -225,23 +148,15 @@ type QuotaGaugeMsg struct {
 	Gauge QuotaGauge
 }
 
-// ModelChangedMsg reports that the session now uses another main endpoint. The
-// status bar takes the endpoint name, the model id and the model's context
-// window from it, and derives the family from Model as New does. It carries
-// plain strings and an int so internal/tui imports no model package. It clears
-// the quota gauge, which belongs to the endpoint it replaces.
-type ModelChangedMsg struct {
-	Endpoint      string
-	Model         string
-	ContextWindow int
-}
+// ModelChangedMsg updates the status bar. The status bar takes the endpoint name,
+// the model id and the model's context window from it, and derives the family from
+// Model as New does. It clears the quota gauge, which belongs to the endpoint it
+// replaces.
+type ModelChangedMsg = event.ModelChanged
 
-// AgentChangedMsg tells the status bar which agent profile is in use. Name is the
-// profile's name, and empty for none. It is a plain string, so internal/tui
-// imports no agent package and is given nothing else of the profile.
-type AgentChangedMsg struct {
-	Name string
-}
+// AgentChangedMsg tells the status bar which agent profile is in use, and nothing
+// else of the profile.
+type AgentChangedMsg = event.AgentChanged
 
 // PatchLevelChangedMsg tells the status bar which patch level is in force: "ask",
 // "edits", "files" or "all". It is a plain string, so internal/tui imports no
@@ -250,46 +165,33 @@ type PatchLevelChangedMsg struct {
 	Level string
 }
 
-// BudgetMsg carries the estimated token count and model context window so the
-// status bar can show the budget indicator. It crosses the TUI-implementation
-// boundary as plain ints, so internal/tui imports no provider package.
-type BudgetMsg struct {
-	EstimatedTokens int
-	ContextWindow   int
-}
+// BudgetMsg carries the estimated token count and model context window for the
+// status bar's budget indicator.
+type BudgetMsg = event.Budget
 
-// TurnCompleteMsg closes a turn that finished normally. It carries no fields:
-// the final assistant text and tool cards are already in the transcript.
-type TurnCompleteMsg struct{}
+// TurnCompleteMsg closes a turn that finished normally: the final assistant text
+// and tool cards are already in the transcript.
+type TurnCompleteMsg = event.TurnComplete
 
-// TurnErrorMsg reports a turn-level failure. Kind is a plain string such as
-// "max_turns_exceeded" or "context_overflow". ui-spec §3.6. Kind and Message are
+// TurnErrorMsg is a turn-level failure card. ui-spec §3.6. Kind and Message are
 // sanitised as single lines when the card is stored; a sender need not clean them.
 // Each line of the source text is cut at MaxRenderedLineWidth columns with a "⋯"
 // (ui-spec §7.1), before the lines are joined with spaces.
-type TurnErrorMsg struct {
-	Kind    string
-	Message string
-	Detail  string
-}
+type TurnErrorMsg = event.TurnError
 
 // TurnCancelledMsg reports that the user cancelled the in-flight turn.
-type TurnCancelledMsg struct{}
+type TurnCancelledMsg = event.TurnCancelled
 
-// CompactingMsg indicates that compaction is in progress. It sets the status
-// bar verb to "compacting". Sent before the model call begins.
-type CompactingMsg struct{}
+// CompactingMsg sets the status bar verb to "compacting".
+type CompactingMsg = event.Compacting
 
-// SessionCompactedMsg indicates successful compaction. It sets SessionInfo.Compacted
-// to true so the header shows "(compacted)".
-type SessionCompactedMsg struct{}
+// SessionCompactedMsg sets SessionInfo.Compacted to true so the header shows
+// "(compacted)".
+type SessionCompactedMsg = event.SessionCompacted
 
 // CommandOutputChunkMsg appends one chunk of output to a running command tool
-// card. ID is the app-side tool ID that was sent with ToolStartedMsg.
-type CommandOutputChunkMsg struct {
-	ID    int64
-	Chunk string
-}
+// card.
+type CommandOutputChunkMsg = event.CommandOutputChunk
 
 // StatusInfoMsg carries the plain facts the /status command displays.
 // internal/app computes these from config and environment; internal/tui only
@@ -354,9 +256,7 @@ type TranscriptLoadedMsg struct {
 // StatusWarningMsg adds a persistent warning to the status bar. Warnings are
 // used for conditions that must be visible to the user at all times (e.g.,
 // "another Kirsch is running here").
-type StatusWarningMsg struct {
-	Text string
-}
+type StatusWarningMsg = event.StatusWarning
 
 // ManualCompactOutcome is how a manual /compact ended. The zero value is not
 // an outcome, so a message built without one cannot read as success.

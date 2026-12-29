@@ -313,8 +313,8 @@ func withoutTarget(msgs []any, blank bool) []any {
 func TestLiveTurnSendsTheMessagesInThisOrder(t *testing.T) {
 	msgs := liveReadFile(t, "main.go", "package main\n")
 	want := []string{
-		"tui.BudgetMsg", "tui.ToolStartedMsg", "tui.ToolTargetMsg", "tui.UsageMsg", "tui.SessionUsageMsg",
-		"tui.ToolCompletedMsg", "tui.AssistantTextDeltaMsg", "tui.UsageMsg", "tui.SessionUsageMsg", "tui.TurnCompleteMsg",
+		"event.Budget", "event.ToolStarted", "event.ToolTarget", "event.Usage", "event.SessionUsage",
+		"event.ToolCompleted", "event.AssistantTextDelta", "event.Usage", "event.SessionUsage", "event.TurnComplete",
 	}
 	if got := msgTypeNames(msgs); !reflect.DeepEqual(got, want) {
 		t.Errorf("the live turn sent\n got  %v\n want %v", got, want)
@@ -446,7 +446,7 @@ func TestLiveApplyPatchApprovalLinksToItsToolCard(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(repo, in.Requested.DiffFilename)); err != nil {
 		t.Fatalf("the approved patch was not applied: %v", err)
 	}
-	if got, want := msgTypeNames(msgs), []string{"tui.ToolStartedMsg", "tui.ApprovalRequestedMsg", "tui.ToolCompletedMsg"}; !reflect.DeepEqual(got, want) {
+	if got, want := msgTypeNames(msgs), []string{"event.ToolStarted", "event.ApprovalRequested", "event.ToolCompleted"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("the apply_patch call sent the tool messages\n got  %v\n want %v", got, want)
 	}
 	start, ask := findMsg[tui.ToolStartedMsg](msgs), findMsg[tui.ApprovalRequestedMsg](msgs)
@@ -719,7 +719,7 @@ func TestLiveTextThenToolCallWithAnEmptyFirstFragment(t *testing.T) {
 	e := newLiveEnv(t, repo, nil, sseTextThenToolUse("Reading it.", liveCallID, "read_file", in), sseReply("done"))
 	msgs := e.turn("read main.go")
 	order := msgTypeNames(toolMsgsAndText(msgs))
-	want := []string{"tui.AssistantTextDeltaMsg", "tui.ToolStartedMsg", "tui.ToolTargetMsg", "tui.ToolCompletedMsg", "tui.AssistantTextDeltaMsg"}
+	want := []string{"event.AssistantTextDelta", "event.ToolStarted", "event.ToolTarget", "event.ToolCompleted", "event.AssistantTextDelta"}
 	if !reflect.DeepEqual(order, want) {
 		t.Errorf("the turn sent\n got  %v\n want %v", order, want)
 	}

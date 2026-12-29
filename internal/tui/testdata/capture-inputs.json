@@ -145,9 +145,9 @@
   }
  },
  "resumeMessages": [
-  "tui.NoticeMsg",
+  "event.Notice",
   "tui.TranscriptLoadedMsg",
-  "tui.SessionUsageMsg"
+  "event.SessionUsage"
  ],
  "committed": [
   {

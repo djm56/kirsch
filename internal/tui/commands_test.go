@@ -9,6 +9,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/djm56/kirsch/internal/command"
+	"github.com/djm56/kirsch/internal/textsafe"
 )
 
 // customModel builds a driven 100x40 model holding cmds, with Submit recording
@@ -733,9 +734,9 @@ func TestWrapLookAlikesDrawApart(t *testing.T) {
 }
 
 // TestExpandTabsMatchTranscript: entry points command.Expand and this
-// package's expandTabs. For lines holding tabs after ASCII, CJK (two cells)
+// package's textsafe.ExpandTabs. For lines holding tabs after ASCII, CJK (two cells)
 // and box-drawing (ambiguous width, one cell here) characters, Expand's output
-// for a global body equals each line passed through expandTabs with its
+// for a global body equals each line passed through ExpandTabs with its
 // trailing spaces removed: the command package sends a tab as the spaces the
 // transcript draws for it. A line with no tab is the control.
 func TestExpandTabsMatchTranscript(t *testing.T) {
@@ -753,7 +754,7 @@ func TestExpandTabsMatchTranscript(t *testing.T) {
 	}
 	for _, l := range lines {
 		got, err := command.Expand(command.Command{Body: l, Source: command.SourceGlobal}, "")
-		want := strings.TrimRight(expandTabs(l), " ")
+		want := strings.TrimRight(textsafe.ExpandTabs(l), " ")
 		if err != nil || got != want {
 			t.Errorf("%q: Expand = %q, %v; transcript draws %q", l, got, err, want)
 		}
@@ -783,7 +784,7 @@ func TestDisplayLimitPinnedToTranscript(t *testing.T) {
 	}
 	for _, l := range atLimit {
 		if line, why := command.FirstUndisplayable(l); line != 0 {
-			t.Errorf("line of %d cells refused: %s", cellWidth(expandTabs(l)), why)
+			t.Errorf("line of %d cells refused: %s", cellWidth(textsafe.ExpandTabs(l)), why)
 		}
 		if got := Sanitize(l); strings.Contains(got, "\u22ef") || cellWidth(got) != command.MaxLineWidth {
 			t.Errorf("Sanitize altered an accepted line: %d cells in, %d out", command.MaxLineWidth, cellWidth(got))
@@ -796,7 +797,7 @@ func TestDisplayLimitPinnedToTranscript(t *testing.T) {
 	}
 	for _, l := range over {
 		if line, _ := command.FirstUndisplayable(l); line == 0 {
-			t.Errorf("a line of %d cells was accepted", cellWidth(expandTabs(l)))
+			t.Errorf("a line of %d cells was accepted", cellWidth(textsafe.ExpandTabs(l)))
 		}
 		if got := Sanitize(l); !strings.Contains(got, "\u22ef") {
 			t.Errorf("Sanitize did not cut a line over the limit")

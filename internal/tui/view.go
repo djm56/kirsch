@@ -6,6 +6,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/mattn/go-runewidth"
+
+	"github.com/djm56/kirsch/internal/textsafe"
 )
 
 // Every layout calculation in the package goes through these primitives. They
@@ -183,7 +185,7 @@ func fill(r string, w int) string {
 //   - Leading indentation of w cells or more is clamped to w-1 cells, so at
 //     least one cell remains for text.
 //
-// Before splitting, tabs are expanded to 4-column stops (expandTabs, §7.1)
+// Before splitting, tabs are expanded to 4-column stops (textsafe.ExpandTabs, §7.1)
 // and every other character unicode.IsSpace accepts (newline, CR, NBSP,
 // U+3000, ...) becomes one plain space, so the space measured is the space
 // drawn: U+3000, which measures 2 cells, becomes a single 1-cell space.
@@ -210,7 +212,7 @@ func wrap(s string, w int) []string {
 			return ' '
 		}
 		return r
-	}, expandTabs(s))
+	}, textsafe.ExpandTabs(s))
 
 	var out []string
 	var cur string   // the line being built

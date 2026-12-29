@@ -9,6 +9,8 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/mattn/go-runewidth"
 	"github.com/muesli/termenv"
+
+	"github.com/djm56/kirsch/internal/textsafe"
 )
 
 // This file is the only place in the package that may name a colour. Every
@@ -33,8 +35,9 @@ const PasteWarnBytes = 8 << 10
 // force for a Model.
 const PreviewLines = 10
 
-// MaxRenderedLineWidth caps a single rendered line. ui-spec §7.1.
-const MaxRenderedLineWidth = 2000
+// MaxRenderedLineWidth caps a single rendered line. ui-spec §7.1. The value
+// lives in textsafe, where Sanitize applies it.
+const MaxRenderedLineWidth = textsafe.MaxRenderedLineWidth
 
 // Caps is what the terminal can do. It is resolved once, at construction, and
 // injected — nothing in the render path reads the environment, so the fallback

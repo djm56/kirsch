@@ -293,7 +293,7 @@ func TestMarkdownElementRows(t *testing.T) {
 			ascii: []string{"# a - b"},
 		},
 		{
-			// An entity for a control character becomes "·" in replaceControls, and
+			// An entity for a control character becomes "·" in textsafe.Sanitize, and
 			// the ASCII glyph set folds that to ".".
 			name: "a control entity becomes a dot, a full stop in ASCII", src: "a &#1; b", width: 40,
 			uni:   []string{"a · b"},

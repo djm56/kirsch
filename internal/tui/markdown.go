@@ -16,6 +16,8 @@ import (
 	"github.com/yuin/goldmark/parser"
 	"github.com/yuin/goldmark/text"
 	"github.com/yuin/goldmark/util"
+
+	"github.com/djm56/kirsch/internal/textsafe"
 )
 
 // This file turns a finished assistant reply into rows. ui-spec §3.2.
@@ -598,7 +600,7 @@ func (l *mdLayouter) inline(n ast.Node, st mdStyle) []mdRun {
 			// Raw HTML is shown as written: no entity or backslash resolution.
 			for i := 0; i < c.Segments.Len(); i++ {
 				seg := c.Segments.At(i)
-				add(replaceControls(string(seg.Value(l.src))), st)
+				add(textsafe.ReplaceControls(string(seg.Value(l.src))), st)
 			}
 		default:
 			runs = append(runs, l.inline(c, st)...)
@@ -623,12 +625,12 @@ func (l *mdLayouter) codeSpanText(n *ast.CodeSpan) string {
 		}
 		b.WriteString(v)
 	}
-	return replaceControls(b.String())
+	return textsafe.ReplaceControls(b.String())
 }
 
 // mdText turns a text segment into the text to show: a backslash before
 // punctuation is dropped, and numeric and named entities are resolved, as the
-// library's HTML writer does. The result goes through replaceControls because
+// library's HTML writer does. The result goes through textsafe.ReplaceControls because
 // an entity such as &#27; resolves to an escape byte after the reply was
 // sanitised.
 func mdText(b []byte) string {
@@ -653,7 +655,7 @@ func mdText(b []byte) string {
 		i++
 	}
 	resolve(b[n:])
-	return replaceControls(sb.String())
+	return textsafe.ReplaceControls(sb.String())
 }
 
 // wrapRuns word-wraps runs to w cells and returns the rows.
