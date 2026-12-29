@@ -290,3 +290,76 @@ func TestNewSessionTranscriptAfterReset(t *testing.T) {
 		})
 	}
 }
+
+// TestRefusedNewSessionPrintsWarningsAfterTeardown (review 5 W-1, D7): /new through
+// wireCallbacks, a real App and real hooks, where the old session's `warn` session_end
+// hook fails and the new session's `block` session_start hook fails, so the new
+// session is refused and the TUI quits at once. The warning the session_end hook
+// produced was written to a transcript that is torn down unseen, so the exit tail
+// must print it on stderr, once, before the refusal line main prints.
+func TestRefusedNewSessionPrintsWarningsAfterTeardown(t *testing.T) {
+	dir := t.TempDir()
+	// The session_start hook fails only once this file exists, so the first session
+	// (StartNewSession below) is not itself refused.
+	flag := filepath.Join(dir, "refuse")
+	startScript := "#!/bin/sh\ncat > /dev/null\nif [ -e " + flag + " ]; then echo nope >&2; exit 4; fi\nexit 0\n"
+	endScript := "#!/bin/sh\ncat > /dev/null\necho denied >&2\nexit 3\n"
+	ws, err := workspace.Detect(t.TempDir())
+	if err != nil {
+		t.Fatalf("workspace.Detect: %v", err)
+	}
+	cfg := config.Defaults()
+	cfg.Session.StorageDir = filepath.Join(dir, "sessions")
+	cfg.Hooks = config.HookList{
+		{
+			Name: "endwarn", Event: hook.EventSessionEnd, Run: []string{writeHookScript(t, dir, "end.sh", endScript)},
+			Timeout: 10 * time.Second, OnError: config.HookOnErrorWarn, Source: config.HookSourceGlobal,
+		},
+		{
+			Name: "startgate", Event: hook.EventSessionStart, Run: []string{writeHookScript(t, dir, "start.sh", startScript)},
+			Timeout: 10 * time.Second, OnError: config.HookOnErrorBlock, Source: config.HookSourceGlobal,
+		},
+	}
+	log := telemetry.Disabled()
+	a := app.New(ws, cfg, log)
+	t.Cleanup(a.Close)
+	rec := &sendRecorder{}
+	a.SetSendFn(rec.send)
+	if err := a.StartNewSession(); err != nil {
+		t.Fatalf("StartNewSession: %v", err)
+	}
+	// An empty session is dropped by /new; give the old one an event.
+	a.ClearGrants()
+	if err := os.WriteFile(flag, nil, 0o600); err != nil {
+		t.Fatalf("write flag: %v", err)
+	}
+
+	m := tui.New(tui.Options{Version: "0.1.0-test", Caps: tui.Caps{Colour: false, Unicode: false}})
+	wireCallbacks(&m, a, log)
+	var tm tea.Model = m
+	tm, _ = tm.Update(tea.WindowSizeMsg{Width: 240, Height: 30})
+	tm, cmd := slash(tm, "/new")
+	dones := doneMessages(cmd)
+	if len(dones) != 1 || dones[0].Err == nil {
+		t.Fatalf("/new produced %+v, want one NewSessionDoneMsg with the refusal", dones)
+	}
+	tm, _ = tm.Update(dones[0])
+
+	var stderr bytes.Buffer
+	got := endTUI(a, tm, nil, &stderr, notifyExitSignals)
+	if got == nil || exitStatus(got) != 1 {
+		t.Fatalf("endTUI = %v, want the refusal and status 1", got)
+	}
+	// main prints the returned error after endTUI has printed its lines.
+	_, _ = fmt.Fprintln(&stderr, "kirsch:", got)
+
+	const warning = `kirsch: hook "endwarn" (session_end) failed: exit status 3: denied` + "\n"
+	out := stderr.String()
+	if n := strings.Count(out, warning); n != 1 {
+		t.Fatalf("the session_end warning is on stderr %d times, want once:\n%s", n, out)
+	}
+	refusalAt := strings.Index(out, `new session refused by hook "startgate"`)
+	if refusalAt < 0 || strings.Index(out, warning) > refusalAt {
+		t.Errorf("want the warning, then the refusal line, on stderr:\n%s", out)
+	}
+}

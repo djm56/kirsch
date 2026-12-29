@@ -49,6 +49,36 @@ const (
 // which Bubble Tea turns into a QuitMsg). Read it from the model p.Run returns.
 func (m Model) QuitReason() string { return m.quitReason }
 
+// RefusedNotices returns the one-line notices a refused /new produced (the old
+// session's session_end warnings, the read-only notice, earlier session_start
+// warnings), cleaned as single lines and in the order produced, or nil when the
+// session was not refused. The program quits the moment the refusal arrives, so the
+// transcript they were written to is torn down unseen; cmd/kirsch prints these on
+// stderr after teardown. Read it from the model p.Run returns. The refusal's own
+// error text is not included: main prints that.
+func (m Model) RefusedNotices() []string { return m.refusedNotices }
+
+// refusalNotices picks the lines of a refused /new's hand-over that the user must
+// still see after teardown: each NoticeMsg's text and, once, the read-only notice a
+// ReadOnlyMsg would have shown. They are cleaned the way the transcript cleans
+// them. Cards (ContextAddedMsg) carry no warning and are left out.
+func refusalNotices(msgs []tea.Msg) []string {
+	var out []string
+	readOnly := false
+	for _, sub := range msgs {
+		switch s := sub.(type) {
+		case NoticeMsg:
+			out = append(out, SanitizeSingleLine(s.Text))
+		case ReadOnlyMsg:
+			if s.Active && !readOnly {
+				readOnly = true
+				out = append(out, readOnlyNoticeText(s.Source, s.Event, s.Reason))
+			}
+		}
+	}
+	return out
+}
+
 // quitWith records reason and returns the model with tea.Quit. The reason is set
 // on the model the caller returns, which is the one p.Run hands back.
 func (m Model) quitWith(reason string) (tea.Model, tea.Cmd) {
@@ -184,8 +214,9 @@ type sessionRefusal interface{ SessionRefused() bool }
 //
 //   - The app refused the new session (the error implements SessionRefused): a
 //     session exists and the app has refused it, so the process must end. Msgs are
-//     applied, then the error text is the last notice, then the program quits with
-//     QuitRefused. busy is not left set and the user is not given a prompt to type
+//     applied, their notice lines are kept for the exit tail (RefusedNotices: the
+//     screen goes at once), then the error text is the last notice, then the program
+//     quits with QuitRefused. busy is not left set and the user is not given a prompt to type
 //     into: the app would refuse it anyway.
 //   - Any other error: no new session was started, so the transcript and counters
 //     still describe the live one and are kept; the failure notice, then Msgs.
@@ -198,6 +229,7 @@ func (m Model) applyNewSessionDone(msg NewSessionDoneMsg) (tea.Model, tea.Cmd) {
 	switch {
 	case msg.Err != nil && errors.As(msg.Err, &refusal) && refusal.SessionRefused():
 		m = m.applyNewSessionMsgs(msg.Msgs)
+		m.refusedNotices = refusalNotices(msg.Msgs)
 		m.notice(SanitizeSingleLine(msg.Err.Error()))
 		m.relayout(m.layout())
 		return m.quitWith(QuitRefused)

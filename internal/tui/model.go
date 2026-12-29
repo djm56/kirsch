@@ -383,6 +383,10 @@ type Model struct {
 	// hookAct is the running hook the status bar names, nil when none is (m85-d4).
 	quitReason string
 	hookAct    *hookActivity
+	// refusedNotices are the notice lines a refused /new handed over (build B, review
+	// 5 W-1), kept for the exit tail: the program quits at once, so the transcript
+	// they were applied to is never seen. Set only on that path; see RefusedNotices.
+	refusedNotices []string
 
 	pendingDiffSeq int // sequence number for /diff requests; ignored if stale. Only ever increases.
 	// pendingModelSeq is the sequence number of the latest /model discovery; a

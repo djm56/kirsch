@@ -624,6 +624,9 @@ func endReason(final tea.Model, runErr error) string {
 //     stderr;
 //   - nil.
 //
+// A refused /new's own notice lines (tui.Model.RefusedNotices, read from final) are
+// printed first, before the capture's lines.
+//
 // A hook the quit cut off warns nothing. The lines come from the exit capture
 // (App.CapturedWarnings), which started at the quit, so they are printed on the
 // signal path too, before the *signalError is returned. The nil test on each typed
@@ -650,6 +653,16 @@ func endTUI(a endApp, final tea.Model, runErr error, stderr io.Writer, sigs exit
 	var sig os.Signal
 	if refused == nil {
 		sig = endOnExit(a, reason, sigs)
+	}
+	// A refused /new quit the program at once, so the lines it handed over (the old
+	// session's session_end warnings, the read-only notice) were written to a
+	// transcript nobody saw, and went through notify before the capture began. Print
+	// them first, in the order produced; the capture holds only what came later, so no
+	// line is printed twice. Only the refusal path sets them (D7, review 5 W-1).
+	if r, ok := final.(interface{ RefusedNotices() []string }); ok {
+		for _, w := range r.RefusedNotices() {
+			_, _ = fmt.Fprintf(stderr, "kirsch: %s\n", w)
+		}
 	}
 	// The capture, not EndSession's result, is what is printed, so the lines of hooks
 	// that failed on their own are shown whether EndSession returned, was cut short by
