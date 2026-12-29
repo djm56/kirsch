@@ -956,10 +956,12 @@ func buildApp(ws *workspace.Workspace, cfg *config.Config, warnings []config.War
 	}
 	// Hooks (amendment 122): the effective list the App runs is cfg.Hooks, which
 	// app.New copies. The global file's hooks always run; the project file's run only
-	// when st.Trusted, the same trusted-bytes check that gates the allow entries. The
-	// hooks were parsed from cfg.ProjectConfigData, the bytes the check covers. The
-	// warning of the untrusted pass is dropped: the not-trusted notice above already
-	// names the hook count. The /hooks view reads the result (App.HookViews).
+	// when st.Trusted, the same check that gates the allow entries: the manifest of
+	// the whole covered set (config, commands, agent profiles) must match the trust
+	// record, not the config's bytes alone. The hooks were parsed from
+	// cfg.ProjectConfigData, the bytes of one covered file. The warning of the
+	// untrusted pass is dropped: the not-trusted notice above already names the hook
+	// count. The /hooks view reads the result (App.HookViews).
 	_ = cfg.ResolveHooks(st.Trusted)
 	for _, f := range adjust {
 		f(cfg)

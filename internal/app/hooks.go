@@ -2257,7 +2257,7 @@ type HookView struct {
 	// Source is where it came from: config.HookSourceGlobal or config.HookSourceProject.
 	Source string
 	// Taken is true when the hook runs. Reason is "" for a taken hook, and says why
-	// not otherwise (`not trusted`, `not applied` for a hook the host was not given
+	// not otherwise (`not trusted`, `not loaded at start` for a hook the host was not given
 	// although the project is trusted, or the problem that made a project list
 	// refused whole, in which case Name and Event are empty).
 	Taken  bool
@@ -2276,7 +2276,7 @@ type HookView struct {
 // and name, so the row cannot say a hook runs that the host does not run, whatever
 // removed it (buildApp not trusting the project, or an adjust function clearing the
 // list). The reason of a project hook that is not run is "not trusted" while the
-// project is not trusted, and hookNotApplied otherwise.
+// project is not trusted, and hookNotLoaded otherwise.
 func (a *App) HookViews() []HookView {
 	entries := a.cfg.HookEntries(true)
 	if len(entries) == 0 {
@@ -2300,7 +2300,7 @@ func (a *App) HookViews() []HookView {
 			Reason: e.Reason,
 		}
 		if e.Taken && !v.Taken {
-			v.Reason = hookNotApplied
+			v.Reason = hookNotLoaded
 			if e.Hook.Source == config.HookSourceProject && !projectTrusted {
 				v.Reason = config.HookEntryNotTrusted
 			}
@@ -2310,9 +2310,11 @@ func (a *App) HookViews() []HookView {
 	return out
 }
 
-// hookNotApplied is the reason a configured hook is not run although nothing marks
-// the project as untrusted: it is not in the list the host was given.
-const hookNotApplied = "not applied"
+// hookNotLoaded is the reason a configured hook is not run although nothing marks
+// the project as untrusted: it is not in the list the host was given. The /hooks
+// view shows it after "not taken: ", so the words say what happened to the hook
+// and do not repeat "not taken".
+const hookNotLoaded = "not loaded at start"
 
 // BeginEnd marks that the session is ending (D3, exit order step 1). It never
 // blocks and is safe to call twice. From then on a tool that finishes skips its
