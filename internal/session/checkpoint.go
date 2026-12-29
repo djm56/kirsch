@@ -37,8 +37,9 @@ const (
 	// CheckpointCopyBytes counts them.
 	MaxSessionCopyBytes int64 = 256 << 20
 	// MaxCheckpointEventBytes is the longest checkpoint line, newline included,
-	// the Record methods write. It keeps the line well under the 64 KiB that
-	// Resume's reader accepts.
+	// the Record methods write. It is a sanity bound, and it also keeps the line
+	// well under the 64 KiB that Resume's reader accepts, which protects an older
+	// reader with that limit. LoadCheckpoints has no limit of its own.
 	MaxCheckpointEventBytes = 48 << 10
 )
 
@@ -159,7 +160,15 @@ type undoEvent struct {
 // It returns ErrInvalidCheckpoint for input that breaks the rules,
 // ErrCheckpointEventTooLarge when the line would pass MaxCheckpointEventBytes,
 // ErrClosed for a closed store, and the flush error otherwise. On an error
-// before the flush nothing was written.
+// before the flush nothing was written; after ErrClosed or a flush error the
+// line may still be on disk.
+//
+// Rules that span lines are the caller's to keep, because only LoadCheckpoints
+// checks them, and a break makes every later LoadCheckpoints of the session
+// return ErrMalformedSession (so /undo refuses for the rest of the session):
+// seq must be above every earlier "before" seq; an "applied" needs an earlier
+// "before" of its seq, is written once, and repeats its paths in its order; an
+// undo needs a sealed (applied) seq.
 func (s *Store) RecordCheckpointBefore(seq int, commit, base string, files []CheckpointFile) error {
 	if err := validateCheckpointHeader(seq, commit, base); err != nil {
 		return fmt.Errorf("%w: %w", ErrInvalidCheckpoint, err)
@@ -179,8 +188,10 @@ func (s *Store) RecordCheckpointBefore(seq int, commit, base string, files []Che
 
 // RecordCheckpointApplied writes a checkpoint event of phase "applied" and
 // flushes it to disk before it returns. Every entry of files must carry Post and
-// no Pre, and the paths should repeat the "before" event's, in its order
-// (LoadCheckpoints enforces that). Errors are as for RecordCheckpointBefore.
+// no Pre, and the paths must repeat the "before" event's, in its order. The
+// caller keeps that rule, and the other rules that span lines, as set out for
+// RecordCheckpointBefore: only LoadCheckpoints checks them. Errors are as for
+// RecordCheckpointBefore.
 func (s *Store) RecordCheckpointApplied(seq int, files []CheckpointFile) error {
 	if err := validateCheckpointHeader(seq, "", ""); err != nil {
 		return fmt.Errorf("%w: %w", ErrInvalidCheckpoint, err)
@@ -198,8 +209,9 @@ func (s *Store) RecordCheckpointApplied(seq int, files []CheckpointFile) error {
 
 // RecordUndo writes an undo event for checkpoint seq and flushes it to disk
 // before it returns. ok is true once every file has been restored, and false
-// only when a restore failed and its own rollback did not finish. Errors are as
-// for RecordCheckpointBefore.
+// only when a restore failed and its own rollback did not finish. seq must name
+// a sealed checkpoint; the caller keeps that rule (see RecordCheckpointBefore).
+// Errors are as for RecordCheckpointBefore.
 func (s *Store) RecordUndo(seq int, ok bool) error {
 	if err := validateCheckpointHeader(seq, "", ""); err != nil {
 		return fmt.Errorf("%w: %w", ErrInvalidCheckpoint, err)
@@ -211,8 +223,36 @@ func (s *Store) RecordUndo(seq int, ok bool) error {
 	})
 }
 
+// CheckpointLineBytes returns the length, newline included, of the line the
+// Record method for phase would write for these arguments, so a caller can test
+// a patch against MaxCheckpointEventBytes before it copies anything. It uses the
+// same marshalling as recordDurable, so the measure is the written length.
+//
+// phase is "before" or "applied"; commit and base are used by "before" only, as
+// for RecordCheckpointBefore. It does no validation: a line that would be
+// refused as invalid is measured all the same. It returns an error only when
+// the event cannot be marshalled or phase is unknown.
+func CheckpointLineBytes(phase string, seq int, commit, base string, files []CheckpointFile) (int, error) {
+	var ev checkpointEvent
+	switch phase {
+	case checkpointPhaseBefore:
+		ev = checkpointEvent{Seq: seq, Phase: phase, Commit: commit, Base: base, Files: files}
+	case checkpointPhaseApplied:
+		ev = checkpointEvent{Seq: seq, Phase: phase, Files: files}
+	default:
+		return 0, fmt.Errorf("unknown phase %q", phase)
+	}
+	ev.baseEvent = baseEvent{Version: eventVersion, Type: eventTypeCheckpoint}
+	line, err := marshalLine(ev)
+	if err != nil {
+		return 0, err
+	}
+	return len(line), nil
+}
+
 // recordDurable marshals ev, refuses a line over MaxCheckpointEventBytes, posts
-// it to the writer and waits for the flush.
+// it to the writer and waits for the flush. The line may still be on disk when
+// it returns ErrClosed or a flush error.
 func (s *Store) recordDurable(ev any) error {
 	line, err := marshalLine(ev)
 	if err != nil {
@@ -262,8 +302,9 @@ func validateCheckpointHeader(seq int, commit, base string) error {
 // checkpointPhaseApplied): 1 to MaxCheckpointFiles entries, each path non-empty,
 // relative, in slash form, clean and free of ".." elements, no path twice, and
 // each state well formed for its phase. Both the Record methods and
-// LoadCheckpoints call it, so a line the writer accepts is a line the reader
-// accepts.
+// LoadCheckpoints call it, so the rules about one line are the same for writer
+// and reader. The rules that span lines are checked on load only (see the Record
+// methods).
 func validateCheckpointFiles(files []CheckpointFile, phase string) error {
 	if len(files) < 1 || len(files) > MaxCheckpointFiles {
 		return fmt.Errorf("%d files, want 1 to %d", len(files), MaxCheckpointFiles)
@@ -309,6 +350,12 @@ func validateCheckpointFiles(files []CheckpointFile, phase string) error {
 // validCheckpointPath reports whether p is a non-empty, relative path in slash
 // form that equals its own path.Clean and has no ".." element, no backslash, no
 // volume name and no control character.
+//
+// The backslash and control-character rules go beyond the plain "clean slash
+// path" rule. Both are legal in a Unix file name, so a patch to such a file is
+// refused (the caller reports it with the checkpoint prefix). The rules are a
+// deliberate defence against planted events: a backslash reads as a separator on
+// Windows, and a control character can forge or hide text where a path is shown.
 func validCheckpointPath(p string) bool {
 	if p == "" || p == "." || path.IsAbs(p) || path.Clean(p) != p {
 		return false
@@ -576,8 +623,10 @@ func CheckpointDir(sessionPath string, seq int) string {
 // dir is created with mode 0700 if missing and the file is created with O_EXCL
 // and mode 0600, so a copy is never overwritten. The file is fsynced before the
 // call returns. A source longer than limit bytes returns
-// ErrCheckpointCopyTooLarge; any error removes the partial file. dir is a
-// CheckpointDir result and idx the 0-based position of the file in the event's
+// ErrCheckpointCopyTooLarge; any error removes the partial file. The folder is
+// fsynced after the file, and so is its parent (and the session's checkpoint
+// folder) when this call created it, so that the name of a copy an event claims
+// survives a crash. dir is a CheckpointDir result and idx the 0-based position of the file in the event's
 // list, so the name is only ever an integer.
 func SaveCheckpointCopy(dir string, idx int, r io.Reader, limit int64) (sum string, n int64, err error) {
 	if idx < 0 {
@@ -586,6 +635,11 @@ func SaveCheckpointCopy(dir string, idx int, r io.Reader, limit int64) (sum stri
 	if limit < 0 {
 		return "", 0, fmt.Errorf("checkpoint copy limit %d is negative", limit)
 	}
+	// Note which folders MkdirAll is about to create: each new name must be
+	// fsynced in its parent, or a crash can lose the name of a copy that is
+	// itself on disk.
+	dirMissing := !pathExists(dir)
+	rootMissing := dirMissing && !pathExists(filepath.Dir(dir))
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", 0, fmt.Errorf("create checkpoint copy folder: %w", err)
 	}
@@ -618,7 +672,46 @@ func SaveCheckpointCopy(dir string, idx int, r io.Reader, limit int64) (sum stri
 	if err = f.Close(); err != nil {
 		return "", 0, fmt.Errorf("close checkpoint copy: %w", err)
 	}
+	// Make the names durable too: the copy's name in dir, then dir's name in its
+	// parent, then the parent's in the session folder, for each one just created.
+	// An event may only claim a copy whose name survives a crash (design 2.6).
+	toSync := []string{dir}
+	if dirMissing {
+		toSync = append(toSync, filepath.Dir(dir))
+	}
+	if rootMissing {
+		toSync = append(toSync, filepath.Dir(filepath.Dir(dir)))
+	}
+	for _, d := range toSync {
+		if err = syncDirFunc(d); err != nil {
+			return "", 0, fmt.Errorf("sync checkpoint copy folder: %w", err)
+		}
+	}
 	return hex.EncodeToString(h.Sum(nil)), n, nil
+}
+
+// syncDirFunc is the folder fsync SaveCheckpointCopy uses. It is a variable so a
+// test can observe which folders are synced.
+var syncDirFunc = syncDirectory
+
+// syncDirectory fsyncs the folder at dir, as writeFileAtomic does after its
+// rename (persist.go), so that a name created in it is durable.
+func syncDirectory(dir string) error {
+	d, err := os.Open(dir) // #nosec G304 -- dir is a CheckpointDir result or one of its parents
+	if err != nil {
+		return err
+	}
+	if err := d.Sync(); err != nil {
+		_ = d.Close()
+		return err
+	}
+	return d.Close()
+}
+
+// pathExists reports whether anything, a dangling link included, is at p.
+func pathExists(p string) bool {
+	_, err := os.Lstat(p)
+	return err == nil
 }
 
 // OpenCheckpointCopy opens file number idx of the copy folder dir for reading.

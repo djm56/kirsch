@@ -69,7 +69,9 @@ const (
 	// it, and HoldsNoTurns and HoldsOnlyChoices count it as a turn.
 	eventTypeCheckpoint = "checkpoint"
 	// eventTypeUndo is the JSONL type recording an /undo of a checkpoint. The
-	// functions in checkpoint.go read and write it; Resume and repair ignore it.
+	// functions in checkpoint.go read and write it; Resume and repair ignore it,
+	// and HoldsNoTurns and HoldsOnlyChoices count it as a turn, as for a
+	// checkpoint.
 	eventTypeUndo = "undo"
 )
 

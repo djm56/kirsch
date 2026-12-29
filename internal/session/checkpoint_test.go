@@ -305,6 +305,9 @@ func TestCheckpointValidation(t *testing.T) {
 		{"trailing slash", checkpointPhaseBefore, pathPre("a/"), true},
 		{"backslash", checkpointPhaseBefore, pathPre(`a\b`), true},
 		{"newline in path", checkpointPhaseBefore, pathPre("a\nb"), true},
+		{"tab in path", checkpointPhaseBefore, pathPre("a\tb"), true},
+		{"escape in path", checkpointPhaseBefore, pathPre("a\x1bb"), true},
+		{"backslash in applied path", checkpointPhaseApplied, []CheckpointFile{{Path: `a\b`, Post: &FileState{Exists: false}}}, true},
 		{"duplicate paths", checkpointPhaseBefore, append(pathPre("a"), pathPre("a")...), true},
 		{"before without pre", checkpointPhaseBefore, []CheckpointFile{{Path: "a"}}, true},
 		{"before with post", checkpointPhaseBefore, []CheckpointFile{{Path: "a", Pre: &FileState{}, Post: &FileState{}}}, true},
@@ -370,8 +373,68 @@ func TestCheckpointValidation(t *testing.T) {
 	if err := s.RecordUndo(0, true); !errors.Is(err, ErrInvalidCheckpoint) {
 		t.Errorf("RecordUndo(0): err = %v, want ErrInvalidCheckpoint", err)
 	}
+	for _, p := range []string{`a\b`, "a\nb", "a\x00b"} {
+		files := []CheckpointFile{{Path: p, Pre: &FileState{Exists: false}}}
+		if err := s.RecordCheckpointBefore(1, "", "", files); !errors.Is(err, ErrInvalidCheckpoint) {
+			t.Errorf("path %q: err = %v, want ErrInvalidCheckpoint", p, err)
+		}
+	}
 	if info, err := os.Stat(path); err != nil || info.Size() != 0 {
 		t.Errorf("session file after refusals: %v, %v; want empty", info, err)
+	}
+}
+
+// TestCheckpointLineBytes: entry point CheckpointLineBytes. For a before and an
+// applied event the measure equals the length of the line actually written, and
+// a line of exactly MaxCheckpointEventBytes is written while one byte more is
+// refused.
+func TestCheckpointLineBytes(t *testing.T) {
+	s, path := openTestStore(t)
+	if err := s.RecordCheckpointBefore(1, testCommit, CheckpointBaseStash, sampleBefore()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordCheckpointApplied(1, sampleApplied()); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.SplitAfter(string(raw), "\n")
+	gotBefore, err := CheckpointLineBytes(checkpointPhaseBefore, 1, testCommit, CheckpointBaseStash, sampleBefore())
+	if err != nil || gotBefore != len(lines[0]) {
+		t.Errorf("before: CheckpointLineBytes = %d, %v; written %d", gotBefore, err, len(lines[0]))
+	}
+	gotApplied, err := CheckpointLineBytes(checkpointPhaseApplied, 1, "", "", sampleApplied())
+	if err != nil || gotApplied != len(lines[1]) {
+		t.Errorf("applied: CheckpointLineBytes = %d, %v; written %d", gotApplied, err, len(lines[1]))
+	}
+	if _, err := CheckpointLineBytes("later", 1, "", "", sampleBefore()); err == nil {
+		t.Error("an unknown phase was measured")
+	}
+
+	// The exact boundary. One path grows a byte at a time, so pad it until the
+	// measured line is exactly the cap.
+	build := func(pad int) []CheckpointFile {
+		files := make([]CheckpointFile, 0, 10)
+		for i := 0; i < 9; i++ {
+			files = append(files, CheckpointFile{Path: strings.Repeat("d", 500) + strconv.Itoa(i), Pre: &FileState{Exists: false}})
+		}
+		return append(files, CheckpointFile{Path: strings.Repeat("e", pad), Pre: &FileState{Exists: false}})
+	}
+	base, err := CheckpointLineBytes(checkpointPhaseBefore, 2, "", "", build(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pad := 1 + MaxCheckpointEventBytes - base // 'e' needs no JSON escaping: one byte each
+	if got, _ := CheckpointLineBytes(checkpointPhaseBefore, 2, "", "", build(pad)); got != MaxCheckpointEventBytes {
+		t.Fatalf("padded line = %d bytes, want exactly %d", got, MaxCheckpointEventBytes)
+	}
+	if err := s.RecordCheckpointBefore(2, "", "", build(pad)); err != nil {
+		t.Errorf("a line of exactly the cap was refused: %v", err)
+	}
+	if err := s.RecordCheckpointBefore(3, "", "", build(pad+1)); !errors.Is(err, ErrCheckpointEventTooLarge) {
+		t.Errorf("a line one byte over the cap: err = %v, want ErrCheckpointEventTooLarge", err)
 	}
 }
 
@@ -701,6 +764,65 @@ func TestSaveCheckpointCopyLimitsAndModes(t *testing.T) {
 
 	if _, _, err := SaveCheckpointCopy(dir, -1, strings.NewReader("x"), 1); err == nil {
 		t.Error("a negative index was accepted")
+	}
+}
+
+// TestSaveCheckpointCopySyncsFolders: entry point SaveCheckpointCopy. After the
+// copy file it syncs the copy folder, and also the folder holding it and the
+// session's checkpoint folder when the call created them; a later copy in an
+// existing folder syncs only the copy folder; a failed sync is an error and
+// leaves no copy.
+func TestSaveCheckpointCopySyncsFolders(t *testing.T) {
+	var synced []string
+	failOn := ""
+	old := syncDirFunc
+	syncDirFunc = func(d string) error {
+		synced = append(synced, d)
+		if d == failOn {
+			return errors.New("sync failed")
+		}
+		return nil
+	}
+	t.Cleanup(func() { syncDirFunc = old })
+
+	base := t.TempDir()
+	dir := CheckpointDir(filepath.Join(base, "s.jsonl"), 1)
+	if _, _, err := SaveCheckpointCopy(dir, 0, strings.NewReader("x"), 10); err != nil {
+		t.Fatalf("SaveCheckpointCopy: %v", err)
+	}
+	want := []string{dir, filepath.Dir(dir), base}
+	if strings.Join(synced, "|") != strings.Join(want, "|") {
+		t.Errorf("synced %v, want %v", synced, want)
+	}
+
+	synced = nil
+	if _, _, err := SaveCheckpointCopy(dir, 1, strings.NewReader("y"), 10); err != nil {
+		t.Fatal(err)
+	}
+	if len(synced) != 1 || synced[0] != dir {
+		t.Errorf("second copy synced %v, want only %v", synced, dir)
+	}
+
+	failOn = dir
+	if _, _, err := SaveCheckpointCopy(dir, 2, strings.NewReader("z"), 10); err == nil {
+		t.Error("a failed folder sync was not reported")
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "2")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("copy left behind after a failed sync: %v", err)
+	}
+}
+
+// TestSyncDirectory: the real folder sync succeeds on a folder and fails on a
+// missing one.
+func TestSyncDirectory(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a folder cannot be opened for sync on windows")
+	}
+	if err := syncDirectory(t.TempDir()); err != nil {
+		t.Errorf("syncDirectory: %v", err)
+	}
+	if err := syncDirectory(filepath.Join(t.TempDir(), "missing")); err == nil {
+		t.Error("a missing folder was synced")
 	}
 }
 
