@@ -80,9 +80,9 @@ A project file may set these keys and no others:
   [Patch approval levels](#patch-approval-levels).
 - The [tunable limits](#tunable-limits) of `[agent]`, `[compaction]`, `[tools]`
   and `[provider]`, under the rules in that section. `[ui]` is global only.
-- `[[hooks]]`, which run only after `kirsch trust` has recorded the config's
-  exact bytes: until then a project hook does not run. See
-  [`[[hooks]]`](#hooks).
+- `[[hooks]]`, which run only after `kirsch trust` has recorded the project's
+  covered files (config, commands and agent profiles) exactly as they are:
+  until then a project hook does not run. See [`[[hooks]]`](#hooks).
 
 `policy.deny`, the two `require_approval` keys and `allow_session_scoped_grants` can only tighten the policy, so they need no trust. A
 project file may not set `policy.env_passthrough` or
@@ -675,11 +675,12 @@ another.
 **What trust gates.** The trust decision covers four things together. The
 project's `policy.allow` entries apply only when the set is trusted. The
 project config's `[[hooks]]` run only when the set is trusted; `kirsch trust`
-lists each hook's event and argv before it asks, and trust does not cover the
-files a hook runs. The project's slash commands (`.kirsch/commands`) and agent
-profiles (`.kirsch/agents`) load only when the set is trusted. Until then none
-of them loads or runs, and the global commands, the global profiles and the built-in `review`
-profile still do. A project file named like a global command or a built-in
+lists each hook's event, `on_error`, timeout and argv before it asks, and trust
+does not cover the files a hook runs. The project's slash commands
+(`.kirsch/commands`) and agent profiles (`.kirsch/agents`) load only when the
+set is trusted. Until then none of them loads or runs, and the global commands,
+the global profiles, the global hooks and the built-in `review` profile still
+do. A project file named like a global command or a built-in
 keeps the global or built-in meaning, because the project file is not read at
 all. Tightening values in the project config need no trust.
 
@@ -698,8 +699,9 @@ the debug log) that names the counts, leaving out any that are zero:
 project files not trusted: run kirsch trust to use 2 allow entries, 3 commands and 1 agent profile from .kirsch
 ```
 
-A project whose only file is a config with no allow entries leaves nothing out,
-so it gets no notice. If the folder of the trust record cannot be worked out,
+A project whose only file is a config with no allow entries and no hooks leaves
+nothing out, so it gets no notice; a config with hooks does, and the notice
+counts them (`1 hook`, `2 hooks`). If the folder of the trust record cannot be worked out,
 the record cannot be read, or the folder lies inside the workspace, a notice
 about the record comes first. Naming a
 project-only profile with `--agent` while it is not trusted stops the start with
@@ -913,11 +915,11 @@ This section covers how hooks are configured and checked.
 
 | Key | Default | Valid values | Scope | What it does |
 |---|---|---|---|---|
-| `hooks.name` | `hook-<n>`, where `<n>` is the hook's place in the list, counting from 1 | Text of at most 64 bytes with no control characters. Two hooks may share a name. | Global | A label for the hook in logs and messages. An empty name counts as not set. |
-| `hooks.event` | none; required | `session_start`, `patch_applied`, `command_finished` or `session_end` | Global | The point of a session at which the hook runs. |
-| `hooks.run` | none; required | A list of strings, one to 64 of them, each at most 4096 bytes and free of the NUL character; the first must not be empty | Global | The command as an argument list: the program, then its arguments. It is started directly. No shell reads it, so `;`, `$(...)` and quotes in it have no special meaning. |
-| `hooks.timeout` | `"5s"` | A duration written with a unit, such as `"5s"` or `"1m"`, above zero and at most `"60s"`. A bare number is refused. | Global | How long the hook may run. |
-| `hooks.on_error` | `"warn"` | `"warn"` or `"block"` | Global | What a failed hook does. `warn` shows one line and goes on. `block` keeps the session from starting, or puts it in a read-only state, depending on the event. |
+| `hooks.name` | `hook-<n>`, where `<n>` is the hook's place in the list, counting from 1 | Text of at most 64 bytes with no control characters. Two hooks may share a name. | Global and project; a project file's hooks run only once you trust its files | A label for the hook in logs and messages. An empty name counts as not set. |
+| `hooks.event` | none; required | `session_start`, `patch_applied`, `command_finished` or `session_end` | Global and project; a project file's hooks run only once you trust its files | The point of a session at which the hook runs. |
+| `hooks.run` | none; required | A list of strings, one to 64 of them, each at most 4096 bytes and free of the NUL character; the first must not be empty | Global and project; a project file's hooks run only once you trust its files | The command as an argument list: the program, then its arguments. It is started directly. No shell reads it, so `;`, `$(...)` and quotes in it have no special meaning. |
+| `hooks.timeout` | `"5s"` | A duration written with a unit, such as `"5s"` or `"1m"`, above zero and at most `"60s"`. A bare number is refused. | Global and project; a project file's hooks run only once you trust its files | How long the hook may run. |
+| `hooks.on_error` | `"warn"` | `"warn"` or `"block"` | Global and project; a project file's hooks run only once you trust its files | What a failed hook does. `warn` shows one line and goes on. `block` keeps the session from starting, or puts it in a read-only state, depending on the event. |
 
 Kirsch checks the whole list when it loads the global file, and a hook is never
 dropped silently. An unknown event, an empty or missing `run`, an unknown key,
@@ -939,10 +941,12 @@ on_error = "warn"
 Hooks are read once, at start, and `/reload` does not read them again.
 
 A project file's `[[hooks]]` run only once `kirsch trust` has recorded the
-project config's exact bytes. `kirsch trust` lists each hook's event and argv
-before it asks, and editing the config by one byte untrusts the hooks again.
-Trust covers the config file, not the files a hook runs: a script a hook calls
-can change without untrusting anything. If the list is not valid, the whole
+project's covered set exactly as it is: the config, the commands and the agent
+profiles. `kirsch trust` lists each hook's event, `on_error`, timeout and argv
+before it asks. Any change to the covered set untrusts the hooks again: editing
+the config by one byte, and adding, removing or editing a command or an agent
+profile. Trust covers those files, not the files a hook runs: a script a hook
+calls can change without untrusting anything. If the list is not valid, the whole
 list is ignored with a warning that names the problem, and Kirsch starts as
 usual. The effective order is the global file's hooks, then the project file's,
 each in file order.

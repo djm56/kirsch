@@ -2257,8 +2257,9 @@ type HookView struct {
 	// Source is where it came from: config.HookSourceGlobal or config.HookSourceProject.
 	Source string
 	// Taken is true when the hook runs. Reason is "" for a taken hook, and says why
-	// not otherwise (`not trusted`, or the problem that made a project list refused
-	// whole, in which case Name and Event are empty).
+	// not otherwise (`not trusted`, `not applied` for a hook the host was not given
+	// although the project is trusted, or the problem that made a project list
+	// refused whole, in which case Name and Event are empty).
 	Taken  bool
 	Reason string
 }
@@ -2268,36 +2269,50 @@ type HookView struct {
 // configuration the App was built from and starts nothing. It is nil when no hook
 // is configured, which is the TUI's cue not to register /hooks (H18).
 //
-// A project hook is shown as taken only when the host runs it. buildApp resolves
-// the hook list with ResolveHooks(projectState.Trusted) before app.New copies the
-// config, which puts every project hook in Config.Hooks when the project is trusted
-// and none when it is not. The view reads the trust state from that result (any
-// project hook in Config.Hooks means trusted) instead of keeping a second copy of
-// the flag, so it cannot say a hook runs that the host does not run.
+// A row is shown as taken if and only if the hook is in Config.Hooks, the list the
+// host was built from and runs (newHookHost reads nothing else; with an empty list
+// there is no host and nothing runs). Each entry is asked for with trusted true so
+// that a valid project hook is listed, and then checked against that list by source
+// and name, so the row cannot say a hook runs that the host does not run, whatever
+// removed it (buildApp not trusting the project, or an adjust function clearing the
+// list). The reason of a project hook that is not run is "not trusted" while the
+// project is not trusted, and hookNotApplied otherwise.
 func (a *App) HookViews() []HookView {
-	trusted := false
-	for _, h := range a.cfg.Hooks {
-		if h.Source == config.HookSourceProject {
-			trusted = true
-			break
-		}
-	}
-	entries := a.cfg.HookEntries(trusted)
+	entries := a.cfg.HookEntries(true)
 	if len(entries) == 0 {
 		return nil
 	}
+	type key struct{ source, name string }
+	running := make(map[key]bool, len(a.cfg.Hooks))
+	for _, h := range a.cfg.Hooks {
+		running[key{h.Source, h.Name}] = true
+	}
+	a.mu.Lock()
+	projectTrusted := a.projectTrusted
+	a.mu.Unlock()
 	out := make([]HookView, len(entries))
 	for i, e := range entries {
-		out[i] = HookView{
+		v := HookView{
 			Name:   e.Hook.Name,
 			Event:  e.Hook.Event,
 			Source: e.Hook.Source,
-			Taken:  e.Taken,
+			Taken:  e.Taken && running[key{e.Hook.Source, e.Hook.Name}],
 			Reason: e.Reason,
 		}
+		if e.Taken && !v.Taken {
+			v.Reason = hookNotApplied
+			if e.Hook.Source == config.HookSourceProject && !projectTrusted {
+				v.Reason = config.HookEntryNotTrusted
+			}
+		}
+		out[i] = v
 	}
 	return out
 }
+
+// hookNotApplied is the reason a configured hook is not run although nothing marks
+// the project as untrusted: it is not in the list the host was given.
+const hookNotApplied = "not applied"
 
 // BeginEnd marks that the session is ending (D3, exit order step 1). It never
 // blocks and is safe to call twice. From then on a tool that finishes skips its

@@ -127,6 +127,68 @@ func TestProjectHooksNeedTrust(t *testing.T) {
 	}
 }
 
+// TestHookViewsFollowTheHostList: entry point buildApp with an adjust function. A
+// row is taken only when the hook is in the list the host was given. A trusted
+// project whose list an adjust function then clears shows every row as not taken
+// (not "taken" because the project is trusted), the project row with the reason
+// "not applied" since the project is trusted; and an untrusted project that is the
+// only source of hooks (no global hook, so no host) shows its one row as not taken
+// and not trusted.
+func TestHookViewsFollowTheHostList(t *testing.T) {
+	build := func(t *testing.T, e trustEnv, adjust ...func(*config.Config)) *app.App {
+		t.Helper()
+		ws, err := workspace.Detect(e.dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		home, _ := os.UserHomeDir()
+		cfg, warnings, err := loadStartConfig(ws, home)
+		if err != nil {
+			t.Fatal(err)
+		}
+		log, err := telemetry.New(telemetry.Options{Enabled: false})
+		if err != nil {
+			t.Fatal(err)
+		}
+		a, _, _ := buildApp(ws, &cfg, warnings, log, adjust...)
+		t.Cleanup(a.Close)
+		return a
+	}
+
+	t.Run("trusted, list cleared by adjust", func(t *testing.T) {
+		e := newTrustEnv(t, projectHookBody)
+		appendGlobal(t, e, globalAuditHook)
+		if _, _, err := runTrustCmd(t, e, "y\n"); err != nil {
+			t.Fatal(err)
+		}
+		a := build(t, e, func(c *config.Config) { c.Hooks = nil })
+		want := []app.HookView{
+			{Name: "audit", Event: "session_end", Source: "global", Reason: "not applied"},
+			{Name: "gate", Event: "session_start", Source: "project", Reason: "not applied"},
+		}
+		if got := a.HookViews(); !sameViews(got, want) {
+			t.Errorf("views = %+v, want %+v", got, want)
+		}
+		if a.HasSessionStartHook() {
+			t.Error("the App holds a hook the adjust function removed")
+		}
+	})
+
+	t.Run("untrusted project hook only, no host", func(t *testing.T) {
+		e := newTrustEnv(t, projectHookBody)
+		a := build(t, e)
+		want := []app.HookView{
+			{Name: "gate", Event: "session_start", Source: "project", Reason: "not trusted"},
+		}
+		if got := a.HookViews(); !sameViews(got, want) {
+			t.Errorf("views = %+v, want %+v", got, want)
+		}
+		if a.HasSessionStartHook() {
+			t.Error("the App holds the untrusted project's hook")
+		}
+	})
+}
+
 // sameViews reports whether two hook views are equal row by row.
 func sameViews(a, b []app.HookView) bool {
 	if len(a) != len(b) {
@@ -349,13 +411,14 @@ func TestRunPathGatesProjectHooks(t *testing.T) {
 
 // TestTrustListsProjectHooks: `kirsch trust` lists each project hook under the
 // config, after the allow entries and before the question, as `hook: <name> on
-// <event>: <argv>`, each argv element quoted. A hook with no name shows the name the
-// host gives it, counting the global hooks first. Trust records the manifest, and
-// the hook then runs.
+// <event> (on_error <policy>, timeout <duration>): <argv>`, each argv element
+// quoted. A hook that sets neither shows the defaults (warn, 5s); one that sets them
+// shows what it set. A hook with no name shows the name the host gives it, counting
+// the global hooks first. Trust records the manifest, and the hook then runs.
 func TestTrustListsProjectHooks(t *testing.T) {
 	body := projectAllowTrue +
 		projectHookBody +
-		"[[hooks]]\nevent = \"patch_applied\"\nrun = [\"fmt\", \"-w\"]\n"
+		"[[hooks]]\nevent = \"patch_applied\"\nrun = [\"fmt\", \"-w\"]\non_error = \"block\"\ntimeout = \"10s\"\n"
 	e := newTrustEnv(t, body)
 	appendGlobal(t, e, globalAuditHook)
 	stdout, stderr, err := runTrustCmd(t, e, "y\n")
@@ -365,8 +428,8 @@ func TestTrustListsProjectHooks(t *testing.T) {
 	want := "workspace: " + canonical(t, e) + "\n" +
 		"config:\n  .kirsch/config.toml\n" +
 		"    allow: true\n" +
-		"    hook: gate on session_start: \"./tools/notify\" \"a b\"\n" +
-		"    hook: hook-3 on patch_applied: \"fmt\" \"-w\"\n" +
+		"    hook: gate on session_start (on_error warn, timeout 5s): \"./tools/notify\" \"a b\"\n" +
+		"    hook: hook-3 on patch_applied (on_error block, timeout 10s): \"fmt\" \"-w\"\n" +
 		"trust these files? [y/N] trusted 1 files in " + canonical(t, e) + "\n"
 	if stdout != want {
 		t.Errorf("stdout = %q\nwant     %q", stdout, want)
@@ -388,7 +451,7 @@ func TestTrustHookListingIsSanitised(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	line := `    hook: gate on session_end: "tool" "a\x1b[2Jb" "x\ny" "r\rs" "\u202eevil" "bel\a"` + "\n"
+	line := `    hook: gate on session_end (on_error warn, timeout 5s): "tool" "a\x1b[2Jb" "x\ny" "r\rs" "\u202eevil" "bel\a"` + "\n"
 	if !strings.Contains(stdout, line) {
 		t.Errorf("stdout = %q, want it to hold %q", stdout, line)
 	}

@@ -469,8 +469,8 @@ var kindHeadings = map[projectfiles.Kind]string{
 // It lists the covered files (see projectfiles.Enumerate): the workspace, then
 // each file grouped under "config:", "commands:" and "profiles:" with its
 // workspace-relative path, and under the config each accepted allow entry and then
-// each project hook as `    hook: <name> on <event>: <argv>`, the argv quoted
-// element by element (quotedArgv). When
+// each project hook as `    hook: <name> on <event> (on_error <policy>, timeout
+// <duration>): <argv>`, the argv quoted element by element (quotedArgv). When
 // the workspace already has a manifest in the record that differs from the
 // current set, it says which files were added, removed or changed; a record in
 // the old format is named as trusting nothing. Then it asks "trust these files?
@@ -575,8 +575,10 @@ func runTrust(stdin io.Reader, stdout, stderr io.Writer, cfg config.Config, warn
 			}
 			// Each hook, with its exact argv, before the question: this is what the
 			// operator trusts to run with their privileges (amendment 122 (5)).
+			// on_error says whether a failure of the hook stops the session (block) or
+			// only warns, so it is part of what is agreed to.
 			for _, h := range projectHooks(&cfg) {
-				if err := say(stdout, "    hook: %s on %s: %s\n", visible(h.Name), visible(h.Event), quotedArgv(h.Run)); err != nil {
+				if err := say(stdout, "    hook: %s on %s (on_error %s, timeout %s): %s\n", visible(h.Name), visible(h.Event), visible(h.OnError), h.Timeout, quotedArgv(h.Run)); err != nil {
 					return err
 				}
 			}

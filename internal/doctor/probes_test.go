@@ -417,8 +417,8 @@ func TestRunProjectHooksWarnWhenUntrusted(t *testing.T) {
 		trusted bool
 		want    string // "" means no hook notice
 	}{
-		{"one untrusted", one, false, "1 project hook not applied: not trusted, run kirsch trust"},
-		{"two untrusted", two, false, "2 project hooks not applied: not trusted, run kirsch trust"},
+		{"one untrusted", one, false, "; 1 project hook not applied"},
+		{"two untrusted", two, false, "; 2 project hooks not applied"},
 		{"trusted control", two, true, ""},
 		{"no hooks control", "[context]\nproject_files = [\"AGENTS.md\"]\n", false, ""},
 	}
@@ -446,6 +446,57 @@ func TestRunProjectHooksWarnWhenUntrusted(t *testing.T) {
 			}
 			if line.Status != StatusWarn || !strings.Contains(line.Detail, tc.want) {
 				t.Errorf("trust line = %+v, want a warn containing %q", line, tc.want)
+			}
+		})
+	}
+}
+
+// TestRunProjectHookNoticeFollowsTheDecision: the hook notice follows the trust
+// decision, not the wording of the line. A trusted project whose enumeration skipped
+// a file (the line is a warn that still reads "trusted") gets no notice, and neither
+// does a check that was not made (no DataRootInsideWorkspace); an untrusted project
+// with the same skipped file gets the notice once, without repeating that it is not
+// trusted.
+func TestRunProjectHookNoticeFollowsTheDecision(t *testing.T) {
+	one := "[[hooks]]\nevent = \"patch_applied\"\nrun = [\"some-binary\"]\n"
+	cases := []struct {
+		name    string
+		trusted bool
+		check   func(string, string) (bool, error)
+		skipped bool
+		want    string // text the detail must hold, "" for none
+		detail  string // text the detail must hold besides the notice
+	}{
+		{"trusted with a skipped file", true, outside, true, "", "trusted: 1 config"},
+		{"not checked", false, nil, false, "", "not checked: "},
+		{"untrusted with a skipped file", false, outside, true, "; 1 project hook not applied", "not trusted: run kirsch trust"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newTrustFix(t, map[string]string{trustCfg: one})
+			if tc.skipped {
+				if err := os.Symlink(t.TempDir(), filepath.Join(f.ws, ".kirsch", "commands")); err != nil {
+					t.Skipf("cannot make a symlink here: %v", err)
+				}
+			}
+			if tc.trusted {
+				f.trust(t)
+			}
+			_, line := f.run(t, tc.check)
+			if !strings.Contains(line.Detail, tc.detail) {
+				t.Errorf("trust line = %+v, want it to hold %q", line, tc.detail)
+			}
+			has := strings.Contains(line.Detail, "not applied")
+			if tc.want == "" && has {
+				t.Errorf("trust line %+v carries a hook notice, want none", line)
+			}
+			if tc.want != "" {
+				if !strings.Contains(line.Detail, tc.want) {
+					t.Errorf("trust line %+v lacks %q", line, tc.want)
+				}
+				if n := strings.Count(line.Detail, "run kirsch trust"); n != 1 {
+					t.Errorf("trust line %+v names kirsch trust %d times, want once", line, n)
+				}
 			}
 		})
 	}

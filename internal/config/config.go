@@ -501,7 +501,9 @@ const (
 	WarnHookIgnored
 	// WarnHookNotTrusted: a valid project [[hooks]] list is not applied because the
 	// project's covered files are not trusted. ResolveHooks(false) returns it; Load
-	// and buildApp do not show it (the not-trusted start notice names the hooks).
+	// and buildApp do not show it (the not-trusted start notice names the hooks), so
+	// no production code reads this kind: it is returned for callers that want the
+	// warning (tests and a future caller) and is dropped by buildApp.
 	// Key is "hooks". Added after WarnHookIgnored so no earlier value moves.
 	WarnHookNotTrusted
 )
