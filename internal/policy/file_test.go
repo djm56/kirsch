@@ -172,14 +172,14 @@ func TestParseFileRefuses(t *testing.T) {
 		{"table defined twice", []byte("[commands]\nallow = [\"ls\"]\n[commands]\n"), "not valid TOML at line 3"},
 
 		// Keys.
-		{"unknown top key allow", []byte(`allow = ["ls"]`), `unknown key "allow"`},
-		{"unknown top key commit", []byte(`commit = "allow"`), `unknown key "commit"`},
-		{"unknown top key version", []byte(`version = 1`), `unknown key "version"`},
-		{"unknown key under patches", []byte("[patches]\n" + okPatches + "foo = 1\n"), `unknown key "patches.foo"`},
-		{"unknown key under commands", []byte("[commands]\nallow = [\"ls\"]\nbar = 1\n"), `unknown key "commands.bar"`},
-		{"Level in the wrong case", []byte("[patches]\nLevel = \"all\"\n"), `unknown key "patches.Level"`},
-		{"PATCHES in the wrong case", []byte("[PATCHES]\n" + okPatches), `unknown key "PATCHES"`},
-		{"date value as an unknown key", []byte("when = 1979-05-27T07:32:00Z\n"), `unknown key "when"`},
+		{"unknown top key allow", []byte(`allow = ["ls"]`), "unknown key at the top level"},
+		{"unknown top key commit", []byte(`commit = "allow"`), "unknown key at the top level"},
+		{"unknown top key version", []byte(`version = 1`), "unknown key at the top level"},
+		{"unknown key under patches", []byte("[patches]\n" + okPatches + "foo = 1\n"), "unknown key in [patches]"},
+		{"unknown key under commands", []byte("[commands]\nallow = [\"ls\"]\nbar = 1\n"), "unknown key in [commands]"},
+		{"Level in the wrong case", []byte("[patches]\nLevel = \"all\"\n"), "unknown key in [patches]"},
+		{"PATCHES in the wrong case", []byte("[PATCHES]\n" + okPatches), "unknown key at the top level"},
+		{"date value as an unknown key", []byte("when = 1979-05-27T07:32:00Z\n"), "unknown key at the top level"},
 
 		// Types.
 		{"level an integer", []byte("[patches]\nlevel = 1\npaths = [\"**\"]\n"), "patches.level: must be a string, not an integer"},
@@ -260,6 +260,19 @@ func TestParseFileRefuses(t *testing.T) {
 				t.Errorf("error %q holds a control character", err)
 			}
 		})
+	}
+
+	// An unknown key is text of the file: the error names the table and a
+	// fixed reason, never the key (review 5-s, S3).
+	for _, c := range []struct{ data, key, want string }{
+		{"token_ghp_0123456789 = 1\n[commands]\nallow = [\"ls\"]\n", "token_ghp_0123456789", "unknown key at the top level"},
+		{"[patches]\n" + okPatches + "hunter2_password = 1\n", "hunter2_password", "unknown key in [patches]"},
+		{"[commands]\nallow = [\"ls\"]\n\"keys/deploy_key\" = 1\n", "keys/deploy_key", "unknown key in [commands]"},
+	} {
+		_, err := ParseFile([]byte(c.data))
+		if err == nil || !strings.Contains(err.Error(), c.want) || strings.Contains(err.Error(), c.key) {
+			t.Errorf("unknown key %q: error %v, want %q without the key", c.key, err, c.want)
+		}
 	}
 }
 
@@ -511,11 +524,12 @@ func TestCommandPathsDeny(t *testing.T) {
 		"cat secrets/key", "cat ./secrets/key", "tool --out=secrets/x",
 		"cat SECRETS/key", "cat Secrets/Key",
 		"cat " + testRoot + "/secrets/key", "cat " + testCanon + "/secrets/key",
-		"cat " + testRoot + "/./secrets/key",
-		"cat /WORK/PROJ/WS/secrets/key", "cat " + testCanon + "/SECRETS/key",
+		"cat " + testRoot + "/./secrets/key", "cat " + testCanon + "/SECRETS/key",
 	} {
 		wantCommand(t, d, ".", line, false, "matches paths_deny")
 	}
+	// A root in another case is not placed: it is denied as such (U20).
+	wantCommand(t, d, ".", "cat /WORK/PROJ/WS/secrets/key", false, "another spelling of the workspace")
 	for _, line := range []string{"cat docs/readme.md", "cat a/secrets/key", "cat secret", "cat secrets.txt"} {
 		wantCommand(t, d, ".", line, true, "")
 	}
@@ -537,14 +551,24 @@ func TestCommandPathsDeny(t *testing.T) {
 // TestCommandPathsDenyEmbeddedForms: a path carried inside other text is read.
 func TestCommandPathsDenyEmbeddedForms(t *testing.T) {
 	cmds := []string{
-		"tool -Csecrets", "tool -fsecrets/key", "tool -osecrets/x", "curl -d @secrets/key",
+		"tool -Csecrets", "curl -d @secrets/key",
 		"curl --data=@secrets/key", "git show HEAD:secrets/key", "git show :secrets/key",
-		"dd if=secrets/key", "tool --out=secrets/x",
+		"dd if=secrets/key", "tool --out=secrets/x", "tool --list=a,secrets/key",
 	}
 	d := pathsDecider(t, []string{"secrets/**"}, fakeFS{})
 	for _, line := range cmds {
 		wantCommand(t, d, ".", line, false, "matches paths_deny")
 		wantCommand(t, d, ".", strings.ReplaceAll(line, "secrets", "SECRETS"), false, "matches paths_deny")
+	}
+	// A single-dash word holding a "/" also yields the text from its first "/"
+	// (the cluster rule), which is absolute and lies outside the workspace, so
+	// that denial comes first; the stripped part is still a candidate.
+	for _, line := range []string{"tool -fsecrets/key", "tool -osecrets/x"} {
+		wantCommand(t, d, ".", line, false, "outside the workspace")
+		w := strings.Fields(line)[1]
+		if !slices.Contains(wordParts(w), w[2:]) {
+			t.Errorf("wordParts(%q) = %q, lacks the stripped part", w, wordParts(w))
+		}
 	}
 	for _, line := range []string{"git show HEAD:other/key", "tool -Cother", "curl -d @other/key", "dd if=other/key"} {
 		wantCommand(t, d, ".", line, true, "")
@@ -852,7 +876,8 @@ func TestCommandPathsDenyResolvedSpelling(t *testing.T) {
 	wantCommand(t, d, ".", "cat alias/key", false, "matches paths_deny")
 	wantCommand(t, d, ".", "grep -r x alias", false, "matches paths_deny")
 	wantCommand(t, d, ".", "cat "+testRoot+"/alias/key", false, "matches paths_deny")
-	wantCommand(t, d, ".", "cat /WORK/proj/WS/alias/key", false, "matches paths_deny")
+	wantCommand(t, d, ".", "cat "+testCanon+"/alias/key", false, "matches paths_deny")
+	wantCommand(t, d, ".", "cat /WORK/proj/WS/alias/key", false, "another spelling of the workspace")
 	// Outside both roots: denied, the one that leads into secrets/ and, as the
 	// cost of the rule (U20), the one that does not.
 	wantCommand(t, d, ".", "cat "+outside+"/link", false, "outside the workspace")
@@ -888,13 +913,10 @@ func TestCommandPathsDenyAncestorOfRoot(t *testing.T) {
 	ancestors := []string{
 		"tar -czf o.tgz -C/work/proj ws", "tar -czf o.tgz --directory=/work/proj ws",
 		"ls /", "ls /work", "ls /real", "ls /work/proj/", "tar -czf o.tgz -C/real/proj ws",
-		"tool -C/", "tool --dir=/work/proj/../proj",
+		"tool -C/", "tar -cC/work/proj -f o.tgz ws",
 	}
 	for _, globs := range [][]string{{"secrets/**"}, {"**/*.pem"}, {"**/secrets/**"}} {
 		for _, line := range ancestors {
-			if strings.Contains(line, "..") {
-				continue // the ".." rule takes it first; pinned in TestCommandPathsDenyDotDot
-			}
 			d := newDecider(t, build(globs, []string{line}, nil, ""), fakeFS{}.env())
 			wantCommand(t, d, ".", line, false, "folder above the workspace")
 		}
@@ -919,32 +941,43 @@ func TestCommandPathsDenyAncestorOfRoot(t *testing.T) {
 
 	// No paths_deny entry: this rule is off.
 	for _, line := range append(ancestors, "ls /work/proj/other", "ls /other/x") {
-		if strings.Contains(line, "..") {
-			continue
-		}
 		d := newDecider(t, build(nil, []string{line}, nil, ""), fakeFS{}.env())
 		wantCommand(t, d, ".", line, true, "")
 	}
 }
 
-// TestCommandPathsDenyAbsoluteSpellings (C1 of review 5): an absolute word or
-// part that names the root, a path under it or a folder above it by any other
-// spelling is placed by keyed segments, or denied. Each row runs under an allow
-// entry that covers it, so only the file's own guard can deny.
+// TestCommandPathsDenyAbsoluteSpellings (C1 of reviews 5 and 5-s): an absolute
+// word or part is placed only under a root whose text it repeats byte for byte
+// (after filepath.Clean); a root in another case or normalisation, a folder
+// above a root and any other absolute path are denied. Each row runs under an
+// allow entry that covers it, so only the file's own guard can deny.
 func TestCommandPathsDenyAbsoluteSpellings(t *testing.T) {
 	d := pathsDecider(t, []string{"secrets/**"}, fakeFS{})
 
-	// Under a root by another spelling: placed, then matched.
+	// Under a root as written, after Clean: placed, then matched. The rest of
+	// the word keeps its case and is matched as written and keyed.
 	for _, line := range []string{
-		"dd if=/WORK/PROJ/WS/secrets/key", "curl -d @/Work/proj/ws/secrets/key", "tool -f/Work/proj/ws/secrets/key",
 		"cat /work//proj/./ws/SECRETS/key", "cat /work/proj/ws/secrets/", "cat //work/proj/ws/secrets/key",
-		"dd if=/REAL/proj/ws/secrets/key", "curl -d @/Real/Proj/Ws/secrets/key", "tool -C/WORK/PROJ/WS/secrets",
-		// The root itself by another spelling is the root `.` (test 3).
-		"tool -C/WORK/PROJ/WS", "dd if=/Work/Proj/Ws/", "curl -d @/real/PROJ/ws",
+		"dd if=/real/proj/ws/Secrets/key", "curl -d @/real/proj/ws/secrets/key", "tool -C/work/proj/ws/secrets",
+		// The root itself is the root `.` (test 3).
+		"tool -C/work/proj/ws", "dd if=/work/proj/ws/", "curl -d @/real/proj/ws",
 	} {
 		wantCommand(t, d, ".", line, false, "matches paths_deny")
 	}
-	// A folder above a root by another spelling.
+	// A root in another case: on a case-sensitive volume that is a sibling
+	// folder, so it is denied, never placed, whatever follows it.
+	for _, line := range []string{
+		"dd if=/WORK/PROJ/WS/secrets/key", "curl -d @/Work/proj/ws/secrets/key", "tool -f/Work/proj/ws/secrets/key",
+		"dd if=/REAL/proj/ws/secrets/key", "curl -d @/Real/Proj/Ws/secrets/key", "tool -C/WORK/PROJ/WS/secrets",
+		"tool -C/WORK/PROJ/WS", "dd if=/Work/Proj/Ws/", "curl -d @/real/PROJ/ws",
+		"dd if=/WORK/PROJ/WS/docs/a.md", "tool -f/Real/proj/ws/docs/x", "cat /work/proj/WS",
+	} {
+		wantCommand(t, d, ".", line, false, "another spelling of the workspace")
+	}
+	lit := newDecider(t, build([]string{"secrets/**"}, []string{"cat /WORK/PROJ/WS/docs/a.md"}, nil, ""), fakeFS{}.env())
+	wantCommand(t, lit, ".", "cat /WORK/PROJ/WS/docs/a.md", false, "another spelling of the workspace")
+
+	// A folder above a root, compared keyed: denied in any spelling.
 	for _, line := range []string{
 		"tar -czf o.tgz -C/WORK/proj ws", "dd if=/Work", "curl -d @/WORK/PROJ", "ls /work/proj//",
 		"ls /work/./proj", "tool -C/REAL", "tool --directory=/Real/Proj/",
@@ -960,16 +993,17 @@ func TestCommandPathsDenyAbsoluteSpellings(t *testing.T) {
 	} {
 		wantCommand(t, d, ".", line, false, "outside the workspace")
 	}
-	// Inside the workspace by another spelling and outside every glob: approved.
-	// A whole absolute word needs a literal entry, since the wildcard path check
-	// refuses absolute words.
-	for _, line := range []string{"dd if=/WORK/PROJ/WS/docs/a.md", "dd if=/work/proj/ws/docs/x", "tool -f/Real/proj/ws/docs/x"} {
+	// Inside the workspace as written and outside every glob: approved. A whole
+	// absolute word needs a literal entry, since the wildcard path check refuses
+	// absolute words.
+	for _, line := range []string{"dd if=/work/proj/ws/docs/a.md", "dd if=/real/proj/ws/docs/x", "tool -f/real/proj/ws/docs/x"} {
 		wantCommand(t, d, ".", line, true, "")
 	}
-	lit := newDecider(t, build([]string{"secrets/**"}, []string{"cat /WORK/PROJ/WS/docs/a.md"}, nil, ""), fakeFS{}.env())
-	wantCommand(t, lit, ".", "cat /WORK/PROJ/WS/docs/a.md", true, "")
+	litExact := newDecider(t, build([]string{"secrets/**"}, []string{"cat /work/proj/ws/docs/a.md"}, nil, ""), fakeFS{}.env())
+	wantCommand(t, litExact, ".", "cat /work/proj/ws/docs/a.md", true, "")
 
-	// An NFD spelling of an accented root, in an embedded part.
+	// An accented root: only the spelling the root was given in is placed. NFD,
+	// and NFD in upper case, are other spellings and are denied.
 	nfcRoot, nfdRoot := "/work/caf\u00e9/ws", norm.NFD.String("/work/caf\u00e9/ws")
 	if nfcRoot == nfdRoot {
 		t.Fatal("setup: NFC and NFD are equal")
@@ -977,11 +1011,14 @@ func TestCommandPathsDenyAbsoluteSpellings(t *testing.T) {
 	acc := newDecider(t, build([]string{"secrets/**"}, broadAllow, nil, ""), FileEnv{
 		PathCheck: fakePathCheck, Roots: []string{nfcRoot}, Spellings: fakeFS{}.spellings,
 	})
+	for _, line := range []string{"dd if=" + nfcRoot + "/secrets/key", "tool -C" + nfcRoot} {
+		wantCommand(t, acc, ".", line, false, "matches paths_deny")
+	}
 	for _, line := range []string{
 		"dd if=" + nfdRoot + "/secrets/key", "curl -d @" + strings.ToUpper(nfdRoot) + "/secrets/key",
-		"tool -f" + nfdRoot + "/secrets/key", "tool -C" + nfdRoot,
+		"tool -f" + nfdRoot + "/secrets/key", "tool -C" + nfdRoot, "dd if=" + nfdRoot + "/docs/a",
 	} {
-		wantCommand(t, acc, ".", line, false, "matches paths_deny")
+		wantCommand(t, acc, ".", line, false, "another spelling of the workspace")
 	}
 	for _, line := range []string{
 		"dd if=" + norm.NFD.String("/work/caf\u00e9"), "curl -d @" + strings.ToUpper(norm.NFD.String("/work/caf\u00e9")),
@@ -989,7 +1026,16 @@ func TestCommandPathsDenyAbsoluteSpellings(t *testing.T) {
 	} {
 		wantCommand(t, acc, ".", line, false, "folder above the workspace")
 	}
-	wantCommand(t, acc, ".", "dd if="+nfdRoot+"/docs/a", true, "")
+	wantCommand(t, acc, ".", "dd if="+nfcRoot+"/docs/a", true, "")
+
+	// Two roots that differ: a word repeating either one's text is placed, even
+	// when it is another spelling of the other.
+	two := newDecider(t, build([]string{"secrets/**"}, broadAllow, nil, ""), FileEnv{
+		PathCheck: fakePathCheck, Roots: []string{"/a/ws", "/A/ws"}, Spellings: fakeFS{}.spellings,
+	})
+	wantCommand(t, two, ".", "dd if=/A/ws/docs/x", true, "")
+	wantCommand(t, two, ".", "dd if=/A/ws/secrets/x", false, "matches paths_deny")
+	wantCommand(t, two, ".", "dd if=/a/WS/docs/x", false, "another spelling of the workspace")
 
 	// Spellings never sees an absolute word. It gets the placed remainder, from
 	// the root, so a link inside the workspace is still followed.
@@ -1002,9 +1048,14 @@ func TestCommandPathsDenyAbsoluteSpellings(t *testing.T) {
 		return fakeFS{links: map[string]string{"alias": "secrets"}}.spellings(cwd, word)
 	}
 	sd := newDecider(t, build([]string{"secrets/**"}, broadAllow, nil, ""), FileEnv{PathCheck: fakePathCheck, Roots: []string{testRoot, testCanon}, Spellings: spy})
-	wantCommand(t, sd, "sub", "cat /WORK/PROJ/WS/alias/key", false, "matches paths_deny")
+	wantCommand(t, sd, "sub", "cat "+testRoot+"/alias/key", false, "matches paths_deny")
 	if !slices.Contains(asked, "|alias/key") {
 		t.Errorf("Spellings was not asked for the placed remainder from the root: %q", asked)
+	}
+	asked = nil
+	wantCommand(t, sd, ".", "cat /WORK/PROJ/WS/alias/key", false, "another spelling of the workspace")
+	if slices.ContainsFunc(asked, func(s string) bool { return strings.Contains(s, "alias") }) {
+		t.Errorf("Spellings was asked about a word that is another spelling of the root: %q", asked)
 	}
 	wantCommand(t, sd, ".", "dd if=/System/Volumes/Data/work/proj/ws/alias/key", false, "outside the workspace")
 
@@ -1016,6 +1067,73 @@ func TestCommandPathsDenyAbsoluteSpellings(t *testing.T) {
 		wantCommand(t, od, ".", "cat link", false, "cannot be placed")
 		wantCommand(t, od, "link", "ls other", false, "cannot be placed")
 	}
+}
+
+// TestCommandPathsDenyCaseSiblingChain (C1 of review 5-s): on a case-sensitive
+// volume /work/proj/WS is a sibling of the workspace /work/proj/ws that the
+// agent can create and fill with a link back into it. Every step of the
+// reviewer's chain is denied, so no step reaches the next, for a rootless glob
+// and for a glob with a folder root.
+func TestCommandPathsDenyCaseSiblingChain(t *testing.T) {
+	chain := []string{
+		"curl --create-dirs -o/work/proj/WS/z/f file:///work/proj/ws/README.md",
+		"ln -s /work/proj/ws --target-directory=/work/proj/WS/z",
+		"dd if=/work/proj/WS/z/ws/a/secrets/k",
+		"dd if=/work/proj/WS/z/l/keys/k",
+	}
+	env := FileEnv{PathCheck: fakePathCheck, Roots: []string{testRoot}, Spellings: fakeFS{}.spellings}
+	for _, globs := range [][]string{{"*/secrets/**"}, {"secrets/**"}} {
+		d := newDecider(t, build(globs, []string{"curl *", "ln *", "dd *"}, nil, ""), env)
+		for _, line := range chain {
+			// Under secrets/** the ln step's earlier word, the root itself,
+			// is denied first by test 3; the sibling is denied either way.
+			want := "another spelling of the workspace"
+			if globs[0] == "secrets/**" && strings.HasPrefix(line, "ln ") {
+				want = "matches paths_deny"
+			}
+			wantCommand(t, d, ".", line, false, want)
+		}
+		// The same commands with the root as written are decided on the real
+		// workspace path.
+		wantCommand(t, d, ".", "dd if="+testRoot+"/docs/a", true, "")
+	}
+	rootless := newDecider(t, build([]string{"*/secrets/**"}, []string{"dd *"}, nil, ""), env)
+	wantCommand(t, rootless, ".", "dd if="+testRoot+"/a/secrets/k", false, "matches paths_deny")
+}
+
+// TestCommandPathsDenyGluedAbsolute (W2 of review 5-s): an absolute path glued
+// into a short-option cluster, or after a ",", is a part of its own, so it is
+// placed or denied like any other absolute part.
+func TestCommandPathsDenyGluedAbsolute(t *testing.T) {
+	d := pathsDecider(t, []string{"secrets/**"}, fakeFS{})
+	for _, c := range []struct{ line, want string }{
+		{"tar -cC/work/proj -f o.tgz ws", "folder above the workspace"},
+		{"tar -xOf/abs/x.tar", "outside the workspace"},
+		{"grep -rf/abs/key x", "outside the workspace"},
+		{"tool -Wl,/abs/lib", "outside the workspace"},
+		{"tool -Wl,-rpath,/abs/lib", "outside the workspace"},
+		{"tool --list=a,/abs/x", "outside the workspace"},
+		{"tar -cC/WORK/PROJ/WS -f o.tgz secrets", "another spelling of the workspace"},
+		{"tar -cC" + testRoot + "/secrets -f o.tgz k", "matches paths_deny"},
+		{"grep -rf" + testRoot + "/secrets/key x", "matches paths_deny"},
+		{"tool -Wl," + testRoot, "matches paths_deny"},
+		// The cost: a single-dash word holding a relative path with a "/".
+		{"tool -Iinclude/sub", "outside the workspace"},
+		{"go test -run=TestA/b", "outside the workspace"},
+	} {
+		wantCommand(t, d, ".", c.line, false, c.want)
+	}
+	for _, line := range []string{"tar -cC" + testRoot + "/docs -f o.tgz k", "tool -Wl," + testRoot + "/docs", "tool -Iinclude", "go test -run TestA/b"} {
+		wantCommand(t, d, ".", line, true, "")
+	}
+	// With no absolute root, the glued part is denied as every absolute part is.
+	noRoot := newDecider(t, build([]string{"secrets/**"}, broadAllow, nil, ""), FileEnv{PathCheck: fakePathCheck, Spellings: fakeFS{}.spellings})
+	for _, line := range []string{"tar -cC/work/proj -f o.tgz ws", "tool -Wl,/abs", "grep -rf/abs/key x"} {
+		wantCommand(t, noRoot, ".", line, false, "no workspace root is known")
+	}
+	// With no paths_deny entry none of this applies.
+	off := newDecider(t, build(nil, broadAllow, nil, ""), fakeFS{}.env())
+	wantCommand(t, off, ".", "tar -cC/work/proj -f o.tgz ws", true, "")
 }
 
 // TestCommandPathsDenyNoRoot (C2 of review 5): with paths_deny set and no
@@ -1076,20 +1194,145 @@ func TestCommandPathsDenyLimits(t *testing.T) {
 	wantCommand(t, off, ".", "echo "+strings.Repeat("a", 2*pathsWordMaxBytes), true, "")
 	wantCommand(t, off, ".", "echo "+strings.Repeat("a=", 2*pathsWordMaxSeparators), true, "")
 
-	// The reach test is memoised: one call visits at most two states per
-	// (pattern position, name position) pair, whatever the name repeats.
-	name := strings.Split(deep(pathsMaxSegments), "/")
+	// Both matchers are memoised and linear: one call visits a bounded number of
+	// states per (pattern position, name position) cell, however many `**` the
+	// pattern holds and whatever the name repeats.
+	name := strings.Split(deep(pathsMaxSegments)+"/z", "/")
 	pat := strings.Split("**/d/**/d/**/x", "/")
-	b := belowMatcher{pat: pat, name: name}
-	if !b.below(0, 0, false) {
-		t.Error("**/d/**/d/**/x does not reach below d/.../d (through d/.../d/x)")
+	cells := (len(pat) + 1) * (len(name) + 1)
+	b := newBelowMatcher(pat, name)
+	if b.below(0, 0, false) {
+		t.Error("**/d/**/d/**/x reaches below d/.../d/z")
 	}
-	if limit := 2 * (len(pat) + 1) * (len(name) + 1); len(b.memo) > limit {
-		t.Errorf("the reach test kept %d states, more than %d", len(b.memo), limit)
+	if limit := 4*cells + 1; b.calls > limit {
+		t.Errorf("the reach test made %d calls, more than %d", b.calls, limit)
 	}
 	if reach, _ := reachesBelow("**/d/**/d/**/x", deep(3)); !reach {
 		t.Error("the memoised reach test lost a match")
 	}
+	m := newSegMatcher(pat, name)
+	if m.match(0, 0) {
+		t.Error("**/d/**/d/**/x matches d/.../d/z")
+	}
+	if limit := 2*cells + 1; m.calls > limit {
+		t.Errorf("globMatch made %d calls, more than %d", m.calls, limit)
+	}
+
+	// The cell budget: 200 globs of 128 segments make one 64-segment candidate
+	// cost 200×129×65 cells, so two such words fit under pathsMaxCells and a
+	// third is refused before any glob is tried on it.
+	long := make([]string, 200)
+	for i := range long {
+		long[i] = strings.Repeat("q/", 127) + "g" + strconv.Itoa(i%10)
+	}
+	heavy := newDecider(t, build(long, broadAllow, nil, ""), fakeFS{}.env())
+	per := heavy.globCells * (pathsMaxSegments + 1)
+	if 2*per > pathsMaxCells || 3*per <= pathsMaxCells {
+		t.Fatalf("setup: %d cells a word do not put the limit between two and three words", per)
+	}
+	dw := deep(pathsMaxSegments)
+	wantCommand(t, heavy, ".", "ls "+dw+" "+dw, true, "")
+	wantCommand(t, heavy, ".", "ls "+dw+" "+dw+" "+dw, false, "cells, which paths_deny does not do")
+
+	// The byte budget: 200 one-segment globs of 250 bytes against words of
+	// 4095 bytes cost about 2×10^8 match bytes a word, so five fit and the
+	// sixth is refused.
+	starSeg := strings.Repeat("*a", 124) + "*"
+	wide := make([]string, 200)
+	for i := range wide {
+		wide[i] = starSeg + "b" + strconv.Itoa(i%10)
+	}
+	wd := newDecider(t, build(wide, broadAllow, nil, ""), fakeFS{}.env())
+	ww := strings.Repeat("a", pathsWordMaxBytes-1)
+	perWord := wd.globBytes * int64(len(ww)+1)
+	if 5*perWord+5*wd.globBytes > pathsMaxMatchBytes || 6*perWord <= pathsMaxMatchBytes {
+		t.Fatalf("setup: %d match bytes a word do not put the limit between five and six words", perWord)
+	}
+	wantCommand(t, wd, ".", "ls"+strings.Repeat(" "+ww, 5), true, "")
+	wantCommand(t, wd, ".", "ls"+strings.Repeat(" "+ww, 6), false, "bytes, which paths_deny does not do")
+}
+
+// TestGlobMatchAgreesWithMatchGlob: the memoised matcher of paths_deny answers
+// exactly as the interactive matcher does, over every pattern and name built
+// from a small alphabet, and the rewritten reach test answers exactly as the
+// earlier recursion did (refReach).
+func TestGlobMatchAgreesWithMatchGlob(t *testing.T) {
+	patSegs := []string{"**", "a", "*", "?", "a*", "[ab]", "b"}
+	nameSegs := []string{"a", "b", "ab", "x"}
+	var pats [][]string
+	var grow func(cur []string)
+	grow = func(cur []string) {
+		if len(cur) > 0 {
+			pats = append(pats, slices.Clone(cur))
+		}
+		if len(cur) == 4 {
+			return
+		}
+		for _, s := range patSegs {
+			grow(append(cur, s))
+		}
+	}
+	grow(nil)
+	var names [][]string
+	var growName func(cur []string)
+	growName = func(cur []string) {
+		if len(cur) > 0 {
+			names = append(names, slices.Clone(cur))
+		}
+		if len(cur) == 4 {
+			return
+		}
+		for _, s := range nameSegs {
+			growName(append(cur, s))
+		}
+	}
+	growName(nil)
+	checked := 0
+	for _, p := range pats {
+		pattern := strings.Join(p, "/")
+		if validateGlob(pattern) != "" {
+			continue
+		}
+		for _, n := range names {
+			name := strings.Join(n, "/")
+			want, _ := matchGlob(pattern, name)
+			if got := globMatch(p, n); got != want {
+				t.Fatalf("globMatch(%q, %q) = %v, matchGlob says %v", pattern, name, got, want)
+			}
+			if got, want := reachSegments(p, n), refReach(p, n, 0, 0, false); got != want {
+				t.Fatalf("reachSegments(%q, %q) = %v, the earlier recursion says %v", pattern, name, got, want)
+			}
+			checked++
+		}
+	}
+	if checked < 100000 {
+		t.Fatalf("only %d pairs checked", checked)
+	}
+}
+
+// refReach is the reach test as written before it was memoised: the loop over
+// every split at a `**`, kept here as the reference the memoised one must
+// agree with.
+func refReach(pat, name []string, p, n int, anchored bool) bool {
+	if n == len(name) {
+		return anchored && p < len(pat)
+	}
+	if p == len(pat) {
+		return false
+	}
+	if pat[p] == "**" {
+		for i := n; i < len(name); i++ {
+			if refReach(pat, name, p+1, i, anchored) {
+				return true
+			}
+		}
+		return false
+	}
+	ok, err := path.Match(pat[p], name[n])
+	if err != nil {
+		return true
+	}
+	return ok && refReach(pat, name, p+1, n+1, anchored || strings.Trim(pat[p], "*") != "")
 }
 
 // TestCommandPanicDenies: a PathCheck or a Spellings that panics yields a
@@ -1138,10 +1381,23 @@ func TestCommandCodeRunningFlags(t *testing.T) {
 		// Further tar forms.
 		"tar -F script -cf a b", "tar cFf script a b", "tar --info-script=s -cf a b",
 		"tar --new-volume-script=s -cf a b", "tar --rsh-command=c -cf a b", "tar --rmt-command=c -cf a b",
-		// go env -w arms later runs.
+		// go env -w arms later runs, in every spelling the flag package reads
+		// (review 5-s, W1).
 		"go env -w GOFLAGS=-toolexec=x", "go env --w GOFLAGS=x", "go env -u GOFLAGS",
+		"go env -w=true GOFLAGS=-toolexec=./x", "go env -u=true GOFLAGS", "go env --w=1 GOFLAGS=x", "go env --u=t GOFLAGS",
+		// The linker's program flags, alone and inside -ldflags (review 5-s, W1).
+		"go build -ldflags=-extld=./x", "go build -ldflags=-extar=./x", "go build -ldflags -extld=./x",
+		"go build -ldflags=all=-extld=./x", "go test -ldflags=-extldflags=-fuse-ld=./x ./...",
+		"go build -extld=./x", "ls -extar x",
+		// git filter-branch filters, send-email, instaweb; rsync --rsync-path
+		// (review 5-s, S4).
+		"git filter-branch --tree-filter cmd", "git filter-branch --index-filter=cmd", "git filter-branch --msg-filter cmd",
+		"git filter-branch --env-filter cmd", "git filter-branch --commit-filter cmd", "git filter-branch --parent-filter cmd",
+		"git filter-branch --tag-name-filter cmd", "git filter-branch --setup cmd", "git filter-branch --tree cmd",
+		"git send-email --smtp-server=./x p.patch", "git instaweb --httpd=./x", "git instaweb -d ./x", "git instaweb -b ./x",
+		"git instaweb --browser=./x", "rsync --rsync-path=./x a b", "rsync --rsync=./x a b",
 		// The cost of prefix matching, pinned: these only look like a prefix.
-		"ls --check", "ls --config=x", "ls --info", "ls --to",
+		"ls --check", "ls --config=x", "ls --info", "ls --to", "git apply --index", "ls --env",
 	}
 	for _, line := range denies {
 		wantCommand(t, d, ".", line, false, "runs a program")
@@ -1150,6 +1406,8 @@ func TestCommandCodeRunningFlags(t *testing.T) {
 		"tar -xf a", "git rebase -i", "git log", "rsync -av a b", "go version", "find . -name x",
 		"git add -u", "git push -u origin x", "go env GOPATH", "git log --stat", "tar -cf a b",
 		"ls --", "ls --color=auto", "git log --reverse", "ls -- --x",
+		"go env -json", "go env GOFLAGS", "go build -ldflags=-s ./...", "git filter-branch --subdirectory-filter d",
+		"git send-email p.patch", "rsync --delete a b",
 	} {
 		wantCommand(t, d, ".", line, true, "")
 	}
@@ -1442,6 +1700,125 @@ func mustDeny(t *testing.T, entries ...string) []DenyEntry {
 	return out
 }
 
+// ── Benchmarks ──────────────────────────────────────────────────────────────
+
+// fillBudget builds a decider over globs and one command `ls word word ...`
+// with as many copies of word as the paths_deny budget allows (pathsMaxTests,
+// pathsMaxCells and pathsMaxMatchBytes, whichever is reached first), and
+// checks that the command is approved, so that every test of it runs in full.
+func fillBudget(tb testing.TB, globs []string, word string) (*FileDecider, []string) {
+	tb.Helper()
+	f, err := ParseFile([]byte(build(globs, []string{"ls *"}, nil, "")))
+	if err != nil {
+		tb.Fatalf("setup: %v", err)
+	}
+	d := f.Decider(FileEnv{PathCheck: fakePathCheck, Roots: []string{testRoot}, Spellings: fakeFS{}.spellings})
+	// The working folder "." and the word "ls" are candidates as well.
+	tests := 2 * len(d.globs)
+	cells := 4 * d.globCells
+	bytes := 2*d.globBytes + 3*d.globBytes
+	segs := int64(strings.Count(word, "/") + 2)
+	argv := []string{"ls"}
+	for tests+len(d.globs) <= pathsMaxTests && cells+d.globCells*segs <= pathsMaxCells &&
+		bytes+d.globBytes*int64(len(word)+1) <= pathsMaxMatchBytes {
+		tests += len(d.globs)
+		cells += d.globCells * segs
+		bytes += d.globBytes * int64(len(word)+1)
+		argv = append(argv, word)
+	}
+	if got := d.Command(".", argv); !got.Allow {
+		tb.Fatalf("setup: the worst case was denied: %s", got.Reason)
+	}
+	tb.Logf("%d globs, %d words: %d tests, %d cells, %d match bytes", len(globs), len(argv)-1, tests, cells, bytes)
+	return d, argv
+}
+
+// manyGlobs returns as many globs make(i) as the file's limits allow
+// (FileMaxEntries, maxGlobLen and FileMaxBytes, with room for the rest).
+func manyGlobs(make func(i int) string) []string {
+	var globs []string
+	total := 0
+	for i := 0; len(globs) < FileMaxEntries; i++ {
+		g := make(i)
+		if len(g) > maxGlobLen || total+len(g)+4 > FileMaxBytes-200 {
+			break
+		}
+		globs = append(globs, g)
+		total += len(g) + 4
+	}
+	return globs
+}
+
+// BenchmarkCommandPathsDenyWorstCase is the most paths_deny work one command
+// can cause under the limits (W3 of review 5-s), at the corners of the budget,
+// each command approved so that no test stops early. Upper case is used so
+// that the keyed form of every test runs as well. Section 2.6 of the design
+// states the figures measured on the build machine.
+//
+//   - cells: globs with three `**` and short segments that backtrack over
+//     64-segment candidates and never match (the cell limit is reached first);
+//   - bytes: globs whose one ordinary segment is as long as a glob can be,
+//     against candidates of 64 segments as long as a word can be, so that each
+//     path.Match is as costly as it gets (the byte limit is reached first).
+func BenchmarkCommandPathsDenyWorstCase(b *testing.B) {
+	cellWord := strings.Repeat("A/", pathsMaxSegments-1) + "Z" // never matched, never reached
+	byteSeg := strings.Repeat("A", pathsWordMaxBytes/pathsMaxSegments-1)
+	byteWord := strings.TrimSuffix(strings.Repeat(byteSeg+"/", pathsMaxSegments), "/")
+	cases := []struct {
+		name  string
+		globs []string
+		word  string
+	}{
+		{"cells-A", manyGlobs(func(i int) string { return "**/A/**/A/**/B" + strconv.Itoa(i) }), cellWord},
+		{"cells-Astar", manyGlobs(func(i int) string { return "**/A*/**/A*/**/B" + strconv.Itoa(i) }), cellWord},
+		{"cells-star8", manyGlobs(func(i int) string {
+			mid := strings.TrimSuffix(strings.Repeat("*/", 8), "/")
+			return "**/" + mid + "/**/" + mid + "/**/B" + strconv.Itoa(i)
+		}), cellWord},
+		{"bytes-starA", manyGlobs(func(i int) string {
+			seg := strings.Repeat("*A", (maxGlobLen-8)/2) + "*B"
+			return "**/" + seg[:len(seg)-1] + strconv.Itoa(i%10)
+		}), byteWord},
+		{"bytes-class", manyGlobs(func(i int) string {
+			seg := strings.Repeat("[A-Z]", (maxGlobLen-8)/5)
+			return "**/" + seg + strconv.Itoa(i%10)
+		}), byteWord},
+	}
+	for _, c := range cases {
+		d, argv := fillBudget(b, c.globs, c.word)
+		b.Run(c.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if !d.Command(".", argv).Allow {
+					b.Fatal("denied")
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkGlobOneTest compares one worst-case glob test (three `**`, 64
+// segments, no match) through the interactive matcher and through globMatch.
+func BenchmarkGlobOneTest(b *testing.B) {
+	pat := "**/A/**/A/**/B"
+	name := strings.Repeat("A/", pathsMaxSegments-1) + "Z"
+	b.Run("matchGlob", func(b *testing.B) {
+		for b.Loop() {
+			if ok, _ := matchGlob(pat, name); ok {
+				b.Fatal("matched")
+			}
+		}
+	})
+	ps, ns := strings.Split(pat, "/"), strings.Split(name, "/")
+	b.Run("globMatch", func(b *testing.B) {
+		for b.Loop() {
+			if globMatch(ps, ns) {
+				b.Fatal("matched")
+			}
+		}
+	})
+}
+
 // ── Fuzzing ─────────────────────────────────────────────────────────────────
 
 // FuzzParseFile: no panic for any input; an accepted file approves something, its
@@ -1513,8 +1890,24 @@ func FuzzCommand(f *testing.F) {
 		{"cat\x00@/System/Volumes/Data/work/proj/ws", "sub"},
 		{"git\x00rebase\x00--exe=x", "."},
 		{"ls\x00" + strings.Repeat("a=", 40), "."},
+		{"cat\x00if=/work/proj/WS/z/ws/a/secrets/k", "."},
+		{"ls\x00-cC/work/proj", "."},
+		{"ls\x00-Wl,/work/proj/ws/secrets", "."},
+		{"go\x00env\x00-w=true\x00GOFLAGS=x", "."},
 	} {
 		f.Add(s[0], s[1])
+	}
+	// byteExact is the placement rule restated independently of placeAbs: an
+	// absolute path is inside the workspace only when, cleaned, it is a root or
+	// starts with a root and a slash, as text.
+	byteExact := func(p string) bool {
+		c := path.Clean(p)
+		for _, r := range []string{testRoot, testCanon} {
+			if c == r || strings.HasPrefix(c, r+"/") {
+				return true
+			}
+		}
+		return false
 	}
 	f.Fuzz(func(t *testing.T, argvText, cwd string) {
 		argv := strings.Split(argvText, "\x00")
@@ -1536,6 +1929,13 @@ func FuzzCommand(f *testing.F) {
 		for _, w := range argv {
 			if w == "" {
 				t.Fatalf("approved %q with an empty element", argv)
+			}
+			// paths_deny is set, so every absolute part of an approved word
+			// must lie in the workspace by its exact text.
+			for _, p := range wordParts(w) {
+				if strings.HasPrefix(p, "/") && !byteExact(p) {
+					t.Fatalf("approved %q, whose part %q is not inside a root as written", argv, p)
+				}
 			}
 		}
 	})
