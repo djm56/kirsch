@@ -80,6 +80,8 @@ A project file may set these keys and no others:
   [Patch approval levels](#patch-approval-levels).
 - The [tunable limits](#tunable-limits) of `[agent]`, `[compaction]`, `[tools]`
   and `[provider]`, under the rules in that section. `[ui]` is global only.
+- `[[hooks]]`, which is read and checked but applied by nothing: a project hook
+  does not run. See [`[[hooks]]`](#hooks).
 
 `policy.deny`, the two `require_approval` keys and `allow_session_scoped_grants` can only tighten the policy, so they need no trust. A
 project file may not set `policy.env_passthrough` or
@@ -898,6 +900,45 @@ works as the `[compaction]` rule above does.
 | Key | Default | Valid values | Scope | What it does |
 |---|---|---|---|---|
 | `telemetry.debug_log` | `false` | `true` or `false` | Global | Writes the debug log on every run. Off by default. The `KIRSCH_DEBUG` variable and the `--debug` option turn it on for one run. See [Debug log](#debug-log). |
+
+### `[[hooks]]`
+
+A hook is an external command that Kirsch runs at one of four points of a
+session. Each `[[hooks]]` table is one hook. The table is written with double
+brackets, once per hook, and the hooks of one file keep the order of the file.
+This section covers how hooks are configured and checked.
+
+| Key | Default | Valid values | Scope | What it does |
+|---|---|---|---|---|
+| `hooks.name` | `hook-<n>`, where `<n>` is the hook's place in the list, counting from 1 | Text of at most 64 bytes with no control characters. Two hooks may share a name. | Global | A label for the hook in logs and messages. An empty name counts as not set. |
+| `hooks.event` | none; required | `session_start`, `patch_applied`, `command_finished` or `session_end` | Global | The point of a session at which the hook runs. |
+| `hooks.run` | none; required | A list of strings, one to 64 of them, each at most 4096 bytes and free of the NUL character; the first must not be empty | Global | The command as an argument list: the program, then its arguments. It is started directly. No shell reads it, so `;`, `$(...)` and quotes in it have no special meaning. |
+| `hooks.timeout` | `"5s"` | A duration written with a unit, such as `"5s"` or `"1m"`, above zero and at most `"60s"`. A bare number is refused. | Global | How long the hook may run. |
+| `hooks.on_error` | `"warn"` | `"warn"` or `"block"` | Global | What a failed hook does. `warn` shows one line and goes on. `block` keeps the session from starting, or puts it in a read-only state, depending on the event. |
+
+Kirsch checks the whole list when it loads the global file, and a hook is never
+dropped silently. An unknown event, an empty or missing `run`, an unknown key,
+a bad `timeout` or a bad `on_error` stops Kirsch at start with an error that
+names the file, the hook's place in the file (counting from 0) and the key. A
+file may hold at most 32 hooks. The old single table, `[hooks]`, is refused
+with the same kind of error: write one `[[hooks]]` table per hook.
+
+```toml
+# ~/.config/kirsch/config.toml
+[[hooks]]
+name     = "record"
+event    = "patch_applied"
+run      = ["some-binary", "arg"]
+timeout  = "5s"
+on_error = "warn"
+```
+
+Hooks are read once, at start, and `/reload` does not read them again.
+
+A project file's `[[hooks]]` is read and checked but not applied: no project
+hook runs. If the list is not valid, the whole list is ignored with a warning
+that names the problem, and Kirsch starts as usual. The effective order is the
+global file's hooks, then the project file's, each in file order.
 
 ## The model catalog
 
