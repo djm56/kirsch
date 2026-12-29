@@ -63,6 +63,14 @@ const (
 	// session in the read-only state. Resume and repair ignore it; HoldsNoTurns
 	// counts it as a line that is not a turn.
 	eventTypeReadOnly = "read_only"
+	// eventTypeCheckpoint is the JSONL type recording the state of the files a
+	// patch touches, before the patch is committed and again once it has been.
+	// The functions in checkpoint.go read and write it; Resume and repair ignore
+	// it, and HoldsNoTurns and HoldsOnlyChoices count it as a turn.
+	eventTypeCheckpoint = "checkpoint"
+	// eventTypeUndo is the JSONL type recording an /undo of a checkpoint. The
+	// functions in checkpoint.go read and write it; Resume and repair ignore it.
+	eventTypeUndo = "undo"
 )
 
 // maxHookTextBytes is the longest error or reason text a hook line carries,
