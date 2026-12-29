@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -477,6 +478,140 @@ func TestValidateRefusesWhatStageRefuses(t *testing.T) {
 			t.Errorf("errors differ\n Validate: %#v\n    Stage: %#v", vErr, sErr)
 		}
 	})
+}
+
+// validateWithin runs Validate and fails the test if it does not return within
+// the limit, so a Validate that blocks in open(2) shows as a failure and not as a
+// hung test run. A blocked goroutine is leaked, which is acceptable in a failing
+// test.
+func validateWithin(t *testing.T, limit time.Duration, changes []FileChange) error {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() {
+		_, err := Validate(changes)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(limit):
+		t.Fatalf("Validate did not return within %v (blocked on the rename source?)", limit)
+		return nil
+	}
+}
+
+// pureRenameDiff renames src.txt to dst.txt with no edits.
+const pureRenameDiff = "diff --git a/src.txt b/dst.txt\nrename from src.txt\nrename to dst.txt\n"
+
+// TestValidateRefusesNonRegularRenameSource pins that a pure rename whose source
+// is not a regular file is an io_error from Validate, returned promptly and
+// without opening the source, where Stage (which only stats it) stages the
+// rename. The FIFO has no writer, so a plain open of it would block for ever.
+func TestValidateRefusesNonRegularRenameSource(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, src string)
+	}{
+		{"named pipe with no writer", func(t *testing.T, src string) {
+			if err := syscall.Mkfifo(src, 0o600); err != nil {
+				t.Skipf("cannot make a named pipe here: %v", err)
+			}
+		}},
+		{"directory", func(t *testing.T, src string) {
+			if err := os.Mkdir(src, 0o755); err != nil {
+				t.Fatalf("mkdir: %v", err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, changes := validateFixture(t, nil, pureRenameDiff)
+			tc.setup(t, changes[0].OldPath)
+
+			err := validateWithin(t, 10*time.Second, changes)
+			ae, ok := err.(*ApplyError)
+			if !ok || ae.Kind != "io_error" {
+				t.Fatalf("Validate error = %v, want an io_error", err)
+			}
+
+			// The documented difference: Stage only stats the source and stages it.
+			h, sErr := Stage(changes)
+			if sErr != nil {
+				t.Fatalf("Stage refused the rename (%v); the documented difference no longer holds", sErr)
+			}
+			_ = h.Discard()
+		})
+	}
+}
+
+// TestValidateRefusesUnreadableRenameSource pins the deliberate refusal of a
+// pure rename whose source cannot be read (mode 000): Validate cannot hash it and
+// reports io_error, where Stage (which only stats it) stages the rename.
+func TestValidateRefusesUnreadableRenameSource(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads files whatever their mode")
+	}
+	_, changes := validateFixture(t, map[string]string{"src.txt": "a\nb\n"}, pureRenameDiff)
+	src := changes[0].OldPath
+	if err := os.Chmod(src, 0o000); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(src, 0o644) })
+
+	_, err := Validate(changes)
+	ae, ok := err.(*ApplyError)
+	if !ok || ae.Kind != "io_error" {
+		t.Fatalf("Validate error = %v, want an io_error", err)
+	}
+
+	h, sErr := Stage(changes)
+	if sErr != nil {
+		t.Fatalf("Stage refused the rename (%v); the documented difference no longer holds", sErr)
+	}
+	_ = h.Discard()
+}
+
+// TestRenameWithEditsReportsContentErrorBeforeWriteError pins the order of
+// faults in one rename with edits: the content is computed before the temp file
+// is written, so a conflicting hunk is reported even when the target folder is
+// unwritable. Validate and Stage report the same error. The control (a hunk that
+// applies) shows the folder really is unwritable: Stage then gives io_error.
+func TestRenameWithEditsReportsContentErrorBeforeWriteError(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	const header = "diff --git a/src.txt b/sub/dst.txt\nrename from src.txt\nrename to sub/dst.txt\n--- a/src.txt\n+++ b/sub/dst.txt\n"
+	for _, tc := range []struct {
+		name string
+		diff string
+		kind ApplyErrorKind
+	}{
+		{"conflicting hunk", header + "@@ -1,1 +1,1 @@\n-zzz\n+B\n", ErrPatchConflict},
+		{"control: hunk applies", header + "@@ -1,1 +1,1 @@\n-a\n+B\n", "io_error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, changes := validateFixture(t, map[string]string{"src.txt": "a\nb\n", "sub/keep.txt": "k\n"}, tc.diff)
+			sub := filepath.Join(dir, "sub")
+			if err := os.Chmod(sub, 0o555); err != nil {
+				t.Fatalf("lock %s: %v", sub, err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(sub, 0o755) })
+
+			h, err := Stage(changes)
+			if err == nil {
+				_ = h.Discard()
+				t.Fatal("Stage succeeded; the target folder is not unwritable")
+			}
+			ae, ok := err.(*ApplyError)
+			if !ok || ae.Kind != tc.kind {
+				t.Fatalf("Stage error = %v, want kind %q", err, tc.kind)
+			}
+			if tc.kind == ErrPatchConflict {
+				if _, vErr := Validate(changes); !reflect.DeepEqual(vErr, err) {
+					t.Errorf("errors differ\n Validate: %#v\n    Stage: %#v", vErr, err)
+				}
+			}
+		})
+	}
 }
 
 // TestValidateReportsMoves checks that a hunk placed away from its declared line

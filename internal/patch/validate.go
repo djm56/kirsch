@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"syscall"
 )
 
 // Validation is what Validate reports for a patch that would apply.
@@ -43,9 +44,11 @@ type ValidatedFile struct {
 // result is true of the tree as it stood when Validate read it.
 //
 // A pure rename leaves its source's bytes at the new path, so its AfterSHA256 is
-// the hash of the source file, read in a stream. An unreadable source is
+// the hash of the source file, read in a stream. An unreadable source, or one
+// that is not a regular file (a named pipe, a directory, a device, a socket), is
 // reported as an io_error, where Stage (which only stats it) would stage the
-// rename; the report cannot name its content without reading it.
+// rename; the report cannot name its content without reading it. The source is
+// statted before it is opened, so a pipe with no writer cannot hang Validate.
 func Validate(changes []FileChange) (*Validation, error) {
 	v := &Validation{}
 	if len(changes) == 0 {
@@ -127,23 +130,50 @@ func Validate(changes []FileChange) (*Validation, error) {
 
 // hashRenameSource returns the size and hex SHA-256 of the file at path, read in
 // a stream so a large file is never held in memory. It writes nothing.
+//
+// Only a regular file is read. Stage only stats a pure rename's source, so it
+// would stage a rename of a named pipe, a directory, a device or a socket; there
+// is no content to report for those, and opening a pipe with no writer would block
+// for ever. So the source is statted first and anything that is not a regular
+// file is refused with io_error before any open (the same guard snapshotFile
+// makes). The open then uses O_NONBLOCK, which returns at once for a pipe and
+// changes nothing for a regular file, and the opened file is checked again with
+// Stat: a source swapped for a pipe between the first stat and the open cannot
+// hang Validate either.
 func hashRenameSource(path string) (int64, string, error) {
-	// #nosec G304 -- path is workspace-resolved by resolve(t.WS, …) in internal/tool/apply_patch.go before Validate, as for every other read in this package.
-	f, err := os.Open(path)
+	info, err := os.Stat(path)
 	if err != nil {
-		return 0, "", &ApplyError{
-			Kind:    "io_error",
-			Message: fmt.Sprintf("cannot read renamed file to report its content: %v", err),
-		}
+		return 0, "", renameSourceUnreadable(err)
+	}
+	if !info.Mode().IsRegular() {
+		return 0, "", renameSourceUnreadable(fmt.Errorf("not a regular file (%s)", info.Mode().Type()))
+	}
+	// #nosec G304 -- path is workspace-resolved by resolve(t.WS, …) in internal/tool/apply_patch.go before Validate, as for every other read in this package.
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return 0, "", renameSourceUnreadable(err)
 	}
 	defer func() { _ = f.Close() }()
+	opened, err := f.Stat()
+	if err != nil {
+		return 0, "", renameSourceUnreadable(err)
+	}
+	if !opened.Mode().IsRegular() {
+		return 0, "", renameSourceUnreadable(fmt.Errorf("not a regular file (%s)", opened.Mode().Type()))
+	}
 	h := sha256.New()
 	n, err := io.Copy(h, f)
 	if err != nil {
-		return 0, "", &ApplyError{
-			Kind:    "io_error",
-			Message: fmt.Sprintf("cannot read renamed file to report its content: %v", err),
-		}
+		return 0, "", renameSourceUnreadable(err)
 	}
 	return n, hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// renameSourceUnreadable wraps cause as the io_error Validate reports when it
+// cannot read a pure rename's source to hash it.
+func renameSourceUnreadable(cause error) error {
+	return &ApplyError{
+		Kind:    "io_error",
+		Message: fmt.Sprintf("cannot read renamed file to report its content: %v", cause),
+	}
 }
