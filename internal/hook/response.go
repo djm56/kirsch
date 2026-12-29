@@ -44,6 +44,18 @@ type SessionStartResponse struct {
 	Deny []string
 }
 
+// ErrDenyLimit is wrapped by the error ParseSessionStart returns when a response
+// breaks the per-hook deny limits (more than MaxDenyEntries entries, or an entry
+// longer than MaxDenyEntryBytes). The response was valid JSON in that case, so a
+// caller can tell it from a parse failure with errors.Is and word its warning
+// accordingly.
+var ErrDenyLimit = errors.New("deny limit")
+
+// jsonSpace is the four bytes JSON calls whitespace. ParseSessionStart trims
+// exactly these and no other byte, so stray text such as a no-break space is not
+// quietly dropped.
+const jsonSpace = " \t\r\n"
+
 // rawSessionStart is the shape the decoder fills. The standard decoder skips
 // every field not named here, which is how the "ignore every other field" rule is
 // kept. The pointer tells an absent or null context from an empty string.
@@ -54,25 +66,34 @@ type rawSessionStart struct {
 
 // ParseSessionStart reads the stdout of a session_start hook.
 //
-// Empty or all-whitespace stdout is a success with no response: the zero
-// SessionStartResponse and a nil error. Anything else must be exactly one JSON
-// object. Invalid JSON, a second value after the object, a top-level value that
-// is not an object (an array, a string, a number, null), a context that is not a
-// string and a deny that is not an array of strings are each an error, and the
-// response is then empty. Stdout cut at the capture cap is invalid JSON by
-// construction, so it is an error here too (the caller may report it as
-// FailOutput first).
+// A caller must not call it on a capture that was cut at the cap
+// (Result.StdoutTruncated): it must treat that run as a failure (FailOutput) and
+// parse nothing. The parser cannot see that a cut happened, and a cut capture is
+// not always invalid JSON. A hook that prints one object, more than the cap of
+// whitespace, and a second object is cut to the first object alone, which parses
+// as a success, although D5 calls a second value a failure.
+//
+// Empty or all-whitespace stdout (JSON whitespace: space, tab, carriage return,
+// newline) is a success with no response: the zero SessionStartResponse and a nil
+// error. Anything else must be exactly one JSON object. Invalid JSON, a second
+// value after the object, a top-level value that is not an object (an array, a
+// string, a number, null), a context that is not a string and a deny that is not
+// an array of strings are each an error, and the response is then empty.
 //
 // A valid object is read with the standard decoder, so fields other than
-// "context" and "deny" are skipped. Context is cleaned by CleanContext. Deny must
+// "context" and "deny" are skipped. That decoder matches field names without
+// regard to case ("Context" and "DENY" are read as the two fields) and, when a
+// name is given twice, the last value wins; both are by design (D5: the
+// loosest the reader can be is two fields, and a repeat can only replace text or
+// a list that the host then checks). Context is cleaned by CleanContext. Deny must
 // hold at most MaxDenyEntries entries of at most MaxDenyEntryBytes bytes each:
 // the entries past the first MaxDenyEntries and any longer entry are dropped and
-// make the error non-nil, and the entries within the limits are kept in Deny. In
-// that case Context is empty, as for every error. The per-hook limits are checked
-// here; the 16 KiB cap across hooks is CapContexts, and the grammar of an entry is
-// the host's policy.ParseDeny.
+// make the error non-nil (it wraps ErrDenyLimit), and the entries within the
+// limits are kept in Deny. In that case Context is empty, as for every error. The
+// per-hook limits are checked here; the 16 KiB cap across hooks is CapContexts,
+// and the grammar of an entry is the host's policy.ParseDeny.
 func ParseSessionStart(stdout []byte) (SessionStartResponse, error) {
-	trimmed := bytes.TrimSpace(stdout)
+	trimmed := bytes.Trim(stdout, jsonSpace)
 	if len(trimmed) == 0 {
 		return SessionStartResponse{}, nil
 	}
@@ -109,7 +130,7 @@ func ParseSessionStart(stdout []byte) (SessionStartResponse, error) {
 		problems = append(problems, fmt.Sprintf("%d deny entries are longer than %d bytes and are dropped", tooLong, MaxDenyEntryBytes))
 	}
 	if len(problems) > 0 {
-		return resp, errors.New("session_start " + strings.Join(problems, "; "))
+		return resp, fmt.Errorf("%w: %s", ErrDenyLimit, strings.Join(problems, "; "))
 	}
 	if raw.Context != nil {
 		resp.Context = CleanContext(*raw.Context)
@@ -119,8 +140,15 @@ func ParseSessionStart(stdout []byte) (SessionStartResponse, error) {
 
 // CleanContext makes hook text safe to put in the prompt: control characters
 // other than newline and tab are removed (this takes out carriage return, escape,
-// NUL, DEL and the C1 controls), and every byte of invalid UTF-8 becomes U+FFFD.
-// It returns s unchanged when there is nothing to clean.
+// NUL, DEL and the C1 controls), Unicode format characters (category Cf: the
+// bidirectional overrides such as U+202E, the zero-width characters, the byte
+// order mark, the soft hyphen) are removed too, and every byte of invalid UTF-8
+// becomes U+FFFD. It returns s unchanged when there is nothing to clean.
+//
+// Removing format characters is the restrictive reading (D5): they are invisible
+// or reorder what is shown, so the text the user reads in /hooks could differ from
+// what the model gets. The cost is that an emoji sequence joined by U+200D loses
+// its joiner and shows as separate emoji.
 func CleanContext(s string) string {
 	var b strings.Builder
 	changed := false
@@ -131,7 +159,7 @@ func CleanContext(s string) string {
 			// the text is three bytes and is kept as it is.
 			b.WriteRune(utf8.RuneError)
 			changed = true
-		case unicode.IsControl(r) && r != '\n' && r != '\t':
+		case unicode.IsControl(r) && r != '\n' && r != '\t', unicode.Is(unicode.Cf, r):
 			changed = true
 		default:
 			b.WriteRune(r)
@@ -168,8 +196,12 @@ type CapResult struct {
 // line of its own; the marker does not count against the cap. Every later text is
 // dropped whole, whatever its size, and named in Dropped, so a short later text
 // never slips in behind a long cut one (H6). A text with no bytes is kept as it
-// is and never counts as cut or dropped. The texts should come from
-// CleanContext; a text that is not valid UTF-8 is cut at the byte limit.
+// is and never counts as cut or dropped.
+//
+// Every text must be valid UTF-8; the host passes CleanContext output, which is.
+// For a text that is not, the cut backs up to the nearest byte that starts a
+// rune, which may be the start of the text, so the kept part can be shorter than
+// the room (even empty). It is never longer than the room, whatever the input.
 //
 // It is a pure function: it holds no state and does no I/O.
 func CapContexts(texts []string) CapResult {

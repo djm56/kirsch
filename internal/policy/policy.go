@@ -50,10 +50,14 @@ type allowlistEntry struct {
 }
 
 // Policy holds the command allowlist, session-scoped grants, and configuration.
-// Policy is safe for concurrent use. The sync.RWMutex protects the grants slice;
-// allowSessionScopedGrants is set during New() and never written after, so reads
-// require no lock. Writers (Grant, ClearGrants) and readers of grants (ForCommand, Grants)
-// are protected by the mutex. ForPatch and CanApproveForSession do not access the mutex.
+// Policy is safe for concurrent use. The sync.RWMutex protects two things: the
+// grants slice and the deny list. Grants are written by Grant and ClearGrants and
+// read by ForCommand and Grants; the deny list is appended to by AddDeny after the
+// policy is shared and read by the deny check inside ForCommand (WithDeny sets it
+// only while the policy is being built, before it is shared). Everything else is
+// set during New() and the With* builders and never written after, so reads
+// require no lock: allowSessionScopedGrants, the patch rules and the path check.
+// ForPatch and CanApproveForSession do not access the mutex.
 type Policy struct {
 	mu sync.RWMutex
 	// allowlist holds the command patterns that pre-approve a command: the built-in

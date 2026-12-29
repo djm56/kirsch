@@ -471,8 +471,9 @@ func run(args []string, stdout, stderr io.Writer) error {
 	announceCommandWarnings(a, log, commandWarnings)
 	announceAgentWarnings(a, log, agentWarnings)
 
-	// Seam (m85-d5): RunSessionStart goes in startupPostAttach above, under the same
-	// signal wrapper as the exit, and its block failure returns before p.Run.
+	// The session_start hooks ran in startupPostAttach above, under the same signal
+	// wrapper as the exit (startSessionHooks); m85-d6 makes a `block` failure there
+	// return before p.Run.
 	finalModel, runErr := p.Run()
 	return endTUI(a, finalModel, runErr, stderr, notifyExitSignals)
 }
@@ -895,9 +896,56 @@ func startupPostAttach(a *app.App, p *tea.Program, version string, initSession f
 	if err := initSession(a); err != nil {
 		return err
 	}
+	// The session_start hooks run after the session is created or resumed and before
+	// the system prompt is assembled, so the first prompt read already holds the
+	// context they return (D3). A signal during them ends the start.
+	if err := startSessionHooks(a, os.Stderr, notifyExitSignals); err != nil {
+		return err
+	}
 	startSessionCheck(a)
 	onboardingCheck(a)
 	return nil
+}
+
+// startApp is the part of *app.App the start-time session_start step calls. It is an
+// interface so a test can stand in an App whose session_start run waits on a gate or
+// blocks until its context ends; *app.App satisfies it unchanged.
+type startApp interface {
+	RootContext() context.Context
+	HasSessionStartHook() bool
+	RunSessionStart(ctx context.Context, status io.Writer) error
+	WaitHookRuns(bound time.Duration) bool
+}
+
+// startSessionHooks runs the session_start hooks of the start (D3, D6). The hooks
+// run under signal handling that lasts for the call only: a SIGINT, SIGTERM or
+// SIGHUP ends the context, the runner kills the hook's process group, and only
+// then does this return a *signalError (exitStatus turns it into 130, 143 or 129),
+// so the group is dead before Kirsch exits. status receives each hook's running
+// status as a plain line, since the TUI is not drawn yet (D12).
+//
+// With no session_start hook it does nothing at all and installs no signal
+// handler, so a start without hooks reads as it does in v0.3.0. A signal that
+// arrives just as the hooks finish still counts: the user asked to stop. A signal
+// is told from the root context ending by the root, which is never cancelled at
+// start. Hook failures other than a signal are warning lines the host queued, not
+// errors (m85-d6 adds the `block` stop).
+func startSessionHooks(a startApp, status io.Writer, sigs exitSignals) error {
+	if !a.HasSessionStartHook() {
+		return nil
+	}
+	root := a.RootContext()
+	ctx, which, stop := sigs(root)
+	defer stop()
+
+	err := a.RunSessionStart(ctx, status)
+	if ctx.Err() != nil && root.Err() == nil {
+		// RunSessionStart has returned, so the hook's process group is dead and its
+		// record queued; the wait only covers a record still being posted.
+		a.WaitHookRuns(app.HookKillGrace)
+		return &signalError{sig: which()}
+	}
+	return err
 }
 
 // startSessionCheck is a package-level hook so tests can verify that startup

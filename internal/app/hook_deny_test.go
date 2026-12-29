@@ -2,8 +2,11 @@ package app
 
 import (
 	"fmt"
+	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/djm56/kirsch/internal/agent"
 	"github.com/djm56/kirsch/internal/config"
@@ -112,6 +115,14 @@ func TestHookDenySurvivesPolicyRebuild(t *testing.T) {
 // policy under polMu, run in a loop while session_start deny entries are added.
 // Afterwards every entry refuses its command on the live policy, so none landed
 // only on a discarded policy, and no race is reported.
+//
+// What it forces (W4 of the m85-d5 review): the switcher and the adder start
+// together behind one start channel, and after every add the adder waits until the
+// switcher has swapped the policy at least once more, so there is a swap between
+// any two adds and the test asserts the switcher ran at least once per entry. The
+// switcher is free-running between those waits, so a swap can also land while an
+// add is in progress; whether it does is the scheduler's, and that part is what
+// -race watches.
 func TestHookDenyRacesAgentSwitch(t *testing.T) {
 	a, _ := denyApp(t, func(p *config.PolicyConfig) { p.Deny = []string{"git push *"} })
 	const entries = 40
@@ -120,31 +131,52 @@ func TestHookDenyRacesAgentSwitch(t *testing.T) {
 		parsed[i] = hookDenyEntries(t, fmt.Sprintf("hookcmd%d *", i))
 	}
 
+	start := make(chan struct{})
 	stop := make(chan struct{})
+	var swaps atomic.Int64
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		profile := carefulProfile()
+		<-start
 		for i := 0; ; i++ {
 			select {
 			case <-stop:
 				return
 			default:
 			}
+			// Alternating the profile changes the flags every time, so every call
+			// really swaps the policy.
 			if i%2 == 0 {
 				a.applyPolicyFor(profile)
 			} else {
 				a.applyPolicyFor(nil)
 			}
 			a.policy().ForCommand([]string{"ls"}) // a reader at the same time
+			swaps.Add(1)
 		}
 	}()
+	close(start)
 	for _, e := range parsed {
+		seen := swaps.Load()
 		a.addHookDeny(e...)
+		// A swap after this add, before the next: the entry must survive it.
+		deadline := time.Now().Add(10 * time.Second)
+		for swaps.Load() <= seen {
+			if time.Now().After(deadline) {
+				close(stop)
+				wg.Wait()
+				t.Fatal("the switcher made no swap between two adds")
+			}
+			runtime.Gosched()
+		}
 	}
 	close(stop)
 	wg.Wait()
+	if got := swaps.Load(); got < entries {
+		t.Errorf("the switcher swapped %d times for %d adds, want a swap after every add", got, entries)
+	}
 
 	for i := 0; i < entries; i++ {
 		wantDenied(t, a, "after the race", fmt.Sprintf("hookcmd%d", i), "x")

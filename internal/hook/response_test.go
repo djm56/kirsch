@@ -1,6 +1,10 @@
 package hook
 
 import (
+	"errors"
+	"go/parser"
+	"go/token"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -89,6 +93,90 @@ func TestParseSessionStartInvalid(t *testing.T) {
 	}
 }
 
+// TestParseSessionStartCannotSeeACut pins why ParseSessionStart's docblock says a
+// caller must treat a capture cut at the cap as a failure and parse nothing (W1 of
+// the m85-d5 review): a hook that prints one object, more than the cap of
+// whitespace, then a second object has its stdout cut to the first object alone.
+// That cut capture parses as a success, while the whole output is a failure. The
+// host's check of Result.StdoutTruncated is therefore the only thing that fails
+// it; the host-level test of that check is TestSessionStartCutCaptureIsAFailure.
+func TestParseSessionStartCannotSeeACut(t *testing.T) {
+	t.Parallel()
+	first := `{"context":"a"}`
+	full := first + strings.Repeat(" ", MaxStdout) + `{"context":"b"}`
+	cut := full[:MaxStdout] // what the runner keeps: the object and padding
+
+	if _, err := ParseSessionStart([]byte(full)); err == nil {
+		t.Error("the whole output (two objects) parsed as a success")
+	}
+	got, err := ParseSessionStart([]byte(cut))
+	if err != nil || got.Context != "a" {
+		t.Errorf("the cut capture: context %q, err %v; want the first object as a success, which is why the caller must check the cut", got.Context, err)
+	}
+}
+
+// TestParseSessionStartTrimsOnlyJSONSpace (S1): the four JSON whitespace bytes are
+// trimmed and no other. A lone no-break space is not whitespace here, so it is a
+// failure, not an empty response; the same for vertical tab, form feed and a
+// no-break space around an otherwise valid object.
+func TestParseSessionStartTrimsOnlyJSONSpace(t *testing.T) {
+	t.Parallel()
+	for _, in := range []string{
+		"\u00a0",
+		"\v",
+		"\f",
+		"\u00a0" + `{"context":"a"}`,
+		`{"context":"a"}` + "\u00a0",
+		"\u2003",
+	} {
+		got, err := ParseSessionStart([]byte(in))
+		if err == nil {
+			t.Errorf("%q: err = nil, want a failure", in)
+		}
+		if !reflect.DeepEqual(got, SessionStartResponse{}) {
+			t.Errorf("%q: got %+v, want the zero response", in, got)
+		}
+	}
+	if got, err := ParseSessionStart([]byte(" \t\r\n" + `{"context":"a"}` + "\r\n\t ")); err != nil || got.Context != "a" {
+		t.Errorf("JSON whitespace around an object: %+v, %v", got, err)
+	}
+}
+
+// TestParseSessionStartFieldNameRules (S2) pins two behaviours of the standard
+// decoder that D5 accepts by design: field names match without regard to case, and
+// the last of two equal names wins. Neither can add a field beyond Context and
+// Deny.
+func TestParseSessionStartFieldNameRules(t *testing.T) {
+	t.Parallel()
+	got, err := ParseSessionStart([]byte(`{"CONTEXT":"upper","Deny":["rm *"]}`))
+	if err != nil || got.Context != "upper" || !reflect.DeepEqual(got.Deny, []string{"rm *"}) {
+		t.Errorf("mixed-case names: %+v, %v; want them read as context and deny", got, err)
+	}
+	got, err = ParseSessionStart([]byte(`{"context":"first","context":"last","deny":["a *"],"deny":["b *"]}`))
+	if err != nil || got.Context != "last" || !reflect.DeepEqual(got.Deny, []string{"b *"}) {
+		t.Errorf("duplicate names: %+v, %v; want the last value of each", got, err)
+	}
+	// A different spelling of a loosening field is still skipped.
+	got, err = ParseSessionStart([]byte(`{"ALLOW":["*"],"Approval":"none"}`))
+	if err != nil || !reflect.DeepEqual(got, SessionStartResponse{}) {
+		t.Errorf("loosening fields in other cases: %+v, %v; want them skipped", got, err)
+	}
+}
+
+// TestParseSessionStartDenyLimitErrorIsTagged: a count or length breach wraps
+// ErrDenyLimit, which a parse failure does not.
+func TestParseSessionStartDenyLimitErrorIsTagged(t *testing.T) {
+	t.Parallel()
+	_, err := ParseSessionStart([]byte(`{"deny":["` + strings.Repeat("a", MaxDenyEntryBytes+1) + `"]}`))
+	if !errors.Is(err, ErrDenyLimit) {
+		t.Errorf("limit breach: err = %v, want it to wrap ErrDenyLimit", err)
+	}
+	_, err = ParseSessionStart([]byte(`not json`))
+	if err == nil || errors.Is(err, ErrDenyLimit) {
+		t.Errorf("parse failure: err = %v, want a failure that is not ErrDenyLimit", err)
+	}
+}
+
 // TestParseSessionStartCleansContext: control characters other than newline and
 // tab are removed, invalid UTF-8 becomes U+FFFD.
 func TestParseSessionStartCleansContext(t *testing.T) {
@@ -129,6 +217,13 @@ func TestCleanContext(t *testing.T) {
 		{"two \xff\xfe bytes", "two \uFFFD\uFFFD bytes"},
 		{"cut rune \xe4\xb8", "cut rune \uFFFD\uFFFD"},
 		{"\u0085next\u009f", "next"},
+		// Format characters (category Cf) go (S3): a bidirectional override, the
+		// zero-width space, joiner and non-joiner, the byte order mark, the soft
+		// hyphen and a tag character.
+		{"a\u202eb\u200bc\u200dd\u200ce\ufeff\u00adf\U000E0041g", "abcdefg"},
+		{"\u2066isolate\u2069", "isolate"},
+		// Marks, other spaces and ordinary punctuation stay.
+		{"e\u0301 a\u00a0b \u2003c\u2028d", "e\u0301 a\u00a0b \u2003c\u2028d"},
 	}
 	for _, tc := range cases {
 		if got := CleanContext(tc.in); got != tc.want {
@@ -338,6 +433,37 @@ func TestCapContexts(t *testing.T) {
 		}
 	})
 
+	t.Run("valid UTF-8 is cut on a rune boundary at every offset (W3)", func(t *testing.T) {
+		// Runes of 1, 2, 3 and 4 bytes, each shifted by 0 to 3 filler bytes, so the
+		// byte limit lands on every position inside a rune.
+		for _, r := range []string{"a", "\u00e9", "\u4e16", "\U0001F600"} {
+			for pad := 0; pad < 4; pad++ {
+				text := strings.Repeat("x", pad) + strings.Repeat(r, MaxContextBytes)
+				got := CapContexts([]string{text})
+				kept := strings.TrimSuffix(got.Texts[0], "\n"+CutMarker)
+				if !utf8.ValidString(kept) || len(kept) > MaxContextBytes || len(kept) < MaxContextBytes-3 {
+					t.Errorf("rune %q, pad %d: kept %d bytes, valid %v", r, pad, len(kept), utf8.ValidString(kept))
+				}
+			}
+		}
+	})
+
+	t.Run("a text that is not valid UTF-8 is never kept longer than the room (W3)", func(t *testing.T) {
+		// Only continuation bytes: no byte starts a rune, so the cut backs up to the
+		// start of the text. This pins what the docblock says: the precondition is
+		// valid UTF-8, and a violation costs text, never room.
+		bad := strings.Repeat("\x80", MaxContextBytes+10)
+		got := CapContexts([]string{bad})
+		if got.Cut != 0 || got.Texts[0] != "\n"+CutMarker {
+			t.Errorf("Cut = %d, text %q, want the cut to back up to nothing", got.Cut, got.Texts[0])
+		}
+		mixed := strings.Repeat("a", MaxContextBytes-2) + strings.Repeat("\x80", 10)
+		got = CapContexts([]string{mixed})
+		if kept := strings.TrimSuffix(got.Texts[0], "\n"+CutMarker); len(kept) > MaxContextBytes {
+			t.Errorf("kept %d bytes, more than the room", len(kept))
+		}
+	})
+
 	t.Run("empty texts are neither cut nor dropped", func(t *testing.T) {
 		full := strings.Repeat("x", MaxContextBytes)
 		got := CapContexts([]string{full, "", "tail"})
@@ -348,4 +474,39 @@ func TestCapContexts(t *testing.T) {
 			t.Errorf("empty text became %q", got.Texts[1])
 		}
 	})
+}
+
+// TestHookPackageImportsNoPackageOfOurs is the import half of "a hook cannot loosen
+// policy" (Test plan, S5 of the m85-d5 review): no non-test file of internal/hook
+// imports a package of this module, so a hook's output has no route to policy,
+// config, the patch path or the endpoint map from inside the runner or the parser.
+// internal/arch's import rules check the same thing for the whole module; this
+// test lives with the code it guards and names the reason.
+func TestHookPackageImportsNoPackageOfOurs(t *testing.T) {
+	t.Parallel()
+	files, err := filepath.Glob("*.go")
+	if err != nil || len(files) == 0 {
+		t.Fatalf("no Go files found: %v", err)
+	}
+	checked := 0
+	for _, f := range files {
+		if strings.HasSuffix(f, "_test.go") {
+			continue
+		}
+		checked++
+		parsed, err := parser.ParseFile(token.NewFileSet(), f, nil, parser.ImportsOnly)
+		if err != nil {
+			t.Fatalf("parse %s: %v", f, err)
+		}
+		for _, imp := range parsed.Imports {
+			// Every package of ours sits under an internal/ directory of the module
+			// (no package under it can be imported from outside the module).
+			if strings.Contains(imp.Path.Value, "/internal/") {
+				t.Errorf("%s imports %s; internal/hook must import no package of ours", f, imp.Path.Value)
+			}
+		}
+	}
+	if checked < 3 {
+		t.Errorf("only %d non-test files checked; the glob is wrong", checked)
+	}
 }
