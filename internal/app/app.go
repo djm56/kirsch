@@ -82,6 +82,7 @@ type ApprovalRequest struct {
 	Operation   policy.Operation   // The operation type; drives both policy enforcement and the TUI's rendering kind
 	Argv        []string           // Command argv for session grant; nil if not applicable
 	Changes     []patch.FileChange // File changes for patch operations; nil for commands
+	Cwd         string             // Cleaned working folder of a command, relative to the workspace root; empty for a patch
 }
 
 // kindString derives the "command"/"patch" string that
@@ -91,6 +92,11 @@ type ApprovalRequest struct {
 // OperationCommand renders as "patch", the more restrictive kind, matching
 // Policy.CanApproveForSession, which also refuses everything but
 // OperationCommand.
+//
+// The string is for display and is not a key: it is "patch" for
+// policy.OperationUnspecified too, so a request that is neither a command nor a
+// patch reads as one. The approval policy file therefore decides on the typed
+// operation (fileAnswer), never on this string.
 func kindString(op policy.Operation) string {
 	if op == policy.OperationCommand {
 		return "command"
@@ -317,6 +323,13 @@ func (aa *approvalAdapter) Resolve(id int64, decision policy.Decision) {
 	aa.app.ResolveToolApproval(id, decision)
 }
 
+// Refused implements tool.Approver. A tool says it refused something by policy
+// before asking for an approval; the App counts it when an approval file is set
+// (RefusedApproval) and otherwise ignores it.
+func (aa *approvalAdapter) Refused(kind, reason string) {
+	aa.app.RefusedApproval(kind, reason)
+}
+
 // toolExecutor adapts App's tool registry to the agent.Tools interface. It is
 // responsible for sending ToolStartedMsg and ToolCompletedMsg for tool calls
 // driven by the agent, keeping the TUI-implementation boundary intact.
@@ -388,6 +401,7 @@ func (te *toolExecutor) ApproveLoop(ctx context.Context, c agent.ToolCall, repea
 		id:        a.approveID.Add(1),
 		decision:  make(chan ApprovalOutcome, 1), // buffered: capacity 1
 		operation: policy.OperationUnspecified,
+		loop:      true, // the approval policy file never approves a loop (fileAnswer)
 	}
 	outcome, _ := a.askApproval(ctx, app, tui.ApprovalRequestedMsg{
 		Description: loopCardTitle,
@@ -586,6 +600,13 @@ type approval struct {
 	argv       []string             // Command argv for session grant; nil if not applicable
 	operation  policy.Operation     // The operation type for this approval
 	grantError error                // Set by Resolve if Grant fails; nil if grant not attempted or succeeded
+
+	// What the approval policy file decides from (fileAnswer). Request fills
+	// them; ApproveLoop sets loop and leaves the rest empty, so a request that
+	// carries no data is denied, not approved.
+	cwd     string             // working folder of a command, cleaned, relative to the root
+	changes []patch.FileChange // every file change of a patch
+	loop    bool               // a repeated-call request (ApproveLoop)
 }
 
 // App owns the root context and the wiring between the TUI and the tools.
@@ -625,6 +646,13 @@ type App struct {
 	// (configPolicyFlags), blocks patch auto-approval (patchAutoBlocked), refuses
 	// NewSession and makes App.Close check that CloseFrontend ran first.
 	headless atomic.Bool
+	// approvalFile is the approval policy file that answers every request of a
+	// headless run, set once by SetApprovalFile and never read from disk again.
+	// Nil is a run with no file: every request is denied by the frontend's own
+	// default. refusedApprovals counts the refusals tools made before they asked
+	// (RefusedApproval); it stays zero while approvalFile is nil.
+	approvalFile     atomic.Pointer[policy.File]
+	refusedApprovals atomic.Int64
 	// cfStarted is set when CloseFrontend begins. cfOnce and cfErr make the whole
 	// of CloseFrontend run once and give every caller its result.
 	cfStarted atomic.Bool
@@ -636,6 +664,10 @@ type App struct {
 	// drain. Tests set them to force an interleaving; production leaves them nil.
 	waitTurnsHook    func()
 	afterClosingHook func()
+	// describePatchHook, when set, is called by filePatch immediately before it
+	// describes a patch, the step that reads the disk. A test counts the calls to
+	// prove a capped patch never reaches it; production leaves it nil.
+	describePatchHook func()
 	// sendFn overrides delivery. Tests set it; production leaves it nil and
 	// goes through fe.Send.
 	sendFn func(any)
@@ -4425,6 +4457,8 @@ func (a *App) Request(ctx context.Context, req ApprovalRequest) (ApprovalOutcome
 		decision:  make(chan ApprovalOutcome, 1), // buffered: capacity 1
 		argv:      req.Argv,
 		operation: req.Operation,
+		cwd:       req.Cwd,
+		changes:   req.Changes,
 	}
 
 	// Calculate whether session approval is possible by consulting policy.
@@ -4490,14 +4524,34 @@ func (a *App) askApproval(ctx context.Context, app *approval, msg tui.ApprovalRe
 	// so the request has been delivered (or dropped), and Decide, which never
 	// blocks on output, answers through Resolve. Resolve is non-blocking and
 	// idempotent, and app.decision is registered above, so the select below
-	// returns at once. The TUI path leaves hfe nil and is unchanged.
+	// returns at once. The TUI path leaves hfe nil and is unchanged: fileAnswer is
+	// reached here and nowhere else, so the TUI never consults the approval file.
+	//
+	// The App computes the answer (the file's, or the zero denial when no file is
+	// set) and hands it to Decide with the request. The frontend records it and may
+	// only keep it or tighten it; approvalOutcomeFor holds every frontend to that,
+	// whatever it returns.
 	if h := a.hfe; h != nil {
-		d := h.Decide(msg)
-		// Say where an approval came from before it is acted on, so the command's
-		// or the patch's hook payload reads policy-file or decider, never manual or
-		// session (D4, D12 A2). An empty Source reads as decider.
-		reportApprovalOrigin(ctx, d)
-		a.Resolve(id, approvalOutcomeFor(d))
+		answer := a.fileAnswer(ctx, app)
+		d := h.Decide(msg, answer)
+		outcome := approvalOutcomeFor(answer, d)
+		if answer.Verdict != event.ApprovalOnce && d.Verdict != event.ApprovalDeny {
+			// A frontend that returns more than the answer allowed breaks the seam's
+			// contract. The request is denied whatever it returned; say so in the log.
+			a.log.Warn("approval: the frontend loosened a denial; it is denied", "id", id)
+		}
+		if outcome == ApprovalOutcomeOnce {
+			// Say where an approval came from before it is acted on, so the
+			// command's or the patch's hook payload reads policy-file or decider,
+			// never manual or session (D4, D12 A2). An empty Source reads as decider.
+			// Only an approval is reported, and only one that stands. The origin is
+			// the App's own answer's, not the frontend's returned decision: the
+			// answer is what approved the request (approvalOutcomeFor needs it to
+			// allow), so what the hook payload says cannot depend on what a frontend
+			// chose to write in its Source (review 7b, S4).
+			reportApprovalOrigin(ctx, answer)
+		}
+		a.Resolve(id, outcome)
 	}
 
 	select {
@@ -4630,6 +4684,7 @@ func (a *App) RequestToolApproval(ctx context.Context, req tool.ApprovalRequest)
 		Operation:   req.Operation,
 		Argv:        req.Argv,
 		Changes:     req.Changes,
+		Cwd:         req.Cwd,
 	}
 
 	// Get the approval outcome and any grant error (blocks until user responds or

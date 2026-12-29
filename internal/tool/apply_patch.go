@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	"github.com/djm56/kirsch/internal/patch"
@@ -72,6 +73,56 @@ type Approver interface {
 	// Resolve is called from the TUI's Update and must never block.
 	// It records the decision and unblocks a pending Request.
 	Resolve(id int64, decision policy.Decision)
+
+	// Refused tells the approver that a tool refused something by policy before
+	// it asked for an approval: a command a deny entry matches, a working folder
+	// or a patch path the workspace refuses (its denylist or its containment). No
+	// request exists for it, so nothing else records it. kind is "command" or
+	// "patch" and reason is the tool's own text. It must never block and has no
+	// result. An approver that counts refusals (the App, when an approval policy
+	// file is loaded) counts this one; any other ignores it.
+	Refused(kind, reason string)
+}
+
+// refused tells a, when it is not nil, about a policy refusal made before
+// approval was asked (Approver.Refused). A nil approver is allowed, since a
+// refusal path must not panic on a tool built without one.
+func refused(a Approver, kind, reason string) {
+	if a != nil {
+		a.Refused(kind, reason)
+	}
+}
+
+// refusedByWorkspace tells a about the failure res that resolve returned for
+// path: it reports it when the workspace refused the path by policy (the
+// denylist, containment, a link out: KindWorkspaceViolation), and when the path
+// is absolute (amended 2026-12-29, m8-d3 review 7b W2).
+//
+// An absolute path is a path outside the workspace by the caller's own words: the
+// workspace refuses it as malformed input (Resolve returns InvalidPath, which
+// resolve maps to KindToolInputInvalid), but the effect is the same as for
+// "../etc/hosts", which is a violation and counts. With an approval file loaded
+// the restrictive reading is that both count, so the run does not exit 0 after
+// the agent reached for /etc/hosts.
+//
+// The line falls here. Reported: a violation of any kind, and an absolute path.
+// Not reported: an empty path (the only other input Resolve calls invalid), a path
+// holding a NUL byte (text no filesystem takes, so no path outside the workspace
+// is named; the failed lookup that results is not a policy refusal), and
+// everything that is not a path problem, which never reaches this function (an
+// unparseable patch, a file that is not there). A result that is not a failure
+// reports nothing either. path is the string the tool passed to resolve, as the
+// caller wrote it.
+func refusedByWorkspace(a Approver, kind, path string, res Result) {
+	if res.Error == nil || strings.ContainsRune(path, 0) {
+		return
+	}
+	switch {
+	case res.Error.Kind == KindWorkspaceViolation:
+		refused(a, kind, res.Error.Message)
+	case res.Error.Kind == KindToolInputInvalid && filepath.IsAbs(path):
+		refused(a, kind, res.Error.Message)
+	}
 }
 
 // ApprovalRequest carries the information the approver needs to present to the user.
@@ -81,6 +132,10 @@ type ApprovalRequest struct {
 	Description string
 	Changes     []patch.FileChange
 	Argv        []string // Command argv for session grant; nil for patches
+	// Cwd is the working folder of a command, cleaned and relative to the
+	// workspace root ("." for the root), the folder run_command passes to the
+	// policy. It is empty for a patch.
+	Cwd string
 }
 
 type applyPatchInput struct {
@@ -139,6 +194,7 @@ func (t *ApplyPatch) Invoke(ctx context.Context, raw json.RawMessage) Result {
 		// Resolve the target path
 		abs, res, bad := resolve(t.WS, change.Path)
 		if bad {
+			refusedByWorkspace(t.Approver, "patch", change.Path, res)
 			return res
 		}
 		resolvedChanges[i].Path = abs
@@ -147,6 +203,7 @@ func (t *ApplyPatch) Invoke(ctx context.Context, raw json.RawMessage) Result {
 		if change.OldPath != "" {
 			absOld, res, bad := resolve(t.WS, change.OldPath)
 			if bad {
+				refusedByWorkspace(t.Approver, "patch", change.OldPath, res)
 				return res
 			}
 			resolvedChanges[i].OldPath = absOld

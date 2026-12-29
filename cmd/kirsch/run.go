@@ -3,7 +3,7 @@ package main
 // `kirsch run`: one task, no TUI.
 //
 //	kirsch run [--json] [--max-turns N] [--budget-usd X] [--agent P] [--model E/M]
-//	           [--task-file F] [--workspace W] [--offline] ["task"]
+//	           [--task-file F] [--workspace W] [--offline] [--approve F] ["task"]
 //
 // The task is the one argument, or the contents of --task-file (- is stdin), or,
 // with neither, standard input. Exactly one of the three.
@@ -23,8 +23,11 @@ package main
 // 129, 130 and 143 interrupted by SIGHUP, SIGINT or SIGTERM. Their precedence is
 // in run_driver.go (drive) and run_observe.go (exitCodeFor).
 //
-// Until the approval policy file exists (m8-d3), every approval request is denied
-// by the frontend, so a task that needs a patch or a command ends with exit 4.
+// Approvals. A run has no person to ask, so every approval request is denied
+// unless `--approve <path>` names an approval policy file (run_approve.go, and
+// internal/policy for the format): a TOML file that answers the requests it lists.
+// Anything it does not answer is denied, and a run in which any approval was
+// refused ends with exit 4. Only `run` knows the flag; the TUI never reads a file.
 
 import (
 	"errors"
@@ -39,6 +42,7 @@ import (
 	"github.com/djm56/kirsch/internal/config"
 	"github.com/djm56/kirsch/internal/jsonfe"
 	"github.com/djm56/kirsch/internal/model"
+	"github.com/djm56/kirsch/internal/policy"
 	"github.com/djm56/kirsch/internal/telemetry"
 	"github.com/djm56/kirsch/internal/workspace"
 )
@@ -67,10 +71,12 @@ Flags (before the task):
   --task-file <path>  read the task from a file
   --workspace <path>  workspace root (defaults to the enclosing Git repository)
   --offline           call only endpoints on this machine (loopback); refuse the rest
+  --approve <path>    approval policy file (TOML) that answers approval requests;
+                      once only, outside the workspace and every repository checkout
   -h, --help          show this help and exit
 
 Without --json, standard output is the final report and standard error has progress lines.
-Every approval request is denied until a policy file exists.
+Every approval request is denied unless --approve names a policy file that allows it.
 
 Exit codes:
   0    done
@@ -84,6 +90,26 @@ Exit codes:
   143  interrupted by SIGTERM
 `
 
+// approveFlag is the value of --approve. It counts how often the flag was given,
+// because the flag package keeps only the last value: a repeated --approve is
+// refused instead of letting one file silently replace another, which is how an
+// approval could be widened by an appended flag.
+type approveFlag struct {
+	path  string
+	calls int
+}
+
+// String implements flag.Value.
+func (a *approveFlag) String() string { return a.path }
+
+// Set implements flag.Value. It records the value and counts the call; parseRunFlags
+// judges the count and the value after the whole command line is parsed.
+func (a *approveFlag) Set(v string) error {
+	a.path = v
+	a.calls++
+	return nil
+}
+
 // runFlags is the parsed command line of `kirsch run`.
 type runFlags struct {
 	json      bool
@@ -94,6 +120,9 @@ type runFlags struct {
 	taskFile  string
 	workspace string
 	offline   bool
+	// approve is --approve: the path of the approval policy file. approve.calls is
+	// 0 when the flag was not given.
+	approve approveFlag
 
 	// maxTurnsSet, budgetSet, agentSet and modelSet say the flag was given, so an
 	// empty or zero value is an error and not "unset", as in the TUI's flags.
@@ -106,8 +135,9 @@ type runFlags struct {
 
 // parseRunFlags parses the arguments after `run`. Help goes to stdout and
 // returns done true with a nil error; a bad flag writes the flag package's
-// message and usage to stderr and returns the error. A bad --max-turns is
-// refused here, before anything starts.
+// message and usage to stderr and returns the error. A bad --max-turns, and an
+// --approve that is empty or given more than once, are refused here, before
+// anything starts.
 func parseRunFlags(args []string, stdout, stderr io.Writer) (f runFlags, done bool, err error) {
 	fs := flag.NewFlagSet("kirsch run", flag.ContinueOnError)
 	fs.BoolVar(&f.json, "json", false, "")
@@ -118,6 +148,7 @@ func parseRunFlags(args []string, stdout, stderr io.Writer) (f runFlags, done bo
 	fs.StringVar(&f.taskFile, "task-file", "", "")
 	fs.StringVar(&f.workspace, "workspace", "", "")
 	fs.BoolVar(&f.offline, "offline", false, "")
+	fs.Var(&f.approve, "approve", "")
 
 	var buf strings.Builder
 	fs.SetOutput(&buf)
@@ -144,6 +175,12 @@ func parseRunFlags(args []string, stdout, stderr io.Writer) (f runFlags, done bo
 	})
 	if f.maxTurnsSet && (f.maxTurns < 1 || f.maxTurns > maxTurnsCeiling) {
 		return f, false, fmt.Errorf("--max-turns: %d is not between 1 and %d", f.maxTurns, maxTurnsCeiling)
+	}
+	if f.approve.calls > 1 {
+		return f, false, errors.New("--approve: given more than once; a run reads one approval file")
+	}
+	if f.approve.calls == 1 && f.approve.path == "" {
+		return f, false, errors.New("--approve: needs the path of an approval file")
 	}
 	f.args = fs.Args()
 	return f, false, nil
@@ -255,6 +292,20 @@ func startRun(f runFlags, task string, sigs <-chan os.Signal, stdout, stderr io.
 	if err != nil {
 		return failRun(stderr, err)
 	}
+	// The approval file is read here, once: after the workspace exists, because the
+	// location rule stats the workspace root first and refuses the file when it
+	// cannot (m8-d5 must create a worktree before this point), and before the App is
+	// built, so a bad file costs nothing and no model is contacted. startRun is the
+	// loader's only caller (TestLoaderHasOneCaller).
+	var approval *approvalFile
+	if f.approve.calls > 0 {
+		if approval, err = loadApprovalFile(f.approve.path, ws); err != nil {
+			return failRun(stderr, fmt.Errorf("approval file: %w", err))
+		}
+		// The path goes to standard error only; the notice in the event stream
+		// carries the digest and never the path.
+		_, _ = fmt.Fprintf(stderr, "kirsch: approval file %s\n", approval.Path)
+	}
 	home, _ := os.UserHomeDir()
 	cfg, warnings, err := loadStartConfig(ws, home)
 	if err != nil {
@@ -326,19 +377,27 @@ func startRun(f runFlags, task string, sigs <-chan os.Signal, stdout, stderr io.
 	obs := newObserver(fe, cfg.Session.MaxCostUSD, progress)
 
 	info := a.ActiveModelInfo()
+	var file *policy.File
+	if approval != nil {
+		file = approval.File
+	}
 	res := drive(driveConfig{
-		App:       a,
-		Obs:       obs,
-		Failed:    fe.Failed(),
-		Sigs:      sigs,
-		Task:      task,
-		Getenv:    os.Getenv,
-		Version:   ver,
-		SessionID: newSessionID(),
-		Endpoint:  info.Endpoint,
-		Model:     info.Model,
-		CapUSD:    cfg.Session.MaxCostUSD,
+		App:          a,
+		Obs:          obs,
+		Failed:       fe.Failed(),
+		Sigs:         sigs,
+		Task:         task,
+		Getenv:       os.Getenv,
+		Version:      ver,
+		SessionID:    newSessionID(),
+		Endpoint:     info.Endpoint,
+		Model:        info.Model,
+		CapUSD:       cfg.Session.MaxCostUSD,
+		ApprovalFile: file,
 		Announce: func() {
+			if approval != nil {
+				a.SendNotice(approval.Notice())
+			}
 			announcePolicyNotices(a, log, policyNotices)
 			announceAgentWarnings(a, log, agentWarnings)
 		},

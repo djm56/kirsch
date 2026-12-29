@@ -271,8 +271,15 @@ func (w *Workspace) resolveWithin(rel string) (string, error) {
 		}
 		parts := strings.Split(filepath.ToSlash(target), "/")
 		if filepath.IsAbs(target) {
-			// Restart from the filesystem root; containment then rejects it
-			// unless the target happens to lie inside the workspace.
+			// Restart from the filesystem root and walk the target one component
+			// at a time, so the per-step containment check above decides. With a
+			// canonical root two or more levels deep (/home/me/ws) the first
+			// component is a folder above the root, so every absolute target is
+			// refused, even one that names a place inside the workspace. With a
+			// one-component root (/workspace, common in containers) the first
+			// component is the root itself and passes, so an absolute target
+			// that names a place inside it is followed and accepted. A canonical
+			// root of "/" contains everything.
 			cur = string(filepath.Separator)
 		}
 		todo = append(parts, todo...)

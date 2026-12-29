@@ -18,6 +18,7 @@ import (
 
 	"github.com/djm56/kirsch/internal/event"
 	"github.com/djm56/kirsch/internal/jsonfe"
+	"github.com/djm56/kirsch/internal/policy"
 )
 
 // goroutineID returns the id of the calling goroutine, read from its stack
@@ -50,8 +51,11 @@ type spyApp struct {
 	acquireErr     error
 	closeFEErr     error
 	setHeadlessErr error
+	setFileErr     error                           // what SetApprovalFile returns
 	dropBarrier    bool                            // SendEvent swallows the barrier, so it never reaches the observer
 	closeFE        func(ctx context.Context) error // when set, CloseFrontend calls it with its context
+	refused        int                             // what RefusedApprovals reports: refusals a loaded file counted
+	fileSet        *policy.File                    // what SetApprovalFile was given
 
 	// closing is set by Close and by CloseFrontend, as the real App's outbox is
 	// when Close runs before CloseFrontend: SendEvent then refuses, as it does with
@@ -91,6 +95,18 @@ func (s *spyApp) SetHeadless(fe event.HeadlessFrontend) error {
 	s.rec("SetHeadless")
 	return s.setHeadlessErr
 }
+
+// SetApprovalFile records the file it was given. The driver calls it only for a
+// run with a file, so the ordering test without one does not list it.
+func (s *spyApp) SetApprovalFile(f *policy.File) error {
+	s.rec("SetApprovalFile")
+	s.fileSet = f
+	return s.setFileErr
+}
+
+// RefusedApprovals reports the count the test set.
+func (s *spyApp) RefusedApprovals() int { return s.refused }
+
 func (s *spyApp) SetSessionID(string) { s.rec("SetSessionID") }
 func (s *spyApp) SetVersion(string)   { s.rec("SetVersion") }
 func (s *spyApp) AcquireLock() error  { s.rec("AcquireLock"); return s.acquireErr }
@@ -314,7 +330,7 @@ func TestDriveCallOrder(t *testing.T) {
 func TestDriveExitCodes(t *testing.T) {
 	approval := func(s *spyApp) {
 		s.obs.Send(event.ApprovalRequested{ID: 7, Description: "run ls"})
-		s.obs.Decide(event.ApprovalRequested{ID: 7})
+		s.obs.Decide(event.ApprovalRequested{ID: 7}, event.ApprovalDecision{})
 		s.obs.Send(event.TurnComplete{})
 	}
 	cases := []struct {
@@ -373,10 +389,10 @@ func TestDriveDeniedCountMatchesDeniedLines(t *testing.T) {
 	h.spy.onSubmit = func(s *spyApp) {
 		for id := int64(1); id <= 3; id++ {
 			s.obs.Send(event.ApprovalRequested{ID: id})
-			s.obs.Decide(event.ApprovalRequested{ID: id})
+			s.obs.Decide(event.ApprovalRequested{ID: id}, event.ApprovalDecision{})
 		}
 		// An orphan: Send never saw ID 99, so jsonfe writes no line and it is not counted.
-		s.obs.Decide(event.ApprovalRequested{ID: 99})
+		s.obs.Decide(event.ApprovalRequested{ID: 99}, event.ApprovalDecision{})
 		s.obs.Send(event.TurnComplete{})
 	}
 	res := h.run(t)
