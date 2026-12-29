@@ -690,16 +690,37 @@ not taken. Run `kirsch trust`, read the hooks it lists, and answer `y`. See
 warn  hook: lint on patch_applied: source project .kirsch/config.toml; trust trusted; run[0] "./tools/lint" found at /home/you/project/tools/lint; trust does not cover that file
 ```
 
-A project hook runs a file inside the workspace. Trust covers the config's text,
-not the file the hook runs, so an edit to that file after you trusted the project
-is not noticed. Read the file before you rely on it.
+A project hook runs a file inside the workspace. This is also said when the path
+points outside but a link leads into the workspace, or the path is inside and a
+link leads out. Trust covers the whole set, the config, the commands and the agent
+profiles, and not the file the hook runs, so an edit to that file after you
+trusted the project is not noticed. Read the file before you rely on it.
 
 ```text
 warn  hook: project hooks list in .kirsch/config.toml was refused whole, no hook of it runs: <problem>
 ```
 
 The project's `[[hooks]]` list is not valid, so none of its hooks load. The
-problem names the entry and the key to fix.
+problem names the entry and the key to fix. The `hooks` line then ends with `; a
+project hooks list was refused whole`.
+
+```text
+warn  hook: gate on patch_applied: source project .kirsch/config.toml; trust not checked; run[0] "gate-bin" found at /usr/local/bin/gate-bin; not taken: trust was not checked
+```
+
+Doctor could not check trust, so it cannot say the project hook runs and lists it
+as not taken. Fix whatever the `trust` line says stopped the check, then run
+doctor again.
+
+```text
+warn  hook: gate on session_start: source global /home/you/.config/kirsch/config.toml; trust not needed (global); run[0] "/opt/gate" cannot be checked at /opt/gate: "stat /opt/gate: permission denied"; run[0] could not be checked, so doctor cannot say whether the hook starts
+```
+
+Doctor could not tell whether the program is there: the check of the file, or the
+lookup on `PATH`, failed for a reason other than "not found", or a relative path
+had no workspace to be read against. This is a warn even with `on_error =
+"block"` on `session_start`, because doctor cannot say the start would stop. Fix
+the cause the line gives, then run doctor again.
 
 ---
 

@@ -86,6 +86,9 @@ func hookListRefused(e config.HookEntry) bool {
 //   - run[0] is missing and the hook is taken, with on_error "block" on
 //     session_start: fail, because the start would stop (the O5 rule);
 //   - run[0] is missing in any other case: warn;
+//   - run[0] could not be checked (no workspace to place a relative path, a lookup
+//     or stat that failed for another reason): warn, never fail, and never "the
+//     start would stop", since doctor cannot say it is missing;
 //   - a project hook that is not taken, because the project is not trusted: warn,
 //     "ignored until kirsch trust";
 //   - a project hook whose run[0] is a file inside the workspace: warn, with the
@@ -135,7 +138,12 @@ func hookLine(e config.HookEntry, ws *workspace.Workspace, lookPath func(string)
 		argv0 = h.Run[0]
 	}
 	res := resolveRun0(argv0, ws, lookPath)
-	if !res.found {
+	if res.unchecked {
+		// Doctor could not tell whether the file is there, so it does not call it
+		// missing: no fail and no "the start would stop", only a warn of its own.
+		raise(StatusWarn)
+		notes = append(notes, "run[0] could not be checked, so doctor cannot say whether the hook starts")
+	} else if !res.found {
 		if e.Taken && h.OnError == config.HookOnErrorBlock && h.Event == config.HookEventSessionStart {
 			raise(StatusFail)
 			notes = append(notes, "on_error block on session_start: the start would stop")
@@ -171,8 +179,12 @@ func hookFileText(file string, ws *workspace.Workspace) string {
 type run0 struct {
 	// found is true when the word names an executable file.
 	found bool
-	// inside is true when the file it names lies inside the workspace, by its
-	// path as written (a link is not followed).
+	// unchecked is true when doctor could not tell whether the file is there (no
+	// workspace to read a relative path against, or a lookup or stat that failed for
+	// a reason other than "not found"). It is never read as "missing".
+	unchecked bool
+	// inside is true when the file it names lies inside the workspace, by its path
+	// as written or by where its links lead (see insideWorkspace).
 	inside bool
 	// text is the detail words: "found at <path>" or why it is not found.
 	text string
@@ -201,14 +213,14 @@ func resolveRun0(argv0 string, ws *workspace.Workspace, lookPath func(string) (s
 			if errors.Is(err, exec.ErrNotFound) || errors.Is(err, fs.ErrNotExist) {
 				return run0{text: "not found on PATH"}
 			}
-			return run0{text: "cannot be looked up on PATH: " + strconv.Quote(oneLine(err.Error()))}
+			return run0{unchecked: true, text: "cannot be looked up on PATH: " + strconv.Quote(oneLine(err.Error()))}
 		}
 		return run0{found: true, inside: insideWorkspace(path, ws), text: "found at " + quotePath(path)}
 	}
 	path := argv0
 	if !filepath.IsAbs(path) {
 		if ws == nil {
-			return run0{text: "is a relative path and there is no workspace to read it against, not checked"}
+			return run0{unchecked: true, text: "is a relative path and there is no workspace to read it against, not checked"}
 		}
 		path = filepath.Join(ws.Root, path)
 	}
@@ -218,7 +230,7 @@ func resolveRun0(argv0 string, ws *workspace.Workspace, lookPath func(string) (s
 	case err != nil && errors.Is(err, fs.ErrNotExist):
 		return run0{inside: inside, text: "not found at " + quotePath(path)}
 	case err != nil:
-		return run0{inside: inside, text: "cannot be checked at " + quotePath(path) + ": " + strconv.Quote(oneLine(err.Error()))}
+		return run0{unchecked: true, inside: inside, text: "cannot be checked at " + quotePath(path) + ": " + strconv.Quote(oneLine(err.Error()))}
 	case info.IsDir():
 		return run0{inside: inside, text: quotePath(path) + " is a folder"}
 	case runtime.GOOS != "windows" && info.Mode()&0o111 == 0:
@@ -227,15 +239,60 @@ func resolveRun0(argv0 string, ws *workspace.Workspace, lookPath func(string) (s
 	return run0{found: true, inside: inside, text: "found at " + quotePath(path)}
 }
 
-// insideWorkspace reports whether path, as written, lies inside the workspace's
-// root or its canonical root. The test is on the text of the path (cleaned), not on
-// where a link leads: a link in the repository that points elsewhere is still a
-// file the repository controls. It is false with no workspace.
+// insideWorkspace reports whether the file path names is one the repository
+// controls: true when the path as written, or the place its links lead to
+// (filepath.EvalSymlinks, which only reads), lies inside the workspace. So a link in
+// the repository that points elsewhere, and a path outside that is a link into the
+// repository, both count. It is false with no workspace or a relative path.
 func insideWorkspace(path string, ws *workspace.Workspace) bool {
 	if ws == nil || !filepath.IsAbs(path) {
 		return false
 	}
+	if insideWorkspaceAs(path, ws) {
+		return true
+	}
+	if resolved, err := filepath.EvalSymlinks(path); err == nil && insideWorkspaceAs(resolved, ws) {
+		return true
+	}
+	return false
+}
+
+// insideWorkspaceAs is the containment test on one spelling of a path. It is true
+// when the text of the path (cleaned) is below the workspace's root or canonical
+// root, or when a folder on the way up from the path's nearest existing ancestor is
+// the workspace by file identity (os.SameFile). The identity test is the one
+// dataRootInsideWorkspace in cmd/kirsch/trust.go makes, which is how the trust code
+// catches a spelling the file system treats as the workspace (a different letter
+// case on a case-insensitive volume, say) where comparing text would miss it.
+func insideWorkspaceAs(path string, ws *workspace.Workspace) bool {
 	path = filepath.Clean(path)
+	if insideWorkspaceText(path, ws) {
+		return true
+	}
+	root, err := os.Stat(ws.CanonicalRoot)
+	if err != nil {
+		return false
+	}
+	dir := path
+	for {
+		fi, err := os.Stat(dir)
+		if err == nil {
+			if os.SameFile(fi, root) {
+				return true
+			}
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return false
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return false
+		}
+		dir = parent
+	}
+}
+
+// insideWorkspaceText is the test on the text of an absolute, cleaned path.
+func insideWorkspaceText(path string, ws *workspace.Workspace) bool {
 	for _, root := range []string{ws.Root, ws.CanonicalRoot} {
 		if root == "" {
 			continue

@@ -4,6 +4,7 @@ package doctor
 
 import (
 	"bytes"
+	"errors"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -254,7 +255,10 @@ func TestHookTrustNotChecked(t *testing.T) {
 // that does is not. The fixture files are never run: doctor only stats them.
 func TestHookRunPathResolution(t *testing.T) {
 	f := newTrustFix(t, nil)
-	cwd, _ := os.Getwd()
+	// Work from a temp folder, so the same-named file below lands there and not in the
+	// source tree; t.Chdir puts the old folder back when the test ends.
+	cwd := t.TempDir()
+	t.Chdir(cwd)
 	writeExec(t, filepath.Join(f.ws, "tools", "notify"))
 	writeFile(t, filepath.Join(f.ws, "tools", "plain"), "x\n")
 	if err := os.MkdirAll(filepath.Join(f.ws, "tools", "dir"), 0o755); err != nil {
@@ -262,6 +266,21 @@ func TestHookRunPathResolution(t *testing.T) {
 	}
 	outsideBin := filepath.Join(t.TempDir(), "elsewhere")
 	writeExec(t, outsideBin)
+	// Links: one outside the workspace that leads in, one inside that leads out, and a
+	// third spelling of the workspace root (a link to it).
+	linkDir := t.TempDir()
+	outLinkIn := filepath.Join(linkDir, "to-notify")
+	if err := os.Symlink(filepath.Join(f.ws, "tools", "notify"), outLinkIn); err != nil {
+		t.Fatal(err)
+	}
+	inLinkOut := filepath.Join(f.ws, "tools", "to-elsewhere")
+	if err := os.Symlink(outsideBin, inLinkOut); err != nil {
+		t.Fatal(err)
+	}
+	wsSpelling := filepath.Join(linkDir, "ws-spelling")
+	if err := os.Symlink(f.ws, wsSpelling); err != nil {
+		t.Fatal(err)
+	}
 	// A file with the same relative name in the folder doctor runs in: it must not be
 	// the one that is checked.
 	writeExec(t, filepath.Join(cwd, "tools", "cwdonly"))
@@ -282,6 +301,10 @@ func TestHookRunPathResolution(t *testing.T) {
 		{"no execute bit", true, "./tools/plain", StatusWarn, "is not executable", ""},
 		{"a folder", true, "./tools/dir", StatusWarn, "is a folder", ""},
 		{"absolute path outside the workspace", false, outsideBin, StatusOK, "found at " + outsideBin, "does not cover"},
+		{"outside path that is a link into the workspace", false, outLinkIn, StatusWarn, "trust does not cover that file", ""},
+		{"link in the workspace that leads out", false, inLinkOut, StatusWarn, "trust does not cover that file", ""},
+		{"a link to the workspace root as the spelling", false, filepath.Join(wsSpelling, "tools", "notify"), StatusWarn, "trust does not cover that file", ""},
+		{"control: outside path, no link, has no note", false, outsideBin, StatusOK, "found at " + outsideBin, "does not cover"},
 		{"absolute path missing", true, filepath.Join(f.ws, "nope"), StatusWarn, "not found at ", ""},
 		{"bare name is not a path", true, "notify", StatusOK, "found at /fake/bin/notify", ""},
 	}
@@ -308,6 +331,40 @@ func TestHookRunPathResolution(t *testing.T) {
 			}
 			if tc.notWant != "" && strings.Contains(lines[0].Detail, tc.notWant) {
 				t.Errorf("line = %+v holds %q", lines[0], tc.notWant)
+			}
+		})
+	}
+}
+
+// TestHookNotCheckedRun0IsNeverMissing: when doctor cannot tell whether run[0] is
+// there (a stat that fails for a reason other than "not found", or a lookup that
+// fails for a reason other than "not found"), a taken block hook on session_start is
+// a warn with its own wording: not a fail, and never "the start would stop".
+func TestHookNotCheckedRun0IsNeverMissing(t *testing.T) {
+	f := newTrustFix(t, nil)
+	plain := filepath.Join(f.ws, "plain")
+	writeFile(t, plain, "x\n")
+	cases := []struct {
+		name string
+		word string
+		look func(string) (string, error)
+		want string
+	}{
+		// A path below a regular file fails with "not a directory", not "not found".
+		{"stat fails", filepath.Join(plain, "sub"), lookWithout(), "cannot be checked at"},
+		{"lookup fails", "some-bin", func(string) (string, error) { return "", errors.New("lookup broke") }, "cannot be looked up on PATH"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f.setGlobal(t, hookBlock("gate", "session_start", tc.word, "block"))
+			out := f.hookRun(t, tc.look, outside)
+			lines := hookLines(out)
+			if len(lines) != 1 || lines[0].Status != StatusWarn || !strings.Contains(lines[0].Detail, tc.want) ||
+				!strings.Contains(lines[0].Detail, "could not be checked") || strings.Contains(lines[0].Detail, "would stop") {
+				t.Fatalf("hook lines = %+v", lines)
+			}
+			if Failed(out.Results) {
+				t.Errorf("a not-checked run[0] must not fail doctor: %+v", out.Results)
 			}
 		})
 	}

@@ -948,7 +948,7 @@ project's covered set exactly as it is: the config, the commands and the agent
 profiles. `kirsch trust` lists each hook's event, `on_error`, timeout and argv
 before it asks. Any change to the covered set untrusts the hooks again: editing
 the config by one byte, and adding, removing or editing a command or an agent
-profile. Trust covers those files, not the files a hook runs: a script a hook
+profile. Trust covers that whole set, not the files a hook runs: a script a hook
 calls can change without untrusting anything. If the list is not valid, the whole
 list is ignored with a warning that names the problem, and Kirsch starts as
 usual. The effective order is the global file's hooks, then the project file's,
@@ -968,8 +968,16 @@ starts the hook. A project hook that is not trusted is listed too. The status is
   "block"` on `session_start`, because the session would not start.
 - `warn`: the program is not found in any other case; or a project hook is not
   taken because the project is not trusted (`ignored until kirsch trust`); or a
-  project hook runs a file inside the workspace (`trust does not cover that
-  file`).
+  project hook is not taken because doctor could not check trust (`not taken:
+  trust was not checked`); or a project hook runs a file inside the workspace,
+  whether the path says so or a link leads there (`trust does not cover that
+  file`); or a project's `[[hooks]]` list was refused whole, which is one line
+  naming the file and the problem, and the `hooks` line adds `a project hooks list
+  was refused whole`.
+- `warn`: doctor could not tell whether the program is there, for example a
+  lookup or a check of the file failed for a reason other than "not found". The
+  line says `run[0] could not be checked`. It is never a `fail`, and it never
+  says the start would stop, because doctor cannot say the program is missing.
 
 ## The model catalog
 
