@@ -424,7 +424,7 @@ status+composer     unchanged, still live                    muted     248  #a8a
          │ Enter         toggle preview         /new  /model  /agent  │
          │ d             diff / content         /compact  /quit       │
          │ g/G End       top / bottom, re-pin   /exit  /copy  /reload │
-         │ c             copy reply             /patches              │
+         │ c             copy reply             /patches  /undo       │
          ├────────────────────────────────────────────────────────────┤
          │ kirsch v0.3.1-dev · Esc or ? closes                        │
          └────────────────────────────────────────────────────────────┘

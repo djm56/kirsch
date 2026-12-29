@@ -102,13 +102,18 @@ const (
 	ConfirmNewSession ConfirmAction = iota + 1
 	ConfirmClearGrants
 	ConfirmLargePaste
+	// ConfirmUndo asks before /undo overwrites files. Payload holds the
+	// checkpoint number (strconv.Itoa) and Session the session the plan was made
+	// for, so a `y` undoes exactly what the list showed.
+	ConfirmUndo
 )
 
 // ConfirmState is the one-line destructive-action prompt. ui-spec §4.3.
 type ConfirmState struct {
 	Prompt  string
 	Action  ConfirmAction
-	Payload string // pending paste content, for ConfirmLargePaste
+	Payload string // pending paste content, for ConfirmLargePaste; the checkpoint number, for ConfirmUndo
+	Session string // the session identity the plan was made for, for ConfirmUndo
 }
 
 // overlayFloorTop is the frame row an overlay takes when the region has no rows

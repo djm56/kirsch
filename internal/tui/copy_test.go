@@ -641,11 +641,11 @@ func TestSlashCompletionWithCopy(t *testing.T) {
 		t.Errorf("completeSlash(\"cop\") = %q, %v; want copy, true", got, unique)
 	}
 	// /copy was appended after /exit and /reload after it (amendment 111), and
-	// /patches after those (amendment 119), so the order is what is pinned, not
-	// /copy being last.
+	// /patches after those (amendment 119) and /undo after them (m8-d6), so the
+	// order is what is pinned, not /copy being last.
 	n := len(SlashCommands)
-	if SlashCommands[n-3] != "copy" || SlashCommands[n-2] != "reload" || SlashCommands[n-1] != "patches" {
-		t.Errorf("last slash commands = %q, want copy, reload, patches", SlashCommands[n-3:])
+	if SlashCommands[n-4] != "copy" || SlashCommands[n-3] != "reload" || SlashCommands[n-2] != "patches" || SlashCommands[n-1] != "undo" {
+		t.Errorf("last slash commands = %q, want copy, reload, patches, undo", SlashCommands[n-4:])
 	}
 }
 
