@@ -548,10 +548,11 @@ func endReason(final tea.Model, runErr error) string {
 // endTUI is the tail of the TUI run, after p.Run has returned (D3, D6): it maps how
 // the program ended to the session_end reason, sets `closing` with BeginEnd on this
 // goroutine, runs EndSession under signal handling that lasts for that call only,
-// and prints the warning lines EndSession returns to stderr. The program has
-// stopped and dropped the notices those hooks sent, so this is the one place the
-// user sees them (the m85-d4 Done-when: a failure shows one warning line); the
-// headless path does not print them, because its frontend already delivered them.
+// and prints the warning lines the exit capture holds (App.CapturedWarnings), not the
+// lines EndSession returns, which it discards. The program has stopped and dropped
+// the notices those hooks sent, so this is the one place the user sees them (the
+// m85-d4 Done-when: a failure shows one warning line); the headless path does not
+// print them, because its frontend already delivered them.
 //
 // It returns runErr unchanged (the exit status of v0.3.0), unless a signal ended the
 // hook run, when it returns a *signalError after the hook's process group is dead.
@@ -590,9 +591,14 @@ func endTUI(a endApp, final tea.Model, runErr error, stderr io.Writer, sigs exit
 //
 // What stays open (D7, 2026-12-29): a notice whose notify call began before the
 // filter read the quit message, but which the loop never read, was sent before the
-// capture existed and is lost. That is the interval from a hook's failure being
-// produced to the loop reading a message queued behind it, microseconds, and closing
-// it would need an acknowledgement from the TUI for each notice.
+// capture existed and is lost. The window is not microseconds. SendNotice goes
+// through the App's outbox, a first-in first-out queue with no size limit, so a
+// notice queued before the quit behind other items (streaming deltas, tool cards)
+// is lost if the quit message reaches the loop first: the window covers the whole
+// outbox backlog at the moment of the quit. Two ways would close it, and neither is
+// built: a TUI acknowledgement of each notice, or a sweep of the outbox's
+// undelivered NoticeMsg items when the capture starts (decision deferred to the
+// operator).
 func quitCaptureFilter(a interface{ BeginWarningCapture() }) func(tea.Model, tea.Msg) tea.Msg {
 	return func(_ tea.Model, msg tea.Msg) tea.Msg {
 		switch msg.(type) {

@@ -990,9 +990,10 @@ func (h *hookHost) runEvent(ctx context.Context, sess *hookSession, run *hookRun
 // per-hook count reads zero between two hooks of one event. That is safe for two
 // reasons. Most contexts the host gives a hook are descendants of the root, which
 // Close cancels before it waits, so the slot wait ends. The exception is `kirsch
-// run`'s session_end, which runs under context.WithoutCancel(a.RootContext()): its
-// wait is bounded by the step-8 deadline EndSession builds (endHookBound)
-// instead. Every caller of WaitHookRuns also passes a bound of its own. It
+// run`'s session_end, which runs under the child context the driver's seam gives
+// EndSession (a child of drive's hurry context, not of the root): its wait is
+// bounded by the step-8 deadline EndSession builds (endHookBound), and by the seam
+// ending that child, instead. Every caller of WaitHookRuns also passes a bound of its own. It
 // returns the failure, or nil when the hook ran clean.
 //
 // One warning per hook run, whichever path writes its line (D7). A tool-side
@@ -1416,8 +1417,10 @@ func (a *App) CapturedWarnings() []string {
 // already ended returns the lines that were produced after it started, and not
 // the ones before). The same lines are also sent to the frontend as notices, which
 // a headless frontend delivers; the TUI has stopped by the time EndSession runs and
-// drops them, so cmd/kirsch prints the returned lines instead (the m85-d4
-// Done-when: a failure shows one warning line). A hook a quit cut off shows none.
+// drops them. cmd/kirsch's TUI exit prints the lines of the exit capture
+// (BeginWarningCapture, CapturedWarnings) and discards this result, so the lines
+// shown do not depend on this call returning (the m85-d4 Done-when: a failure shows
+// one warning line). A hook a quit cut off shows none.
 // The result is nil when there is none, and when no hook is configured.
 func (a *App) EndSession(ctx context.Context, reason string) (warnings []string) {
 	h := a.hooks

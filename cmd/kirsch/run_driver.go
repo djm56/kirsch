@@ -463,8 +463,13 @@ type endSessionApp interface {
 //     root cancel below does not reach it: ending the child kills a hook that is
 //     running (its process group, through the runner) and makes one that has not yet
 //     started, because EndSession is still blocked on opMu, refuse to start when it
-//     goes on (restrictive choice, D7): it is recorded `cancelled`. No session_end
-//     hook can start or run after the seam has returned on this path.
+//     goes on (restrictive choice, D7). That hook is recorded `cancelled` only if
+//     EndSession is released (it gets opMu) and writes the record before Close closes
+//     the store; EndSession may still be blocked on opMu when the seam returns, and a
+//     record written after the store is closed is lost. Either way the hook never
+//     starts. A hook that is running is killed and waited for, up to HookKillGrace
+//     (the last step below), so it is not absolutely dead when the seam returns: a
+//     group that outlives the grace is left.
 //   - It cancels the App's root (CancelRoot), which ends the turn and the hook
 //     contexts the App owns, and which also makes the headless outbox discard the
 //     lines it still holds. Those can include `session_ended` and any queued hook

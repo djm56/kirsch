@@ -524,10 +524,10 @@ func TestExitStatus(t *testing.T) {
 	}
 }
 
-// TestEndTUIPrintsReturnedWarnings: the exit tail prints each returned warning line
+// TestEndTUIPrintsCapturedWarnings: the exit tail prints each captured warning line
 // to stderr once, in order, after BeginEnd and EndSession, passes the reason, and
 // returns the error p.Run gave unchanged. With no lines it prints nothing.
-func TestEndTUIPrintsReturnedWarnings(t *testing.T) {
+func TestEndTUIPrintsCapturedWarnings(t *testing.T) {
 	f := &fakeEndApp{ctx: context.Background()}
 	f.end = func(context.Context, string) []string { return []string{"one", "two"} }
 	var stderr bytes.Buffer
