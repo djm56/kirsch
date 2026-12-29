@@ -1003,11 +1003,10 @@ func TestRunSessionEndBlockKeepsMoreSpecificCode(t *testing.T) {
 // signal cut), session_ended is the last line, and the hook's process group is gone.
 // The control is a `block` hook that fails by itself (exit 1) with no signal: exit 4.
 //
-// session_ended.status is not asserted for the signalled run: the signal came during
-// the normal end, after the run's own result was known, so the line carries that
-// result ("denied") while the exit status is 130, which is the authoritative one
-// (driveConfig.EndSession). The interrupted path's status is pinned in
-// TestDriveEndSessionBlockedGivesExit4.
+// session_ended.status is "interrupted" for the signalled run (review 5b W2): the
+// signal came during the normal end, and the line agrees with the exit code of 130
+// and not with the run's own result ("denied"). The control's line says "denied",
+// with its exit 4. The unit-level pin is TestDriveSignalDuringNormalEndSessionStatus.
 //
 // Timing: the hook sleeps 30 s and the binary must exit within 10 s of the second
 // signal, so a kill that never came fails the bound.
@@ -1046,8 +1045,8 @@ func TestRunSessionEndBlockCutBySignalKeeps130(t *testing.T) {
 		if activities != 2 || notices != 0 {
 			t.Errorf("activity lines %d, notice lines %d; want 2 and 0 for the cut hook\n%s", activities, notices, r.out.String())
 		}
-		if last := ls[len(ls)-1]; last.Type != "session_ended" {
-			t.Errorf("last line = %+v, want session_ended", last)
+		if last := ls[len(ls)-1]; last.Type != "session_ended" || last.Data["status"] != "interrupted" {
+			t.Errorf("last line = %+v, want session_ended with status interrupted", last)
 		}
 		pidText, err := os.ReadFile(filepath.Join(dir, "pid"))
 		if err != nil {
@@ -1076,6 +1075,10 @@ func TestRunSessionEndBlockCutBySignalKeeps130(t *testing.T) {
 		r := startKirschRun(t, bin, e)
 		if code := r.waitExit(t, 30*time.Second); code != exitDenied {
 			t.Fatalf("exit code = %d, want 4\nstdout:\n%s\nstderr:\n%s", code, r.out.String(), r.err.String())
+		}
+		ls := parseLines(t, r.out.String())
+		if last := ls[len(ls)-1]; last.Type != "session_ended" || last.Data["status"] != "denied" {
+			t.Errorf("last line = %+v, want session_ended with status denied", last)
 		}
 	})
 }
@@ -1115,7 +1118,11 @@ func (r rootCancelApp) RunSessionStart(ctx context.Context, status io.Writer) er
 // session_start hook sleeps. For a `block` hook the host returns a block failure
 // (firstBlock selects what the root killed) and for a `warn` hook it returns nil, and
 // the driver must end both the same way: exit 1, status error, no hook_blocked line,
-// no model call, the driver's own stderr line, and the hook's process group gone. The
+// no model call, the driver's own stderr line, and the hook's process group gone. Each
+// case runs twice, as a --json run and as a plain run (a progress writer on the same
+// stderr), and the start error's own text is on stderr exactly once in both: the plain
+// root-cancel run is the one where the outbox discards the error event, so the driver's
+// line must stand in for the progress line (review 5b W1). The
 // stream is not asserted to carry its error and session_ended lines: with the root
 // cancelled the outbox discards them (W-a, design 2.8). The control is a `block` hook
 // that fails by itself with the root alive: exit 4, one error line of kind
@@ -1132,100 +1139,122 @@ func TestRunRootCancelDuringSessionStartIsAPlainErrorRealApp(t *testing.T) {
 		{"block hook fails, root alive (control)", "block", startBlockScript, false, exitDenied, "denied", "hook_blocked"},
 	}
 	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			dir, storage := hookDir(t), t.TempDir()
-			start := writeHookScript(t, dir, "start.sh", tc.script)
-			e := newE2E(t, storageConfig(storage)+hookCfg("starter", "session_start", start, dir, tc.onError))
-			ws, err := workspace.Detect(e.repo)
-			if err != nil {
-				t.Fatal(err)
+		for _, plain := range []bool{false, true} {
+			name := tc.name
+			if plain {
+				name += ", plain run"
 			}
-			home, _ := os.UserHomeDir()
-			cfg, warnings, err := loadStartConfig(ws, home)
-			if err != nil {
-				t.Fatal(err)
-			}
-			a, _, _ := buildApp(ws, &cfg, warnings, telemetry.Disabled())
-			catalog, err := model.Load(config.ModelsPath(os.Getenv("XDG_CONFIG_HOME"), home))
-			if err != nil {
-				t.Fatal(err)
-			}
-			a.SetCatalog(catalog)
-			a.SetGetenv(os.Getenv)
+			t.Run(name, func(t *testing.T) {
+				dir, storage := hookDir(t), t.TempDir()
+				start := writeHookScript(t, dir, "start.sh", tc.script)
+				e := newE2E(t, storageConfig(storage)+hookCfg("starter", "session_start", start, dir, tc.onError))
+				ws, err := workspace.Detect(e.repo)
+				if err != nil {
+					t.Fatal(err)
+				}
+				home, _ := os.UserHomeDir()
+				cfg, warnings, err := loadStartConfig(ws, home)
+				if err != nil {
+					t.Fatal(err)
+				}
+				a, _, _ := buildApp(ws, &cfg, warnings, telemetry.Disabled())
+				catalog, err := model.Load(config.ModelsPath(os.Getenv("XDG_CONFIG_HOME"), home))
+				if err != nil {
+					t.Fatal(err)
+				}
+				a.SetCatalog(catalog)
+				a.SetGetenv(os.Getenv)
 
-			out, stderr := &syncBuf{}, &syncBuf{}
-			fe := jsonfe.New(out)
-			started := filepath.Join(dir, "never")
-			if tc.cancelRoot {
-				started = filepath.Join(dir, "started")
-			}
-			done := make(chan driveResult, 1)
-			go func() {
-				done <- drive(driveConfig{
-					App: rootCancelApp{App: a, started: started}, Obs: newObserver(fe, 0, nil), Failed: fe.Failed(),
-					Task: "do the task", Getenv: os.Getenv, Version: "test", SessionID: "sess",
-					Endpoint: "lm", Model: "m", EndSession: headlessEndSession(a), Stderr: stderr,
-				})
-			}()
-			var res driveResult
-			select {
-			case res = <-done:
-			case <-time.After(30 * time.Second):
-				t.Fatalf("drive did not return\nstdout:\n%s", out.String())
-			}
-			if res.Code != tc.code || res.Status != tc.status {
-				t.Errorf("result = %+v, want code %d status %s\nstderr:\n%s\nstdout:\n%s", res, tc.code, tc.status, stderr.String(), out.String())
-			}
-			ls := parseLines(t, out.String())
-			var kinds []any
-			for _, l := range ls {
-				if l.Type == "error" {
-					kinds = append(kinds, l.Data["kind"])
+				out, stderr := &syncBuf{}, &syncBuf{}
+				fe := jsonfe.New(out)
+				// A plain run has a progress writer on the same stderr as the driver's own
+				// lines; a --json run has none (run.go).
+				var progress io.Writer
+				if plain {
+					progress = stderr
 				}
-			}
-			if n := e.model.requests.Load(); n != 0 {
-				t.Errorf("the model received %d requests, want none", n)
-			}
-			if tc.cancelRoot {
-				// With the root cancelled the App's outbox discards what it still holds,
-				// the error line and session_ended among it (design 2.8, W-a of m8-d2,
-				// recorded and not fixed in m85-d9), so the stream is not asserted to
-				// end properly. What it must not say is that a hook blocked the start;
-				// the exit code and the driver's own stderr line carry the failure.
-				if slices.Contains(kinds, any("hook_blocked")) {
-					t.Errorf("the stream says a hook blocked the start: %v", kinds)
+				started := filepath.Join(dir, "never")
+				if tc.cancelRoot {
+					started = filepath.Join(dir, "started")
 				}
-				if !strings.Contains(stderr.String(), "kirsch run: ") {
-					t.Errorf("stderr = %q, want the driver's line for the failed start", stderr.String())
+				done := make(chan driveResult, 1)
+				go func() {
+					done <- drive(driveConfig{
+						App: rootCancelApp{App: a, started: started}, Obs: newObserver(fe, 0, progress), Failed: fe.Failed(),
+						Task: "do the task", Getenv: os.Getenv, Version: "test", SessionID: "sess",
+						Endpoint: "lm", Model: "m", EndSession: headlessEndSession(a), Stderr: stderr,
+					})
+				}()
+				var res driveResult
+				select {
+				case res = <-done:
+				case <-time.After(30 * time.Second):
+					t.Fatalf("drive did not return\nstdout:\n%s", out.String())
 				}
-			} else {
-				if len(kinds) != 1 || kinds[0] != tc.kind {
-					t.Errorf("error lines have kinds %v, want [%s]", kinds, tc.kind)
+				if res.Code != tc.code || res.Status != tc.status {
+					t.Errorf("result = %+v, want code %d status %s\nstderr:\n%s\nstdout:\n%s", res, tc.code, tc.status, stderr.String(), out.String())
 				}
-				if last := ls[len(ls)-1]; last.Type != "session_ended" || last.Data["status"] != tc.status {
-					t.Errorf("last line = %+v, want session_ended %s", last, tc.status)
-				}
-			}
-			if tc.cancelRoot {
-				pidText, err := os.ReadFile(filepath.Join(dir, "pid"))
-				if err != nil {
-					t.Fatal(err)
-				}
-				pgid, err := strconv.Atoi(strings.TrimSpace(string(pidText)))
-				if err != nil {
-					t.Fatal(err)
-				}
-				dead := false
-				for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
-					if !groupAlive(t, pgid) {
-						dead = true
-						break
+				ls := parseLines(t, out.String())
+				var kinds []any
+				for _, l := range ls {
+					if l.Type == "error" {
+						kinds = append(kinds, l.Data["kind"])
 					}
 				}
-				if !dead {
-					t.Errorf("the hook's process group %d is alive after the run", pgid)
+				if n := e.model.requests.Load(); n != 0 {
+					t.Errorf("the model received %d requests, want none", n)
 				}
-			}
-		})
+				// The start error's own text reaches stderr exactly once in either mode
+				// (review 5b W1). The text is one of the host's two start errors (a block
+				// failure, or the hooks cut off by the root), which neither the notice line
+				// nor the "closing the output" line carries, so those cannot pass for it. In
+				// a plain run with the root cancelled the outbox discards the error event,
+				// so the progress writer has no line and the driver's is the one.
+				text := stderr.String()
+				if n := strings.Count(text, "so the session did not start") + strings.Count(text, "cancelled before the hooks finished"); n != 1 {
+					t.Errorf("stderr holds the start error %d times, want once:\n%s", n, stderr.String())
+				}
+				if tc.cancelRoot {
+					// With the root cancelled the App's outbox discards what it still holds,
+					// the error line and session_ended among it (design 2.8, W-a of m8-d2,
+					// recorded and not fixed in m85-d9), so the stream is not asserted to
+					// end properly. What it must not say is that a hook blocked the start;
+					// the exit code and the driver's own stderr line carry the failure.
+					if slices.Contains(kinds, any("hook_blocked")) {
+						t.Errorf("the stream says a hook blocked the start: %v", kinds)
+					}
+					if !strings.Contains(stderr.String(), "kirsch run: ") {
+						t.Errorf("stderr = %q, want the driver's line for the failed start", stderr.String())
+					}
+				} else {
+					if len(kinds) != 1 || kinds[0] != tc.kind {
+						t.Errorf("error lines have kinds %v, want [%s]", kinds, tc.kind)
+					}
+					if last := ls[len(ls)-1]; last.Type != "session_ended" || last.Data["status"] != tc.status {
+						t.Errorf("last line = %+v, want session_ended %s", last, tc.status)
+					}
+				}
+				if tc.cancelRoot {
+					pidText, err := os.ReadFile(filepath.Join(dir, "pid"))
+					if err != nil {
+						t.Fatal(err)
+					}
+					pgid, err := strconv.Atoi(strings.TrimSpace(string(pidText)))
+					if err != nil {
+						t.Fatal(err)
+					}
+					dead := false
+					for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+						if !groupAlive(t, pgid) {
+							dead = true
+							break
+						}
+					}
+					if !dead {
+						t.Errorf("the hook's process group %d is alive after the run", pgid)
+					}
+				}
+			})
+		}
 	}
 }

@@ -1268,9 +1268,12 @@ func TestDriveRootCancelDuringSessionStartIsAPlainError(t *testing.T) {
 	}
 }
 
-// TestDriveStartErrorPrintedOnce (m85-d9 step B, review 5a S2): a failed start is
-// written to stderr once. In a plain run the progress writer already says the error
-// event ("kirsch: error (<kind>): <message>"), so the driver adds no line of its own;
+// TestDriveStartErrorPrintedOnce (m85-d9 step B, review 5a S2; 5b W1): a failed start
+// is written to stderr once. In a plain run the progress writer says the error
+// event ("kirsch: error (<kind>): <message>") when it is delivered, so the driver adds
+// no line of its own (it decides after the writer has stopped, and says the error
+// itself when the writer did not; the real-App plain root-cancel run in
+// TestRunRootCancelDuringSessionStartIsAPlainErrorRealApp covers that side);
 // in a --json run (no progress writer) the driver's line is the only one; and an error
 // that has no event (a lock error) is printed by the driver in either mode. The
 // progress writer and the driver's stderr are one buffer here, as they are one stream
@@ -1335,6 +1338,51 @@ func TestEndBlockExitCode(t *testing.T) {
 		if got := withEndBlock(tc.code, false); got != tc.code {
 			t.Errorf("withEndBlock(%d, false) = %d, want %d (control)", tc.code, got, tc.code)
 		}
+	}
+}
+
+// TestDriveSignalDuringNormalEndSessionStatus (m85-d9 step B, review 5b W2): a first
+// signal that arrives while EndSession runs on the normal path (the turn finished
+// and the run is ending as done) gives exit 130, and the session_ended line says
+// "interrupted" with it, whatever the seam returns: it does not say "done", or
+// "denied" for a cut `block` hook, over an exit code of 130. The controls are the same
+// runs with no signal, which keep done/0 and denied/4. The line is read from the
+// stream, because drive overwrites the result's own status from the final code.
+func TestDriveSignalDuringNormalEndSessionStatus(t *testing.T) {
+	cases := []struct {
+		name    string
+		blocked bool
+		signal  bool
+		code    int
+		status  string
+	}{
+		{"no hook failure, signal", false, true, exitInterrupted, "interrupted"},
+		{"block failure, signal", true, true, exitInterrupted, "interrupted"},
+		{"no hook failure, no signal (control)", false, false, exitDone, "done"},
+		{"block failure, no signal (control)", true, false, exitDenied, "denied"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, 0)
+			h.spy.onSubmit = func(s *spyApp) { s.obs.Send(event.TurnComplete{}) }
+			h.cfg.EndSession = func(context.Context, string) bool {
+				if tc.signal {
+					h.sigs <- syscall.SIGINT
+					// The watcher goroutine takes the signal and records its code; the
+					// line is written after this returns.
+					time.Sleep(200 * time.Millisecond)
+				}
+				return tc.blocked
+			}
+			res := h.run(t)
+			if res.Code != tc.code {
+				t.Errorf("code = %d, want %d", res.Code, tc.code)
+			}
+			ls := h.lines(t)
+			if last := ls[len(ls)-1]; last.Type != "session_ended" || last.Data["status"] != tc.status {
+				t.Errorf("last line = %+v, want session_ended with status %s", last, tc.status)
+			}
+		})
 	}
 }
 

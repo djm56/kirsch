@@ -21,8 +21,9 @@ package main
 // Exit codes: 0 done; 1 any other failure (usage, config, session start, a turn
 // that failed in a way no other code names, an output stream that failed or lost
 // lines); 2 max turns; 3 budget; 4 a request was denied by policy, or a hook with
-// on_error = "block" stopped the run (a failed session_start hook, a read-only state
-// a failed patch_applied or command_finished hook set, a failed session_end hook);
+// on_error = "block" failed and caused the exit (a failed session_start hook, a
+// failed session_end hook, or a failed patch_applied or command_finished hook that
+// put the run in a read-only state: that run goes on and only its exit code is 4);
 // 5 provider; 129, 130 and 143 interrupted by SIGHUP, SIGINT or SIGTERM. Their
 // precedence is in run_driver.go (drive) and run_observe.go (exitCodeFor).
 //
@@ -101,8 +102,8 @@ Exit codes:
   1    any other failure (usage, config, session start, output stream)
   2    max turns reached
   3    budget cap reached
-  4    a request was denied by policy, or a hook with on_error = "block" stopped the run
-       (a failed session_start hook, a read-only state, a failed session_end hook)
+  4    a request was denied by policy, or a hook with on_error = "block" failed and caused
+       the exit (a failed session_start hook, a read-only state, a failed session_end hook)
   5    provider error
   129  interrupted by SIGHUP
   130  interrupted by SIGINT

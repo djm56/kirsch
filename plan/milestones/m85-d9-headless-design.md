@@ -296,13 +296,14 @@ no special case for `session_end`.
   (run_driver.go:412). `drive`'s own switch (run_driver.go:353-361) is not touched, so
   a signal and an output failure still come after it, as they do for a denial today.
 - On SIGINT, `drive`'s switch (run_driver.go:353-355) makes the code 130 whatever the
-  hook did. When the signal came before the end began (the interrupted path),
-  `session_ended.status` is `interrupted`. When it came during a normal-path
-  `session_end` hook, `endNormally` had no signal to read, so the line carries the run's
-  own result (`denied` for a block failure the signal cut, `done` before this step too)
-  and the exit status, 130, is the authoritative one. The host sends no warning for a
-  hook a signal cut (`EndSession`: "a hook a quit cut off warns nothing"), so such a run
-  has the hook's `activity` pair and no `notice`.
+  hook did, and `session_ended.status` is `interrupted` with it: when the signal came
+  before the end began (the interrupted path), and, since polish 4b-p (review 5b W2),
+  when it came during a normal-path `session_end` hook, because `endNormally` reads the
+  first signal's code just before it builds the line and gives `interrupted` for a
+  nonzero one. The line never says `denied` or `done` over an exit of 130. The host
+  sends no warning for a hook a signal cut (`EndSession`: "a hook a quit cut off warns
+  nothing"), so such a run has the hook's `activity` pair and no `notice`. That departs
+  from D13 and step D amends it (section 3).
 - An output failure still gives 1 over a `session_end` block (S-a), through the same
   switch (run_driver.go:356-357): the output failure case comes before the run's own
   result, and 4 is only ever part of the run's own result.
@@ -368,7 +369,26 @@ suggestions. None of these touch run.
 
 Step D also amends D13, H31, H35 and H41 in the milestone file with dated notes for
 what A to C chose (typed error, `error` kind, the exit rule of H4 applied to
-`session_end`, a signalled start runs no `session_end`, W-a). It amends no D6 row. Accepted ADR bodies
+`session_end`, a signalled start runs no `session_end`, W-a). It amends no D6 row.
+
+The D13 amendment names these departures from the spec text, each with the line it
+amends (review 5b W2 and W3; none is a code change in the host):
+
+- **A `block` `session_end` hook a signal cut writes no `notice` line.** D13 line 511
+  (the SIGINT case) and line 520 (a failed `block` `session_end` hook "writes one
+  `notice` line naming the hook and the reason") both promise one. The host warns
+  nothing for a hook a quit cut off (hooks.go:2476, `EndSession`), so the stream has
+  the hook's `activity` pair, `session_ended`, and exit 130, and no line naming the
+  hook. The spec is what changes, not the host: a hook the user's own signal killed is
+  not news to the user.
+- **The bound path exits 4 and names no hook.** When the seam's bound runs out with no
+  signal, `blocked` is read from `HasBlockSessionEndHook` (2.6), not from a recorded
+  failure, so the run exits 4 (over 0 and 1) and no line names the hook, since none
+  was sent. D13 line 520 says the notice names the hook and the reason; on this path
+  there is no reason to name. Not expected in practice (`EndBound` covers every step).
+- **`session_ended.status` is `interrupted` on a signal during the normal end.** D13
+  lines 511 and 514 give 130 and are silent on the line's status; the amendment says it
+  is `interrupted`, so the line and the exit agree (the fix of review 5b W2). Accepted ADR bodies
 and the CHANGELOG `[0.3.0]` section stay unchanged. No master-checklist tick.
 
 ## 4. Tests
@@ -515,7 +535,10 @@ quietly fixed. Files: `cmd/kirsch/run_hooks_signal_test.go` (new),
 Files: `internal/doctor/hooks.go`, `internal/doctor/hooks_test.go`,
 `internal/doctor/doctor.go`, `doc/configuration.md`, `doc/troubleshooting.md`,
 `plan/milestones/milestone-8.5-hooks.md` (S-2, S-3, and the D13/H31/H35/H41
-amendments for every open question, Q1 to Q9). Q9 departs from row 39's "on SIGINT it
+amendments for every open question, Q1 to Q9, and for the three D13 departures listed
+in section 3: no notice for a cut `session_end` hook at lines 511 and 520, exit 4 with
+no hook named on the bound path at line 520, and status `interrupted` on a signal
+during the normal end at lines 511 and 514). Q9 departs from row 39's "on SIGINT it
 still fires" more than any other default (a signal during `session_start` runs no
 `session_end`), and Q6 to Q8 are amendments too, so none is left out.
 

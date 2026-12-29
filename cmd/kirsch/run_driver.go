@@ -338,6 +338,9 @@ func drive(c driveConfig) driveResult {
 	// blocked is true for a block failure of a session_start hook: the run ends with
 	// exit 4 (D13), not 1, and before any model call.
 	blocked := false
+	// startErrPending is a start error whose own stderr line waits on whether the
+	// progress writer wrote the error event's line (nil when there is none).
+	var startErrPending error
 	if startErr != nil {
 		sent := false
 		if start.FromHook {
@@ -351,12 +354,17 @@ func drive(c driveConfig) driveResult {
 			}
 			sent = c.sendEvent(event.Error{Kind: kind, Message: startErr.Error()})
 		}
-		// A plain run's progress writer already says an error event on stderr
+		// A plain run's progress writer says an error event on stderr
 		// ("kirsch: error (<kind>): <message>"), so the driver adds its own line only
-		// when that one will not appear: --json (no progress writer), an error with no
-		// event, or an event that was refused.
+		// when that one does not appear: --json (no progress writer), an error with no
+		// event, or an event that was refused print it now. Otherwise the choice waits
+		// until the progress writer has stopped (see below): a queued event is not a
+		// written one, since a cancelled root makes the outbox discard what it holds
+		// and a full progress buffer drops the line.
 		if !sent || c.Obs.progress == nil {
 			_, _ = fmt.Fprintf(c.Stderr, "kirsch run: %v\n", startErr)
+		} else {
+			startErrPending = startErr
 		}
 	}
 
@@ -394,11 +402,19 @@ func drive(c driveConfig) driveResult {
 	if stopCtx.Err() != nil {
 		result = c.endInterrupted(hurryCtx, closeApp, &closeErr, sigCode.Load() != 0, submitted, start.Cut)
 	} else {
-		result = c.endNormally(stopCtx, hurryCtx, closeApp, &closeErr, startErr, submitted, blocked)
+		result = c.endNormally(stopCtx, hurryCtx, closeApp, &closeErr, &sigCode, startErr, submitted, blocked)
 	}
 	// Plain-mode progress lines still queued get a short, bounded chance to reach
 	// stderr before the closing diagnostics below.
-	c.Obs.stopProgress(progressFlushBound)
+	flushed := c.Obs.stopProgress(progressFlushBound)
+	// The progress writer wrote the start error's line only if the observer saw the
+	// event (Errored), no line was dropped for a full buffer, and the writer finished
+	// its queue. Anything less and the driver says the error itself, so a start
+	// error reaches stderr at least once; a line lost to a drop may then appear
+	// twice, which is the rarer and harmless side.
+	if startErrPending != nil && (!flushed || !c.Obs.Outcome().Errored || c.Obs.dropped.Load() != 0) {
+		_, _ = fmt.Fprintf(c.Stderr, "kirsch run: %v\n", startErrPending)
+	}
 
 	// Exit-code precedence (S9): a signal, then an output failure, then the run.
 	switch {
@@ -443,7 +459,12 @@ func (c driveConfig) outcome() runOutcome {
 // A failed `block` session_end hook (the EndSession seam returns true) turns a 0 or
 // a 1 into 4 (withEndBlock), in the status written to session_ended and in the
 // final code. The reason is chosen before the call and is not changed by it.
-func (c driveConfig) endNormally(stopCtx, hurryCtx context.Context, closeApp func(), closeErr *error, startErr error, submitted, blocked bool) driveResult {
+//
+// sigCode is the first signal's exit code, 0 while none has come. A signal that
+// arrives before session_ended is sent (during EndSession, say) makes the line's
+// status "interrupted", so it agrees with the exit code drive gives (a signal
+// outranks everything, S9).
+func (c driveConfig) endNormally(stopCtx, hurryCtx context.Context, closeApp func(), closeErr *error, sigCode *atomic.Int32, startErr error, submitted, blocked bool) driveResult {
 	out := c.outcome()
 	code := exitCodeFor(out, c.CapUSD)
 	if startErr != nil {
@@ -459,7 +480,11 @@ func (c driveConfig) endNormally(stopCtx, hurryCtx context.Context, closeApp fun
 	if submitted {
 		turns = out.turnsRan()
 	}
-	c.sendEvent(event.SessionEnded{Status: statusFor(code), Turns: turns, Proposed: c.proposed()})
+	status := statusFor(code)
+	if s := sigCode.Load(); s != 0 {
+		status = statusFor(int(s))
+	}
+	c.sendEvent(event.SessionEnded{Status: status, Turns: turns, Proposed: c.proposed()})
 
 	// A context of its own for CloseFrontend (see drive).
 	ctx, cancel := c.normalCloseContext(stopCtx, hurryCtx)
@@ -499,8 +524,9 @@ func withEndBlock(code int, blocked bool) int {
 //
 // A failed `block` session_end hook (the seam's result) changes nothing here: a
 // signal gives 130 (143, 129) and an output failure 1, both ahead of 4 (D13), so the
-// code and status stay what the interruption chose. The hook's notice is still
-// written, because the host sends it while EndSession runs.
+// code and status stay what the interruption chose. The hook's notice is written
+// only when the hook failed on its own; a hook the second signal cut off writes
+// none (the host warns nothing for a hook a quit cut off).
 func (c driveConfig) endInterrupted(hurryCtx context.Context, closeApp func(), closeErr *error, signalled, submitted, startCut bool) driveResult {
 	c.App.CancelTurn()
 
