@@ -3,7 +3,8 @@ package main
 // `kirsch run`: one task, no TUI.
 //
 //	kirsch run [--json] [--max-turns N] [--budget-usd X] [--agent P] [--model E/M]
-//	           [--task-file F] [--workspace W] [--offline] [--approve F] ["task"]
+//	           [--task-file F] [--workspace W] [--offline] [--approve F] [--shadow]
+//	           ["task"]
 //
 // The task is the one argument, or the contents of --task-file (- is stdin), or,
 // with neither, standard input. Exactly one of the three.
@@ -28,6 +29,16 @@ package main
 // internal/policy for the format): a TOML file that answers the requests it lists.
 // Anything it does not answer is denied, and a run in which any approval was
 // refused ends with exit 4. Only `run` knows the flag; the TUI never reads a file.
+//
+// Shadow mode. `--shadow` (m8-d4, plan/milestones/m8-d4-shadow-design.md) makes a
+// run propose and not apply: a patch is validated in memory, goes through the same
+// approval, and is recorded as a patch_proposed line with its full diff; every
+// command is refused, no hook runs, git_diff is refused and the git reads are the
+// read-only form. The run changes nothing in the workspace or its repository, and
+// it does not start when the data root or the debug log's path lies inside either
+// (shadowStartCheck). The report lists the proposals (run_shadow.go). Only `run`
+// knows the flag; the TUI never enters shadow mode. Without --approve every patch
+// is denied, so none is proposed and the run exits 4.
 
 import (
 	"errors"
@@ -36,6 +47,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -73,6 +85,10 @@ Flags (before the task):
   --offline           call only endpoints on this machine (loopback); refuse the rest
   --approve <path>    approval policy file (TOML) that answers approval requests;
                       once only, outside the workspace and every repository checkout
+  --shadow            propose patches and apply none: every command is refused, hooks do not run,
+                      and the report lists the proposed patches. Without --approve every patch is
+                      denied, so none is proposed and the run exits 4; pass --approve with a
+                      file that answers patches.
   -h, --help          show this help and exit
 
 Without --json, standard output is the final report and standard error has progress lines.
@@ -110,6 +126,40 @@ func (a *approveFlag) Set(v string) error {
 	return nil
 }
 
+// shadowFlag is the value of --shadow. Like approveFlag it counts how often the
+// flag was given, because the flag package keeps only the last value: a repeated
+// --shadow is refused, so the command line cannot say it twice with two meanings
+// (--shadow, then --shadow=false). It is a boolean flag, so `--shadow` needs no
+// value.
+type shadowFlag struct {
+	on    bool
+	calls int
+}
+
+// String implements flag.Value.
+func (s *shadowFlag) String() string {
+	if s == nil || !s.on {
+		return "false"
+	}
+	return "true"
+}
+
+// Set implements flag.Value. It parses the value as a boolean and counts the call;
+// parseRunFlags judges the count after the whole command line is parsed.
+func (s *shadowFlag) Set(v string) error {
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		return err
+	}
+	s.on = b
+	s.calls++
+	return nil
+}
+
+// IsBoolFlag implements the flag package's boolean-flag interface, so `--shadow`
+// stands alone.
+func (s *shadowFlag) IsBoolFlag() bool { return true }
+
 // runFlags is the parsed command line of `kirsch run`.
 type runFlags struct {
 	json      bool
@@ -123,6 +173,9 @@ type runFlags struct {
 	// approve is --approve: the path of the approval policy file. approve.calls is
 	// 0 when the flag was not given.
 	approve approveFlag
+	// shadow is --shadow: propose patches and apply none. shadow.on is true only
+	// when the flag was given as true.
+	shadow shadowFlag
 
 	// maxTurnsSet, budgetSet, agentSet and modelSet say the flag was given, so an
 	// empty or zero value is an error and not "unset", as in the TUI's flags.
@@ -149,6 +202,7 @@ func parseRunFlags(args []string, stdout, stderr io.Writer) (f runFlags, done bo
 	fs.StringVar(&f.workspace, "workspace", "", "")
 	fs.BoolVar(&f.offline, "offline", false, "")
 	fs.Var(&f.approve, "approve", "")
+	fs.Var(&f.shadow, "shadow", "")
 
 	var buf strings.Builder
 	fs.SetOutput(&buf)
@@ -181,6 +235,9 @@ func parseRunFlags(args []string, stdout, stderr io.Writer) (f runFlags, done bo
 	}
 	if f.approve.calls == 1 && f.approve.path == "" {
 		return f, false, errors.New("--approve: needs the path of an approval file")
+	}
+	if f.shadow.calls > 1 {
+		return f, false, errors.New("--shadow: given more than once")
 	}
 	f.args = fs.Args()
 	return f, false, nil
@@ -311,6 +368,16 @@ func startRun(f runFlags, task string, sigs <-chan os.Signal, stdout, stderr io.
 	if err != nil {
 		return failRun(stderr, err)
 	}
+	// A shadow run promises to change nothing in the workspace or its repository, so
+	// it first proves that nothing Kirsch itself writes (the data root, the debug
+	// log) lies inside either. It runs here because it needs the config and the
+	// workspace, and because nothing before it writes: the first writer is
+	// telemetry.New, just below (design note section 2.1).
+	if f.shadow.on {
+		if err := shadowStartCheck(ws, cfg, home); err != nil {
+			return failRun(stderr, err)
+		}
+	}
 	// --offline can only turn offline mode on, as in the TUI.
 	config.ApplyFlags(&cfg, &config.Config{Provider: config.ProviderConfig{Offline: f.offline}})
 	if f.budgetSet {
@@ -342,6 +409,15 @@ func startRun(f runFlags, task string, sigs <-chan os.Signal, stdout, stderr io.
 	var adjust []func(*config.Config)
 	if f.maxTurnsSet {
 		adjust = append(adjust, func(c *config.Config) { c.Agent.MaxToolRounds = f.maxTurns })
+	}
+	// Layer 2 of the hook stop (design note section 6): no hook runs in a shadow run.
+	// buildApp rebuilds cfg.Hooks from the config's own layers with ResolveHooks, so
+	// the list cannot be cleared before it; an adjust function runs after that call
+	// and before app.New copies the config, the one point where the clear holds. It
+	// is appended last, so nothing sets the list again. App.SetShadow clears the
+	// App's own copy as well (layer 1); each is enough alone.
+	if f.shadow.on {
+		adjust = append(adjust, clearHooks)
 	}
 	a, _, policyNotices := buildApp(ws, &cfg, warnings, log, adjust...)
 	a.SetCatalog(catalog)
@@ -394,7 +470,13 @@ func startRun(f runFlags, task string, sigs <-chan os.Signal, stdout, stderr io.
 		Model:        info.Model,
 		CapUSD:       cfg.Session.MaxCostUSD,
 		ApprovalFile: file,
+		Shadow:       f.shadow.on,
 		Announce: func() {
+			if f.shadow.on {
+				for _, n := range shadowStartNotices(approval != nil) {
+					a.SendNotice(n)
+				}
+			}
 			if approval != nil {
 				a.SendNotice(approval.Notice())
 			}
@@ -407,10 +489,23 @@ func startRun(f runFlags, task string, sigs <-chan os.Signal, stdout, stderr io.
 	})
 
 	if report != nil {
-		return emitReport(res, report.Report(), stdout, stderr)
+		// In a shadow run the list of proposals follows the model's text. It is built
+		// from what the observer saw, after drive has ended, so every proposal the run
+		// recorded is in it (a.UnconfirmedProposals is an atomic and is read after
+		// Close too).
+		shadowText := ""
+		if f.shadow.on {
+			shadowText = shadowReport(obs.ShadowFacts(), approval != nil, a.UnconfirmedProposals())
+		}
+		return emitReportWith(res, report.Report(), shadowText, stdout, stderr)
 	}
 	return res.Code
 }
+
+// clearHooks is the adjust function of a shadow run that empties the hook list
+// (layer 2 of design note section 6). It is a named function so a test can run it
+// through buildApp.
+func clearHooks(c *config.Config) { c.Hooks = nil }
 
 // emitReport is the end of a plain (no --json) run: it writes the final report
 // to stdout and the closing status line to stderr, and returns the exit code. An
@@ -419,16 +514,38 @@ func startRun(f runFlags, task string, sigs <-chan os.Signal, stdout, stderr io.
 // own result as drive's precedence does (a signal never reaches here with a
 // report, so it keeps its code).
 func emitReport(res driveResult, text string, stdout, stderr io.Writer) int {
+	return emitReportWith(res, text, "", stdout, stderr)
+}
+
+// emitReportWith is emitReport with the shadow run's list of proposals after the
+// model's text. The list is written whatever way the run ended, an interrupted run
+// included: unlike the model's text it is made of facts already in the session file
+// (design note section 8). A failed write of either part is an output failure, as
+// for the report text alone, except in an interrupted run: a signal outranks every
+// other result (drive's precedence), so the failure is reported on standard error
+// and the signal's code is kept.
+func emitReportWith(res driveResult, text, shadowText string, stdout, stderr io.Writer) int {
 	code, status := res.Code, res.Status
-	if text != "" && res.Status != statusInterrupted {
-		if !strings.HasSuffix(text, "\n") {
-			text += "\n"
+	failed := false
+	write := func(s string) {
+		if failed || s == "" {
+			return
 		}
-		if _, err := io.WriteString(stdout, text); err != nil {
+		if !strings.HasSuffix(s, "\n") {
+			s += "\n"
+		}
+		if _, err := io.WriteString(stdout, s); err != nil {
 			_, _ = fmt.Fprintf(stderr, "kirsch run: writing the report: %v\n", err)
-			code, status = exitFailure, statusError
+			if res.Status != statusInterrupted {
+				code, status = exitFailure, statusError
+			}
+			failed = true
 		}
 	}
+	if res.Status != statusInterrupted {
+		write(text)
+	}
+	write(shadowText)
 	_, _ = fmt.Fprintf(stderr, "kirsch: %s (exit %d)\n", status, code)
 	return code
 }

@@ -56,6 +56,8 @@ type spyApp struct {
 	closeFE        func(ctx context.Context) error // when set, CloseFrontend calls it with its context
 	refused        int                             // what RefusedApprovals reports: refusals a loaded file counted
 	fileSet        *policy.File                    // what SetApprovalFile was given
+	setShadowErr   error                           // what SetShadow returns
+	proposed       int                             // what ProposedCount reports
 
 	// closing is set by Close and by CloseFrontend, as the real App's outbox is
 	// when Close runs before CloseFrontend: SendEvent then refuses, as it does with
@@ -106,6 +108,15 @@ func (s *spyApp) SetApprovalFile(f *policy.File) error {
 
 // RefusedApprovals reports the count the test set.
 func (s *spyApp) RefusedApprovals() int { return s.refused }
+
+// SetShadow records the call. The driver calls it only for a shadow run.
+func (s *spyApp) SetShadow() error {
+	s.rec("SetShadow")
+	return s.setShadowErr
+}
+
+// ProposedCount reports the count the test set.
+func (s *spyApp) ProposedCount() int { return s.proposed }
 
 func (s *spyApp) SetSessionID(string) { s.rec("SetSessionID") }
 func (s *spyApp) SetVersion(string)   { s.rec("SetVersion") }

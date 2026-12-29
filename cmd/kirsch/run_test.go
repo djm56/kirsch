@@ -251,7 +251,7 @@ func TestRunUsageNamesEveryExitCode(t *testing.T) {
 			t.Errorf("runUsageText lacks exit code %q", code)
 		}
 	}
-	for _, flag := range []string{"--json", "--max-turns", "--budget-usd", "--agent", "--model", "--task-file", "--approve"} {
+	for _, flag := range []string{"--json", "--max-turns", "--budget-usd", "--agent", "--model", "--task-file", "--approve", "--shadow"} {
 		if !strings.Contains(runUsageText, flag) {
 			t.Errorf("runUsageText lacks %s", flag)
 		}

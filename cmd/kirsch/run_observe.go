@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -97,6 +98,12 @@ type observer struct {
 	mu       sync.Mutex
 	out      runOutcome
 	requests map[int64]struct{} // approval IDs Send has seen and Decide has not answered
+
+	// shadow is what a shadow run's report needs: the proposals in the order they
+	// were sent and the refusals by kind. It is empty outside a shadow run. Its
+	// memory is bounded by the run caps of the proposals (256 of at most 256 KiB, 8
+	// MiB in all).
+	shadow shadowFacts
 
 	barrier     chan struct{}
 	barrierOnce sync.Once
@@ -239,7 +246,22 @@ func (o *observer) Decide(req event.ApprovalRequested, answer event.ApprovalDeci
 // the kind "tool" (or "command" for run_command). The count is the App's
 // (RefusedApprovals); this only writes the line.
 func (o *observer) Refused(source, reason string) {
+	o.mu.Lock()
+	o.shadow.countRefusal(reason)
+	o.mu.Unlock()
 	o.say("approval refused (" + source + "): " + reason)
+}
+
+// ShadowFacts returns a copy of what the observer collected for a shadow run's
+// report: the proposals, in order, and the refusals by kind. The proposals' slices
+// are shared with the observer and are never written after they were sent.
+func (o *observer) ShadowFacts() shadowFacts {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	f := o.shadow
+	f.proposals = append([]event.PatchProposed(nil), o.shadow.proposals...)
+	f.denied = o.out.Denied
+	return f
 }
 
 // Outcome returns a copy of what has been observed so far.
@@ -280,6 +302,13 @@ func (o *observer) observe(msg any) {
 		o.say("tool " + m.Name + " " + m.Target)
 	case event.SessionUsage:
 		o.update(func(r *runOutcome) { r.CostUSD, r.PerToken = m.CostUSD, m.CostState == "per_token" })
+	case event.PatchProposed:
+		// The App sends it after the session file holds the line. The diff is the exact
+		// text here; the frontend scrubs its own copy and the report scrubs again.
+		o.mu.Lock()
+		o.shadow.proposals = append(o.shadow.proposals, m)
+		o.mu.Unlock()
+		o.say("patch proposed #" + strconv.Itoa(m.N) + ": " + proposalPaths(m))
 	}
 }
 
