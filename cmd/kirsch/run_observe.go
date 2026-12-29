@@ -7,6 +7,8 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/djm56/kirsch/internal/event"
 	"github.com/djm56/kirsch/internal/textsafe"
@@ -44,9 +46,10 @@ const (
 // TurnComplete, when Submit refuses a turn because the session cost cap would be
 // passed (costCapNotice in internal/app/budget.go). The app gives that refusal no
 // event of its own, so the driver recognises it by this text. The match is
-// coupling to a string in another package, and this package cannot test it
-// against the app's own wording (costCapNotice is unexported): a typed event for
-// the refusal, in internal/app, is the proper fix and is not part of m8-d2.
+// coupling to a string in another package. This package cannot reach the app's
+// unexported costCapNotice, so TestCostCapNoticeText in internal/app pins the
+// prefix instead and fails if the wording moves. A typed event for the refusal,
+// in internal/app, is the proper fix and is not part of m8-d2.
 const budgetNoticePrefix = "budget cap reached"
 
 // runOutcome is what the observer learned from the events of one run, in the
@@ -97,7 +100,21 @@ type observer struct {
 
 	barrier     chan struct{}
 	barrierOnce sync.Once
+
+	// Progress lines go through lines to a writer goroutine, so a stderr that
+	// nobody drains cannot block Send, and with it the outbox (design 3.3: a run
+	// must end). A full buffer drops the line and counts it in dropped. quit asks
+	// the writer to finish, and writerDone closes when it has.
+	lines      chan string
+	dropped    atomic.Int64
+	quit       chan struct{}
+	quitOnce   sync.Once
+	writerDone chan struct{}
 }
+
+// progressBuffer is how many progress lines may wait for stderr. A run writes
+// about one line per event, so this is generous; past it lines are dropped.
+const progressBuffer = 256
 
 // barrierMsg is a private event the driver queues after the last turn has
 // ended. The outbox delivers items in order, so when Send receives it, every
@@ -107,14 +124,61 @@ type barrierMsg struct{}
 
 // newObserver wraps inner. capUSD is the session cost cap in force (0 for none),
 // which the observer compares with the session_usage totals. progress, when not
-// nil, gets one plain line per notable event.
+// nil, gets one plain line per notable event, written by a goroutine of its own
+// that stopProgress ends.
 func newObserver(inner event.HeadlessFrontend, capUSD float64, progress io.Writer) *observer {
-	return &observer{
-		inner:    inner,
-		capUSD:   capUSD,
-		progress: progress,
-		requests: map[int64]struct{}{},
-		barrier:  make(chan struct{}),
+	o := &observer{
+		inner:      inner,
+		capUSD:     capUSD,
+		progress:   progress,
+		requests:   map[int64]struct{}{},
+		barrier:    make(chan struct{}),
+		quit:       make(chan struct{}),
+		writerDone: make(chan struct{}),
+	}
+	if progress != nil {
+		o.lines = make(chan string, progressBuffer)
+		go o.writeProgress()
+	} else {
+		close(o.writerDone)
+	}
+	return o
+}
+
+// writeProgress is the progress writer goroutine. It writes each queued line and,
+// once quit is closed, whatever is still queued, then returns. A write error is
+// ignored: progress is a courtesy. A write that blocks holds only this goroutine.
+func (o *observer) writeProgress() {
+	defer close(o.writerDone)
+	for {
+		select {
+		case l := <-o.lines:
+			_, _ = io.WriteString(o.progress, l)
+		case <-o.quit:
+			for {
+				select {
+				case l := <-o.lines:
+					_, _ = io.WriteString(o.progress, l)
+				default:
+					return
+				}
+			}
+		}
+	}
+}
+
+// stopProgress asks the progress writer to flush what is queued and stop, and
+// waits at most wait for it. It returns false when the writer was still blocked
+// in a write at that point (stderr is not being read); the goroutine is then left
+// behind, which is harmless in a process that is about to exit. Lines said after
+// it are queued or dropped and never written. Safe to call more than once.
+func (o *observer) stopProgress(wait time.Duration) bool {
+	o.quitOnce.Do(func() { close(o.quit) })
+	select {
+	case <-o.writerDone:
+		return true
+	case <-time.After(wait):
+		return false
 	}
 }
 
@@ -200,16 +264,21 @@ func (o *observer) update(f func(*runOutcome)) {
 	o.mu.Unlock()
 }
 
-// say writes one progress line, cleaned: text a model or a tool wrote goes
+// say queues one progress line, cleaned: text a model or a tool wrote goes
 // through textsafe.Scrub, and its newlines become spaces so one event stays one
-// line. A write error is ignored: progress is a courtesy, and the exit code and
-// the event stream do not depend on it.
+// line. It never blocks: when the writer is behind and the buffer is full the
+// line is dropped and counted, because the exit code and the event stream do not
+// depend on progress and a stuck stderr must not stall delivery.
 func (o *observer) say(s string) {
 	if o.progress == nil {
 		return
 	}
 	s = strings.NewReplacer("\n", " ", "\t", " ").Replace(textsafe.Scrub(s))
-	_, _ = fmt.Fprintf(o.progress, "kirsch: %s\n", s)
+	select {
+	case o.lines <- fmt.Sprintf("kirsch: %s\n", s):
+	default:
+		o.dropped.Add(1)
+	}
 }
 
 // budgetExceeded reports whether the run hit the cost cap: Submit refused the

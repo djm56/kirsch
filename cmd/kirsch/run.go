@@ -346,16 +346,30 @@ func startRun(f runFlags, task string, sigs <-chan os.Signal, stdout, stderr io.
 	})
 
 	if report != nil {
-		// An interrupted run has no final report, only whatever text had come so far.
-		if text := report.Report(); text != "" && res.Status != statusInterrupted {
-			if !strings.HasSuffix(text, "\n") {
-				text += "\n"
-			}
-			_, _ = io.WriteString(stdout, text)
-		}
-		_, _ = fmt.Fprintf(stderr, "kirsch: %s (exit %d)\n", res.Status, res.Code)
+		return emitReport(res, report.Report(), stdout, stderr)
 	}
 	return res.Code
+}
+
+// emitReport is the end of a plain (no --json) run: it writes the final report
+// to stdout and the closing status line to stderr, and returns the exit code. An
+// interrupted run has no final report, only whatever text had come so far. A
+// failed write of the report is an output failure: exit 1, which beats the run's
+// own result as drive's precedence does (a signal never reaches here with a
+// report, so it keeps its code).
+func emitReport(res driveResult, text string, stdout, stderr io.Writer) int {
+	code, status := res.Code, res.Status
+	if text != "" && res.Status != statusInterrupted {
+		if !strings.HasSuffix(text, "\n") {
+			text += "\n"
+		}
+		if _, err := io.WriteString(stdout, text); err != nil {
+			_, _ = fmt.Fprintf(stderr, "kirsch run: writing the report: %v\n", err)
+			code, status = exitFailure, statusError
+		}
+	}
+	_, _ = fmt.Fprintf(stderr, "kirsch: %s (exit %d)\n", status, code)
+	return code
 }
 
 // failRun writes err as "kirsch run: <err>" and returns exit code 1. A failed

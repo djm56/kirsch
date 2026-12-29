@@ -3,12 +3,15 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/djm56/kirsch/internal/config"
 	"github.com/djm56/kirsch/internal/event"
@@ -137,9 +140,42 @@ func TestObserverProgressIsCleaned(t *testing.T) {
 	var buf bytes.Buffer
 	o := newObserver(newHarness(t, 0).obs.inner, 0, &buf)
 	o.Send(event.Notice{Text: "a\nb\x1b[31mred"})
+	if !o.stopProgress(5 * time.Second) { // the writer goroutine owns buf until it is done
+		t.Fatal("the progress writer did not finish")
+	}
 	got := buf.String()
 	if strings.Count(got, "\n") != 1 || strings.Contains(got, "\x1b") || !strings.HasPrefix(got, "kirsch: notice: a b") {
 		t.Errorf("progress = %q", got)
+	}
+}
+
+// failingWriter is an output stream that refuses every write.
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("no space left on device") }
+
+// TestEmitReportWriteFailureIsExitOne: in plain mode a report that cannot be
+// written to stdout is an output failure, exit 1, whatever code the run had
+// (m8-d2 review W3); a good write keeps the run's code, and an interrupted run
+// writes no report so its signal code stands.
+func TestEmitReportWriteFailureIsExitOne(t *testing.T) {
+	var stderr bytes.Buffer
+	if got := emitReport(driveResult{Code: exitDone, Status: statusDone}, "report", failingWriter{}, &stderr); got != exitFailure {
+		t.Errorf("failed write: code = %d, want 1", got)
+	}
+	if !strings.Contains(stderr.String(), "writing the report") || !strings.Contains(stderr.String(), "(exit 1)") {
+		t.Errorf("stderr = %q, want the write error and exit 1", stderr.String())
+	}
+	if got := emitReport(driveResult{Code: exitMaxTurns, Status: statusMaxTurns}, "report", failingWriter{}, io.Discard); got != exitFailure {
+		t.Errorf("failed write after a max-turns run: code = %d, want 1", got)
+	}
+
+	var stdout bytes.Buffer
+	if got := emitReport(driveResult{Code: exitDenied, Status: statusDenied}, "report", &stdout, io.Discard); got != exitDenied || stdout.String() != "report\n" {
+		t.Errorf("good write: code = %d, stdout %q, want 4 and the report", got, stdout.String())
+	}
+	if got := emitReport(driveResult{Code: exitInterrupted, Status: statusInterrupted}, "partial", failingWriter{}, io.Discard); got != exitInterrupted {
+		t.Errorf("interrupted: code = %d, want 130", got)
 	}
 }
 

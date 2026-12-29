@@ -50,7 +50,17 @@ type spyApp struct {
 	acquireErr     error
 	closeFEErr     error
 	setHeadlessErr error
+	dropBarrier    bool                            // SendEvent swallows the barrier, so it never reaches the observer
+	closeFE        func(ctx context.Context) error // when set, CloseFrontend calls it with its context
+
+	// closing is set by Close and by CloseFrontend, as the real App's outbox is
+	// when Close runs before CloseFrontend: SendEvent then refuses, as it does with
+	// ErrFrontendClosing. CancelRoot does not set it.
+	closing bool
 }
+
+// errSpyClosing stands for app.ErrFrontendClosing.
+var errSpyClosing = errors.New("frontend closing")
 
 func newSpy(obs *observer) *spyApp {
 	return &spyApp{obs: obs, gids: map[string]uint64{}}
@@ -102,6 +112,7 @@ func (s *spyApp) Submit(text string, _ func(string) string) {
 	}
 }
 func (s *spyApp) CancelTurn() { s.rec("CancelTurn") }
+func (s *spyApp) CancelRoot() { s.rec("CancelRoot") }
 func (s *spyApp) WaitTurns(ctx context.Context) error {
 	s.rec("WaitTurns")
 	s.mu.Lock()
@@ -129,16 +140,38 @@ func (s *spyApp) SendEvent(msg any) error {
 	case barrierMsg:
 		name = "SendEvent:barrier"
 	}
+	s.mu.Lock()
+	closing := s.closing
+	s.mu.Unlock()
+	if closing {
+		s.rec(name + " (refused)")
+		return errSpyClosing
+	}
 	s.rec(name)
+	if _, isBarrier := msg.(barrierMsg); isBarrier && s.dropBarrier {
+		return nil
+	}
 	s.obs.Send(msg)
 	return nil
 }
 
-func (s *spyApp) CloseFrontend(context.Context) error {
+func (s *spyApp) CloseFrontend(ctx context.Context) error {
 	s.rec("CloseFrontend")
+	s.mu.Lock()
+	s.closing = true
+	s.mu.Unlock()
+	if s.closeFE != nil {
+		return errors.Join(s.obs.Close(), s.closeFE(ctx))
+	}
 	return errors.Join(s.obs.Close(), s.closeFEErr)
 }
-func (s *spyApp) Close() { s.rec("Close") }
+
+func (s *spyApp) Close() {
+	s.rec("Close")
+	s.mu.Lock()
+	s.closing = true
+	s.mu.Unlock()
+}
 
 // harness is one drive run with a real jsonfe frontend writing to out.
 type harness struct {
@@ -544,10 +577,11 @@ func TestDriveSignalExitCodes(t *testing.T) {
 }
 
 // TestDriveFallbackWhenWaitBoundRunsOut: after the first signal the turn does not
-// end inside WaitBound. The driver then cancels the root (App.Close, the only
-// route) before EndSession and session_ended, and the final App.Close is not a
-// second call. It fails if the fallback is missing (Close would come last) or if
-// it runs twice.
+// end inside WaitBound. The driver then cancels the root, and only the root
+// (CancelRoot, request A4), before EndSession and session_ended; App.Close comes
+// once, last. The spy refuses SendEvent once Close has run, as the real App does,
+// so the test fails if the fallback closes the App early: session_ended would be
+// refused and missing from the stream.
 func TestDriveFallbackWhenWaitBoundRunsOut(t *testing.T) {
 	h := newHarness(t, 0)
 	var reasons []string
@@ -568,9 +602,12 @@ func TestDriveFallbackWhenWaitBoundRunsOut(t *testing.T) {
 
 	calls := h.spy.Calls()
 	i := slices.Index(calls, "Submit")
-	want := []string{"WaitTurns", "CancelTurn", "WaitTurns", "Close", "EndSession", "SendEvent:session_ended", "CloseFrontend"}
+	want := []string{"WaitTurns", "CancelTurn", "WaitTurns", "CancelRoot", "EndSession", "SendEvent:session_ended", "CloseFrontend", "Close"}
 	if !slices.Equal(calls[i+1:], want) {
 		t.Errorf("calls after Submit = %v, want %v", calls[i+1:], want)
+	}
+	if ls := h.lines(t); ls[len(ls)-1].Type != "session_ended" {
+		t.Errorf("the stream does not end with session_ended: %+v", ls)
 	}
 	if res.Code != exitInterrupted {
 		t.Errorf("code = %d, want 130", res.Code)
@@ -669,6 +706,85 @@ func TestDriveOutputFailure(t *testing.T) {
 	}
 	if res := h.run(t); res.Code != exitInterrupted {
 		t.Errorf("output failure and SIGINT: code = %d, want 130", res.Code)
+	}
+}
+
+// TestDriveFirstSignalShortensNormalClose: a first signal that arrives while
+// CloseFrontend is draining at a normal end cuts its context to CloseBound counted
+// from the signal, not NormalCloseBound, so the documented exit bound holds
+// (m8-d2 review W5). It fails if the normal-end context ignores stopCtx: the wait
+// would last the full minute and the harness would give up at 10s.
+func TestDriveFirstSignalShortensNormalClose(t *testing.T) {
+	h := newHarness(t, 0)
+	h.cfg.NormalCloseBound = time.Minute
+	h.cfg.CloseBound = 100 * time.Millisecond
+	h.spy.onSubmit = func(s *spyApp) { s.obs.Send(event.TurnComplete{}) }
+	var waited time.Duration
+	h.spy.closeFE = func(ctx context.Context) error {
+		start := time.Now()
+		h.sigs <- syscall.SIGINT
+		<-ctx.Done()
+		waited = time.Since(start)
+		return ctx.Err()
+	}
+	res := h.run(t)
+	if waited > 5*time.Second {
+		t.Errorf("CloseFrontend waited %v after the signal, want about CloseBound", waited)
+	}
+	if res.Code != exitInterrupted {
+		t.Errorf("code = %d, want 130", res.Code)
+	}
+}
+
+// TestDriveBarrierBoundEndsRun: when the barrier never reaches the observer (an
+// outbox stuck behind its consumer) the normal end waits only BarrierBound, then
+// goes on in order and exits 1, never 0.
+func TestDriveBarrierBoundEndsRun(t *testing.T) {
+	h := newHarness(t, 0)
+	h.cfg.BarrierBound = 50 * time.Millisecond
+	h.spy.dropBarrier = true
+	h.spy.onSubmit = func(s *spyApp) { s.obs.Send(event.TurnComplete{}) }
+	res := h.run(t)
+	if res.Code != exitFailure {
+		t.Errorf("code = %d, want 1", res.Code)
+	}
+	calls := h.spy.Calls()
+	if !slices.Contains(calls, "SendEvent:session_ended") || calls[len(calls)-1] != "Close" {
+		t.Errorf("the run did not finish in order: %v", calls)
+	}
+}
+
+// blockedWriter is a stderr nobody reads: Write blocks until release is closed.
+type blockedWriter struct{ release chan struct{} }
+
+func (w blockedWriter) Write(p []byte) (int, error) {
+	<-w.release
+	return len(p), nil
+}
+
+// TestDriveEndsWithStderrNobodyReads: plain-mode progress goes to a stderr whose
+// reader has stopped. Delivery must not block on it (design 3.3: a run must end):
+// the run finishes, with the code its events earn, inside the bound for flushing
+// progress. It fails if say writes inline, because the events below would then
+// stall in Send and the harness would give up at 10s.
+func TestDriveEndsWithStderrNobodyReads(t *testing.T) {
+	h := newHarness(t, 0)
+	blk := blockedWriter{release: make(chan struct{})}
+	t.Cleanup(func() { close(blk.release) })
+	h.obs = newObserver(h.obs.inner, 0, blk)
+	h.spy.obs, h.cfg.Obs = h.obs, h.obs
+	h.spy.onSubmit = func(s *spyApp) {
+		for i := 0; i < progressBuffer+10; i++ {
+			s.obs.Send(event.Notice{Text: "n"})
+		}
+		s.obs.Send(event.TurnComplete{})
+	}
+	res := h.run(t)
+	if res.Code != exitDone {
+		t.Errorf("code = %d, want 0", res.Code)
+	}
+	if h.obs.dropped.Load() == 0 {
+		t.Error("no progress line was dropped although the writer was blocked")
 	}
 }
 

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -25,6 +26,7 @@ type headlessApp interface {
 	StartSession(getenv func(string) string)
 	Submit(userText string, getenv func(string) string)
 	CancelTurn()
+	CancelRoot()
 	WaitTurns(ctx context.Context) error
 	SendEvent(msg any) error
 	CloseFrontend(ctx context.Context) error
@@ -48,11 +50,23 @@ type headlessApp interface {
 //     2s + 5s + 2s = 9s against a stopped consumer, counted from the end of the
 //     WaitTurns bound. That point is the end of the process.
 //
-// A second signal cancels every context the driver made, so only jsonfe's own
-// close limit and App.Close's 2s remain.
+// A first signal that arrives during the normal end (the drain of the last
+// lines) shortens that drain to CloseBound counted from the signal, so the same
+// two figures hold counted from the signal. A second signal cancels every
+// context the driver made, so only jsonfe's own close limit and App.Close's 2s
+// remain. Both figures assume stderr accepts the progress lines: a plain run
+// waits at most progressFlushBound more for them (see observer.stopProgress)
+// before it gives up on a stderr that nobody reads.
 const (
 	interruptWaitBound = 2 * time.Second
 	normalCloseBound   = 30 * time.Second
+	// barrierBound is how long a normal end waits for the barrier event, which
+	// the outbox delivers behind the turn's last events. It matches
+	// normalCloseBound: the longest jsonfe lets one line wait.
+	barrierBound = 30 * time.Second
+	// progressFlushBound is how long drive waits for queued progress lines to
+	// reach stderr before it ends the run.
+	progressFlushBound = time.Second
 )
 
 // driveConfig is everything drive needs, so a test can supply fakes for all of it.
@@ -86,13 +100,17 @@ type driveConfig struct {
 	// after the turns have ended and before SendEvent(session_ended), on the
 	// goroutine that called Submit, on every path including the fallback, and
 	// waits for it to return. Its context is not cancelled by the first signal and
-	// is cancelled by a second.
+	// is cancelled by a second. It is not derived from the App's root context
+	// either: on the fallback the root has already been cancelled (CancelRoot) when
+	// EndSession runs, and the session store is still open, so the hook's record
+	// can reach the session file. The exit code, not the session_ended status, is
+	// the authoritative result of a run.
 	EndSession func(ctx context.Context, reason string)
 
 	// WaitBound and CloseBound bound WaitTurns and CloseFrontend after a signal,
-	// and NormalCloseBound bounds CloseFrontend at a normal end. Zero means the
-	// defaults above.
-	WaitBound, CloseBound, NormalCloseBound time.Duration
+	// NormalCloseBound bounds CloseFrontend at a normal end, and BarrierBound
+	// bounds the wait for the barrier event. Zero means the defaults above.
+	WaitBound, CloseBound, NormalCloseBound, BarrierBound time.Duration
 
 	// Stderr gets the driver's own diagnostics.
 	Stderr io.Writer
@@ -139,18 +157,18 @@ func signalExitCode(s os.Signal) int32 {
 // CancelTurn, WaitTurns bounded by WaitBound, EndSession, session_ended,
 // CloseFrontend bounded by CloseBound, App.Close. CancelTurn comes first because
 // cancelling the root first would make the outbox discard the final events. The
-// fallback is the root cancel: when that WaitTurns bound runs out, or the
-// hurry context is already cancelled by a second signal, drive cancels the root
-// before EndSession and carries on in the same order, accepting that queued
-// lines are then discarded and reported by CloseFrontend. The only exported route
-// to the App's root cancel today is App.Close (which also closes the session
-// store and releases the lock), so the fallback calls it, once: m85-d9 adds a
-// cancel-only call and should switch to it before it sets EndSession, so the
-// hook can still write its record.
+// fallback is the root cancel (request A4): when that WaitTurns bound runs out,
+// or the hurry context is already cancelled by a second signal, drive calls
+// App.CancelRoot, which cancels the root context and nothing else, and carries
+// on in the same order: EndSession, session_ended, CloseFrontend, App.Close
+// (once). Queued lines are then discarded and reported by CloseFrontend, but the
+// session store stays open for the hook's record and the session_ended line is
+// still accepted, because the outbox is not yet closing.
 //
 // Exit codes, first match: a signal (130, 143 or 129), an output failure (1),
 // then the run's own result (exitCodeFor), where a clean run whose CloseFrontend
-// reported lost or unfinished lines is 1, never 0.
+// reported lost or unfinished lines is 1, never 0. A normal end whose barrier did
+// not arrive within BarrierBound is 1.
 //
 // Each shutdown step gets a context of its own (WaitTurns, EndSession,
 // CloseFrontend), made when the step starts and never reused. CloseFrontend runs
@@ -166,6 +184,9 @@ func drive(c driveConfig) driveResult {
 	}
 	if c.NormalCloseBound <= 0 {
 		c.NormalCloseBound = normalCloseBound
+	}
+	if c.BarrierBound <= 0 {
+		c.BarrierBound = barrierBound
 	}
 	// App.Close is not safe to call twice for its own sake and the fallback calls
 	// it early, so every call goes through one Once.
@@ -234,10 +255,19 @@ func drive(c driveConfig) driveResult {
 		// is queued behind them; when the observer sees it they have all been
 		// observed, so session_ended's status can be read off the outcome.
 		if c.App.SendEvent(barrierMsg{}) == nil {
+			// Bounded, so a run always ends (design 3.3): an outbox that is stuck
+			// behind a consumer jsonfe has not yet latched as failed must not hold
+			// the run past BarrierBound. A barrier that did not come means the
+			// outcome may be incomplete, so the run is a failure.
+			timer := time.NewTimer(c.BarrierBound)
 			select {
 			case <-c.Obs.barrier:
 			case <-stopCtx.Done():
+			case <-timer.C:
+				startErr = errors.New("the last events were not delivered in time")
+				_, _ = fmt.Fprintf(c.Stderr, "kirsch run: %v\n", startErr)
 			}
+			timer.Stop()
 		}
 	}
 
@@ -246,8 +276,11 @@ func drive(c driveConfig) driveResult {
 	if stopCtx.Err() != nil {
 		result = c.endInterrupted(hurryCtx, closeApp, &closeErr, sigCode.Load() != 0, submitted)
 	} else {
-		result = c.endNormally(hurryCtx, closeApp, &closeErr, startErr, submitted)
+		result = c.endNormally(stopCtx, hurryCtx, closeApp, &closeErr, startErr, submitted)
 	}
+	// Plain-mode progress lines still queued get a short, bounded chance to reach
+	// stderr before the closing diagnostics below.
+	c.Obs.stopProgress(progressFlushBound)
 
 	// Exit-code precedence (S9): a signal, then an output failure, then the run.
 	switch {
@@ -268,9 +301,13 @@ func drive(c driveConfig) driveResult {
 
 // endNormally is the end of a run nobody interrupted: EndSession, session_ended,
 // CloseFrontend, App.Close, in that order. startErr and submitted say how far
-// the run got; a session that did not start, or a barrier that never came, is a
-// failure whatever the observer saw.
-func (c driveConfig) endNormally(hurryCtx context.Context, closeApp func(), closeErr *error, startErr error, submitted bool) driveResult {
+// the run got; a session that did not start, or a barrier that never came
+// (drive puts that in startErr), is a failure whatever the observer saw.
+//
+// CloseFrontend's drain is bounded by NormalCloseBound, but a first signal
+// (stopCtx) during it shortens that to CloseBound counted from the signal, so
+// the exit bound drive documents holds here too.
+func (c driveConfig) endNormally(stopCtx, hurryCtx context.Context, closeApp func(), closeErr *error, startErr error, submitted bool) driveResult {
 	out := c.Obs.Outcome()
 	code := exitCodeFor(out, c.CapUSD)
 	if startErr != nil {
@@ -288,7 +325,7 @@ func (c driveConfig) endNormally(hurryCtx context.Context, closeApp func(), clos
 	c.sendEvent(event.SessionEnded{Status: statusFor(code), Turns: turns})
 
 	// A context of its own for CloseFrontend (see drive).
-	ctx, cancel := context.WithTimeout(hurryCtx, c.NormalCloseBound)
+	ctx, cancel := c.normalCloseContext(stopCtx, hurryCtx)
 	*closeErr = c.App.CloseFrontend(ctx)
 	cancel()
 	closeApp()
@@ -315,9 +352,10 @@ func (c driveConfig) endInterrupted(hurryCtx context.Context, closeApp func(), c
 	cancelWait()
 	if waitErr != nil {
 		// Fallback: the turn did not end in its bound, or a second signal came.
-		// Cancel the root (App.Close, see drive) so the turn is cut off, then go on
-		// in the same order.
-		closeApp()
+		// Cancel the root, and only the root (see drive), so the turn is cut off
+		// while the store stays open and session_ended is still accepted, then go
+		// on in the same order.
+		c.App.CancelRoot()
 	}
 
 	reason, status, code := "cancel", statusInterrupted, exitInterrupted
@@ -337,6 +375,27 @@ func (c driveConfig) endInterrupted(hurryCtx context.Context, closeApp func(), c
 	cancelClose()
 	closeApp()
 	return driveResult{Code: code, Status: status}
+}
+
+// normalCloseContext returns the context for CloseFrontend at a normal end: it
+// ends after NormalCloseBound, on a second signal (hurryCtx), or CloseBound after
+// the first signal (stopCtx), whichever comes first. The returned cancel
+// releases the timer and the stopCtx hook and must be called.
+func (c driveConfig) normalCloseContext(stopCtx, hurryCtx context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(hurryCtx)
+	start := time.Now()
+	timer := time.AfterFunc(c.NormalCloseBound, cancel)
+	unhook := context.AfterFunc(stopCtx, func() {
+		// Only ever shorten: a signal late in the drain leaves the sooner deadline.
+		if c.NormalCloseBound-time.Since(start) > c.CloseBound {
+			timer.Reset(c.CloseBound)
+		}
+	})
+	return ctx, func() {
+		unhook()
+		timer.Stop()
+		cancel()
+	}
 }
 
 // startSession acquires the workspace lock, starts a fresh session (a headless
