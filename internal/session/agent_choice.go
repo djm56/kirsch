@@ -1,9 +1,10 @@
 package session
 
 import (
-	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 )
 
@@ -30,9 +31,15 @@ func LoadAgentChoice(path string) (choice AgentChoice, ok bool, err error) {
 	}
 	defer func() { _ = f.Close() }()
 
-	scanner := bufio.NewScanner(f)
-	for scanner.Scan() {
-		line := scanner.Bytes()
+	lines := newLineReader(f)
+	for {
+		line, readErr := lines.Next()
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
+		if readErr != nil {
+			return AgentChoice{}, false, fmt.Errorf("read session log: %w", readErr)
+		}
 		if len(line) == 0 {
 			continue
 		}
@@ -50,9 +57,6 @@ func LoadAgentChoice(path string) (choice AgentChoice, ok bool, err error) {
 			break
 		}
 		choice, ok = AgentChoice{Name: ev.Name, Source: ev.Source}, true
-	}
-	if err := scanner.Err(); err != nil {
-		return AgentChoice{}, false, fmt.Errorf("read session log: %w", err)
 	}
 	return choice, ok, nil
 }
