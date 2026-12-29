@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -255,6 +256,37 @@ func mustTool(t *testing.T, a *App, name string) tool.Tool {
 		t.Fatalf("tool %s is not registered", name)
 	}
 	return tl
+}
+
+// TestShadowReadToolsAreInTheLatchList (m8-d4 design note, section on the m85-d6
+// latch; review 7 W1): every read-only tool of a shadow run's tool set is on the
+// read-only latch's list, so a session that went read-only after a hook failure
+// still lets a shadow run read. The tool set is the one SetShadow builds. A read
+// tool is a shadow form that is not ShadowApplyPatch and not a RefusingTool: the
+// types that read the workspace. The control checks the four expected names were
+// found, so the test cannot pass by finding no read tool at all.
+func TestShadowReadToolsAreInTheLatchList(t *testing.T) {
+	e := newShadowEnv(t, shadowOpts{NoSession: true})
+
+	found := map[string]bool{}
+	for _, tl := range e.reg.List() {
+		if !tool.IsShadowForm(tl) {
+			continue
+		}
+		switch tl.(type) {
+		case *tool.ShadowApplyPatch, *tool.RefusingTool:
+			continue // a proposal and a refusal, not a read
+		}
+		found[tl.Name()] = true
+		if !slices.Contains(readOnlyTools, tl.Name()) {
+			t.Errorf("shadow read tool %q (%T) is not in readOnlyTools %v", tl.Name(), tl, readOnlyTools)
+		}
+	}
+	for _, name := range []string{"read_file", "list_files", "search_code", "git_status"} {
+		if !found[name] {
+			t.Errorf("control: shadow read tool %q was not found in the registry", name)
+		}
+	}
 }
 
 // TestShadowRefusedOnATUIApp: SetShadow returns ErrNotHeadless on an App SetHeadless

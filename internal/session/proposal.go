@@ -155,9 +155,13 @@ type proposalState struct {
 // be measured (ProposalMetaBytes fails to marshal them: the "cannot measure" case);
 // ErrProposalTooLarge for other fields over
 // MaxProposalMetaBytes; ErrProposalLimit when MaxProposals or MaxProposedTotalBytes is reached;
-// ErrClosed for a closed store; and the flush error otherwise. On an error before
-// the flush nothing was written; after ErrClosed or a flush error the line may
-// still be on disk, so the Store counts it and has used that number: a caller that
+// ErrClosed for a closed store; the error of marshalling the line, returned as it
+// is and not wrapped in ErrInvalidProposal (not possible for this struct, as
+// ProposalMetaBytes says); and the flush error otherwise. On an error before the
+// line is posted nothing was written, and the Store does not count the number:
+// that includes ErrClosed when the store was already closed. After a flush error,
+// or an ErrClosed that Flush returns once the line was posted, the line may still
+// be on disk, so the Store counts it and has used that number: a caller that
 // numbers the proposals must move on to the next number after such an error, or
 // its next call gets ErrInvalidProposal (App.Propose does).
 //
