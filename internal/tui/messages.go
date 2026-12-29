@@ -290,3 +290,34 @@ type ManualCompactMsg struct {
 type NewSessionDoneMsg struct {
 	Err error
 }
+
+// UndoPlanMsg is the answer to the UndoPlan callback that /undo runs in a
+// tea.Cmd: the checkpoint it would undo and the files it would restore, or why
+// it will not. Files are file names from the session file, so the TUI shows
+// them only through SanitizeSingleLine.
+type UndoPlanMsg struct {
+	// Seq is the checkpoint number; zero when Refusal is set.
+	Seq int
+	// Session names the session the plan was made for. The TUI hands it back
+	// unread to the Undo callback, which refuses if the live session differs.
+	Session string
+	// Files are the workspace-relative paths the undo would change.
+	Files []string
+	// Refusal is the full text of why there is nothing to undo or the undo is
+	// refused. Empty when a plan is offered.
+	Refusal string
+}
+
+// UndoResultMsg is the answer to the Undo callback: what was restored, or why
+// nothing was (or why the restore failed part way).
+type UndoResultMsg struct {
+	// Restored is how many files were put back (a file removed counts).
+	Restored int
+	// Files are the paths restored, as the plan listed them.
+	Files []string
+	// Refusal is the full text of why nothing was restored, or of a restore that
+	// failed part way. Empty on success.
+	Refusal string
+	// Note is extra text for a restore that succeeded.
+	Note string
+}

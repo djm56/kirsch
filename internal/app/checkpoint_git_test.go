@@ -641,8 +641,8 @@ func TestCheckpointWritesOnlyObjects(t *testing.T) {
 // calls. The control then runs the same `stash create` on a private index copy
 // with the identity flags and without the hooksPath override, and its markers
 // show the scripts do run and the setup could have caught one. Hooks defined in
-// config are TestCheckpointRunsNoConfigHooks (see the file comment in
-// checkpoint.go).
+// config are covered by TestCheckpointRunsNoConfigHooks instead; the file comment
+// in checkpoint.go says why they are a separate case.
 func TestCheckpointRunsNoHooks(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("the hook scripts are shell scripts")

@@ -27,7 +27,7 @@
          │ Enter         toggle preview         /new  /model  /agent  │
          │ d             diff / content         /compact  /quit       │
          │ g/G End       top / bottom, re-pin   /exit  /copy  /reload │
-         │ c             copy reply             /patches              │
+         │ c             copy reply             /patches  /undo       │
          ├────────────────────────────────────────────────────────────┤
          │ kirsch v0.1.5-dev · Esc or ? closes                        │
          └────────────────────────────────────────────────────────────┘

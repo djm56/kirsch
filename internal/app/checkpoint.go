@@ -102,6 +102,11 @@ var defaultGitRunner gitRunnerFunc = tool.RunGitWith
 type UndoPlanInfo struct {
 	// Seq is the checkpoint's number; zero when Refusal is set.
 	Seq int
+	// Session identifies the session the plan was made for (its id). A caller
+	// passes it back to Undo, which refuses when the live session is another one:
+	// a /new or a resume between the plan and the confirm could otherwise put a
+	// different session's checkpoint of the same number under the user's `y`.
+	Session string
 	// Files are the workspace-relative paths the undo would change, in the
 	// checkpoint's order. They are file names from the session file: a caller
 	// shows them only through tui.SanitizeSingleLine.
@@ -172,6 +177,7 @@ func newCheckpointer(a *App) *checkpointer {
 type sessionRef struct {
 	store *session.Store
 	path  string
+	id    string // the session id, which names the file
 }
 
 // checkpointSession returns the store and file path of the current session. It
@@ -185,6 +191,7 @@ func (a *App) checkpointSession() (ref sessionRef, ok bool) {
 	return sessionRef{
 		store: a.store,
 		path:  session.SessionPath(a.layout.Root, a.layout.Workspace, a.currentSessionID),
+		id:    a.currentSessionID,
 	}, true
 }
 
@@ -1120,20 +1127,30 @@ func (a *App) UndoPlan() UndoPlanInfo {
 	if refusal != "" {
 		return UndoPlanInfo{Refusal: refusal}
 	}
-	return UndoPlanInfo{Seq: plan.cp.Seq, Files: plan.paths()}
+	return UndoPlanInfo{Seq: plan.cp.Seq, Session: plan.sess.id, Files: plan.paths()}
 }
 
-// Undo restores the files of checkpoint seq, which must still be the one /undo
-// would pick. It builds the plan again from scratch and never trusts an earlier
-// UndoPlan: every check of design note section 5 runs again. It holds opMu and
-// the checkpointer's slot from the plan through the "undo" event, so no patch can
-// be checkpointed or sealed in between.
-func (a *App) Undo(seq int) UndoOutcome {
+// Undo restores the files of checkpoint seq of the session named session (the
+// Session of the UndoPlanInfo the user confirmed), which must still be the one
+// /undo would pick. It refuses, writing nothing, when the live session is not
+// that one: a checkpoint number alone does not say which session it is from. It
+// builds the plan again from scratch and never trusts an earlier UndoPlan: every
+// check of design note section 5 runs again. It holds opMu and the
+// checkpointer's slot from the plan through the "undo" event, so no patch can be
+// checkpointed or sealed in between, and a session change (which holds opMu too)
+// cannot happen under it.
+func (a *App) Undo(seq int, session string) UndoOutcome {
 	release, refusal := a.undoPrologue()
 	if refusal != "" {
 		return UndoOutcome{Refusal: refusal}
 	}
 	defer release()
+
+	// A session that is not open has the empty id, and an empty session argument
+	// does not match an open one, so the caller must always pass what UndoPlan gave.
+	if live, _ := a.checkpointSession(); live.id != session {
+		return UndoOutcome{Refusal: undoRefusal("the session changed since the list was shown; run /undo again")}
+	}
 
 	ctx, cancel := context.WithTimeout(a.rootCtx, undoTimeout)
 	defer cancel()

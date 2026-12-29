@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -87,6 +88,14 @@ func sameTree(t *testing.T, what string, want, got map[string]string) {
 	}
 }
 
+// liveSession returns the id of the session a is in now, as UndoPlan would
+// report it. A test that calls Undo without a plan uses it to pass the session
+// check.
+func liveSession(a *App) string {
+	ref, _ := a.checkpointSession()
+	return ref.id
+}
+
 // undoOK runs /undo as the UI does (plan, then Undo of that checkpoint) and fails
 // the test unless it restores files.
 func undoOK(t *testing.T, e *cpEnv) UndoOutcome {
@@ -101,7 +110,7 @@ func undoOKOn(t *testing.T, a *App) UndoOutcome {
 	if plan.Refusal != "" {
 		t.Fatalf("UndoPlan refused: %s", plan.Refusal)
 	}
-	out := a.Undo(plan.Seq)
+	out := a.Undo(plan.Seq, plan.Session)
 	if out.Refusal != "" {
 		t.Fatalf("Undo refused: %s", out.Refusal)
 	}
@@ -118,14 +127,14 @@ func undoRefused(t *testing.T, a *App, want string) string {
 	t.Helper()
 	plan := a.UndoPlan()
 	if plan.Refusal == "" {
-		out := a.Undo(plan.Seq)
+		out := a.Undo(plan.Seq, plan.Session)
 		if out.Refusal == "" {
 			t.Fatalf("/undo was not refused (want %q); restored %v", want, out.Files)
 		}
 		return checkRefusal(t, out.Refusal, want)
 	}
 	// Undo rebuilds the plan and must refuse too, with the same text.
-	out := a.Undo(1)
+	out := a.Undo(1, liveSession(a))
 	if out.Refusal == "" {
 		t.Fatalf("Undo accepted what UndoPlan refused: %s", plan.Refusal)
 	}
@@ -199,7 +208,7 @@ func TestUndoRestores(t *testing.T) {
 				if plan.Refusal != "" || plan.Seq != 1 || strings.Join(plan.Files, ",") != strings.Join(tc.files, ",") {
 					t.Fatalf("UndoPlan = %+v, want seq 1 and files %v", plan, tc.files)
 				}
-				out := e.a.Undo(plan.Seq)
+				out := e.a.Undo(plan.Seq, plan.Session)
 				if out.Refusal != "" || out.Note != "" || out.Restored != len(tc.files) {
 					t.Fatalf("Undo = %+v, want %d files restored", out, len(tc.files))
 				}
@@ -269,7 +278,17 @@ func TestUndoLeavesGitAsBefore(t *testing.T) {
 // TestUndoFooterStillRefreshes: entry point App.Undo. The refresh after an undo
 // is read-only but still correct: a tree the patch made dirty reads clean once the
 // undo has put the files back.
+//
+// The dirty flag alone cannot prove the undo refreshed it: IsDirty re-reads by
+// itself once its cached value is older than the workspace's metaTTL, so on a slow
+// run the check would pass with the undo's refresh removed. So the test also puts a
+// logging stand-in for git first on PATH and requires that the undo itself ran the
+// read-only status (--no-optional-locks, core.fsmonitor=false) that refreshes the
+// footer, a fact that does not depend on the clock.
 func TestUndoFooterStillRefreshes(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the git stand-in is a shell script")
+	}
 	e := newCPEnv(t, true, map[string]string{"a.txt": "one\n"})
 	e.a.ws.RefreshMetaReadOnly()
 	if e.a.ws.IsDirty() {
@@ -280,7 +299,34 @@ func TestUndoFooterStillRefreshes(t *testing.T) {
 	if !e.a.ws.IsDirty() {
 		t.Fatal("the patched tree reads clean")
 	}
+
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git is not installed")
+	}
+	bin := t.TempDir()
+	logFile := filepath.Join(bin, "git-calls.log")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '" + logFile + "'\nexec '" + realGit + "' \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o700); err != nil { // #nosec G306 -- a test stand-in that must be executable
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
 	undoOK(t, e)
+
+	calls, err := os.ReadFile(logFile) // #nosec G304 -- the test's own temp file
+	if err != nil {
+		t.Fatalf("the undo ran no git at all, so its footer refresh did not run: %v", err)
+	}
+	refreshed := false
+	for _, line := range strings.Split(string(calls), "\n") {
+		if strings.Contains(line, "--no-optional-locks") && strings.Contains(line, "core.fsmonitor=false") && strings.Contains(line, "status --porcelain") {
+			refreshed = true
+		}
+	}
+	if !refreshed {
+		t.Errorf("the undo ran no read-only git status; git calls:\n%s", calls)
+	}
 	if e.a.ws.IsDirty() {
 		t.Error("the footer still reads dirty after the undo restored the file")
 	}
@@ -361,7 +407,7 @@ func TestUndoNothingToUndo(t *testing.T) {
 	if !strings.Contains(plan.Refusal, "nothing to undo") || plan.Seq != 0 || len(plan.Files) != 0 {
 		t.Errorf("UndoPlan = %+v", plan)
 	}
-	if out := e.a.Undo(1); !strings.Contains(out.Refusal, "nothing to undo") {
+	if out := e.a.Undo(1, liveSession(e.a)); !strings.Contains(out.Refusal, "nothing to undo") {
 		t.Errorf("Undo = %+v", out)
 	}
 }
@@ -430,7 +476,7 @@ func TestUndoRollbackFailureListsFiles(t *testing.T) {
 		}
 		return nil
 	}
-	got := e.a.Undo(1).Refusal
+	got := e.a.Undo(1, liveSession(e.a)).Refusal
 	if !strings.Contains(got, "undo failed part way") || !strings.Contains(got, "a.txt") {
 		t.Errorf("refusal %q must say the undo failed part way and name a.txt", got)
 	}
@@ -448,7 +494,7 @@ func TestUndoRefusesEditBetweenCheckAndSwap(t *testing.T) {
 		}
 		return nil
 	}
-	got := e.a.Undo(1).Refusal
+	got := e.a.Undo(1, liveSession(e.a)).Refusal
 	if !strings.Contains(got, "changed while it was being restored") || !strings.Contains(got, "every file is as it was") {
 		t.Errorf("refusal %q", got)
 	}
@@ -470,7 +516,7 @@ func TestUndoRecreateDoesNotOverwriteNewFile(t *testing.T) {
 		}
 		return nil
 	}
-	got := e.a.Undo(1).Refusal
+	got := e.a.Undo(1, liveSession(e.a)).Refusal
 	if !strings.Contains(got, "changed while it was being restored") {
 		t.Errorf("refusal %q", got)
 	}
@@ -498,7 +544,7 @@ func TestUndoHoldsCheckpointerLockThroughRecord(t *testing.T) {
 		return nil
 	}
 	undone := make(chan UndoOutcome, 1)
-	go func() { undone <- e.a.Undo(1) }()
+	go func() { undone <- e.a.Undo(1, liveSession(e.a)) }()
 	<-inSwap
 
 	// Mid-swap: a Begin with a short deadline cannot get the slot.
@@ -663,6 +709,63 @@ func TestUndoAfterNewSessionHasNothing(t *testing.T) {
 	}
 	if e.read("a.txt") != "A\n" {
 		t.Errorf("a.txt = %q", e.read("a.txt"))
+	}
+}
+
+// TestUndoRefusesWhenSessionChangedAfterPlan: entry points App.UndoPlan, App.NewSession
+// and App.Undo (review 4b, W-6). The plan is made in one session, a /new follows,
+// and the new session takes a checkpoint with the same number. Undo with the
+// number and session the user confirmed refuses, and no file and no session file
+// is changed; with the live session's own identity the same call restores.
+func TestUndoRefusesWhenSessionChangedAfterPlan(t *testing.T) {
+	for _, useGit := range []bool{false, true} {
+		t.Run(map[bool]string{false: "copy", true: "git"}[useGit], func(t *testing.T) {
+			e := newCPEnv(t, useGit, map[string]string{"a.txt": "a\n"})
+			e.mustApply(modifyDiff("a.txt", "a\n", "A\n"))
+			shown := e.a.UndoPlan()
+			if shown.Refusal != "" || shown.Seq != 1 || shown.Session == "" {
+				t.Fatalf("UndoPlan = %+v, want seq 1 and a session", shown)
+			}
+			if err := e.a.NewSession(os.Getenv); err != nil {
+				t.Fatalf("NewSession: %v", err)
+			}
+			// The new session's first checkpoint is also number 1, for another file state.
+			e.mustApply(modifyDiff("a.txt", "A\n", "B\n"))
+			if got := e.a.UndoPlan(); got.Seq != shown.Seq || got.Session == shown.Session {
+				t.Fatalf("the new session plan = %+v, want seq %d in another session than %q", got, shown.Seq, shown.Session)
+			}
+			tree := treeSnapshot(t, e)
+			session2 := string(e.sessionBytes())
+			copies := e.copyFolders()
+
+			out := e.a.Undo(shown.Seq, shown.Session)
+			if out.Restored != 0 || !strings.Contains(out.Refusal, "the session changed since the list was shown") ||
+				!strings.Contains(out.Refusal, "Nothing was changed.") {
+				t.Fatalf("Undo of the old session's plan = %+v, want the session refusal", out)
+			}
+			sameTree(t, "after the refusal", tree, treeSnapshot(t, e))
+			noUndoLeftovers(t, e)
+			if got := string(e.sessionBytes()); got != session2 {
+				t.Errorf("the session file changed:\n%s", got)
+			}
+			if got := e.copyFolders(); strings.Join(got, ",") != strings.Join(copies, ",") {
+				t.Errorf("copy folders %v, were %v", got, copies)
+			}
+			// An empty session never matches an open one.
+			if out := e.a.Undo(shown.Seq, ""); out.Restored != 0 || out.Refusal == "" {
+				t.Errorf("Undo with no session = %+v, want a refusal", out)
+			}
+			if e.read("a.txt") != "B\n" {
+				t.Errorf("a.txt = %q, want the new session's B", e.read("a.txt"))
+			}
+			// The control: the live session's own identity restores.
+			if out := e.a.Undo(shown.Seq, liveSession(e.a)); out.Refusal != "" || out.Restored != 1 {
+				t.Errorf("control Undo = %+v, want one file restored", out)
+			}
+			if e.read("a.txt") != "A\n" {
+				t.Errorf("a.txt = %q after the control undo, want A", e.read("a.txt"))
+			}
+		})
 	}
 }
 
@@ -851,7 +954,7 @@ func TestUndoHeadlessRefused(t *testing.T) {
 	if got := a.UndoPlan().Refusal; !strings.Contains(got, ErrHeadlessUndo.Error()) {
 		t.Errorf("UndoPlan = %q", got)
 	}
-	if got := a.Undo(1).Refusal; !strings.Contains(got, ErrHeadlessUndo.Error()) {
+	if got := a.Undo(1, liveSession(a)).Refusal; !strings.Contains(got, ErrHeadlessUndo.Error()) {
 		t.Errorf("Undo = %q", got)
 	}
 }
@@ -883,7 +986,7 @@ func TestUndoRefusesPlantedEvents(t *testing.T) {
 			if plan.Refusal == "" {
 				t.Fatalf("a planted path %q was accepted: %+v", path, plan)
 			}
-			if out := a2.Undo(1); out.Refusal == "" || out.Restored != 0 {
+			if out := a2.Undo(1, liveSession(a2)); out.Refusal == "" || out.Restored != 0 {
 				t.Errorf("Undo = %+v, want a refusal", out)
 			}
 			sameTree(t, "after the refusal", before, treeSnapshot(t, e))
@@ -932,7 +1035,7 @@ func TestUndoRefusalChangesNothing(t *testing.T) {
 			t.Errorf("copy folders %v, were %v", got, copies)
 		}
 	}
-	if out := e.a.Undo(7); out.Restored != 0 || out.Refusal == "" {
+	if out := e.a.Undo(7, liveSession(e.a)); out.Restored != 0 || out.Refusal == "" {
 		t.Errorf("Undo of the wrong seq = %+v", out)
 	}
 }
@@ -943,10 +1046,10 @@ func TestUndoRefusalChangesNothing(t *testing.T) {
 func TestUndoRefusesWrongSeq(t *testing.T) {
 	e := newCPEnv(t, false, map[string]string{"a.txt": "0\n"})
 	e.mustApply(modifyDiff("a.txt", "0\n", "1\n"))
-	shown := e.a.UndoPlan().Seq
+	shown := e.a.UndoPlan()
 	e.mustApply(modifyDiff("a.txt", "1\n", "2\n"))
-	out := e.a.Undo(shown)
+	out := e.a.Undo(shown.Seq, shown.Session)
 	if !strings.Contains(out.Refusal, "run /undo again") || e.read("a.txt") != "2\n" {
-		t.Errorf("Undo(%d) = %+v, a.txt = %q", shown, out, e.read("a.txt"))
+		t.Errorf("Undo(%d) = %+v, a.txt = %q", shown.Seq, out, e.read("a.txt"))
 	}
 }

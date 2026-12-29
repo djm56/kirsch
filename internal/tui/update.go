@@ -393,6 +393,12 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.relayout(m.layout())
 		return m, nil
 
+	case UndoPlanMsg:
+		return m.applyUndoPlan(msg)
+
+	case UndoResultMsg:
+		return m.applyUndoResult(msg)
+
 	case ErrorMsg:
 		m.appendBlock(Item{Kind: KindError, Err: &ErrorCard{
 			// Both are stored as single lines; each line of the source text is
@@ -1258,8 +1264,7 @@ func isNavigationKey(k tea.KeyMsg) bool {
 
 func (m Model) keyConfirm(k tea.KeyMsg, lay Layout) (tea.Model, tea.Cmd) {
 	if k.Type == tea.KeyEsc {
-		m.confirm = nil
-		return m, nil
+		return m.declineConfirm(), nil
 	}
 	switch string(k.Runes) {
 	case "y":
@@ -1268,9 +1273,111 @@ func (m Model) keyConfirm(k tea.KeyMsg, lay Layout) (tea.Model, tea.Cmd) {
 		m, cmd := m.applyConfirm(c, lay)
 		return m, cmd
 	case "n":
-		m.confirm = nil
+		return m.declineConfirm(), nil
+	}
+	return m, nil
+}
+
+// declineConfirm closes the confirm prompt without carrying it out. A declined
+// /undo also ends the undo: busy is cleared and the user is told nothing changed.
+func (m Model) declineConfirm() Model {
+	c := m.confirm
+	m.confirm = nil
+	if c != nil && c.Action == ConfirmUndo {
+		m.endUndo()
+		m.notice("undo cancelled")
+		m.relayout(m.layout())
+	}
+	return m
+}
+
+// endUndo clears the state /undo holds from the command to its result.
+func (m *Model) endUndo() {
+	m.undoPending = false
+	m.busy = Busy{}
+}
+
+// undoFileListMax is how many paths the /undo confirm notice lists before "and N
+// more" (design note 4.1).
+const undoFileListMax = 8
+
+// applyUndoPlan handles the answer of the UndoPlan callback. A refusal becomes a
+// notice and ends the undo. A plan becomes a notice listing the files and a
+// confirm prompt; busy and undoPending stay set while the prompt is open, so the
+// composer is disabled and /new cannot run. A plan with no /undo in flight is
+// stale and is dropped: nothing was changed, so nothing needs telling.
+func (m Model) applyUndoPlan(msg UndoPlanMsg) (tea.Model, tea.Cmd) {
+	if !m.undoPending {
 		return m, nil
 	}
+	if msg.Refusal != "" {
+		m.endUndo()
+		m.notice(msg.Refusal)
+		m.relayout(m.layout())
+		return m, nil
+	}
+	n := len(msg.Files)
+	files := make([]string, 0, undoFileListMax)
+	for i, f := range msg.Files {
+		if i == undoFileListMax {
+			break
+		}
+		files = append(files, SanitizeSingleLine(f))
+	}
+	list := strings.Join(files, ", ")
+	if n > undoFileListMax {
+		list += " and " + itoa(n-undoFileListMax) + " more"
+	}
+	m.notice("the last patch changed " + countFiles(n) + ": " + list)
+	m.askConfirm(ConfirmState{
+		Prompt:  "Undo the last patch (" + countFiles(n) + ")?",
+		Action:  ConfirmUndo,
+		Payload: itoa(msg.Seq),
+		Session: msg.Session,
+	})
+	m.scroll.repin() // re-pin: the list is the thing the prompt is about
+	m.relayout(m.layout())
+	return m, nil
+}
+
+// countFiles words a file count: "1 file", "3 files".
+func countFiles(n int) string {
+	if n == 1 {
+		return "1 file"
+	}
+	return itoa(n) + " files"
+}
+
+// applyUndoResult handles the answer of the Undo callback and ends the undo. It
+// always shows the outcome, also when no /undo is thought to be in flight: the
+// callback may have restored files, and the user must be told.
+func (m Model) applyUndoResult(msg UndoResultMsg) (tea.Model, tea.Cmd) {
+	m.endUndo()
+	if msg.Refusal != "" {
+		m.notice(msg.Refusal)
+	} else {
+		files := make([]string, 0, undoFileListMax)
+		for i, f := range msg.Files {
+			if i == undoFileListMax {
+				break
+			}
+			files = append(files, SanitizeSingleLine(f))
+		}
+		text := "undid the last patch: restored " + countFiles(msg.Restored)
+		if len(files) > 0 {
+			text += ": " + strings.Join(files, ", ")
+			if len(msg.Files) > undoFileListMax {
+				text += " and " + itoa(len(msg.Files)-undoFileListMax) + " more"
+			}
+		}
+		text += "; the model has not been told"
+		if msg.Note != "" {
+			text += ". " + msg.Note
+		}
+		m.notice(text)
+	}
+	m.scroll.repin()
+	m.relayout(m.layout())
 	return m, nil
 }
 
@@ -1413,6 +1520,22 @@ func (m Model) applyConfirm(c *ConfirmState, lay Layout) (Model, tea.Cmd) {
 		if m.ClearGrants != nil {
 			m.ClearGrants()
 		}
+	case ConfirmUndo:
+		seq, err := strconv.Atoi(c.Payload)
+		if err != nil || seq <= 0 || m.Undo == nil {
+			// A payload that does not parse is never run: the undo is cancelled.
+			m.endUndo()
+			m.notice("undo cancelled")
+			m.relayout(lay)
+			return m, nil
+		}
+		// Undo writes files and runs git, so it runs in a Cmd. busy and undoPending
+		// stay set until its UndoResultMsg arrives: Enter is swallowed, Esc is a
+		// no-op and /new is refused, so nothing can race the restore.
+		m.busy = Busy{Active: true, Verb: "undoing"}
+		undo, session := m.Undo, c.Session
+		run := func() tea.Msg { return undo(seq, session) }
+		return m, tea.Batch(run, m.tickSpinnerOnce())
 	}
 	return m, nil
 }
@@ -1428,6 +1551,7 @@ func (m *Model) resetForNewSession() {
 	m.collapsed = map[ItemID]bool{}
 	m.busy = Busy{}
 	m.compacting = false
+	m.undoPending = false
 	m.scroll.repin() // re-pin: a new session starts at the bottom
 	m.pendingDiffSeq++
 	m.pendingModelSeq++
@@ -1620,6 +1744,11 @@ func (m Model) cancelTurn() Model {
 	if m.newSessionPending {
 		return m
 	}
+	// An undo has no turn to cancel and cannot be interrupted; its result message
+	// clears busy.
+	if m.undoPending {
+		return m
+	}
 	if m.Cancel != nil {
 		m.Cancel()
 	}
@@ -1748,7 +1877,12 @@ func (m Model) runSlash(cmd, args string, lay Layout) (tea.Model, tea.Cmd) {
 	case "quit", "exit":
 		return m, tea.Quit
 	case "new":
-		if m.busy.Active {
+		if m.undoPending {
+			// A /new during an undo would change the session under the plan the user
+			// is confirming. The confirm and busy already keep the composer closed;
+			// this is the guard behind them.
+			m.notice("cannot start a new session while /undo is running")
+		} else if m.busy.Active {
 			m.askConfirm(ConfirmState{
 				Prompt: "Discard the running turn and start a new session?",
 				Action: ConfirmNewSession,
@@ -1929,6 +2063,25 @@ func (m Model) runSlash(cmd, args string, lay Layout) (tea.Model, tea.Cmd) {
 
 	case "reload":
 		m.reloadCommands()
+
+	case "undo":
+		switch {
+		case args != "":
+			// Hint-only, like an unknown command: nothing is added to the transcript.
+			m.setHint("/undo takes no arguments", false)
+			return m, nil
+		case m.busy.Active:
+			m.notice("cannot undo while a turn is running")
+		case m.UndoPlan == nil:
+			m.notice("undo not available")
+		default:
+			// UndoPlan reads the session file and runs git, so it runs in a Cmd and
+			// its UndoPlanMsg is the answer. busy stays active until the undo ends.
+			m.busy = Busy{Active: true, Verb: "undoing"}
+			m.undoPending = true
+			plan := m.UndoPlan
+			later = tea.Batch(func() tea.Msg { return plan() }, m.tickSpinnerOnce())
+		}
 
 	default:
 		// A custom Markdown command is looked up only here, after every
