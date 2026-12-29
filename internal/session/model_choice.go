@@ -1,9 +1,10 @@
 package session
 
 import (
-	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 )
 
@@ -34,9 +35,15 @@ func LoadModelChoice(path string) (choice ModelChoice, ok bool, err error) {
 	}
 	defer func() { _ = f.Close() }()
 
-	scanner := bufio.NewScanner(f)
-	for scanner.Scan() {
-		line := scanner.Bytes()
+	lines := newLineReader(f)
+	for {
+		line, readErr := lines.Next()
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
+		if readErr != nil {
+			return ModelChoice{}, false, fmt.Errorf("read session log: %w", readErr)
+		}
 		if len(line) == 0 {
 			continue
 		}
@@ -54,9 +61,6 @@ func LoadModelChoice(path string) (choice ModelChoice, ok bool, err error) {
 			break
 		}
 		choice, ok = ModelChoice{Endpoint: ev.Endpoint, Model: ev.Model, Discovered: ev.Discovered}, true
-	}
-	if err := scanner.Err(); err != nil {
-		return ModelChoice{}, false, fmt.Errorf("read session log: %w", err)
 	}
 	return choice, ok, nil
 }
@@ -78,12 +82,18 @@ func HoldsNoTurns(path string) (bool, error) {
 	}
 	defer func() { _ = f.Close() }()
 
-	// The scanner keeps bufio's default 64 KiB line limit: a longer line (a turn
-	// record, never a choice or hook line, which are short) makes Scan fail, and
-	// the error below tells the caller to leave the file alone.
-	scanner := bufio.NewScanner(f)
-	for scanner.Scan() {
-		line := scanner.Bytes()
+	// Lines have no length limit. A long line (a turn record such as a large
+	// tool.completed, never a choice or hook line, which are short) is read whole,
+	// fails the type check below and so reports that the file holds turns.
+	lines := newLineReader(f)
+	for {
+		line, readErr := lines.Next()
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
+		if readErr != nil {
+			return false, fmt.Errorf("read session log: %w", readErr)
+		}
 		if len(line) == 0 {
 			continue
 		}
@@ -98,9 +108,6 @@ func HoldsNoTurns(path string) (bool, error) {
 		default:
 			return false, nil
 		}
-	}
-	if err := scanner.Err(); err != nil {
-		return false, fmt.Errorf("read session log: %w", err)
 	}
 	return true, nil
 }
@@ -121,9 +128,15 @@ func HoldsOnlyChoices(path string) (bool, error) {
 	}
 	defer func() { _ = f.Close() }()
 
-	scanner := bufio.NewScanner(f)
-	for scanner.Scan() {
-		line := scanner.Bytes()
+	lines := newLineReader(f)
+	for {
+		line, readErr := lines.Next()
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
+		if readErr != nil {
+			return false, fmt.Errorf("read session log: %w", readErr)
+		}
 		if len(line) == 0 {
 			continue
 		}
@@ -136,9 +149,6 @@ func HoldsOnlyChoices(path string) (bool, error) {
 		if base.Type != eventTypeModelChanged && base.Type != eventTypeAgentChanged {
 			return false, nil
 		}
-	}
-	if err := scanner.Err(); err != nil {
-		return false, fmt.Errorf("read session log: %w", err)
 	}
 	return true, nil
 }

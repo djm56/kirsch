@@ -1308,16 +1308,20 @@ func TestCommitStagedBytes(t *testing.T) {
 		t.Fatalf("failed to modify test file: %v", err)
 	}
 
-	// Commit - it should commit the staged content, not re-apply
-	if err := handle.Commit(); err != nil {
-		t.Fatalf("Commit failed: %v", err)
+	// Commit must not re-apply, and since the file changed after Stage it must
+	// not swap the staged bytes in over the edit either: it refuses (see
+	// TestCommitRefusesEditedTarget). The unchanged-tree case, where the
+	// committed bytes are the staged ones, is TestCommitUnchangedTreeStillApplies.
+	err = handle.Commit()
+	if applyErr, ok := err.(*ApplyError); !ok || applyErr.Kind != ErrTargetChanged {
+		t.Fatalf("Commit error = %v, want an ApplyError of kind %s", err, ErrTargetChanged)
 	}
 
-	// Verify the committed content is what was staged, not a re-application
+	// The file keeps the edit made after Stage.
 	result, _ := os.ReadFile(testFile)
-	expected := "Line 1\nModified Line 2\n"
+	expected := "Line 1\nDifferent Line 2\n"
 	if string(result) != expected {
-		t.Errorf("expected committed content %q, got %q", expected, string(result))
+		t.Errorf("expected the edit to be kept, %q, got %q", expected, string(result))
 	}
 }
 
