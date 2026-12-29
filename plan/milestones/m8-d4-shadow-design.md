@@ -469,7 +469,7 @@ Files: `cmd/kirsch/run.go` (the flag, the usage text and file comment; in `start
 
 ### 10.5 Plan text
 
-One amendment in `plan/spec/kirsch-plan.md`, headed "[number assigned at merge]", is written with this design and names the places the build will change. The merge step assigns the number. `plan/PROGRESS.md` is updated by the tracker step after the merge. No master-checklist tick (ADR 0009). The amendment lists every D13 statement that stops holding in a shadow run (the table of section 6.1, by line, not only the sentence of `milestone-8.5-hooks.md:518` about `command_finished`) and marks each superseded for a shadow run; that page is another lane's file and is not edited here, and section 13 (U14) asks the operator to route the list to the M8.5 owner.
+One amendment in `plan/spec/kirsch-plan.md`, headed "[number assigned at merge]", is written with this design and names the places the build will change. The merge step assigns the number (125, at the merge into the v0.4.0 integration branch). `plan/PROGRESS.md` is updated by the tracker step after the merge. No master-checklist tick (ADR 0009). The amendment lists every D13 statement that stops holding in a shadow run (the table of section 6.1, by line, not only the sentence of `milestone-8.5-hooks.md:518` about `command_finished`) and marks each superseded for a shadow run; that page is another lane's file and is not edited here, and section 13 (U14) asks the operator to route the list to the M8.5 owner.
 
 ### 10.6 Docs
 
