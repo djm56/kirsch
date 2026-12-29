@@ -102,8 +102,9 @@ func (f *File) Summary() FileSummary {
 }
 
 // ParseFile reads the bytes of an approval file. It is pure and refuses, with
-// an error that names the key and, for a TOML syntax error, the line (never the
-// file's content):
+// an error that names the key, for an entry its position, for a TOML syntax
+// error the line, and a reason of fixed text. No error repeats a value, an
+// entry or any other content of the file:
 //
 //   - a file over FileMaxBytes, one holding a NUL byte, or one that is not UTF-8;
 //   - a TOML syntax error, a duplicate key included;
@@ -118,8 +119,9 @@ func (f *File) Summary() FileSummary {
 //     outside FileMaxLinesMin to FileMaxLinesMax;
 //   - a list over FileMaxEntries, an entry over FileMaxEntryBytes, an entry with
 //     a control character or invalid UTF-8, and any entry that ParseAllow,
-//     ParseDeny or ParsePatchGlobs refuses (the first refusal refuses the file;
-//     nothing is dropped, because a dropped deny entry widens the rule);
+//     ParseDeny or the glob check of ParsePatchGlobs refuses (the first refusal
+//     refuses the file; nothing is dropped, because a dropped deny entry widens
+//     the rule);
 //   - a file that approves nothing: no commands.allow entry and no patches.level
 //     above "ask".
 //
@@ -216,7 +218,8 @@ func (f *File) parsePatches(v any) error {
 	}
 	level, ok := ParsePatchLevel(name)
 	if !ok {
-		return fmt.Errorf(`patches.level: must be "ask", "edits", "files" or "all" exactly as written, not %s`, quoteText(name))
+		// The value is not repeated: an error names the key and a fixed reason.
+		return errors.New(`patches.level: must be "ask", "edits", "files" or "all" exactly as written`)
 	}
 	f.level = level
 
@@ -239,7 +242,7 @@ func (f *File) parsePatches(v any) error {
 			return fmt.Errorf("patches.max_lines: must be an integer, not %s", tomlTypeName(mv))
 		}
 		if n < FileMaxLinesMin || n > FileMaxLinesMax {
-			return fmt.Errorf("patches.max_lines: must be from %d to %d, not %d", FileMaxLinesMin, FileMaxLinesMax, n)
+			return fmt.Errorf("patches.max_lines: must be from %d to %d", FileMaxLinesMin, FileMaxLinesMax)
 		}
 		f.maxLines = int(n)
 	}
@@ -261,38 +264,63 @@ func (f *File) parseCommands(v any) error {
 		if err != nil {
 			return err
 		}
-		accepted, refused := ParseAllow(list)
-		if len(refused) > 0 {
-			return refusalError("commands.allow", refused[0])
+		// One entry at a time, so the error can name the entry's position and
+		// never its text.
+		for i, s := range list {
+			accepted, refused := ParseAllow([]string{s})
+			if len(refused) > 0 {
+				return refusalError("commands.allow", i, entryReason(refused[0].Reason))
+			}
+			f.allow = append(f.allow, accepted...)
 		}
-		f.allow = accepted
 	}
 	if dv, ok := tbl["deny"]; ok {
 		list, err := fileStrings("commands.deny", dv)
 		if err != nil {
 			return err
 		}
-		accepted, refused := ParseDeny(list)
-		if len(refused) > 0 {
-			return refusalError("commands.deny", refused[0])
+		for i, s := range list {
+			accepted, refused := ParseDeny([]string{s})
+			if len(refused) > 0 {
+				return refusalError("commands.deny", i, entryReason(refused[0].Reason))
+			}
+			f.deny = append(f.deny, accepted...)
 		}
-		f.deny = accepted
 	}
 	return nil
 }
 
 // parseFileGlobs reads a list of path globs: the list rules of fileStrings,
-// then ParsePatchGlobs on every entry.
+// then validateGlob, the check ParsePatchGlobs makes, on every entry. Its
+// reasons hold no text of the glob (sizes, counts and the fixed syntax error of
+// path.Match only), so they are passed through as they are.
 func parseFileGlobs(key string, v any) ([]string, error) {
 	list, err := fileStrings(key, v)
 	if err != nil {
 		return nil, err
 	}
-	kept, refused := ParsePatchGlobs(list)
-	if len(refused) > 0 {
-		return nil, refusalError(key, refused[0])
+	for i, g := range list {
+		if reason := validateGlob(g); reason != "" {
+			return nil, refusalError(key, i, reason)
+		}
 	}
-	return kept, nil
+	return list, nil
+}
+
+// fixedEntryReasons are the reasons of ParseAllow and ParseDeny that are fixed
+// text. The one other reason the entry parser gives quotes the entry's word, so
+// it is replaced by entryReason.
+var fixedEntryReasons = []string{
+	refuseEmpty, refuseBareStar, refuseBareStarDen, refuseShell, refuseUnmatchable, refuseFirstGlob,
+}
+
+// entryReason returns reason when it is fixed text, and a fixed stand-in for the
+// parser's one reason that quotes a word of the entry.
+func entryReason(reason string) string {
+	if slices.Contains(fixedEntryReasons, reason) {
+		return reason
+	}
+	return "a word is not a valid pattern"
 }
 
 // fileStrings reads an array of strings and applies the limits and the
@@ -324,10 +352,11 @@ func fileStrings(key string, v any) ([]string, error) {
 	return out, nil
 }
 
-// refusalError words one refused entry: the list, the entry as written (quoted,
-// so nothing in it can break a line) and the parser's own reason.
-func refusalError(key string, r AllowRefusal) error {
-	return fmt.Errorf("%s: entry %s refused: %s", key, quoteText(r.Entry), r.Reason)
+// refusalError words one refused entry: the list, the entry's position from 1
+// and a reason of fixed text. The entry itself is never repeated: an error names
+// where the problem is, never what the file holds (design section 3.1).
+func refusalError(key string, index int, reason string) error {
+	return fmt.Errorf("%s: entry %d refused: %s", key, index+1, reason)
 }
 
 // tomlTypeName names the type of a decoded TOML value for an error, never the
@@ -385,16 +414,38 @@ type FileAnswer struct {
 func denyAnswer(reason string) FileAnswer { return FileAnswer{Reason: reason} }
 
 // FileEnv is what the App injects so that internal/policy touches neither the
-// disk nor the workspace. Every field may be left zero, and a zero field only
-// ever narrows what the decider approves.
+// disk nor the workspace. A zero field never approves anything the file alone
+// would not, but the fields differ in what zero means:
+//
+//   - PathCheck nil: a path-like word an allow wildcard covers is denied.
+//   - Roots empty, or holding no absolute path: no absolute word can be placed,
+//     so while paths_deny holds an entry every absolute word, and every absolute
+//     part of a word, is denied.
+//   - Spellings nil: while paths_deny holds an entry, every path-like word is
+//     denied, because none can be resolved.
+//   - ExtraDeny empty: no config deny entry is added. The file's own deny
+//     entries still apply.
+//   - AskPaths empty: no config ask path is added. The built-in build and CI
+//     list still holds a patch back, which here is a denial.
+//
+// The first three only narrow. The last two carry the config's own refusals:
+// zero adds none of them, so the App must pass the config's values (design
+// section 8.2); zero never removes a rule of the file or the built-in list.
 type FileEnv struct {
 	// PathCheck is the wildcard path check for words an allow entry's wildcard
 	// covers (see PathCheck). Nil denies a path-like covered word. paths_deny is
 	// not part of it; the decider applies paths_deny to every word itself.
 	PathCheck PathCheck
-	// Roots are the workspace root as given and as canonical, absolute. They
-	// place an absolute word under the workspace, and name the folders above it,
-	// which a command may not hold while paths_deny is set.
+	// Roots are the workspace root as given and as canonical. An absolute word
+	// or part is placed under a root by comparing its leading segments with the
+	// root's, each segment passed through pathkey.Key, after filepath.Clean, so a
+	// case or Unicode-normalisation spelling of the root, a doubled slash, a "."
+	// segment and a trailing slash are all placed. The rest of the word is kept
+	// as written. A root that is not absolute is ignored. While paths_deny holds
+	// an entry, an absolute word or part that no root places is denied, whatever
+	// Spellings would say: text cannot prove that a path lies outside the
+	// workspace (a firmlink such as /System/Volumes/Data, or a link anywhere
+	// above, gives the root another spelling).
 	Roots []string
 	// ExtraDeny are the config's deny entries, applied before the file's own.
 	ExtraDeny []DenyEntry
@@ -402,11 +453,28 @@ type FileEnv struct {
 	// is denied, since nobody is there to ask. The built-in build and CI list is
 	// added by the decider.
 	AskPaths []string
-	// Spellings returns the workspace-relative spellings of one word as a program
-	// would find it: the cleaned form and the form with every symlink followed.
-	// word is relative to cwd, or absolute. ok false means "cannot place" (a link
-	// cycle, a read error, a path the workspace refuses) and denies the command.
-	// Nil denies every path-like word while paths_deny is set.
+	// Spellings returns the workspace-relative spellings of one relative word as
+	// a program run in cwd would reach it, with every symlink followed. The
+	// decider adds the cleaned spellings itself. cwd is relative to the root, ""
+	// for the root itself.
+	//
+	// The decider calls it only with a relative word, never an absolute one: it
+	// places an absolute part itself (see Roots) and passes the placed,
+	// root-relative remainder with cwd "". So nothing Spellings returns can
+	// approve an absolute word. An implementation (step B, on Workspace.Resolve)
+	// must guarantee:
+	//
+	//   - ok false for every error that is not a plain "does not exist": a link
+	//     cycle, a read error, a path the workspace refuses;
+	//   - ok false for a word whose resolution leaves the workspace by any
+	//     spelling (a link to a folder outside, or to the root by another
+	//     spelling), unless it returns the workspace-relative path the word
+	//     reaches by file identity. Such a word is never left out of rels;
+	//   - every rel relative to the root and slash-separated.
+	//
+	// The decider holds an implementation to the last two: a rel that is
+	// absolute or leads out of the root with ".." denies the command. Nil denies
+	// every path-like word while paths_deny is set. A panic is a denial.
 	Spellings func(cwd, word string) (rels []string, ok bool)
 }
 
@@ -419,8 +487,30 @@ type FileDecider struct {
 	patchWhy string  // why no patch is approved; empty when patches are possible
 	level    PatchLevel
 	globs    []denyGlob
-	roots    []string
+	roots    []absRoot
 	spell    func(cwd, word string) ([]string, bool)
+}
+
+// absRoot is one absolute workspace root, cleaned, with each of its segments
+// passed through pathkey.Key. The filesystem root has no segments.
+type absRoot struct {
+	clean string
+	keys  []string
+}
+
+// keyedSegments returns the segments of a cleaned absolute path as written and
+// as keyed (pathkey.Key on each). "/" has none.
+func keyedSegments(abs string) (segs, keys []string) {
+	trimmed := strings.Trim(filepath.ToSlash(abs), "/")
+	if trimmed == "" {
+		return nil, nil
+	}
+	segs = strings.Split(trimmed, "/")
+	keys = make([]string, len(segs))
+	for i, s := range segs {
+		keys[i] = pathkey.Key(s)
+	}
+	return segs, keys
 }
 
 // Decider builds the decider for f over env. It builds two internal policies: a
@@ -464,9 +554,15 @@ func (f *File) Decider(env FileEnv) *FileDecider {
 		d.globs = append(d.globs, newDenyGlob(g))
 	}
 	for _, r := range env.Roots {
-		if filepath.IsAbs(r) && !slices.Contains(d.roots, filepath.Clean(r)) {
-			d.roots = append(d.roots, filepath.Clean(r))
+		if !filepath.IsAbs(r) {
+			continue // ignored: with no absolute root, absolute words are denied
 		}
+		c := filepath.Clean(r)
+		if slices.ContainsFunc(d.roots, func(a absRoot) bool { return a.clean == c }) {
+			continue
+		}
+		_, keys := keyedSegments(c)
+		d.roots = append(d.roots, absRoot{clean: c, keys: keys})
 	}
 	d.spell = env.Spellings
 	return d
@@ -482,8 +578,9 @@ func (f *File) Decider(env FileEnv) *FileDecider {
 //   - a code-running form (codeRunningForms) is denied;
 //   - paths_deny is applied to every element of argv and to the working folder
 //     (see pathsReason): a match, a folder named or inside a denied folder, a
-//     folder that holds one, a word that cannot be placed, a ".." part, and a
-//     folder above the workspace are all denials.
+//     folder that holds one, a word that cannot be placed, a ".." part, an
+//     absolute word or part that no workspace root places (a folder above the
+//     workspace among them), and a word past the work limits are all denials.
 //
 // Then ForCommandIn decides over the file's allow entries and the deny entries:
 // a deny entry, a shell or runner, a command that cannot be split and any
@@ -641,35 +738,71 @@ func reachesBelow(pattern, name string) (reach, valid bool) {
 	if validateGlob(pattern) != "" {
 		return false, false
 	}
-	return belowSegments(strings.Split(pattern, "/"), strings.Split(name, "/"), false), true
+	b := belowMatcher{pat: strings.Split(pattern, "/"), name: strings.Split(name, "/")}
+	return b.below(0, 0, false), true
 }
 
-// belowSegments is the recursive part of reachesBelow. anchored is true once a
-// segment of the pattern that is not only wildcard characters has matched a
-// segment of the name. When every segment of name is consumed, any segment still
-// left in pat can match something below it.
-func belowSegments(pat, name []string, anchored bool) bool {
-	if len(name) == 0 {
-		return anchored && len(pat) > 0
-	}
-	if len(pat) == 0 {
-		return false
-	}
-	if pat[0] == "**" {
-		// ** absorbs name[:i] but never the last segment of name.
-		for i := 0; i < len(name); i++ {
-			if belowSegments(pat[1:], name[i:], anchored) {
-				return true
-			}
-		}
-		return false
-	}
-	ok, err := path.Match(pat[0], name[0])
-	if err != nil {
-		return true // validated away already; a doubt denies
-	}
-	return ok && belowSegments(pat[1:], name[1:], anchored || strings.Trim(pat[0], "*") != "")
+// belowMatcher is the recursive part of reachesBelow, memoised on (pattern
+// position, name position, anchored), so one call costs at most the number of
+// those states times the name's length at a `**`, not one try per way of
+// splitting the name between up to three `**` segments.
+type belowMatcher struct {
+	pat, name []string
+	memo      map[[3]int]bool
 }
+
+// below reports whether pat[p:] can match a path strictly below name[n:].
+// anchored is true once a segment of the pattern that is not only wildcard
+// characters has matched a segment of the name. When every segment of name is
+// consumed, any segment still left in pat can match something below it.
+func (b *belowMatcher) below(p, n int, anchored bool) bool {
+	if n == len(b.name) {
+		return anchored && p < len(b.pat)
+	}
+	if p == len(b.pat) {
+		return false
+	}
+	key := [3]int{p, n, 0}
+	if anchored {
+		key[2] = 1
+	}
+	if got, seen := b.memo[key]; seen {
+		return got
+	}
+	var res bool
+	if b.pat[p] == "**" {
+		// ** absorbs name[n:i] but never the last segment of name.
+		for i := n; i < len(b.name) && !res; i++ {
+			res = b.below(p+1, i, anchored)
+		}
+	} else if ok, err := path.Match(b.pat[p], b.name[n]); err != nil {
+		res = true // validated away already; a doubt denies
+	} else {
+		res = ok && b.below(p+1, n+1, anchored || strings.Trim(b.pat[p], "*") != "")
+	}
+	if b.memo == nil {
+		b.memo = make(map[[3]int]bool)
+	}
+	b.memo[key] = res
+	return res
+}
+
+// Work limits of paths_deny for one command (design section 2.6). A word, a
+// candidate or a command past one of them is denied, never checked in part, so
+// the work of one decision is bounded whatever the agent writes.
+const (
+	// pathsWordMaxBytes is the longest argv element or working folder read.
+	pathsWordMaxBytes = 4096
+	// pathsWordMaxSeparators is the most `=`, `:` and `@` one element may hold,
+	// which bounds its parts (wordParts) at twice that plus two.
+	pathsWordMaxSeparators = 31
+	// pathsMaxSegments is the most segments one candidate may have. It bounds
+	// each glob test: matchGlob and the reach test try splits of the candidate
+	// at each `**` (at most three, validateGlob).
+	pathsMaxSegments = 64
+	// pathsMaxTests is the most candidate-and-glob tests one command may need.
+	pathsMaxTests = 1 << 18
+)
 
 // pathsReason applies paths_deny to the working folder and to every element of
 // argv, and returns the reason of the first denial, or "" when none. With no
@@ -678,13 +811,31 @@ func (d *FileDecider) pathsReason(cwd string, argv []string) string {
 	if len(d.globs) == 0 {
 		return ""
 	}
-	if reason := d.folderReason(cwd); reason != "" {
+	var tests int // candidate-and-glob tests so far, against pathsMaxTests
+	if reason := d.folderReason(cwd, &tests); reason != "" {
 		return reason
 	}
 	for _, w := range argv {
-		if reason := d.wordReason(cwd, w); reason != "" {
+		if reason := d.wordReason(cwd, w, &tests); reason != "" {
 			return reason
 		}
+	}
+	return ""
+}
+
+// candidateReason applies the globs to one candidate c of the word or folder
+// that label names, and returns the reason of a denial, or "". A candidate
+// past pathsMaxSegments, or a command past pathsMaxTests, is denied.
+func (d *FileDecider) candidateReason(label, c string, skipHolds bool, tests *int) string {
+	if strings.Count(c, "/")+1 > pathsMaxSegments {
+		return fmt.Sprintf("%s has a path of more than %d segments, which paths_deny does not read", label, pathsMaxSegments)
+	}
+	*tests += len(d.globs)
+	if *tests > pathsMaxTests {
+		return fmt.Sprintf("the command needs more than %d path tests, which paths_deny does not make", pathsMaxTests)
+	}
+	if g, hit := d.denied(c, skipHolds); hit {
+		return fmt.Sprintf("%s matches paths_deny %s", label, quoteText(g))
 	}
 	return ""
 }
@@ -695,21 +846,25 @@ func (d *FileDecider) pathsReason(cwd string, argv []string) string {
 // working folder is the root, and every command would be denied whenever a glob
 // has a folder root. A link to the root is not the root as given, so test 3
 // applies to its resolved spelling `.`.
-func (d *FileDecider) folderReason(cwd string) string {
+func (d *FileDecider) folderReason(cwd string, tests *int) string {
+	label := "working folder " + quoteText(cwd)
+	if len(cwd) > pathsWordMaxBytes {
+		return fmt.Sprintf("%s is longer than %d bytes, which paths_deny does not read", label, pathsWordMaxBytes)
+	}
 	if hasDotDotPart(cwd) {
-		return fmt.Sprintf("working folder %s has a \"..\" part, which paths_deny cannot place", quoteText(cwd))
+		return label + " has a \"..\" part, which paths_deny cannot place"
 	}
 	atRoot := cwd == "" || cwd == "."
 	rels := []string{"."}
 	if !atRoot {
 		var ok bool
 		if rels, ok = d.candidates("", cwd); !ok {
-			return fmt.Sprintf("working folder %s cannot be placed", quoteText(cwd))
+			return label + " cannot be placed"
 		}
 	}
 	for _, c := range rels {
-		if g, hit := d.denied(c, atRoot); hit {
-			return fmt.Sprintf("working folder %s matches paths_deny %s", quoteText(cwd), quoteText(g))
+		if reason := d.candidateReason(label, c, atRoot, tests); reason != "" {
+			return reason
 		}
 	}
 	return ""
@@ -718,39 +873,101 @@ func (d *FileDecider) folderReason(cwd string) string {
 // wordReason applies paths_deny to one argv element. Every part of the word is
 // a candidate (wordParts), in every spelling, and the first failure denies:
 //
+//   - a word past pathsWordMaxBytes or pathsWordMaxSeparators;
 //   - a ".." component in the word or any part (Resolve and path.Clean cut a
 //     ".." as text before the disk is walked, so `alias/../key` would read as
 //     `key` while the program follows `alias` first);
-//   - an absolute part that is a proper ancestor of a workspace root, the
-//     filesystem root included (`-C/abs/parent`, `--directory=/abs/parent`):
-//     such a folder holds the workspace and so every denied folder in it, and it
-//     is never a candidate otherwise, because it lies outside the root;
+//   - an absolute part that no workspace root places (absoluteReason): a
+//     folder above the workspace, the filesystem root included
+//     (`-C/abs/parent`), and every other absolute path, since text cannot prove
+//     one lies outside the workspace;
 //   - a part that cannot be placed (candidates);
-//   - a candidate that a glob denies (denyGlob.hits).
-func (d *FileDecider) wordReason(cwd, w string) string {
+//   - a candidate that a glob denies (denyGlob.hits), or one past the limits
+//     of candidateReason.
+func (d *FileDecider) wordReason(cwd, w string, tests *int) string {
+	label := quoteText(w)
+	if len(w) > pathsWordMaxBytes {
+		return fmt.Sprintf("%s is longer than %d bytes, which paths_deny does not read", label, pathsWordMaxBytes)
+	}
+	if strings.Count(w, "=")+strings.Count(w, ":")+strings.Count(w, "@") > pathsWordMaxSeparators {
+		return fmt.Sprintf(`%s holds more than %d of "=", ":" and "@", which paths_deny does not read`, label, pathsWordMaxSeparators)
+	}
 	parts := wordParts(w)
 	for _, p := range parts {
 		if hasDotDotPart(p) {
-			return fmt.Sprintf("%s has a \"..\" part, which paths_deny cannot place", quoteText(w))
+			return label + " has a \"..\" part, which paths_deny cannot place"
 		}
 	}
 	for _, p := range parts {
-		if d.aboveRoot(p) {
-			return fmt.Sprintf("%s is a folder above the workspace, which paths_deny cannot guard", quoteText(w))
+		if reason := d.absoluteReason(label, p); reason != "" {
+			return reason
 		}
 	}
 	for _, p := range parts {
 		rels, ok := d.candidates(cwd, p)
 		if !ok {
-			return fmt.Sprintf("%s cannot be placed", quoteText(w))
+			return label + " cannot be placed"
 		}
 		for _, c := range rels {
-			if g, hit := d.denied(c, false); hit {
-				return fmt.Sprintf("%s matches paths_deny %s", quoteText(w), quoteText(g))
+			if reason := d.candidateReason(label, c, false, tests); reason != "" {
+				return reason
 			}
 		}
 	}
 	return ""
+}
+
+// absoluteReason returns why the absolute part p of the word that label names
+// is denied, or "" when p is relative or a workspace root places it (placeAbs).
+// An absolute part that no root places is denied: with no absolute root known,
+// when it is a folder above a root (it holds the workspace, and so every denied
+// folder in it), and otherwise because it lies outside the workspace by its
+// text only. Text cannot prove that: a firmlink (/System/Volumes/Data/...), a
+// link anywhere above the root, or another spelling the comparison does not key
+// can name the workspace from outside it. Step B's Spellings never sees such a
+// part, so it cannot widen this.
+func (d *FileDecider) absoluteReason(label, p string) string {
+	if !filepath.IsAbs(p) {
+		return ""
+	}
+	if len(d.roots) == 0 {
+		return label + " is an absolute path and no workspace root is known, so paths_deny cannot place it"
+	}
+	rels, above := d.placeAbs(p)
+	switch {
+	case above:
+		return label + " is a folder above the workspace, which paths_deny cannot guard"
+	case len(rels) == 0:
+		return label + " is an absolute path outside the workspace, which paths_deny cannot place"
+	}
+	return ""
+}
+
+// placeAbs places the absolute path abs against every workspace root. After
+// filepath.Clean (which removes a doubled slash, a "." segment and a trailing
+// slash), abs is under a root when its leading segments equal the root's,
+// compared through pathkey.Key, so a case or Unicode-normalisation spelling of
+// the root is placed too. rels holds, per root that places abs, the remaining
+// segments as written ("." for the root itself). above is true when abs is a
+// proper ancestor of a root by the same comparison, the filesystem root
+// included.
+func (d *FileDecider) placeAbs(abs string) (rels []string, above bool) {
+	segs, keys := keyedSegments(filepath.Clean(abs))
+	for _, r := range d.roots {
+		switch {
+		case len(keys) >= len(r.keys) && slices.Equal(keys[:len(r.keys)], r.keys):
+			rel := "."
+			if rest := segs[len(r.keys):]; len(rest) > 0 {
+				rel = strings.Join(rest, "/")
+			}
+			if !slices.Contains(rels, rel) {
+				rels = append(rels, rel)
+			}
+		case len(keys) < len(r.keys) && slices.Equal(keys, r.keys[:len(keys)]):
+			above = true
+		}
+	}
+	return rels, above
 }
 
 // denied returns the first paths_deny glob that candidate c hits.
@@ -822,13 +1039,18 @@ func stripFlagPrefix(s string) string {
 }
 
 // candidates returns the workspace-relative spellings of one part of a word, all
-// of which are tried: the cleaned part, the same joined to cwd when cwd is not
-// the root (a program reads a relative word from where it runs), the part under
-// each workspace root for an absolute part, and what FileEnv.Spellings resolves.
-// ok is false when the part cannot be placed: Spellings says so, or Spellings is
-// nil and the part looks like a path. No candidate is ever empty: an empty
-// resolved spelling is the root `.`.
+// of which are tried: for a relative part, the cleaned part and the same joined
+// to cwd when cwd is not the root (a program reads a relative word from where it
+// runs); for an absolute part, its remainder under each root that places it
+// (placeAbs); and, for either, what FileEnv.Spellings resolves. Spellings gets
+// the relative part with cwd, or each placed remainder with cwd "", and never an
+// absolute word. ok is false when the part cannot be placed: an absolute part no
+// root places, Spellings says so, Spellings is nil and the part looks like a
+// path, or a spelling leads out of the root (absolute, or ".." after cleaning),
+// which only a Spellings that breaks its contract returns. No candidate is ever
+// empty: an empty resolved spelling is the root `.`.
 func (d *FileDecider) candidates(cwd, part string) (rels []string, ok bool) {
+	escaped := false
 	add := func(rel string) {
 		rel = filepath.ToSlash(rel)
 		if rel == "" {
@@ -836,17 +1058,22 @@ func (d *FileDecider) candidates(cwd, part string) (rels []string, ok bool) {
 		}
 		rel = path.Clean(rel)
 		if rel == ".." || strings.HasPrefix(rel, "../") || strings.HasPrefix(rel, "/") {
-			return // outside the workspace: names nothing in it
+			escaped = true // leads out of the root: denied, never dropped
+			return
 		}
 		if !slices.Contains(rels, rel) {
 			rels = append(rels, rel)
 		}
 	}
+	spellCwd, words := cwd, []string{part}
 	if filepath.IsAbs(part) {
-		for _, root := range d.roots {
-			if rel, under := relUnder(root, part); under {
-				add(rel)
-			}
+		placed, _ := d.placeAbs(part)
+		if len(placed) == 0 {
+			return nil, false
+		}
+		spellCwd, words = "", placed
+		for _, r := range placed {
+			add(r)
 		}
 	} else {
 		add(path.Clean(part))
@@ -858,44 +1085,21 @@ func (d *FileDecider) candidates(cwd, part string) (rels []string, ok bool) {
 		if looksLikePath(part) {
 			return nil, false
 		}
-		return rels, true
+		return rels, !escaped
 	}
-	resolved, placed := d.spell(cwd, part)
-	if !placed {
+	for _, w := range words {
+		resolved, placed := d.spell(spellCwd, w)
+		if !placed {
+			return nil, false
+		}
+		for _, r := range resolved {
+			add(r)
+		}
+	}
+	if escaped {
 		return nil, false
 	}
-	for _, r := range resolved {
-		add(r)
-	}
 	return rels, true
-}
-
-// relUnder returns abs relative to root, slash-separated, when abs is root or
-// lies under it.
-func relUnder(root, abs string) (string, bool) {
-	r, err := filepath.Rel(root, filepath.Clean(abs))
-	if err != nil || r == ".." || strings.HasPrefix(r, ".."+string(filepath.Separator)) {
-		return "", false
-	}
-	return filepath.ToSlash(r), true
-}
-
-// aboveRoot reports whether part is an absolute path that is a proper ancestor
-// of a workspace root, the filesystem root included.
-func (d *FileDecider) aboveRoot(part string) bool {
-	if !filepath.IsAbs(part) {
-		return false
-	}
-	p := filepath.Clean(part)
-	for _, root := range d.roots {
-		if root == p {
-			continue
-		}
-		if _, under := relUnder(p, root); under {
-			return true
-		}
-	}
-	return false
 }
 
 // ── Code-Running Forms ──────────────────────────────────────────────────────
@@ -907,36 +1111,52 @@ func (d *FileDecider) aboveRoot(part string) bool {
 //
 //   - any program: `-exec`, `-execdir`, `-ok`, `-okdir`, `-vettool` and `-toolexec`
 //     after one or two dashes, as the element or as a prefix of it (so
-//     `--exec-path` is a false denial on the safe side); and `--exec`,
-//     `--extcmd`, `--to-command`, `--use-compress-program`, `--checkpoint-action`,
-//     `--rsh`, `--open-files-in-pager` and `--config-env`, as the element or as
-//     `=value`;
+//     `--exec-path` is a false denial on the safe side); and the long options
+//     of codeRunningForms.long, as the element, as `=value`, or abbreviated:
+//     git and GNU tar accept any unambiguous prefix of a long option, so an
+//     element `--name` or `--name=value` whose name is a prefix of one of them
+//     is denied (`--exe`, `--extc`, `--to-comm`, `--use-compress`,
+//     `--checkpoint-act`, `--open-files`; also `--check`, `--config`, `--info`
+//     and `--to`, false denials on the safe side);
 //   - git: a single-dash cluster holding `x` with `rebase` or `difftool` among
-//     the elements, one holding `O` with `grep`, the element `-c`, and the
-//     adjacent words `submodule foreach` and `bisect run`;
-//   - tar: a single-dash cluster holding `I`, and the first argument read as a
-//     cluster, since tar takes its options without a dash;
+//     the elements, one holding `O` with `grep`, one holding `u` with `clone`
+//     or `ls-remote`, the element `-c` and a glued `-c<name>=<value>`, the
+//     element `config` (it can arm a program for later runs:
+//     `core.fsmonitor`, `core.sshCommand`, `alias.x=!cmd`), and the adjacent
+//     words `submodule foreach` and `bisect run`;
+//   - tar: a single-dash cluster holding `I` or `F`, and the first argument read
+//     as a cluster, since tar takes its options without a dash;
 //   - rsync: a single-dash cluster holding `e`;
-//   - go: the elements `run`, `generate` and `tool`.
+//   - go: the elements `run`, `generate` and `tool`, and `env` with `-w` or
+//     `-u` (it writes the go env file, which arms later runs:
+//     `GOFLAGS=-toolexec=x`).
 //
 // A program is found as splitArgv finds it: the first element of each segment,
 // by its base name. No list is complete and this one is not a sandbox. It does not
 // cover `sed`'s `e` command, `awk`'s `system()`, an interpreter's one-liner,
-// `make`, or a package manager's scripts: an entry that allows such a program is
-// as open as one for a shell.
+// `make`, a package manager's scripts, or a program that is armed by a file it
+// reads (a repository's own configuration): an entry that allows such a program
+// is as open as one for a shell.
 //
 // The table below holds the forms that apply to any program; the forms tied to
 // one program are in segmentRunsProgram.
 var codeRunningForms = struct {
 	// prefixes are the flag names matched after one or two dashes, by prefix.
 	prefixes []string
-	// long are the flags matched as the whole element or as the flag and "=value".
+	// long are the long options matched as the whole element, as the option and
+	// "=value", or by any prefix of the option's name (see runsProgramFlag).
 	long []string
 }{
 	prefixes: []string{"exec", "execdir", "ok", "okdir", "vettool", "toolexec"},
 	long: []string{
-		"--exec", "--extcmd", "--to-command", "--use-compress-program",
-		"--checkpoint-action", "--rsh", "--open-files-in-pager", "--config-env",
+		// git
+		"--exec", "--extcmd", "--open-files-in-pager", "--config-env",
+		"--upload-pack", "--receive-pack",
+		// tar
+		"--to-command", "--use-compress-program", "--checkpoint-action",
+		"--info-script", "--new-volume-script", "--rsh-command", "--rmt-command",
+		// rsync
+		"--rsh",
 	},
 }
 
@@ -973,8 +1193,15 @@ func segmentRunsProgram(seg []string) (form string, hit bool) {
 
 	switch shellKey(filepath.Base(seg[0])) {
 	case "git":
-		if has("-c") {
-			return "-c", true
+		for _, e := range args {
+			// -c alone takes the next element; a glued -c<name>=<value> is
+			// denied too, whether or not this git accepts it.
+			if e == "-c" || (strings.HasPrefix(e, "-c") && strings.Contains(e, "=")) {
+				return e, true
+			}
+		}
+		if has("config") {
+			return "config", true
 		}
 		if has("rebase") || has("difftool") {
 			if e, ok := firstWithShortFlag(args, 'x'); ok {
@@ -986,17 +1213,24 @@ func segmentRunsProgram(seg []string) (form string, hit bool) {
 				return e, true
 			}
 		}
+		if has("clone") || has("ls-remote") {
+			if e, ok := firstWithShortFlag(args, 'u'); ok {
+				return e, true
+			}
+		}
 		for i := 0; i+1 < len(args); i++ {
 			if (args[i] == "submodule" && args[i+1] == "foreach") || (args[i] == "bisect" && args[i+1] == "run") {
 				return args[i] + " " + args[i+1], true
 			}
 		}
 	case "tar":
-		if e, ok := firstWithShortFlag(args, 'I'); ok {
-			return e, true
+		for _, letter := range []rune{'I', 'F'} {
+			if e, ok := firstWithShortFlag(args, letter); ok {
+				return e, true
+			}
 		}
 		// The first argument is read as a cluster even without a dash.
-		if len(args) > 0 && !strings.HasPrefix(args[0], "--") && strings.ContainsRune(args[0], 'I') {
+		if len(args) > 0 && !strings.HasPrefix(args[0], "--") && strings.ContainsAny(args[0], "IF") {
 			return args[0], true
 		}
 	case "rsync":
@@ -1009,12 +1243,23 @@ func segmentRunsProgram(seg []string) (form string, hit bool) {
 				return e, true
 			}
 		}
+		if has("env") {
+			// The flag package reads -w and --w alike.
+			for _, e := range args {
+				if e == "-w" || e == "--w" || e == "-u" || e == "--u" {
+					return "env " + e, true
+				}
+			}
+		}
 	}
 	return "", false
 }
 
 // runsProgramFlag reports whether one element is a code-running form that
-// applies to any program.
+// applies to any program. A double-dash element is matched against the long
+// list by prefix: its name (the text after "--" and before any "=") denies
+// when it is not empty and some long option starts with it, because git and GNU
+// tar take any unambiguous abbreviation of a long option.
 func runsProgramFlag(e string) bool {
 	if rest, ok := strings.CutPrefix(e, "-"); ok {
 		rest = strings.TrimPrefix(rest, "-")
@@ -1024,9 +1269,14 @@ func runsProgramFlag(e string) bool {
 			}
 		}
 	}
-	for _, f := range codeRunningForms.long {
-		if e == f || strings.HasPrefix(e, f+"=") {
-			return true
+	if rest, ok := strings.CutPrefix(e, "--"); ok {
+		name, _, _ := strings.Cut(rest, "=")
+		if name != "" {
+			for _, f := range codeRunningForms.long {
+				if strings.HasPrefix(f, "--"+name) {
+					return true
+				}
+			}
 		}
 	}
 	return false
