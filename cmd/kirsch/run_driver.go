@@ -151,7 +151,13 @@ type driveConfig struct {
 	// EndSession runs, and the session store is still open, so the hook's record
 	// can reach the session file. The exit code, not the session_ended status, is
 	// the authoritative result of a run.
-	EndSession func(ctx context.Context, reason string)
+	//
+	// It returns true when a session_end hook with on_error = "block" failed (or
+	// could not be shown to have passed). A normal end then gives exit 4 instead of
+	// 0 or 1 (withEndBlock); every other code, a signal and an output failure
+	// included, is unchanged. The reason was chosen before the call, so the result
+	// cannot change it.
+	EndSession func(ctx context.Context, reason string) (blocked bool)
 
 	// WaitBound and CloseBound bound WaitTurns and CloseFrontend after a signal,
 	// NormalCloseBound bounds CloseFrontend at a normal end, and BarrierBound
@@ -215,6 +221,15 @@ func signalExitCode(s os.Signal) int32 {
 // then the run's own result (exitCodeFor), where a clean run whose CloseFrontend
 // reported lost or unfinished lines is 1, never 0. A normal end whose barrier did
 // not arrive within BarrierBound is 1.
+//
+// The run's own result also covers the hook forms (m85-d9, D13, H4). A start error
+// is 4 for a block failure of a session_start hook and 1 for any other (a lock or
+// session error, a hook failure the root's cancel caused). A run that entered
+// read-only state (a `block` patch_applied or command_finished hook failed) is 4
+// over 0 and 1. A failed `block` session_end hook gives 4 over 0 and 1 at a normal
+// end (withEndBlock). In each case 5, 3 and 2 win over 4, and a signal and an
+// output failure win over all of them, so the interrupted path ignores the
+// session_end result.
 //
 // Each shutdown step gets a context of its own (WaitTurns, EndSession,
 // CloseFrontend), made when the step starts and never reused. CloseFrontend runs
@@ -324,7 +339,7 @@ func drive(c driveConfig) driveResult {
 	// exit 4 (D13), not 1, and before any model call.
 	blocked := false
 	if startErr != nil {
-		_, _ = fmt.Fprintf(c.Stderr, "kirsch run: %v\n", startErr)
+		sent := false
 		if start.FromHook {
 			// One error line before session_ended: the stream says why the run
 			// stopped. Only RunSessionStart's own failures get one (lock and session
@@ -334,7 +349,14 @@ func drive(c driveConfig) driveResult {
 			if errors.As(startErr, &sb) {
 				kind, blocked = "hook_blocked", true
 			}
-			c.sendEvent(event.Error{Kind: kind, Message: startErr.Error()})
+			sent = c.sendEvent(event.Error{Kind: kind, Message: startErr.Error()})
+		}
+		// A plain run's progress writer already says an error event on stderr
+		// ("kirsch: error (<kind>): <message>"), so the driver adds its own line only
+		// when that one will not appear: --json (no progress writer), an error with no
+		// event, or an event that was refused.
+		if !sent || c.Obs.progress == nil {
+			_, _ = fmt.Fprintf(c.Stderr, "kirsch run: %v\n", startErr)
 		}
 	}
 
@@ -417,6 +439,10 @@ func (c driveConfig) outcome() runOutcome {
 // blocked is true when startErr is a block failure of a session_start hook: the
 // code is then 4, not 1, and so the reason EndSession gets is "exit" (the session
 // is unadmitted, so no hook receives it either way).
+//
+// A failed `block` session_end hook (the EndSession seam returns true) turns a 0 or
+// a 1 into 4 (withEndBlock), in the status written to session_ended and in the
+// final code. The reason is chosen before the call and is not changed by it.
 func (c driveConfig) endNormally(stopCtx, hurryCtx context.Context, closeApp func(), closeErr *error, startErr error, submitted, blocked bool) driveResult {
 	out := c.outcome()
 	code := exitCodeFor(out, c.CapUSD)
@@ -427,7 +453,8 @@ func (c driveConfig) endNormally(stopCtx, hurryCtx context.Context, closeApp fun
 	if code == exitProvider || code == exitFailure {
 		reason = "error"
 	}
-	c.endSession(hurryCtx, reason)
+	endBlocked := c.endSession(hurryCtx, reason)
+	code = withEndBlock(code, endBlocked)
 	turns := 0
 	if submitted {
 		turns = out.turnsRan()
@@ -446,7 +473,18 @@ func (c driveConfig) endNormally(stopCtx, hurryCtx context.Context, closeApp fun
 	if startErr != nil {
 		final = startErrCode(blocked)
 	}
-	return driveResult{Code: final}
+	return driveResult{Code: withEndBlock(final, endBlocked)}
+}
+
+// withEndBlock applies a failed `block` session_end hook to the run's own code:
+// 4 replaces 0 and 1 (H4, D13: exit 1 is in neither precedence list, so 4 beats it
+// as it does for a denial). 2, 3, 5, 130, 129 and 143 are unchanged, and 4 stays 4.
+// Nothing changes when blocked is false.
+func withEndBlock(code int, blocked bool) int {
+	if blocked && (code == exitDone || code == exitFailure) {
+		return exitDenied
+	}
+	return code
 }
 
 // endInterrupted is the end of a run a signal or an output failure cut short:
@@ -458,6 +496,11 @@ func (c driveConfig) endNormally(stopCtx, hurryCtx context.Context, closeApp fun
 // startCut is true when the signal or output failure cut a session_start hook
 // short (see startSession): the run then ends without EndSession, as the TUI's
 // start does, and everything else runs as before.
+//
+// A failed `block` session_end hook (the seam's result) changes nothing here: a
+// signal gives 130 (143, 129) and an output failure 1, both ahead of 4 (D13), so the
+// code and status stay what the interruption chose. The hook's notice is still
+// written, because the host sends it while EndSession runs.
 func (c driveConfig) endInterrupted(hurryCtx context.Context, closeApp func(), closeErr *error, signalled, submitted, startCut bool) driveResult {
 	c.App.CancelTurn()
 
@@ -477,7 +520,7 @@ func (c driveConfig) endInterrupted(hurryCtx context.Context, closeApp func(), c
 		reason, status, code = "error", statusError, exitFailure
 	}
 	if !startCut {
-		c.endSession(hurryCtx, reason)
+		_ = c.endSession(hurryCtx, reason) // 130 and an output failure outrank a block result
 	}
 	turns := 0
 	if submitted {
@@ -552,6 +595,11 @@ type startResult struct {
 // (main.go startSessionHooks). It waits for the cut hook's record, then returns
 // before StartSession, Announce and Submit. With no start hook a signal is not a
 // cut: it takes the interrupted path that ends with session_end, as before.
+//
+// A root that was cancelled while a start hook was configured is a plain start
+// error (exit 1, kind session_start), checked after the cut rule and before the
+// error's type, so a `block` hook the root killed does not exit 4 and a `warn` hook
+// it killed does not go on to Submit (review 5a W1).
 func (c driveConfig) startSession(stopCtx context.Context) startResult {
 	if err := c.App.AcquireLock(); err != nil {
 		return startResult{Err: err}
@@ -561,7 +609,8 @@ func (c driveConfig) startSession(stopCtx context.Context) startResult {
 	}
 	if !c.Shadow {
 		hasStart := c.App.HasSessionStartHook()
-		hookCtx, cancel := context.WithCancel(c.App.RootContext())
+		root := c.App.RootContext()
+		hookCtx, cancel := context.WithCancel(root)
 		defer cancel()
 		defer context.AfterFunc(stopCtx, cancel)()
 		err := c.App.RunSessionStart(hookCtx, nil)
@@ -570,6 +619,21 @@ func (c driveConfig) startSession(stopCtx context.Context) startResult {
 			// a record still being posted.
 			c.App.WaitHookRuns(app.HookKillGrace)
 			return startResult{Cut: true}
+		}
+		if hasStart && root.Err() != nil {
+			// The root was cancelled while the hooks ran (not a signal: stopCtx is
+			// alive). Whatever the hook's on_error, that is a failed start and not a
+			// hook's refusal: a `block` hook the root killed is reported as a block
+			// failure by the host, and a `warn` hook as no failure at all, so the
+			// error is rebuilt as a plain one. Without this a cut `block` hook would
+			// exit 4, and a cut `warn` hook would go on to Submit under a cancelled
+			// root. The TUI separates the two the same way (startSessionHooks).
+			if err != nil {
+				err = errors.New(err.Error()) // drops the *SessionStartBlockedError type
+			} else {
+				err = errors.New("session_start: the session was cancelled before the hooks finished")
+			}
+			return startResult{Err: err, FromHook: true}
 		}
 		if err != nil {
 			return startResult{Err: err, FromHook: true}
@@ -591,21 +655,25 @@ func (c driveConfig) proposed() int {
 	return c.App.ProposedCount()
 }
 
-// endSession calls the EndSession seam when it is set, and does nothing when it
-// is not. See driveConfig.EndSession.
-func (c driveConfig) endSession(ctx context.Context, reason string) {
+// endSession calls the EndSession seam when it is set, and does nothing, returning
+// false, when it is not. The result is true when a `block` session_end hook failed.
+// See driveConfig.EndSession.
+func (c driveConfig) endSession(ctx context.Context, reason string) (blocked bool) {
 	if c.EndSession != nil {
-		c.EndSession(ctx, reason)
+		return c.EndSession(ctx, reason)
 	}
+	return false
 }
 
-// sendEvent queues an event the driver owns. A refusal is reported on stderr and
-// otherwise ignored: the run's exit code does not depend on a driver line, and
-// CloseFrontend reports what the stream lost.
-func (c driveConfig) sendEvent(msg any) {
+// sendEvent queues an event the driver owns and reports whether it was queued. A
+// refusal is reported on stderr and otherwise ignored: the run's exit code does not
+// depend on a driver line, and CloseFrontend reports what the stream lost.
+func (c driveConfig) sendEvent(msg any) bool {
 	if err := c.App.SendEvent(msg); err != nil {
 		_, _ = fmt.Fprintf(c.Stderr, "kirsch run: %T not sent: %v\n", msg, err)
+		return false
 	}
+	return true
 }
 
 // endSessionApp is the part of *app.App headlessEndSession calls. It is an
@@ -615,6 +683,13 @@ type endSessionApp interface {
 	EndBound() time.Duration
 	CancelRoot()
 	WaitHookRuns(bound time.Duration) bool
+	// EndBlockFailure is the first `block` failure EndSession recorded, nil for none.
+	// The seam reads it only after EndSession has returned.
+	EndBlockFailure() *app.EndBlockError
+	// HasBlockSessionEndHook reports, from configuration alone, whether a `block`
+	// session_end hook exists. The seam reads it when the bound ran out and
+	// EndSession may still be running, so a late store cannot change the answer.
+	HasBlockSessionEndHook() bool
 }
 
 // headlessEndSession returns the function `kirsch run` gives driveConfig.EndSession
@@ -654,8 +729,23 @@ type endSessionApp interface {
 // EndSession's returned warning lines are dropped on purpose: the frontend already
 // delivered each as a `notice` line, and printing them too would make two lines for
 // one hook run (D7). Only the TUI path, whose program has stopped, prints them.
-func headlessEndSession(a endSessionApp) func(ctx context.Context, reason string) {
-	return func(ctx context.Context, reason string) {
+//
+// The result says whether a `block` session_end hook failed, which drive turns into
+// exit 4 at a normal end (withEndBlock; D13, H4). It is read two ways, so that it
+// never depends on timing:
+//   - EndSession returned (also inside the second signal's grace): the result is
+//     App.EndBlockFailure() != nil. The host keeps a `block` failure that a signal cut
+//     short too, which is the fail-closed reading; drive gives the signal's code
+//     precedence.
+//   - A bound ran out: EndSession may still be blocked on opMu or killing a hook, so
+//     EndBlockFailure is never read (a read could precede a store of the call still
+//     running). The result is App.HasBlockSessionEndHook(), a fact from the
+//     configuration: a `block` hook that was cut or never started counts.
+//
+// This is the headless frontend's reading only. The TUI's exit (main.go endOnExit
+// and run's tail) reads EndBlockFailure itself and is not changed by it.
+func headlessEndSession(a endSessionApp) func(ctx context.Context, reason string) bool {
+	return func(ctx context.Context, reason string) bool {
 		// endCtx is what EndSession runs the hook under; the seam cancels it when it
 		// gives up, and on return, which is harmless after a normal one.
 		endCtx, cancelEnd := context.WithCancel(ctx)
@@ -669,20 +759,21 @@ func headlessEndSession(a endSessionApp) func(ctx context.Context, reason string
 		defer bound.Stop()
 		select {
 		case <-done:
-			return
+			return a.EndBlockFailure() != nil
 		case <-bound.C:
 		case <-ctx.Done():
 			grace := time.NewTimer(app.HookKillGrace)
 			defer grace.Stop()
 			select {
 			case <-done:
-				return
+				return a.EndBlockFailure() != nil
 			case <-grace.C:
 			}
 		}
 		cancelEnd() // kill a running hook, refuse to start one: before the root cancel
 		a.CancelRoot()
 		a.WaitHookRuns(app.HookKillGrace)
+		return a.HasBlockSessionEndHook()
 	}
 }
 

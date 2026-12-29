@@ -10,8 +10,10 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,6 +24,13 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/djm56/kirsch/internal/app"
+	"github.com/djm56/kirsch/internal/config"
+	"github.com/djm56/kirsch/internal/jsonfe"
+	"github.com/djm56/kirsch/internal/model"
+	"github.com/djm56/kirsch/internal/telemetry"
+	"github.com/djm56/kirsch/internal/workspace"
 )
 
 // hookCfg is one [[hooks]] table: its name, event, script path, the folder the
@@ -175,8 +184,27 @@ func TestRunSessionStartBlockExits4NoModelCall(t *testing.T) {
 		t.Errorf("index.json changed across a blocked start:\n before %s\n after  %s", before, after)
 	}
 
+	// The same blocked run in plain mode (no --json): the error reaches stderr once,
+	// from the progress line of the error event, not twice (review 5a S2). The --json
+	// run above has no progress writer, so the driver's own line is its one.
+	if n := strings.Count(res.stderr, `session_start hook "gate" failed`); n != 1 {
+		t.Errorf("--json run: stderr holds the start error %d times, want once:\n%s", n, res.stderr)
+	}
+	var plainOut, plainErr bytes.Buffer
+	plainArgs := []string{"--workspace", e.repo, "do the task"}
+	if code := runCommand(plainArgs, strings.NewReader(""), &plainOut, &plainErr); code != exitDenied {
+		t.Fatalf("plain run: code = %d, want 4\nstderr:\n%s", code, plainErr.String())
+	}
+	if n := strings.Count(plainErr.String(), `session_start hook "gate" failed`); n != 1 {
+		t.Errorf("plain run: stderr holds the start error %d times, want once:\n%s", n, plainErr.String())
+	}
+	if !strings.Contains(plainErr.String(), "kirsch: error (hook_blocked): ") {
+		t.Errorf("plain run: stderr = %q, want the progress line of the error event", plainErr.String())
+	}
+
 	// Control: the same hook with on_error warn goes on. It also shows the lock was
-	// released by the blocked run: no "another Kirsch is running" warning.
+	// released by the blocked run: the lock warning is the only status warning a run
+	// can send for it, so there is no warning line at all in this run.
 	writeUserConfig(t, cfgHome, e.model.config(config("warn")))
 	ctl := e.run()
 	if ctl.code != exitDone {
@@ -188,8 +216,8 @@ func TestRunSessionStartBlockExits4NoModelCall(t *testing.T) {
 	if len(ctl.ofType("notice")) == 0 {
 		t.Error("warn control: no notice for the failed hook")
 	}
-	if strings.Contains(ctl.stdout, "another Kirsch is running") {
-		t.Error("the lock of the blocked run was not released")
+	if w := ctl.ofType("warning"); len(w) != 0 {
+		t.Errorf("warning lines = %+v, want none: the lock of the blocked run was not released", w)
 	}
 	if !exists(filepath.Join(dir, "end-marker")) {
 		t.Error("warn control: session_end did not run")
@@ -276,6 +304,10 @@ func TestRunSessionStartDenyReachesApprovalFile(t *testing.T) {
 	done := res.ofType("tool_completed")
 	if len(done) != 1 || done[0].Data["ok"] != false {
 		t.Errorf("tool_completed = %+v, want the one refused command to fail", done)
+	} else if msg := fmt.Sprint(done[0].Data["error_msg"], " ", done[0].Data["content"]); !strings.Contains(msg, "denied by policy") {
+		// The refusal names the policy: it is the deny entry that stopped the command,
+		// not some other failure of `ls -a` (review 5a S6).
+		t.Errorf("the refused result = %q, want it to name the policy (denied by policy)", msg)
 	}
 	if g := res.ofType("approval_granted"); len(g) != 0 {
 		t.Errorf("approval_granted lines = %d, want none", len(g))
@@ -335,9 +367,11 @@ func TestRunShadowRunsNoHook(t *testing.T) {
 }
 
 // TestRunNoHooksUnchanged (m85-d9 step A): with no [[hooks]] a scripted run writes
-// the same lines it did before this step: session_started, the model's lines and
-// session_ended, and no activity, context_added or error line. It is the control for
-// the other tests of this file.
+// the lines of a one-turn run: session_started, the model's lines and session_ended,
+// and no activity, context_added, error or read_only line. The expected list is the
+// one this tree's driver is known to write for such a run; it was not compared with
+// the output of the tree before m85-d9, so it pins the shape and does not prove that
+// nothing moved. It is the control for the other tests of this file.
 func TestRunNoHooksUnchanged(t *testing.T) {
 	e := newE2E(t, "")
 	res := e.run()
@@ -587,4 +621,611 @@ func TestRunSignalDuringSessionStartRunsNoSessionEnd(t *testing.T) {
 			t.Error("control: the model was not called")
 		}
 	})
+}
+
+// ---- Step B: read_only, session_end block, approval -------------------------------
+
+// failScript is a hook script that saves its stdin payload in $1/<name>, then fails
+// with exit 1 and a reason on stderr.
+func failScript(name string) string {
+	return "#!/bin/sh\ncat > \"$1/" + name + "\"\necho bad >&2\nexit 1\n"
+}
+
+// recordScript is a hook script that saves its stdin payload in $1/<name> and
+// succeeds.
+func recordScript(name string) string {
+	return "#!/bin/sh\ncat > \"$1/" + name + "\"\n"
+}
+
+// patchB is a second scripted apply_patch call. It edits the line patchA wrote, so it
+// applies only after patchA did, and a refusal of it is not a mismatch of the diff.
+func patchB() modelCall {
+	return modelCall{"apply_patch", map[string]any{
+		"diff":        "--- a/a.go\n+++ b/a.go\n@@ -1 +1 @@\n-package other\n+package third\n",
+		"description": "rename the package again",
+	}}
+}
+
+// readA is a scripted read_file call, a tool that still runs in read-only state.
+func readA() modelCall {
+	return modelCall{"read_file", map[string]any{"path": "a.go"}}
+}
+
+// toolResults returns the tool_completed lines of the tool called name, in order.
+func (r runResult) toolResults(name string) []runLine {
+	var out []runLine
+	for _, l := range r.ofType("tool_completed") {
+		if l.Data["name"] == name {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// readPayload reads the JSON payload a hook script saved at path.
+func readPayload(t *testing.T, path string) map[string]any {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("the hook saved no payload: %v", err)
+	}
+	var v map[string]any
+	if err := json.Unmarshal(b, &v); err != nil {
+		t.Fatalf("the payload %s is not JSON: %v", b, err)
+	}
+	return v
+}
+
+// checkReadOnlyRun asserts what a run shows for a `block` hook of event that failed
+// on the first tool call (readOnly true), or for the same hook set to warn (false).
+// The script of the model: a first turn that makes the hook fail, then one turn each
+// for apply_patch, run_command and read_file (one of the first two repeats the first
+// turn's tool). With read-only state: exactly one read_only line (source the hook,
+// event as given, active), a read_only line in the session file, the later
+// apply_patch and run_command refused with a result that names the hook, read_file
+// working, no approval_denied line (a refusal is not an approval event), and the run
+// complete with exit-4 status. Without it: none of that, and every call works.
+//
+// Each of the model's turns holds one call: the agent does not run the rest of a
+// message once one call failed ("not run: an earlier call in this message failed"),
+// so a refused call would hide the results of the calls behind it.
+func checkReadOnlyRun(t *testing.T, res runResult, storage, hookName, ev string, readOnly bool) {
+	t.Helper()
+	ro := res.ofType("read_only")
+	file := sessionLines(t, storage, "read_only")
+	if readOnly {
+		if len(ro) != 1 {
+			t.Fatalf("read_only lines = %d, want 1\n%s", len(ro), res.stdout)
+		}
+		d := ro[0].Data
+		if d["active"] != true || d["source"] != hookName || d["event"] != ev || d["reason"] == "" {
+			t.Errorf("read_only line = %+v, want active, source %s, event %s and a reason", d, hookName, ev)
+		}
+		if len(file) != 1 {
+			t.Errorf("the session file holds %d read_only lines, want 1", len(file))
+		}
+	} else if len(ro) != 0 || len(file) != 0 {
+		t.Errorf("read_only lines: stream %d, session file %d, want none", len(ro), len(file))
+	}
+	// The last call of each mutating tool is the second turn's: it is refused in
+	// read-only state and runs otherwise.
+	for _, name := range []string{"apply_patch", "run_command", "read_file"} {
+		calls := res.toolResults(name)
+		if len(calls) == 0 {
+			t.Fatalf("no %s call in the stream\n%s", name, res.stdout)
+		}
+		last := calls[len(calls)-1].Data
+		wantOK := !readOnly || name == "read_file"
+		if last["ok"] != wantOK {
+			t.Errorf("the last %s: ok = %v, want %v (%v)", name, last["ok"], wantOK, last["error_msg"])
+		}
+		if !wantOK {
+			msg := fmt.Sprint(last["error_msg"], " ", last["content"])
+			if !strings.Contains(msg, `hook "`+hookName+`"`) || !strings.Contains(msg, "read-only") {
+				t.Errorf("the refused %s says %q, want it to name hook %q and the read-only state", name, msg, hookName)
+			}
+		}
+	}
+	if d := res.ofType("approval_denied"); len(d) != 0 {
+		t.Errorf("approval_denied lines = %d, want none: a read-only refusal is not a denial", len(d))
+	}
+	wantStatus := "done"
+	if readOnly {
+		wantStatus = "denied"
+	}
+	types := res.lineTypeList()
+	if end := res.lines[len(res.lines)-1]; end.Type != "session_ended" || end.Data["status"] != wantStatus {
+		t.Errorf("last line = %+v, want session_ended %s", end, wantStatus)
+	}
+	if !slices.Contains(types, "turn_complete") {
+		t.Errorf("lines = %v, want the run to complete", types)
+	}
+}
+
+// TestRunBlockPatchHookEntersReadOnly (m85-d9 step B, row 39 clauses 6 and 7): a
+// `block` patch_applied hook that fails puts the run in read-only state: one
+// read_only line with the hook as source and patch_applied as event, the model's next
+// apply_patch and run_command refused with a result that names the hook, read_file
+// still working, no approval_denied line, a read_only line in the session file, and
+// exit 4 with the run complete. The control is the same hook with on_error warn: no
+// read_only line, the second patch applies, the command runs, exit 0. It fails if the
+// observer stops counting read-only (exit 0), or if the refusals count as denials.
+func TestRunBlockPatchHookEntersReadOnly(t *testing.T) {
+	for _, tc := range []struct {
+		name, onError string
+		code          int
+		readOnly      bool
+	}{{"block", "block", exitDenied, true}, {"warn (control)", "warn", exitDone, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, storage := hookDir(t), t.TempDir()
+			script := writeHookScript(t, dir, "p.sh", failScript("p.json"))
+			e := newE2E(t, storageConfig(storage)+hookCfg("gate", "patch_applied", script, dir, tc.onError),
+				modelTurn{calls: []modelCall{patchA()}},
+				modelTurn{calls: []modelCall{patchB()}},
+				modelTurn{calls: []modelCall{runCmd("ls")}},
+				modelTurn{calls: []modelCall{readA()}})
+			res := e.run("--approve", e.policyFile(allowLsAndPatches))
+			if res.code != tc.code {
+				t.Fatalf("code = %d, want %d\nstderr:\n%s\nstdout:\n%s", res.code, tc.code, res.stderr, res.stdout)
+			}
+			checkReadOnlyRun(t, res, storage, "gate", "patch_applied", tc.readOnly)
+		})
+	}
+}
+
+// TestRunBlockCommandFinishedEntersReadOnly (m85-d9 step B): the same for a `block`
+// command_finished hook that fails after an approved run_command: read-only state, the
+// second command and a patch refused, exit 4. The control is warn: exit 0 and every
+// call runs.
+func TestRunBlockCommandFinishedEntersReadOnly(t *testing.T) {
+	for _, tc := range []struct {
+		name, onError string
+		code          int
+		readOnly      bool
+	}{{"block", "block", exitDenied, true}, {"warn (control)", "warn", exitDone, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, storage := hookDir(t), t.TempDir()
+			script := writeHookScript(t, dir, "c.sh", failScript("c.json"))
+			e := newE2E(t, storageConfig(storage)+hookCfg("gate", "command_finished", script, dir, tc.onError),
+				modelTurn{calls: []modelCall{runCmd("ls")}},
+				modelTurn{calls: []modelCall{runCmd("ls")}},
+				modelTurn{calls: []modelCall{patchA()}},
+				modelTurn{calls: []modelCall{readA()}})
+			res := e.run("--approve", e.policyFile(allowLsAndPatches))
+			if res.code != tc.code {
+				t.Fatalf("code = %d, want %d\nstderr:\n%s\nstdout:\n%s", res.code, tc.code, res.stderr, res.stdout)
+			}
+			checkReadOnlyRun(t, res, storage, "gate", "command_finished", tc.readOnly)
+		})
+	}
+}
+
+// TestRunPatchApprovalValue (m85-d9 step B, D4, row 39 clause 14): with an approval
+// file that answers the patch and the command, the patch_applied and command_finished
+// hooks get "approval": "policy-file" in their payloads. The other fields are the
+// golden shape (the exact key set of each event, and the values the run fixes), which
+// is the control: a payload that gained or lost a field fails, and the test does not
+// pass by finding the one word in a wrong payload. The `decider` value is not
+// reachable in `kirsch run` (no other non-interactive decider), so it stays pinned by
+// the App tests TestReportApprovalOriginReadsTheDecisionItIsGiven and
+// TestHeadlessApprovalOriginIsTheAnswersNeverTheFrontends (internal/app/hooks_test.go).
+func TestRunPatchApprovalValue(t *testing.T) {
+	dir := hookDir(t)
+	patchHook := writeHookScript(t, dir, "p.sh", recordScript("patch.json"))
+	cmdHook := writeHookScript(t, dir, "c.sh", recordScript("cmd.json"))
+	e := newE2E(t, hookCfg("p", "patch_applied", patchHook, dir, "warn")+
+		hookCfg("c", "command_finished", cmdHook, dir, "warn"),
+		modelTurn{calls: []modelCall{patchA(), runCmd("ls")}})
+	res := e.run("--approve", e.policyFile(allowLsAndPatches))
+	if res.code != exitDone {
+		t.Fatalf("code = %d\nstderr:\n%s\nstdout:\n%s", res.code, res.stderr, res.stdout)
+	}
+	common := []string{"event", "host", "kirsch_version", "repo_root", "session_id", "time", "user", "version"}
+	keys := func(m map[string]any) []string {
+		var out []string
+		for k := range m {
+			out = append(out, k)
+		}
+		slices.Sort(out)
+		return out
+	}
+	patch := readPayload(t, filepath.Join(dir, "patch.json"))
+	if want := append(slices.Clone(common), "approval", "diff", "files"); !slices.Equal(keys(patch), sortedCopy(want)) {
+		t.Errorf("patch_applied payload keys = %v, want %v", keys(patch), sortedCopy(want))
+	}
+	if patch["event"] != "patch_applied" || patch["approval"] != "policy-file" || fmt.Sprint(patch["files"]) != "[a.go]" {
+		t.Errorf("patch_applied payload = %+v, want event patch_applied, approval policy-file, files [a.go]", patch)
+	}
+	cmd := readPayload(t, filepath.Join(dir, "cmd.json"))
+	if want := append(slices.Clone(common), "approval", "argv", "duration_ms", "exit_code"); !slices.Equal(keys(cmd), sortedCopy(want)) {
+		t.Errorf("command_finished payload keys = %v, want %v", keys(cmd), sortedCopy(want))
+	}
+	if cmd["event"] != "command_finished" || cmd["approval"] != "policy-file" || fmt.Sprint(cmd["argv"]) != "[ls]" || cmd["exit_code"] != float64(0) {
+		t.Errorf("command_finished payload = %+v, want approval policy-file, argv [ls], exit_code 0", cmd)
+	}
+}
+
+// sortedCopy returns a sorted copy of s.
+func sortedCopy(s []string) []string {
+	out := slices.Clone(s)
+	slices.Sort(out)
+	return out
+}
+
+// endHookLines counts the activity and notice lines of a normal run with a
+// session_end hook, and fails the test if one is outside the end sequence: they must
+// come after the turn ended and before session_ended, which is last.
+func endHookLines(t *testing.T, res runResult) (activities, notices int) {
+	t.Helper()
+	types := res.lineTypeList()
+	end, turn := len(types)-1, slices.Index(types, "turn_complete")
+	if types[end] != "session_ended" || turn < 0 {
+		t.Fatalf("lines = %v, want turn_complete and session_ended last", types)
+	}
+	for i, ty := range types {
+		switch ty {
+		case "activity":
+			activities++
+		case "notice":
+			notices++
+		default:
+			continue
+		}
+		if i < turn || i > end {
+			t.Errorf("a %s line at %d is outside the end sequence (turn_complete at %d, session_ended at %d): %v", ty, i, turn, end, types)
+		}
+	}
+	return activities, notices
+}
+
+// TestRunSessionEndBlockNoticeExit4 (m85-d9 step B, row 39 clause 11): a `block`
+// session_end hook that records its payload and exits 1 gives: payload reason "exit"
+// (chosen before the hook), the hook's activity pair and one notice between the end
+// of the turn and session_ended (last, status denied), no read_only line, nothing
+// reported by the close (no "closing the output" line on stderr), and exit 4. The
+// control is the same hook exiting 0: the activity pair is there, no notice, no
+// failure, exit 0, status done.
+func TestRunSessionEndBlockNoticeExit4(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		script  string
+		code    int
+		status  string
+		notices int
+	}{
+		{"hook fails", failScript("end.json"), exitDenied, "denied", 1},
+		{"hook passes (control)", recordScript("end.json"), exitDone, "done", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, storage := hookDir(t), t.TempDir()
+			script := writeHookScript(t, dir, "end.sh", tc.script)
+			e := newE2E(t, storageConfig(storage)+hookCfg("closer", "session_end", script, dir, "block"))
+			res := e.run()
+			if res.code != tc.code {
+				t.Fatalf("code = %d, want %d\nstderr:\n%s\nstdout:\n%s", res.code, tc.code, res.stderr, res.stdout)
+			}
+			if p := readPayload(t, filepath.Join(dir, "end.json")); p["reason"] != "exit" || p["event"] != "session_end" {
+				t.Errorf("payload = %+v, want event session_end and reason exit", p)
+			}
+			if a, n := endHookLines(t, res); a != 2 || n != tc.notices {
+				t.Errorf("activity lines %d, notices %d; want 2 and %d\n%s", a, n, tc.notices, res.stdout)
+			}
+			if ro := res.ofType("read_only"); len(ro) != 0 {
+				t.Errorf("read_only lines = %+v: a session_end failure restricts nothing", ro)
+			}
+			if end := res.lines[len(res.lines)-1]; end.Data["status"] != tc.status {
+				t.Errorf("session_ended = %+v, want status %s", end.Data, tc.status)
+			}
+			if strings.Contains(res.stderr, "closing the output") {
+				t.Errorf("the close reported a problem:\n%s", res.stderr)
+			}
+		})
+	}
+}
+
+// TestRunSessionEndWarnLinesPrecedeSessionEnded (m85-d9 step B, row 39 clause 9): a
+// failing `warn` session_end hook writes its activity pair and its notice before
+// session_ended, which is the last line, and the close does not fail on them: exit 0,
+// status done, nothing from the close on stderr.
+func TestRunSessionEndWarnLinesPrecedeSessionEnded(t *testing.T) {
+	dir, storage := hookDir(t), t.TempDir()
+	script := writeHookScript(t, dir, "end.sh", failScript("end.json"))
+	e := newE2E(t, storageConfig(storage)+hookCfg("closer", "session_end", script, dir, "warn"))
+	res := e.run()
+	if res.code != exitDone {
+		t.Fatalf("code = %d\nstderr:\n%s\nstdout:\n%s", res.code, res.stderr, res.stdout)
+	}
+	if a, n := endHookLines(t, res); a != 2 || n != 1 {
+		t.Errorf("activity lines %d, notices %d; want 2 and 1\n%s", a, n, res.stdout)
+	}
+	if end := res.lines[len(res.lines)-1]; end.Data["status"] != "done" {
+		t.Errorf("session_ended = %+v, want status done", end.Data)
+	}
+	if strings.Contains(res.stderr, "closing the output") {
+		t.Errorf("the close reported a problem:\n%s", res.stderr)
+	}
+}
+
+// TestRunSessionEndBlockKeepsMoreSpecificCode (m85-d9 step B, H4, D13): a `block`
+// session_end failure leaves 2 (max turns) and 5 (provider error) as they are. The
+// control is the same run with a passing hook, which gives the same code, and each
+// run checks the hook did run (it saved its payload), so the test cannot pass by the
+// hook never starting. The 3 (budget) case is pinned with a spy in
+// TestDriveEndSessionBlockedGivesExit4, since a cost cap needs a per-token model
+// catalog, which these runs do not have; so is a run that ends 1 (a barrier that never
+// came, a plain start error), which a scripted run cannot reach without one of them.
+func TestRunSessionEndBlockKeepsMoreSpecificCode(t *testing.T) {
+	cases := []struct {
+		name string
+		code int
+		run  func(t *testing.T, config string) int
+	}{
+		{"max turns", exitMaxTurns, func(t *testing.T, config string) int {
+			e := newE2E(t, config,
+				modelTurn{calls: []modelCall{readA()}}, modelTurn{calls: []modelCall{readA()}}, modelTurn{calls: []modelCall{readA()}})
+			return e.run("--max-turns", "1").code
+		}},
+		{"provider error", exitProvider, func(t *testing.T, config string) int {
+			// No provider is configured, so the turn is refused for want of a key.
+			repo := gitRepoOrSkip(t)
+			writeUserConfig(t, isolatedEnv(t), config)
+			var stdout, stderr bytes.Buffer
+			return runCommand([]string{"--json", "--workspace", repo, "say hi"}, strings.NewReader(""), &stdout, &stderr)
+		}},
+	}
+	for _, tc := range cases {
+		for _, fails := range []bool{true, false} {
+			name := tc.name + ", hook fails"
+			body := failScript("end.json")
+			if !fails {
+				name, body = tc.name+", hook passes (control)", recordScript("end.json")
+			}
+			t.Run(name, func(t *testing.T) {
+				dir, storage := hookDir(t), t.TempDir()
+				script := writeHookScript(t, dir, "end.sh", body)
+				code := tc.run(t, storageConfig(storage)+hookCfg("closer", "session_end", script, dir, "block"))
+				if code != tc.code {
+					t.Errorf("code = %d, want %d", code, tc.code)
+				}
+				if !exists(filepath.Join(dir, "end.json")) {
+					t.Error("the session_end hook did not run")
+				}
+			})
+		}
+	}
+}
+
+// TestRunSessionEndBlockCutBySignalKeeps130 (m85-d9 step B; the binary, the real App):
+// a `block` session_end hook that sleeps is running when a first SIGINT arrives and a
+// second one kills it: the exit is 130 and not 4 (the host keeps the cut `block`
+// failure, which the seam reports as blocked, and the signal outranks it), the hook's
+// activity pair is in the stream and no notice (the host warns nothing for a hook a
+// signal cut), session_ended is the last line, and the hook's process group is gone.
+// The control is a `block` hook that fails by itself (exit 1) with no signal: exit 4.
+//
+// session_ended.status is not asserted for the signalled run: the signal came during
+// the normal end, after the run's own result was known, so the line carries that
+// result ("denied") while the exit status is 130, which is the authoritative one
+// (driveConfig.EndSession). The interrupted path's status is pinned in
+// TestDriveEndSessionBlockedGivesExit4.
+//
+// Timing: the hook sleeps 30 s and the binary must exit within 10 s of the second
+// signal, so a kill that never came fails the bound.
+func TestRunSessionEndBlockCutBySignalKeeps130(t *testing.T) {
+	bin := builtKirsch(t)
+
+	t.Run("two signals", func(t *testing.T) {
+		dir, storage := hookDir(t), t.TempDir()
+		end := writeHookScript(t, dir, "end.sh", sleeperStart)
+		e := newE2E(t, storageConfig(storage)+hookCfg("closer", "session_end", end, dir, "block"))
+		r := startKirschRun(t, bin, e)
+		r.waitFile(t, filepath.Join(dir, "started"))
+		if err := r.cmd.Process.Signal(syscall.SIGINT); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(300 * time.Millisecond) // the first signal is handled before the second arrives
+		if err := r.cmd.Process.Signal(syscall.SIGINT); err != nil {
+			t.Fatal(err)
+		}
+		if code := r.waitExit(t, 10*time.Second); code != exitInterrupted {
+			t.Fatalf("exit code = %d, want 130\nstdout:\n%s\nstderr:\n%s", code, r.out.String(), r.err.String())
+		}
+		ls := parseLines(t, r.out.String())
+		var activities, notices int
+		for _, l := range ls {
+			switch l.Type {
+			case "activity":
+				activities++
+			case "notice":
+				notices++
+			}
+		}
+		// The host sends no warning for a hook a signal cut ("a hook a quit cut off
+		// warns nothing", EndSession), so the stream has the activity pair and no
+		// notice; the failure still counts for the exit code and loses to the signal.
+		if activities != 2 || notices != 0 {
+			t.Errorf("activity lines %d, notice lines %d; want 2 and 0 for the cut hook\n%s", activities, notices, r.out.String())
+		}
+		if last := ls[len(ls)-1]; last.Type != "session_ended" {
+			t.Errorf("last line = %+v, want session_ended", last)
+		}
+		pidText, err := os.ReadFile(filepath.Join(dir, "pid"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		pgid, err := strconv.Atoi(strings.TrimSpace(string(pidText)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		dead := false
+		for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+			if !groupAlive(t, pgid) {
+				dead = true
+				break
+			}
+		}
+		if !dead {
+			t.Errorf("the hook's process group %d is alive after the binary exited", pgid)
+		}
+	})
+
+	t.Run("failing hook, no signal (control)", func(t *testing.T) {
+		dir, storage := hookDir(t), t.TempDir()
+		end := writeHookScript(t, dir, "end.sh", failScript("end.json"))
+		e := newE2E(t, storageConfig(storage)+hookCfg("closer", "session_end", end, dir, "block"))
+		r := startKirschRun(t, bin, e)
+		if code := r.waitExit(t, 30*time.Second); code != exitDenied {
+			t.Fatalf("exit code = %d, want 4\nstdout:\n%s\nstderr:\n%s", code, r.out.String(), r.err.String())
+		}
+	})
+}
+
+// rootCancelApp is the real App with one change: while RunSessionStart runs it
+// cancels the App's root context (CancelRoot, the driver's own fallback) once the
+// file `started` exists, so the start hook is killed by the root and not by a signal.
+// Everything else, the host included, is the real App's.
+type rootCancelApp struct {
+	*app.App
+	started string
+}
+
+// RunSessionStart runs the real call and cancels the root when the hook reports it
+// started. The watcher gives up after 20 s and when the call returns.
+func (r rootCancelApp) RunSessionStart(ctx context.Context, status io.Writer) error {
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			if exists(r.started) {
+				r.CancelRoot()
+				return
+			}
+		}
+	}()
+	return r.App.RunSessionStart(ctx, status)
+}
+
+// TestRunRootCancelDuringSessionStartIsAPlainErrorRealApp (m85-d9 step B, review 5a
+// W1; the real App, the real hook host and runner): the root is cancelled while a
+// session_start hook sleeps. For a `block` hook the host returns a block failure
+// (firstBlock selects what the root killed) and for a `warn` hook it returns nil, and
+// the driver must end both the same way: exit 1, status error, no hook_blocked line,
+// no model call, the driver's own stderr line, and the hook's process group gone. The
+// stream is not asserted to carry its error and session_ended lines: with the root
+// cancelled the outbox discards them (W-a, design 2.8). The control is a `block` hook
+// that fails by itself with the root alive: exit 4, one error line of kind
+// hook_blocked, session_ended denied last.
+func TestRunRootCancelDuringSessionStartIsAPlainErrorRealApp(t *testing.T) {
+	cases := []struct {
+		name, onError, script string
+		cancelRoot            bool
+		code                  int
+		status, kind          string
+	}{
+		{"block hook, root cancelled", "block", sleeperStart, true, exitFailure, "error", ""},
+		{"warn hook, root cancelled", "warn", sleeperStart, true, exitFailure, "error", ""},
+		{"block hook fails, root alive (control)", "block", startBlockScript, false, exitDenied, "denied", "hook_blocked"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, storage := hookDir(t), t.TempDir()
+			start := writeHookScript(t, dir, "start.sh", tc.script)
+			e := newE2E(t, storageConfig(storage)+hookCfg("starter", "session_start", start, dir, tc.onError))
+			ws, err := workspace.Detect(e.repo)
+			if err != nil {
+				t.Fatal(err)
+			}
+			home, _ := os.UserHomeDir()
+			cfg, warnings, err := loadStartConfig(ws, home)
+			if err != nil {
+				t.Fatal(err)
+			}
+			a, _, _ := buildApp(ws, &cfg, warnings, telemetry.Disabled())
+			catalog, err := model.Load(config.ModelsPath(os.Getenv("XDG_CONFIG_HOME"), home))
+			if err != nil {
+				t.Fatal(err)
+			}
+			a.SetCatalog(catalog)
+			a.SetGetenv(os.Getenv)
+
+			out, stderr := &syncBuf{}, &syncBuf{}
+			fe := jsonfe.New(out)
+			started := filepath.Join(dir, "never")
+			if tc.cancelRoot {
+				started = filepath.Join(dir, "started")
+			}
+			done := make(chan driveResult, 1)
+			go func() {
+				done <- drive(driveConfig{
+					App: rootCancelApp{App: a, started: started}, Obs: newObserver(fe, 0, nil), Failed: fe.Failed(),
+					Task: "do the task", Getenv: os.Getenv, Version: "test", SessionID: "sess",
+					Endpoint: "lm", Model: "m", EndSession: headlessEndSession(a), Stderr: stderr,
+				})
+			}()
+			var res driveResult
+			select {
+			case res = <-done:
+			case <-time.After(30 * time.Second):
+				t.Fatalf("drive did not return\nstdout:\n%s", out.String())
+			}
+			if res.Code != tc.code || res.Status != tc.status {
+				t.Errorf("result = %+v, want code %d status %s\nstderr:\n%s\nstdout:\n%s", res, tc.code, tc.status, stderr.String(), out.String())
+			}
+			ls := parseLines(t, out.String())
+			var kinds []any
+			for _, l := range ls {
+				if l.Type == "error" {
+					kinds = append(kinds, l.Data["kind"])
+				}
+			}
+			if n := e.model.requests.Load(); n != 0 {
+				t.Errorf("the model received %d requests, want none", n)
+			}
+			if tc.cancelRoot {
+				// With the root cancelled the App's outbox discards what it still holds,
+				// the error line and session_ended among it (design 2.8, W-a of m8-d2,
+				// recorded and not fixed in m85-d9), so the stream is not asserted to
+				// end properly. What it must not say is that a hook blocked the start;
+				// the exit code and the driver's own stderr line carry the failure.
+				if slices.Contains(kinds, any("hook_blocked")) {
+					t.Errorf("the stream says a hook blocked the start: %v", kinds)
+				}
+				if !strings.Contains(stderr.String(), "kirsch run: ") {
+					t.Errorf("stderr = %q, want the driver's line for the failed start", stderr.String())
+				}
+			} else {
+				if len(kinds) != 1 || kinds[0] != tc.kind {
+					t.Errorf("error lines have kinds %v, want [%s]", kinds, tc.kind)
+				}
+				if last := ls[len(ls)-1]; last.Type != "session_ended" || last.Data["status"] != tc.status {
+					t.Errorf("last line = %+v, want session_ended %s", last, tc.status)
+				}
+			}
+			if tc.cancelRoot {
+				pidText, err := os.ReadFile(filepath.Join(dir, "pid"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				pgid, err := strconv.Atoi(strings.TrimSpace(string(pidText)))
+				if err != nil {
+					t.Fatal(err)
+				}
+				dead := false
+				for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+					if !groupAlive(t, pgid) {
+						dead = true
+						break
+					}
+				}
+				if !dead {
+					t.Errorf("the hook's process group %d is alive after the run", pgid)
+				}
+			}
+		})
+	}
 }

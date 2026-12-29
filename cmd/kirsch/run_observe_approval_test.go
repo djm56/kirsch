@@ -2,6 +2,7 @@ package main
 
 import (
 	"io"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -130,6 +131,50 @@ func TestObserverProgressLines(t *testing.T) {
 		if got[i] != want[i] {
 			t.Errorf("line %d = %q, want %q", i, got[i], want[i])
 		}
+	}
+}
+
+// TestObserverReadOnlyAndContext (m85-d9 step B): a read_only event that enters the
+// state sets runOutcome.ReadOnly and writes one progress line that names the hook,
+// the event and the reason; one that leaves it sets nothing and writes nothing (the
+// control). A context_added event writes a progress line that has the summary and the
+// byte count and none of the text its Lines carry. It fails if the ReadOnly arm is
+// removed (no flag, no line) or if it ignores Active.
+func TestObserverReadOnlyAndContext(t *testing.T) {
+	var entered, left, ctx runOutcome
+	enteredLines := progressOf(t, jsonfe.New(io.Discard), func(o *observer) {
+		o.Send(event.ReadOnly{Active: true, Reason: "exit status 3", Source: "gate", Event: "patch_applied"})
+		entered = o.Outcome()
+	})
+	if !entered.ReadOnly {
+		t.Error("an active read_only event did not set ReadOnly")
+	}
+	if want := []string{"kirsch: read-only: gate (patch_applied): exit status 3"}; !slices.Equal(enteredLines, want) {
+		t.Errorf("progress = %q, want %q", enteredLines, want)
+	}
+
+	buf := &syncBuf{}
+	o := newObserver(jsonfe.New(io.Discard), 0, buf)
+	o.Send(event.ReadOnly{Active: false, Reason: "x", Source: "gate", Event: "patch_applied"})
+	left = o.Outcome()
+	o.stopProgress(time.Second)
+	if left.ReadOnly || buf.String() != "" {
+		t.Errorf("an inactive read_only event set ReadOnly %v and wrote %q; want neither", left.ReadOnly, buf.String())
+	}
+
+	const secret = "CANARY-text-of-the-context"
+	ctxLines := progressOf(t, jsonfe.New(io.Discard), func(o *observer) {
+		o.Send(event.ContextAdded{Source: "hook", Summary: "hook gate", Bytes: 26, Lines: []string{secret}})
+		ctx = o.Outcome()
+	})
+	if want := []string{"kirsch: context added: hook gate (26 bytes)"}; !slices.Equal(ctxLines, want) {
+		t.Errorf("progress = %q, want %q", ctxLines, want)
+	}
+	if strings.Contains(strings.Join(ctxLines, "\n"), secret) {
+		t.Error("the context text reached a progress line")
+	}
+	if ctx.ReadOnly {
+		t.Error("a context_added event set ReadOnly")
 	}
 }
 

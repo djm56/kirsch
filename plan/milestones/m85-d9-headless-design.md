@@ -113,7 +113,7 @@ from starting a hook in a shadow run unnoticed, and a spy test can assert it.
 `WaitHookRuns(time.Duration) bool`, `RootContext() context.Context` and
 `HasSessionStartHook() bool` (W-B: the driver reads it once, before the call, to decide
 whether a signal can cut the start). `*app.App`
-satisfies all three; `spyApp` in run_driver_test.go gets them (its `RootContext`
+satisfies all four; `spyApp` in run_driver_test.go gets them (its `RootContext`
 returns a context the test owns, so a test can also cancel the root).
 
 ### 2.2 A `block` failure of `session_start`: exit 4, before any model call
@@ -182,6 +182,22 @@ If `cut` is set:
    today (S-d): `interrupted` for a signal, `error` for an output failure, never
    `denied`. `endNormally` and every call of `endInterrupted` with `startCut = false`
    are unchanged, so the end paths of a started run are not weakened.
+
+**A cancelled root (review 5a, W1).** The root can end while a start hook runs without
+a signal (a test, or any caller of `CancelRoot`). It kills the hook, and the host then
+reports the kill by the hook's `on_error`: a `block` hook that the root killed comes
+back as a block failure (`firstBlock` selects it), a `warn` hook as no failure, so
+`RunSessionStart` returns `*SessionStartBlockedError` or nil. Neither means a hook
+refused the start. After the cut rule and before it reads the error's type,
+`startSession` therefore tests `RootContext().Err()`, when a start hook is
+configured: a cancelled root is a plain start error (code 1, status `error`, one
+`error` line of kind `session_start`, reason `error`, no `StartSession`, `Announce` or
+`Submit`), whatever the hook's `on_error`. The error is rebuilt as a plain one (the
+block error's text without its type, or a fixed text when the host returned nil). The
+TUI draws the same line at main.go:1100 (`ctx.Err() != nil && root.Err() == nil`
+is a signal). With the real App the root's cancel also makes the outbox discard what it
+holds, the `error` and `session_ended` lines among it (2.8), so the stream of such a
+run may lack both; the exit code and the driver's stderr line carry the failure.
 
 An output failure during the start also cuts the hook and takes the same path, with
 exit 1 (Q7). The cut hook's `activity` and `notice` lines are not dropped, unlike the
@@ -280,7 +296,13 @@ no special case for `session_end`.
   (run_driver.go:412). `drive`'s own switch (run_driver.go:353-361) is not touched, so
   a signal and an output failure still come after it, as they do for a denial today.
 - On SIGINT, `drive`'s switch (run_driver.go:353-355) makes the code 130 whatever the
-  hook did; the notice is still written, `session_ended.status` is `interrupted`.
+  hook did. When the signal came before the end began (the interrupted path),
+  `session_ended.status` is `interrupted`. When it came during a normal-path
+  `session_end` hook, `endNormally` had no signal to read, so the line carries the run's
+  own result (`denied` for a block failure the signal cut, `done` before this step too)
+  and the exit status, 130, is the authoritative one. The host sends no warning for a
+  hook a signal cut (`EndSession`: "a hook a quit cut off warns nothing"), so such a run
+  has the hook's `activity` pair and no `notice`.
 - An output failure still gives 1 over a `session_end` block (S-a), through the same
   switch (run_driver.go:356-357): the output failure case comes before the run's own
   result, and 4 is only ever part of the run's own result.
@@ -375,8 +397,20 @@ opposite result, so the test cannot pass by never running the hook.
 | `cmd/kirsch` `TestRunHasNoNewSessionPath` | source scan of run_driver.go and run.go with the pattern of 2.7: no match | `a.NewSession()` matches; `a.StartNewSession()` does not |
 | `internal/app` `TestSessionStartBlockedErrorType` | the block error satisfies `errors.As` to `*SessionStartBlockedError` with the hook name; its `Error()` text is the text of today | "no session is open" is not that type |
 
+Review 5a added tests for the cancelled root (2.2) in `cmd/kirsch`: the spy form is
+`TestDriveRootCancelDuringSessionStartIsAPlainError` (a block failure, nil
+and a context error with the root cancelled: code 1, kind `session_start`, no
+`StartSession`, `Announce` or `Submit`; control, a block failure with the root alive:
+code 4) and the real-App form is
+`TestRunRootCancelDuringSessionStartIsAPlainErrorRealApp` (a sleeping `block` and a
+sleeping `warn` hook, `CancelRoot` while it runs: code 1, no `hook_blocked` line, no
+model call, the group dead; control, a failing `block` hook with the root alive: code
+4). `TestDriveStartErrorPrintedOnce` pins that a failed start reaches stderr once, in a
+plain and a `--json` run.
+
 Changes to existing tests: `spyApp` in run_driver_test.go gets `RunSessionStart`,
-`WaitHookRuns` and `RootContext` (it records the first two, returns nil/true). The tests
+`WaitHookRuns`, `RootContext` and `HasSessionStartHook` (it records the first two,
+returns nil/true; the other two answer what the test set). The tests
 that compare the whole call list now see `RunSessionStart` between `StartNewSession`
 and `StartSession`: `TestDriveCallOrder` (run_driver_test.go:317-322) and
 `TestDriveSetsTheApprovalFileInOrder` (run_approve_drive_test.go:42-47) change. The
@@ -399,10 +433,10 @@ capture; no existing assertion changes.
 | `cmd/kirsch` `TestDriveEndSessionBlockedGivesExit4` | seam returns `true` at a normal end: `session_ended.status` `denied`, code 4; the same when the run would otherwise end 1 (a start error or a barrier timeout): code 4; with a signal: code 130, status `interrupted` | seam returns `false`: code 0 (and 1 stays 1) |
 | `cmd/kirsch` `TestHeadlessEndSessionReportsBlock` (hook_signal_test.go) | the seam returns `true` when `EndBlockFailure` is set after `EndSession` returned. On the bound path it never calls `EndBlockFailure` (the fake counts the calls: zero) and returns `HasBlockSessionEndHook()`: `true` when it reports a `block` hook, with `EndSession` still gated and then released after the seam returned, so a late store cannot change the answer | `EndBlockFailure` nil: `false`; bound path with `HasBlockSessionEndHook` false: `false` |
 | `internal/app` `TestHasBlockSessionEndHook` (hooks_failure_test.go) | true for a `session_end` hook with `on_error = "block"`; false for `warn`, for a `block` hook on another event, for no hooks, and for a shadow App | the same config as one `warn`/`block` swap |
-| `cmd/kirsch` `TestRunSessionEndBlockCutBySignalKeeps130` | a sleeping `block` `session_end` hook, SIGINT then a second SIGINT kills it: exit 130 (not 4), a `notice` line, status `interrupted` | a failing (exit 1) `block` hook with no signal: exit 4 |
+| `cmd/kirsch` `TestRunSessionEndBlockCutBySignalKeeps130` | a sleeping `block` `session_end` hook, SIGINT then a second SIGINT kills it: exit 130 (not 4), the hook's `activity` pair and no `notice` (the host warns nothing for a cut hook), `session_ended` last, the group dead; the line's status is not asserted (see 2.6) | a failing (exit 1) `block` hook with no signal: exit 4 |
 | `cmd/kirsch` `TestRunSessionEndBlockNoticeExit4` | normal run, `session_end` `block` hook records its stdin then exits 1: the payload `reason` is `exit` (chosen before); stdout has the hook's `activity` pair and one `notice` before `session_ended`; no `read_only` line; exit 4; status `denied`; `CloseFrontend` reports nothing | the same hook with exit 0: exit 0, no notice |
 | `cmd/kirsch` `TestRunSessionEndWarnLinesPrecedeSessionEnded` | a failing `warn` `session_end` hook: `activity` pair and `notice` before `session_ended`, which is last; exit 0 (the close did not fail on them) | none |
-| `cmd/kirsch` `TestRunSessionEndBlockKeepsMoreSpecificCode` | a run that ends exit 2 (max turns), 3 (budget) or 5 (provider error) with a `block` `session_end` failure keeps 2, 3 or 5; a run that ends 1 (a turn that did not complete) with the same failure gives 4 | the same runs, hook passing: 2, 3, 5 and 1 |
+| `cmd/kirsch` `TestRunSessionEndBlockKeepsMoreSpecificCode` | a run that ends exit 2 (max turns) or 5 (provider error) with a `block` `session_end` failure keeps 2 or 5 | the same runs, hook passing: 2 and 5. The 3 (budget; a cost cap needs a per-token model catalog) and the 1 to 4 cases (a barrier that never came, a plain start error) are pinned with the spy in `TestDriveEndSessionBlockedGivesExit4` |
 
 Existing tests changed in step B: `TestDriveEndSessionSeam`,
 `TestDriveFallbackWhenWaitBoundRunsOut` and the other tests that set

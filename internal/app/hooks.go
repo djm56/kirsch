@@ -2149,28 +2149,37 @@ func (h *hookHost) contextBlock() string {
 // labelled block, capped at 16 KiB, and their deny entries refuse commands for the
 // rest of the process (D5, D10). `resumed` in the payload is Resumed().
 //
-// ctx is the start context from cmd/kirsch: it ends on a SIGINT, SIGTERM or SIGHUP,
-// which kills the running hook's process group, and it is what the hooks run under
-// (D6). status is where each hook's running status is written, as one plain line,
-// while the call runs, because the TUI is not drawn yet (D12); nil sends the status
-// as an event.Activity instead. `kirsch run` is the caller that passes nil (m85-d9);
-// the TUI passes a writer. The writer is dropped when the call returns. A failed hook is one warning
-// line, queued as a notice that the TUI shows when it starts.
+// ctx is the start context, the one the hooks run under (D6); ending it kills the
+// running hook's process group. Each frontend builds its own:
+//   - the TUI (cmd/kirsch startSessionHooks) derives it from the root context and
+//     ends it on a SIGINT, SIGTERM or SIGHUP;
+//   - `kirsch run` (the driver's startSession) derives it from RootContext and ends
+//     it with its stop context, which the first signal ends and so does a failure of
+//     the output stream.
+//
+// status is where each hook's running status is written, as one plain line, while
+// the call runs, because the TUI is not drawn yet (D12); nil sends the status as an
+// event.Activity instead. `kirsch run` is the caller that passes nil (m85-d9); the
+// TUI passes a writer. The writer is dropped when the call returns. A failed hook is
+// one warning line, queued as a notice: the TUI shows it when it starts, and
+// `kirsch run` writes it as a notice line.
 //
 // A hook with on_error = "block" that fails stops the start (D7): the session is
 // left unadmitted, so it gets no session_end, and the call returns an error that
-// names the hook and the reason, which startupPostAttach returns, `run` returns and
-// `main` prints with exit 1. The program never starts, so no model call is made.
-// The session file made a moment before holds the failed run's hook_ran line, so it
-// is kept as the audit record and index.json is put back by Close (D9, H21). The
-// hooks after the failed `block` one do not run, since the session will not start;
-// none of them has a hook_ran line (m85-d6 review W2, open question H46).
+// names the hook and the reason. The TUI's start returns it and `main` prints it
+// with exit 1; `kirsch run` sends a hook_blocked error line and exits 4 (D13). No
+// model call is made in either. The session file made a moment before holds the
+// failed run's hook_ran line, so it is kept as the audit record and index.json is
+// put back by Close (D9, H21). The hooks after the failed `block` one do not run,
+// since the session will not start; none of them has a hook_ran line (m85-d6 review
+// W2, open question H46).
 //
 // It returns an error when there is no session to start, and when a `block` hook
 // failed; the second is a *SessionStartBlockedError (`errors.As`), the first is not.
 // It does nothing, and returns nil, when no hook is configured, and nothing
 // when none is for session_start. It must be called once, from the start goroutine,
-// before p.Run.
+// before the first turn: in the TUI before p.Run, in `kirsch run` after
+// StartNewSession and before StartSession and Submit.
 func (a *App) RunSessionStart(ctx context.Context, status io.Writer) error {
 	h := a.hooks
 	if h == nil {
@@ -2218,10 +2227,32 @@ func (e *SessionStartBlockedError) Error() string {
 
 // HasSessionStartHook reports whether at least one session_start hook is
 // configured. cmd/kirsch asks before it installs the signal handling that wraps
-// RunSessionStart, so a start with no such hook installs none.
+// RunSessionStart, so a start with no such hook installs none, and `kirsch run`'s
+// driver asks it to decide whether a signal during the start cuts the run short (no
+// session_end) or takes the ordinary interrupted path. It is false in a shadow App.
 func (a *App) HasSessionStartHook() bool {
 	h := a.hooks
 	return h != nil && len(h.byEvent[hook.EventSessionStart]) > 0
+}
+
+// HasBlockSessionEndHook reports whether at least one session_end hook is configured
+// with on_error = "block". It reads configuration only, so it does not change while
+// EndSession runs: `kirsch run`'s EndSession seam asks it when the end bound ran out
+// and EndBlockFailure cannot be read safely, since the call may still be running.
+// A `block` hook that was cut or never started counts (fail closed). It is false
+// when every session_end hook is `warn`, when a `block` hook is for another event,
+// when no hook is configured and in a shadow App.
+func (a *App) HasBlockSessionEndHook() bool {
+	h := a.hooks
+	if h == nil {
+		return false
+	}
+	for _, hc := range h.byEvent[hook.EventSessionEnd] {
+		if hc.OnError == config.HookOnErrorBlock {
+			return true
+		}
+	}
+	return false
 }
 
 // ReadOnly returns the read-only latch (D7): the hook, event and reason of the first
@@ -2506,8 +2537,10 @@ func (a *App) EndSession(ctx context.Context, reason string) (warnings []string)
 // returns it as an error. In the TUI `run` reads it after EndSession and returns it,
 // so the process exits 1 with the hook named (D7, H10); the failure's warning line
 // has been shown as for any hook. It does not cover the session_end that /new fires,
-// whose `block` failure sets the read-only latch instead. `kirsch run` does not read
-// it: its exit 4 for the same failure is wired by m85-d9.
+// whose `block` failure sets the read-only latch instead. `kirsch run` reads it too,
+// through its EndSession seam (headlessEndSession), once EndSession has returned:
+// the run then ends with exit 4 instead of 0 or 1 (D13, H4), and 130, 5, 3 and 2
+// still win. Where the seam's bound ran out it reads HasBlockSessionEndHook instead.
 func (a *App) EndBlockFailure() *EndBlockError {
 	if a.hooks == nil {
 		return nil

@@ -198,15 +198,22 @@ func (r *hookRun) wait(t *testing.T, bound time.Duration) int {
 }
 
 // groupAlive reports whether any process is in process group pgid, from the
-// process table (ps), so no signal is sent to anything.
+// process table (ps), so no signal is sent to anything. A zombie (state Z) is dead:
+// it has been killed and waits only for its parent or init to reap it, so it is not
+// counted, and a killed group that lingers as zombies for a moment does not read as
+// alive.
 func groupAlive(t *testing.T, pgid int) bool {
 	t.Helper()
-	out, err := exec.Command("ps", "-A", "-o", "pgid=").Output() // #nosec G204 -- fixed arguments
+	out, err := exec.Command("ps", "-A", "-o", "pgid=,stat=").Output() // #nosec G204 -- fixed arguments
 	if err != nil {
 		t.Skipf("ps is needed to read the process table: %v", err)
 	}
-	for _, f := range strings.Fields(string(out)) {
-		if n, err := strconv.Atoi(f); err == nil && n == pgid {
+	for _, line := range strings.Split(string(out), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 2 || strings.HasPrefix(f[1], "Z") {
+			continue
+		}
+		if n, err := strconv.Atoi(f[0]); err == nil && n == pgid {
 			return true
 		}
 	}
@@ -1058,9 +1065,15 @@ type fakeHeadlessEnd struct {
 	// onWait, when set, runs inside WaitHookRuns, where a hook run would still be
 	// going if the seam had not ended its context.
 	onWait func()
+	// endBlock is what EndBlockFailure returns (nil for none) and hasBlock what
+	// HasBlockSessionEndHook reports. Both are set before the seam runs, and the
+	// test may change endBlock later under mu to stand for a late store.
+	endBlock *app.EndBlockError
+	hasBlock bool
 
-	mu    sync.Mutex
-	calls []string
+	mu         sync.Mutex
+	calls      []string
+	blockReads int // how often EndBlockFailure was called
 }
 
 func (f *fakeHeadlessEnd) rec(s string) {
@@ -1068,6 +1081,19 @@ func (f *fakeHeadlessEnd) rec(s string) {
 	f.calls = append(f.calls, s)
 	f.mu.Unlock()
 }
+
+// EndBlockFailure counts the read and returns endBlock. It is not in calls, so the
+// call-list assertions of the older tests do not change.
+func (f *fakeHeadlessEnd) EndBlockFailure() *app.EndBlockError {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.blockReads++
+	return f.endBlock
+}
+
+// HasBlockSessionEndHook reports hasBlock. Like a configuration read it is not in
+// calls.
+func (f *fakeHeadlessEnd) HasBlockSessionEndHook() bool { return f.hasBlock }
 
 func (f *fakeHeadlessEnd) EndSession(ctx context.Context, reason string) []string {
 	f.rec("EndSession:" + reason)
@@ -1224,6 +1250,100 @@ func TestHeadlessEndSessionBoundEndsHookContext(t *testing.T) {
 		headlessEndSession(f)(context.Background(), "exit")
 		if <-duringRun {
 			t.Error("the hook context was ended while EndSession ran on a normal path")
+		}
+	})
+}
+
+// TestHeadlessEndSessionReportsBlock (m85-d9 step B, design 2.6): the seam says
+// whether a `block` session_end hook failed. Where EndSession returned (normally, or
+// inside the second signal's grace) it is EndBlockFailure() != nil, read once. Where
+// the bound ran out it never calls EndBlockFailure, which a still-running EndSession
+// could store to later, and answers HasBlockSessionEndHook() instead; EndSession is
+// then released after the seam returned and stores a failure, and the answer given
+// does not change. The controls are a nil failure (false) and a bound path whose
+// HasBlockSessionEndHook is false while a failure is stored anyway (false: the stored
+// value is not read), which fails if the bound path reads EndBlockFailure.
+//
+// Timing: the bound path takes about HookKillGrace (1 s) by design; each wait is
+// bounded by 10 s.
+func TestHeadlessEndSessionReportsBlock(t *testing.T) {
+	failure := &app.EndBlockError{Hook: "gate", Reason: "exit status 3"}
+
+	t.Run("returned", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			fail *app.EndBlockError
+			want bool
+		}{{"failure set", failure, true}, {"no failure (control)", nil, false}} {
+			f := &fakeHeadlessEnd{bound: time.Minute, endBlock: tc.fail}
+			f.end = func(context.Context, string) []string { return nil }
+			if got := headlessEndSession(f)(context.Background(), "exit"); got != tc.want {
+				t.Errorf("%s: the seam returned %v, want %v", tc.name, got, tc.want)
+			}
+			if f.blockReads != 1 {
+				t.Errorf("%s: EndBlockFailure read %d times, want 1", tc.name, f.blockReads)
+			}
+		}
+	})
+
+	t.Run("returned inside the second signal's grace", func(t *testing.T) {
+		f := &fakeHeadlessEnd{bound: time.Minute, endBlock: failure}
+		f.end = func(ctx context.Context, _ string) []string {
+			<-ctx.Done() // the second signal kills the hook; the call returns at once
+			return nil
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if !headlessEndSession(f)(ctx, "cancel") {
+			t.Error("a failure stored by an EndSession that returned in the grace was lost")
+		}
+		if got := strings.Join(f.calls, ","); strings.Contains(got, "CancelRoot") {
+			t.Errorf("calls = %q: the root was cancelled although EndSession returned", got)
+		}
+	})
+
+	t.Run("bound runs out", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			hasBlock bool
+			want     bool
+		}{{"block hook configured", true, true}, {"no block hook (control)", false, false}} {
+			t.Run(tc.name, func(t *testing.T) {
+				release := make(chan struct{})
+				stored := make(chan struct{})
+				f := &fakeHeadlessEnd{bound: 0, hasBlock: tc.hasBlock}
+				f.end = func(context.Context, string) []string {
+					<-release // blocked on opMu: ignores its context
+					f.mu.Lock()
+					f.endBlock = failure // the late store the seam must not depend on
+					f.mu.Unlock()
+					close(stored)
+					return nil
+				}
+				got := make(chan bool, 1)
+				go func() { got <- headlessEndSession(f)(context.Background(), "exit") }()
+				var result bool
+				select {
+				case result = <-got:
+				case <-time.After(10 * time.Second):
+					t.Fatal("the seam did not give up on a stuck EndSession")
+				}
+				f.mu.Lock()
+				reads := f.blockReads
+				f.mu.Unlock()
+				if reads != 0 {
+					t.Errorf("EndBlockFailure was read %d times on the bound path, want none", reads)
+				}
+				if result != tc.want {
+					t.Errorf("the seam returned %v, want %v", result, tc.want)
+				}
+				close(release)
+				select {
+				case <-stored:
+				case <-time.After(10 * time.Second):
+					t.Fatal("the blocked EndSession did not go on once released")
+				}
+			})
 		}
 	})
 }

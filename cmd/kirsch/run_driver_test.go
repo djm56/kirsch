@@ -652,9 +652,10 @@ func TestDriveSignalExitCodes(t *testing.T) {
 func TestDriveFallbackWhenWaitBoundRunsOut(t *testing.T) {
 	h := newHarness(t, 0)
 	var reasons []string
-	h.cfg.EndSession = func(ctx context.Context, reason string) {
+	h.cfg.EndSession = func(ctx context.Context, reason string) bool {
 		reasons = append(reasons, reason)
 		h.spy.rec("EndSession")
+		return false
 	}
 	h.spy.waitEntered = make(chan struct{})
 	h.spy.waitTurns = func(call int, ctx context.Context) error {
@@ -728,9 +729,10 @@ func TestDriveEndSessionSeam(t *testing.T) {
 	h := newHarness(t, 0)
 	h.spy.onSubmit = func(s *spyApp) { s.obs.Send(event.TurnError{Kind: "turn_error"}) }
 	var reasons []string
-	h.cfg.EndSession = func(_ context.Context, reason string) {
+	h.cfg.EndSession = func(_ context.Context, reason string) bool {
 		reasons = append(reasons, reason)
 		h.spy.rec("EndSession")
+		return false
 	}
 	h.run(t)
 	calls := h.spy.Calls()
@@ -883,12 +885,20 @@ func (h *harness) runUntil(t *testing.T, ready func()) driveResult {
 }
 
 // recordEnd sets the EndSession seam to one that records its reasons, and returns
-// where it records them. They are safe to read once drive has returned.
+// where it records them. They are safe to read once drive has returned. The seam
+// reports no block failure.
 func (h *harness) recordEnd() *[]string {
+	return h.recordEndResult(false)
+}
+
+// recordEndResult is recordEnd with a seam that returns blocked, as a failed `block`
+// session_end hook would.
+func (h *harness) recordEndResult(blocked bool) *[]string {
 	var reasons []string
-	h.cfg.EndSession = func(_ context.Context, reason string) {
+	h.cfg.EndSession = func(_ context.Context, reason string) bool {
 		reasons = append(reasons, reason)
 		h.spy.rec("EndSession")
+		return blocked
 	}
 	return &reasons
 }
@@ -1186,5 +1196,240 @@ func TestDriveSignalWithoutStartHookTakesInterruptedPath(t *testing.T) {
 				t.Errorf("EndSession reasons = %v, want %v", *reasons, wantReasons)
 			}
 		})
+	}
+}
+
+// TestDriveRootCancelDuringSessionStartIsAPlainError (m85-d9 step B, review 5a W1):
+// a root cancelled while a session_start hook runs is a failed start (code 1, status
+// error, one error line of kind session_start, no StartSession, Announce or Submit,
+// EndSession reason "error"), whatever the hook's on_error and so whatever the host
+// returns: a `block` hook the root killed comes back as a block failure (which must
+// not become exit 4 and a hook_blocked line), and a `warn` one as nil (which must not
+// go on to Submit under a cancelled root). The control is a block failure with the
+// root alive, which is still exit 4 and hook_blocked. It fails if the driver checks
+// the error's type before the root.
+func TestDriveRootCancelDuringSessionStartIsAPlainError(t *testing.T) {
+	blockErr := &app.SessionStartBlockedError{Hook: "gate", Reason: "killed"}
+	cases := []struct {
+		name       string
+		rootCancel bool
+		ret        error
+		code       int
+		status     string
+		kind       string
+		reason     string
+	}{
+		{"block hook killed by the root", true, blockErr, exitFailure, "error", "session_start", "error"},
+		{"warn hook killed by the root", true, nil, exitFailure, "error", "session_start", "error"},
+		{"hook returns the context error", true, context.Canceled, exitFailure, "error", "session_start", "error"},
+		{"block failure, root alive (control)", false, blockErr, exitDenied, "denied", "hook_blocked", "exit"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, 0)
+			stderr := &syncBuf{}
+			h.cfg.Stderr = stderr
+			h.cfg.Announce = func() { h.spy.rec("Announce") }
+			root, cancelRoot := context.WithCancel(context.Background())
+			defer cancelRoot()
+			h.spy.rootCtx = root
+			h.spy.hasStartHook = true
+			reasons := h.recordEnd()
+			h.spy.runStart = func(context.Context) error {
+				if tc.rootCancel {
+					cancelRoot()
+				}
+				return tc.ret
+			}
+			res := h.run(t)
+			if res.Code != tc.code || res.Status != tc.status {
+				t.Errorf("result = %+v, want code %d status %s", res, tc.code, tc.status)
+			}
+			calls := h.spy.Calls()
+			for _, banned := range []string{"StartSession", "Announce", "Submit", "WaitHookRuns"} {
+				if slices.Contains(calls, banned) {
+					t.Errorf("%s was called: %v", banned, calls)
+				}
+			}
+			if !slices.Equal(*reasons, []string{tc.reason}) {
+				t.Errorf("EndSession reasons = %v, want [%s]", *reasons, tc.reason)
+			}
+			ls := h.lines(t)
+			if n := countOf(lineTypes(ls), "error"); n != 1 {
+				t.Fatalf("%d error lines, want 1: %+v", n, ls)
+			}
+			if k := ls[typeIndex(ls, "error")].Data["kind"]; k != tc.kind {
+				t.Errorf("error kind = %v, want %s", k, tc.kind)
+			}
+			if stderr.String() == "" {
+				t.Error("nothing was written to stderr for the failed start")
+			}
+		})
+	}
+}
+
+// TestDriveStartErrorPrintedOnce (m85-d9 step B, review 5a S2): a failed start is
+// written to stderr once. In a plain run the progress writer already says the error
+// event ("kirsch: error (<kind>): <message>"), so the driver adds no line of its own;
+// in a --json run (no progress writer) the driver's line is the only one; and an error
+// that has no event (a lock error) is printed by the driver in either mode. The
+// progress writer and the driver's stderr are one buffer here, as they are one stream
+// in a real run.
+func TestDriveStartErrorPrintedOnce(t *testing.T) {
+	const msg = "start went wrong"
+	cases := []struct {
+		name     string
+		plain    bool
+		fromHook bool
+	}{
+		{"plain run, hook error", true, true},
+		{"json run, hook error", false, true},
+		{"plain run, lock error (no event)", true, false},
+		{"json run, lock error", false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, 0)
+			stderr := &syncBuf{}
+			h.cfg.Stderr = stderr
+			if tc.plain {
+				h.obs = newObserver(h.obs.inner, 0, stderr)
+				h.spy.obs, h.cfg.Obs = h.obs, h.obs
+			}
+			if tc.fromHook {
+				h.spy.hasStartHook = true
+				h.spy.runStart = func(context.Context) error { return errors.New(msg) }
+			} else {
+				h.spy.acquireErr = errors.New(msg)
+			}
+			h.run(t)
+			h.obs.stopProgress(time.Second)
+			if n := strings.Count(stderr.String(), msg); n != 1 {
+				t.Errorf("stderr holds the error %d times, want once:\n%s", n, stderr.String())
+			}
+		})
+	}
+}
+
+// TestEndBlockExitCode (m85-d9 step B, H4, D13): withEndBlock turns 0 and 1 into 4
+// and leaves 2, 3, 5, 130, 129, 143 (which win over 4) and 4 itself alone. The
+// control column is the same code with no block failure, which is never changed.
+func TestEndBlockExitCode(t *testing.T) {
+	cases := []struct {
+		code, want int
+	}{
+		{exitDone, exitDenied},
+		{exitFailure, exitDenied},
+		{exitMaxTurns, exitMaxTurns},
+		{exitBudget, exitBudget},
+		{exitDenied, exitDenied},
+		{exitProvider, exitProvider},
+		{exitSIGHUP, exitSIGHUP},
+		{exitInterrupted, exitInterrupted},
+		{exitSIGTERM, exitSIGTERM},
+	}
+	for _, tc := range cases {
+		if got := withEndBlock(tc.code, true); got != tc.want {
+			t.Errorf("withEndBlock(%d, true) = %d, want %d", tc.code, got, tc.want)
+		}
+		if got := withEndBlock(tc.code, false); got != tc.code {
+			t.Errorf("withEndBlock(%d, false) = %d, want %d (control)", tc.code, got, tc.code)
+		}
+	}
+}
+
+// TestDriveEndSessionBlockedGivesExit4 (m85-d9 step B, design 2.6): the EndSession
+// seam returning true (a `block` session_end hook failed) makes a normal end exit 4
+// and session_ended status denied where it would be 0, or 1 (a barrier that never
+// came, a plain start error); 2, 3 and 5 keep their code. The reason the seam got was
+// chosen before the call and is not changed by its result. A signal keeps 130 and
+// status interrupted, and an output failure keeps 1 and status error: both outrank 4.
+// Every row has a control with the seam returning false, which gives the code the
+// run would have had.
+func TestDriveEndSessionBlockedGivesExit4(t *testing.T) {
+	turnErr := func(kind string) func(s *spyApp) {
+		return func(s *spyApp) { s.obs.Send(event.TurnError{Kind: kind, Message: "m"}) }
+	}
+	complete := func(s *spyApp) { s.obs.Send(event.TurnComplete{}) }
+	cases := []struct {
+		name   string
+		setup  func(h *harness)
+		code   int // with the seam blocked
+		status string
+		ctl    int // with the seam not blocked
+		reason string
+	}{
+		{"complete turn", func(h *harness) { h.spy.onSubmit = complete }, exitDenied, "denied", exitDone, "exit"},
+		{"barrier never came", func(h *harness) {
+			h.cfg.BarrierBound = 50 * time.Millisecond
+			h.spy.dropBarrier = true
+			h.spy.onSubmit = complete
+		}, exitDenied, "denied", exitFailure, "error"},
+		{"plain start error", func(h *harness) {
+			h.spy.hasStartHook = true
+			h.spy.runStart = func(context.Context) error { return errors.New("no session") }
+		}, exitDenied, "denied", exitFailure, "error"},
+		{"max turns", func(h *harness) { h.spy.onSubmit = turnErr("max_turns_exceeded") }, exitMaxTurns, "max_turns", exitMaxTurns, "exit"},
+		{"budget", func(h *harness) {
+			h.spy.onSubmit = func(s *spyApp) {
+				s.obs.Send(event.Notice{Text: budgetNoticePrefix + ": x"})
+				s.obs.Send(event.TurnComplete{})
+			}
+		}, exitBudget, "budget", exitBudget, "exit"},
+		{"provider", func(h *harness) { h.spy.onSubmit = turnErr("turn_error") }, exitProvider, "provider_error", exitProvider, "error"},
+		{"signal", func(h *harness) {
+			h.sigs <- syscall.SIGINT
+			h.spy.waitTurns = func(call int, ctx context.Context) error {
+				if call == 1 {
+					<-ctx.Done()
+					return ctx.Err()
+				}
+				return nil
+			}
+		}, exitInterrupted, "interrupted", exitInterrupted, "cancel"},
+		{"output failure", func(h *harness) {
+			failed := make(chan struct{})
+			close(failed)
+			h.cfg.Failed = failed
+			h.spy.waitTurns = func(call int, ctx context.Context) error {
+				if call == 1 {
+					<-ctx.Done()
+					return ctx.Err()
+				}
+				return nil
+			}
+		}, exitFailure, "error", exitFailure, "error"},
+	}
+	for _, tc := range cases {
+		for _, blocked := range []bool{true, false} {
+			name := tc.name + " blocked"
+			want := tc.code
+			if !blocked {
+				name, want = tc.name+" (control)", tc.ctl
+			}
+			t.Run(name, func(t *testing.T) {
+				h := newHarness(t, 0)
+				tc.setup(h)
+				reasons := h.recordEndResult(blocked)
+				res := h.run(t)
+				if res.Code != want {
+					t.Errorf("code = %d, want %d", res.Code, want)
+				}
+				wantStatus := statusFor(want)
+				if res.Status != wantStatus {
+					t.Errorf("status = %s, want %s", res.Status, wantStatus)
+				}
+				if blocked && tc.status != res.Status {
+					t.Errorf("status = %s, want %s", res.Status, tc.status)
+				}
+				ls := h.lines(t)
+				if last := ls[len(ls)-1]; last.Type != "session_ended" || last.Data["status"] != res.Status {
+					t.Errorf("last line = %+v, want session_ended with status %s", last, res.Status)
+				}
+				if !slices.Equal(*reasons, []string{tc.reason}) {
+					t.Errorf("EndSession reasons = %v, want [%s]: the result must not change the reason", *reasons, tc.reason)
+				}
+			})
+		}
 	}
 }

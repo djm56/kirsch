@@ -465,6 +465,48 @@ func TestBlockSessionEndSetsNoReadOnly(t *testing.T) {
 	}
 }
 
+// TestHasBlockSessionEndHook (m85-d9 step B): the accessor `kirsch run`'s EndSession
+// seam reads when its bound ran out. It is true only for a session_end hook with
+// on_error = "block"; each case below differs from the true one by one swap, so a
+// check that ignored the event or the on_error value would fail one of them. A
+// shadow App holds no hook, so the answer is false there too, and its control is a
+// normal headless App with the same config.
+func TestHasBlockSessionEndHook(t *testing.T) {
+	cases := []struct {
+		name  string
+		hooks []config.HookConfig
+		want  bool
+	}{
+		{"session_end block", []config.HookConfig{hkBlock("gate", hook.EventSessionEnd)}, true},
+		{"session_end warn", []config.HookConfig{hkHook("gate", hook.EventSessionEnd)}, false},
+		{"block on another event", []config.HookConfig{hkBlock("gate", hook.EventSessionStart)}, false},
+		{"warn end and block start", []config.HookConfig{hkHook("end", hook.EventSessionEnd), hkBlock("gate", hook.EventSessionStart)}, false},
+		{"warn end beside block end", []config.HookConfig{hkHook("end", hook.EventSessionEnd), hkBlock("gate", hook.EventSessionEnd)}, true},
+		{"no hooks", nil, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newHKEnv(t, "ask", tc.hooks...)
+			if got := e.HasBlockSessionEndHook(); got != tc.want {
+				t.Errorf("HasBlockSessionEndHook() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+
+	t.Run("shadow App", func(t *testing.T) {
+		hooks := config.HookList{hkBlock("gate", hook.EventSessionEnd)}
+		mutate := func(c *config.Config) { c.Hooks = hooks }
+		normal := newShadowEnv(t, shadowOpts{Normal: true, Mutate: mutate})
+		if !normal.HasBlockSessionEndHook() {
+			t.Fatal("control: a normal headless App with a block session_end hook reports none")
+		}
+		shadow := newShadowEnv(t, shadowOpts{Mutate: mutate})
+		if shadow.HasBlockSessionEndHook() {
+			t.Error("a shadow App reports a block session_end hook")
+		}
+	})
+}
+
 // TestBlockSessionStartStopsTheStart: a failing `block` session_start returns an
 // error that names the hook and the reason and leaves the session unadmitted, so no
 // session_end runs for it and no turn line is in its file; the same failure with
