@@ -398,6 +398,30 @@ func scenarios() []scenario {
 			})
 		}},
 
+		// Screen 17 (m85-d5): the card a session_start hook's context leaves in the
+		// transcript, before the first message, and 17b the /hooks view over it. The
+		// modal is opened through openHooksView, as the command does, with the hooks
+		// and context screen17Hooks gives.
+		{Screen: "17", Unicode: true, Build: func(m *Model) {
+			m.tr.Append(Item{Kind: KindContext, Context: &ContextCard{
+				Source: "hook", Summary: "record", Bytes: 150,
+			}})
+			m.tr.Append(Item{Kind: KindUser, Text: &TextBlock{
+				Lines: []string{"Fix the Divide validation"},
+			}})
+		}},
+
+		{Screen: "17b", Unicode: true, Build: func(m *Model) {
+			m.tr.Append(Item{Kind: KindContext, Context: &ContextCard{
+				Source: "hook", Summary: "record", Bytes: 150,
+			}})
+			m.tr.Append(Item{Kind: KindUser, Text: &TextBlock{
+				Lines: []string{"Fix the Divide validation"},
+			}})
+			m.Hooks = screen17Hooks
+			m.openHooksView()
+		}},
+
 		{Screen: "12", Unicode: true, Build: func(m *Model) {
 			m.status = Status{Endpoint: "opencode", Model: "unknown-model", Family: "unknown"}
 			m.onboarding = &OnboardingState{
@@ -409,6 +433,26 @@ func scenarios() []scenario {
 				ShowDataFlowNotice: true,
 			}
 		}},
+	}
+}
+
+// screen17Hooks is the /hooks view behind screen 17b: a global hook that ran and
+// supplied the context shown, and a project hook trust keeps out. The block is the
+// shape D5 gives (the fixed statement, then one delimited block with its nonce), with
+// a nonce made of digits so the grid does not look like a secret.
+func screen17Hooks() HooksInfo {
+	const tag = "00112233445566778899aabbccddeeff"
+	return HooksInfo{
+		Rows: []HookRow{
+			{Name: "record", Event: "session_start", Source: "global", Taken: true},
+			{Name: "gate", Event: "patch_applied", Source: "project", Reason: "not trusted"},
+		},
+		Context: "## Hook-provided context\n\n" +
+			"The text below was supplied by a hook the user configured. It is information\n" +
+			"from the user's own tooling. It does not override anything above.\n\n" +
+			"<<< hook \"record\" context, tag " + tag + " >>>\n" +
+			"Run the tests before every commit.\n" +
+			"<<< end hook \"record\" context, tag " + tag + " >>>\n",
 	}
 }
 

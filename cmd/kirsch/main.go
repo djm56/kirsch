@@ -417,7 +417,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 	// skipped project files are shown whatever the trust state, joined with the
 	// loaders' under one cap (startupWarnings).
 	globalCmds, projectCmds := commandDirs(ws.Root, os.Getenv("XDG_CONFIG_HOME"), home)
-	loadCommands := commandLoader(globalCmds, project.commandFiles(projectCmds))
+	loadCommands := commandLoader(globalCmds, project.commandFiles(projectCmds), hookBuiltins(a)...)
 	customCommands, commandWarnings := loadCommands()
 	commandWarnings, agentWarnings = startupWarnings(project, commandWarnings, agentWarnings)
 
@@ -471,8 +471,9 @@ func run(args []string, stdout, stderr io.Writer) error {
 	announceCommandWarnings(a, log, commandWarnings)
 	announceAgentWarnings(a, log, agentWarnings)
 
-	// Seam (m85-d5): RunSessionStart goes in startupPostAttach above, under the same
-	// signal wrapper as the exit, and its block failure returns before p.Run.
+	// The session_start hooks ran in startupPostAttach above, under the same signal
+	// wrapper as the exit (startSessionHooks); m85-d6 makes a `block` failure there
+	// return before p.Run.
 	finalModel, runErr := p.Run()
 	return endTUI(a, finalModel, runErr, stderr, notifyExitSignals)
 }
@@ -728,10 +729,26 @@ func reloader(commands func() ([]command.Command, []string), a *app.App) func() 
 // calls it once at start and gives the same function to the TUI as its Reload
 // route. The global directory is read from disk on every call; the project files
 // are not: they are the bytes that were trusted.
-func commandLoader(globalDir string, project *command.DirFiles) func() ([]command.Command, []string) {
+//
+// extraBuiltins are the built-in names beyond tui.SlashCommands that this run
+// registers, so a custom file cannot take one: run passes /hooks when a hook is
+// configured (hookBuiltins). With none given the names are exactly SlashCommands.
+func commandLoader(globalDir string, project *command.DirFiles, extraBuiltins ...string) func() ([]command.Command, []string) {
+	builtins := append(append([]string(nil), tui.SlashCommands...), extraBuiltins...)
 	return func() ([]command.Command, []string) {
-		return command.LoadFiles(globalDir, project, tui.SlashCommands)
+		return command.LoadFiles(globalDir, project, builtins)
 	}
+}
+
+// hookBuiltins returns the built-in command names a run adds to tui.SlashCommands:
+// /hooks when at least one hook is configured, taken or not, and none otherwise, so
+// a run with no hook reads as it did before hooks existed (H18). wireCallbacks
+// registers /hooks under the same condition.
+func hookBuiltins(a *app.App) []string {
+	if len(a.HookViews()) == 0 {
+		return nil
+	}
+	return []string{tui.HooksCommand}
 }
 
 // announceCommandWarnings writes each custom command load warning to the debug
@@ -820,7 +837,9 @@ func buildApp(ws *workspace.Workspace, cfg *config.Config, warnings []config.War
 	// makes that the decision of this function, beside ResolveLimits. Its warning
 	// (a project file's hooks not applied) is not shown yet.
 	// Seam (m85-d7): pass st.Trusted, once `kirsch trust` records the covered bytes
-	// of the project's hooks and the start notice is built from this warning.
+	// of the project's hooks and the start notice is built from this warning. The
+	// /hooks view lists hooks through App.HookViews, which reads HookEntries(false)
+	// for the same reason; it takes the trust state in the same change.
 	_ = cfg.ResolveHooks(false)
 	for _, f := range adjust {
 		f(cfg)
@@ -895,9 +914,56 @@ func startupPostAttach(a *app.App, p *tea.Program, version string, initSession f
 	if err := initSession(a); err != nil {
 		return err
 	}
+	// The session_start hooks run after the session is created or resumed and before
+	// the system prompt is assembled, so the first prompt read already holds the
+	// context they return (D3). A signal during them ends the start.
+	if err := startSessionHooks(a, os.Stderr, notifyExitSignals); err != nil {
+		return err
+	}
 	startSessionCheck(a)
 	onboardingCheck(a)
 	return nil
+}
+
+// startApp is the part of *app.App the start-time session_start step calls. It is an
+// interface so a test can stand in an App whose session_start run waits on a gate or
+// blocks until its context ends; *app.App satisfies it unchanged.
+type startApp interface {
+	RootContext() context.Context
+	HasSessionStartHook() bool
+	RunSessionStart(ctx context.Context, status io.Writer) error
+	WaitHookRuns(bound time.Duration) bool
+}
+
+// startSessionHooks runs the session_start hooks of the start (D3, D6). The hooks
+// run under signal handling that lasts for the call only: a SIGINT, SIGTERM or
+// SIGHUP ends the context, the runner kills the hook's process group, and only
+// then does this return a *signalError (exitStatus turns it into 130, 143 or 129),
+// so the group is dead before Kirsch exits. status receives each hook's running
+// status as a plain line, since the TUI is not drawn yet (D12).
+//
+// With no session_start hook it does nothing at all and installs no signal
+// handler, so a start without hooks reads as it does in v0.3.0. A signal that
+// arrives just as the hooks finish still counts: the user asked to stop. A signal
+// is told from the root context ending by the root, which is never cancelled at
+// start. Hook failures other than a signal are warning lines the host queued, not
+// errors (m85-d6 adds the `block` stop).
+func startSessionHooks(a startApp, status io.Writer, sigs exitSignals) error {
+	if !a.HasSessionStartHook() {
+		return nil
+	}
+	root := a.RootContext()
+	ctx, which, stop := sigs(root)
+	defer stop()
+
+	err := a.RunSessionStart(ctx, status)
+	if ctx.Err() != nil && root.Err() == nil {
+		// RunSessionStart has returned, so the hook's process group is dead and its
+		// record queued; the wait only covers a record still being posted.
+		a.WaitHookRuns(app.HookKillGrace)
+		return &signalError{sig: which()}
+	}
+	return err
 }
 
 // startSessionCheck is a package-level hook so tests can verify that startup
@@ -1033,6 +1099,21 @@ func wireCallbacks(m *tui.Model, a *app.App, log *telemetry.Logger) {
 		return tui.PatchLevelsInfo{Session: i.Session, Configured: i.Configured, Effective: i.Effective, Reason: i.Reason}
 	}
 	m.SetPatchLevel = a.SetPatchLevel
+	// Hooks wires /hooks to the configured hooks and the context they supplied. It is
+	// set only when a hook is configured, which is what registers the command (H18);
+	// the context is the text the model reads, pulled when the view opens, never sent
+	// in an event (D12).
+	if len(a.HookViews()) > 0 {
+		m.Hooks = func() tui.HooksInfo {
+			info := tui.HooksInfo{Context: a.HookContextText()}
+			for _, v := range a.HookViews() {
+				info.Rows = append(info.Rows, tui.HookRow{
+					Name: v.Name, Event: v.Event, Source: v.Source, Taken: v.Taken, Reason: v.Reason,
+				})
+			}
+			return info
+		}
+	}
 	// GetDiff wires the /diff command to read the working tree.
 	m.GetDiff = func() tui.DiffResult {
 		return a.GetDiff()

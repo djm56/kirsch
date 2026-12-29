@@ -25,6 +25,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -103,6 +104,13 @@ type hookScript struct{ name, body string }
 // the other in the order given. See startHookRun for the rest.
 func startHookRuns(t *testing.T, bin string, hooks ...hookScript) *hookRun {
 	t.Helper()
+	return startEventHookRuns(t, bin, "session_end", hooks...)
+}
+
+// startEventHookRuns is startHookRuns for hooks of the event given: "session_end"
+// for the exit tail's tests, "session_start" for the start's.
+func startEventHookRuns(t *testing.T, bin, event string, hooks ...hookScript) *hookRun {
+	t.Helper()
 	dir := t.TempDir()
 	ws := filepath.Join(dir, "ws")
 	if err := os.MkdirAll(ws, 0o750); err != nil {
@@ -121,8 +129,8 @@ func startHookRuns(t *testing.T, bin string, hooks ...hookScript) *hookRun {
 		if err := os.WriteFile(scriptPath, []byte(h.body), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		toml += fmt.Sprintf("[[hooks]]\nname = %q\nevent = \"session_end\"\nrun = [\"sh\", %q, %q]\ntimeout = \"60s\"\n",
-			h.name, scriptPath, dir)
+		toml += fmt.Sprintf("[[hooks]]\nname = %q\nevent = %q\nrun = [\"sh\", %q, %q]\ntimeout = \"60s\"\n",
+			h.name, event, scriptPath, dir)
 	}
 	if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte(toml), 0o600); err != nil {
 		t.Fatal(err)
@@ -291,11 +299,173 @@ func TestSessionEndSignalKillsHookGroup(t *testing.T) {
 	}
 }
 
-// TestSessionStartSignalKillsHookGroup is m85-d5's: session_start runs before
-// p.Run and its signal handling is built there. It is named here so the Test plan
-// entry has its place, and skipped until that deliverable lands.
+// TestSessionStartSignalKillsHookGroup: the built binary runs a session_start hook
+// that starts a background child and sleeps; SIGINT, SIGTERM and SIGHUP are each
+// sent to the program once the hook has started. Each time the program exits 130,
+// 143 or 129, the hook's process group is gone when it has exited, the child never
+// writes its marker, and the hook's payload event is session_start (so the signal
+// came during the start, before p.Run, and not in the exit tail). The hook runs
+// before p.Run, so no terminal is needed.
+//
+// Timing is as in TestSessionEndSignalKillsHookGroup: a 10 s bound against a hook
+// that sleeps 30 s, and the marker check 1.5 s after exit.
 func TestSessionStartSignalKillsHookGroup(t *testing.T) {
-	t.Skip("session_start hooks are m85-d5; this case is built there")
+	bin := builtKirsch(t)
+	for _, tc := range []struct {
+		name string
+		sig  syscall.Signal
+		code int
+	}{
+		{"SIGINT", syscall.SIGINT, 130},
+		{"SIGTERM", syscall.SIGTERM, 143},
+		{"SIGHUP", syscall.SIGHUP, 129},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := startEventHookRuns(t, bin, "session_start", hookScript{name: "sleeper", body: sleeperHook})
+			r.waitFor(t, "started")
+			pidText, err := os.ReadFile(filepath.Join(r.dir, "pid")) // #nosec G304 -- the test's own temp file
+			if err != nil {
+				t.Fatal(err)
+			}
+			pgid, err := strconv.Atoi(strings.TrimSpace(string(pidText)))
+			if err != nil {
+				t.Fatalf("pid file %q: %v", pidText, err)
+			}
+			if !groupAlive(t, pgid) {
+				t.Fatal("control: the hook's process group is not running before the signal")
+			}
+
+			if err := r.cmd.Process.Signal(tc.sig); err != nil {
+				t.Fatalf("signal: %v", err)
+			}
+			if got := r.wait(t, 10*time.Second); got != tc.code {
+				t.Errorf("exit status = %d, want %d\nstderr:\n%s", got, tc.code, r.err.String())
+			}
+			if groupAlive(t, pgid) {
+				t.Error("the hook's process group was still running when the program had exited")
+			}
+			time.Sleep(1500 * time.Millisecond)
+			if _, err := os.Stat(filepath.Join(r.dir, "marker")); err == nil {
+				t.Error("the hook's background child survived and wrote its marker")
+			}
+			if !strings.Contains(r.err.String(), "kirsch: running hook") {
+				t.Errorf("stderr has no running-hook status line: %q", r.err.String())
+			}
+
+			var payload struct {
+				Event   string `json:"event"`
+				Resumed *bool  `json:"resumed"`
+			}
+			b, err := os.ReadFile(filepath.Join(r.dir, "payload.json")) // #nosec G304 -- the test's own temp file
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal(b, &payload); err != nil {
+				t.Fatalf("payload is not JSON: %v\n%s", err, b)
+			}
+			if payload.Event != "session_start" || payload.Resumed == nil || *payload.Resumed {
+				t.Errorf("payload event %q resumed %v, want session_start and resumed false", payload.Event, payload.Resumed)
+			}
+		})
+	}
+}
+
+// fakeStartApp stands in for the App in startSessionHooks' tests. RunSessionStart
+// runs run, which a test makes return, or wait on ctx the way a killed hook does.
+type fakeStartApp struct {
+	ctx     context.Context
+	hasHook bool
+	run     func(ctx context.Context, status io.Writer) error
+	waited  bool
+}
+
+func (f *fakeStartApp) RootContext() context.Context { return f.ctx }
+func (f *fakeStartApp) HasSessionStartHook() bool    { return f.hasHook }
+func (f *fakeStartApp) WaitHookRuns(time.Duration) bool {
+	f.waited = true
+	return true
+}
+
+func (f *fakeStartApp) RunSessionStart(ctx context.Context, status io.Writer) error {
+	return f.run(ctx, status)
+}
+
+// TestStartSessionHooks: with no session_start hook nothing runs and no signal
+// handling is installed; a hook failure that is not a signal is no error; a signal
+// during the call returns a signalError with the signal's status, after the call has
+// returned; and the root context ending is not mistaken for a signal.
+func TestStartSessionHooks(t *testing.T) {
+	t.Run("no hook", func(t *testing.T) {
+		f := &fakeStartApp{ctx: context.Background(), run: func(context.Context, io.Writer) error {
+			t.Error("RunSessionStart was called with no session_start hook")
+			return nil
+		}}
+		installed := false
+		sigs := func(parent context.Context) (context.Context, func() os.Signal, func()) {
+			installed = true
+			return parent, func() os.Signal { return nil }, func() {}
+		}
+		if err := startSessionHooks(f, io.Discard, sigs); err != nil {
+			t.Errorf("error = %v, want none", err)
+		}
+		if installed {
+			t.Error("signal handling was installed for a start with no session_start hook")
+		}
+	})
+	t.Run("returns the call's error", func(t *testing.T) {
+		want := errors.New("no session")
+		f := &fakeStartApp{ctx: context.Background(), hasHook: true, run: func(context.Context, io.Writer) error { return want }}
+		sigs, _, _ := cancelSignals(syscall.SIGINT)
+		if err := startSessionHooks(f, io.Discard, sigs); !errors.Is(err, want) {
+			t.Errorf("error = %v, want %v", err, want)
+		}
+	})
+	for _, tc := range []struct {
+		name string
+		sig  syscall.Signal
+		code int
+	}{
+		{"SIGINT", syscall.SIGINT, 130},
+		{"SIGTERM", syscall.SIGTERM, 143},
+		{"SIGHUP", syscall.SIGHUP, 129},
+	} {
+		t.Run("signal "+tc.name, func(t *testing.T) {
+			sigs, signalNow, stopped := cancelSignals(tc.sig)
+			returned := false
+			f := &fakeStartApp{ctx: context.Background(), hasHook: true}
+			f.run = func(ctx context.Context, _ io.Writer) error {
+				signalNow()
+				<-ctx.Done() // the runner's kill
+				returned = true
+				return nil
+			}
+			err := startSessionHooks(f, io.Discard, sigs)
+			var se *signalError
+			if !errors.As(err, &se) || exitStatus(err) != tc.code {
+				t.Fatalf("error = %v (status %d), want a signalError with status %d", err, exitStatus(err), tc.code)
+			}
+			if !returned {
+				t.Error("startSessionHooks returned before the session_start run had")
+			}
+			select {
+			case <-stopped:
+			default:
+				t.Error("the signal handling was not stopped")
+			}
+		})
+	}
+	t.Run("root context ending is not a signal", func(t *testing.T) {
+		root, cancel := context.WithCancel(context.Background())
+		f := &fakeStartApp{ctx: root, hasHook: true, run: func(ctx context.Context, _ io.Writer) error {
+			cancel()
+			<-ctx.Done()
+			return nil
+		}}
+		sigs, _, _ := cancelSignals(syscall.SIGINT)
+		if err := startSessionHooks(f, io.Discard, sigs); err != nil {
+			t.Errorf("error = %v, want none", err)
+		}
+	})
 }
 
 // TestTUIExitPrintsHookWarning: a session_end hook that fails on its own, with the

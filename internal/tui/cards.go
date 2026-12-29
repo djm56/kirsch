@@ -64,6 +64,8 @@ func renderItem(it Item, ctx renderCtx) []string {
 		body = renderNotice(it.Notice, ctx)
 	case KindThinking:
 		body = renderThinking(it.Thinking, ctx)
+	case KindContext:
+		body = renderContext(it.Context, ctx)
 	default:
 		body = []string{ctx.Sty.Dim("· unknown item")}
 	}

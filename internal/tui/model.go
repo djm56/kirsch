@@ -320,6 +320,13 @@ type Model struct {
 	// the last patch is not seq any more. It writes files, so the TUI calls it
 	// only from a tea.Cmd, and only after the user has pressed y.
 	Undo func(seq int, session string) UndoResultMsg
+	// Hooks reports what /hooks shows: the configured hooks and the context they
+	// supplied. It reads the App's state and starts nothing, so /hooks calls it from
+	// the key handler. Nil means no hook is configured, and then /hooks is not a
+	// command at all: it is not listed in /help, Tab does not complete it and typing
+	// it is the unknown-command hint, so a session with no hooks reads as it did
+	// before hooks existed (H18). cmd/kirsch sets it only when a hook is configured.
+	Hooks func() HooksInfo
 
 	projectTypes []string
 	toolCards    map[int64]ItemID // app-side tool id → transcript card
@@ -821,12 +828,15 @@ func (m Model) transcriptRows(lay Layout) []string {
 }
 
 // nothingSaidYet reports whether the transcript holds nothing but notices,
-// which includes holding nothing at all. The first item of any other kind
-// (user, assistant, tool, approval, error, thinking) ends it. It is half of
-// the rule in introRows, its only caller outside the tests.
+// which includes holding nothing at all. The context-added card counts as a
+// notice here: a session_start hook sends it before the first turn, beside its
+// warning notices, and it is no more the user's conversation than they are, so it
+// does not end the onboarding. The first item of any other kind (user, assistant,
+// tool, approval, error, thinking) ends it. It is half of the rule in introRows,
+// its only caller outside the tests.
 func (m Model) nothingSaidYet() bool {
 	for _, it := range m.tr.Items() {
-		if it.Kind != KindNotice {
+		if it.Kind != KindNotice && it.Kind != KindContext {
 			return false
 		}
 	}
