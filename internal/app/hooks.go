@@ -99,6 +99,11 @@ const (
 	hookStartSlack = 250 * time.Millisecond
 )
 
+// HookKillGrace is the bound a caller outside this package passes to WaitHookRuns
+// once it has cancelled the contexts (D6): the TUI's exit after a signal, and the
+// headless driver. It is hookKillGrace, exported so cmd/kirsch uses the one value.
+const HookKillGrace = hookKillGrace
+
 // The limits on what the host writes about a hook, since session.Store takes
 // name, event and source as given (the duty in its Record docblocks).
 const (
@@ -492,10 +497,12 @@ type hookHost struct {
 	// App.WaitHookRuns.
 	units int
 	zero  chan struct{}
-	// collector is the warning collector of the EndSession call that holds opMu, nil
-	// when none does; notify then also copies each event.Notice text to it, and
-	// EndSession returns what it holds to its caller.
-	collector *warningCollector
+	// collectors are the warning collectors of the EndSession calls in progress, each
+	// installed before the call's beginEnd and removed by that call alone when it
+	// returns; a handful at most, since a quit is one call. notify copies each
+	// event.Notice text to every one of them, and EndSession returns what its own
+	// holds to its caller.
+	collectors []*warningCollector
 	// window is open while NewSession runs, from its step 1 checks to its return.
 	// While it is open, notify appends to newMsgs; when it closes, what it holds
 	// moves to ready for App.TakeNewSessionMessages (D3, What the user sees after
@@ -721,15 +728,22 @@ func (h *hookHost) endHookBound() time.Duration {
 // is dropped (M85-d5 and m85-d6 send event.ContextAdded and event.ReadOnly this
 // way). event.Activity never comes here.
 //
-// While an EndSession call holds opMu, each event.Notice text is also copied to
-// that call's collector, which EndSession returns (W3: a warning at TUI exit is
+// While an EndSession call is in progress, each event.Notice text is also copied
+// to that call's collector, which EndSession returns (W3: a warning at TUI exit is
 // sent after p.Run has returned, where the program drops it, so the caller needs
-// it handed back). The copy does not replace the send: a headless frontend still
-// gets its notice line.
+// it handed back). The copy goes to every collector installed at that moment, not
+// to one, so a warning produced while a call waits for opMu, by a hook that failed
+// on its own, reaches that call's collector instead of being lost to a notice the
+// stopped TUI drops or to the /new buffer nobody reads after exit. Two overlapping
+// calls therefore both hold a line produced while both were installed: a
+// duplicate, never a loss. The copy does not replace the send: a headless frontend
+// still gets its notice line.
 func (h *hookHost) notify(sess *hookSession, msg any) {
 	h.mu.Lock()
-	if n, ok := msg.(event.Notice); ok && h.collector != nil {
-		h.collector.lines = append(h.collector.lines, n.Text)
+	if n, ok := msg.(event.Notice); ok {
+		for _, c := range h.collectors {
+			c.lines = append(c.lines, n.Text)
+		}
 	}
 	if h.window {
 		h.newMsgs = append(h.newMsgs, msg)
@@ -746,33 +760,31 @@ func (h *hookHost) notify(sess *hookSession, msg any) {
 }
 
 // warningCollector holds the warning lines of one EndSession call, in the order
-// notify handled them. It is owned by that call: nothing else reads or clears it.
-// Its lines are guarded by hookHost.mu.
+// notify handled them, from the moment the call installed it. It is owned by that
+// call: nothing else reads or removes it. Its lines are guarded by hookHost.mu.
 type warningCollector struct {
 	lines []string
 }
 
-// startCollecting gives the calling EndSession its own collector and makes it the
-// one notify copies to. EndSession calls it only once it holds opMu, so at most
-// one collector is installed at a time; a second, overlapping call is still
-// blocked on opMu and has touched nothing of the first call's.
+// startCollecting gives the calling EndSession its own collector and adds it to
+// the set notify copies to. EndSession calls it first, before beginEnd and before
+// it waits for opMu, so a line produced during either wait is already counted. An
+// overlapping call adds one of its own beside it and touches nothing of this one's.
 func (h *hookHost) startCollecting() *warningCollector {
 	c := &warningCollector{}
 	h.mu.Lock()
-	h.collector = c
+	h.collectors = append(h.collectors, c)
 	h.mu.Unlock()
 	return c
 }
 
-// stopCollecting stops copying to c and returns the lines it holds, in order, nil
-// when there are none. It uninstalls c only if c is still the installed collector,
-// so a call can never switch off another call's.
+// stopCollecting removes c from the set and returns the lines it holds, in order,
+// nil when there are none. It removes c only, so a call can never switch off
+// another call's collector.
 func (h *hookHost) stopCollecting(c *warningCollector) []string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.collector == c {
-		h.collector = nil
-	}
+	h.collectors = slices.DeleteFunc(h.collectors, func(x *warningCollector) bool { return x == c })
 	return c.lines
 }
 
@@ -1339,14 +1351,17 @@ func (a *App) BeginEnd() {
 // is configured. The wait for opMu cannot be cancelled: a caller that must not
 // wait stops waiting for EndSession and calls WaitHookRuns instead.
 //
-// It returns the warning lines of this call, in the order they were produced: the
-// one line of each hook that failed (the session_end hooks, and any tool-side hook
-// of the ending session that failed while it waited), as the TUI would have shown
-// them. The lines are collected from the moment the call holds opMu, in a
-// collector of its own, so overlapping calls never share or clear one: a second
-// call waits for opMu and returns only what it produced itself. The same lines are
-// also sent to the frontend as notices, which a
-// headless frontend delivers; the TUI has stopped by the time EndSession runs and
+// It returns the warning lines produced while this call was in progress, in the
+// order they were produced: the one line of each hook that failed (the session_end
+// hooks, and any tool-side hook of the ending session that failed on its own
+// while the call waited for opMu or for the turns), as the TUI would have shown
+// them. The call installs a collector of its own before it does anything else,
+// and removes only that collector as it returns, so it never clears or switches
+// off another call's. A line produced while two calls overlap goes to both
+// collectors (a duplicate, never a loss; a second call that finds the session
+// already ended returns the lines that were produced after it started, and not
+// the ones before). The same lines are also sent to the frontend as notices, which
+// a headless frontend delivers; the TUI has stopped by the time EndSession runs and
 // drops them, so cmd/kirsch prints the returned lines instead (the m85-d4
 // Done-when: a failure shows one warning line). A hook a quit cut off shows none.
 // The result is nil when there is none, and when no hook is configured.
@@ -1360,6 +1375,11 @@ func (a *App) EndSession(ctx context.Context, reason string) (warnings []string)
 	default:
 		reason = EndReasonError
 	}
+	// The collector is installed before anything else, so a warning produced while
+	// this call waits for opMu (a tool-side hook of the ending session that failed
+	// on its own, say) is counted; it is removed, by this call only, as it returns.
+	c := h.startCollecting()
+	defer func() { warnings = h.stopCollecting(c) }()
 	h.beginEnd() // step 1
 	a.CancelTurn()
 	h.hookCancel() // step 2, before any lock
@@ -1367,11 +1387,6 @@ func (a *App) EndSession(ctx context.Context, reason string) (warnings []string)
 
 	a.opMu.Lock() // step 3: a blocking Lock, not TryLock
 	defer a.opMu.Unlock()
-	// The collector starts after the lock is taken, so it is this call's own: a
-	// second call is still blocked above and cannot clear or stop it. The deferred
-	// stop runs before the deferred Unlock.
-	c := h.startCollecting()
-	defer func() { warnings = h.stopCollecting(c) }()
 	// Step 4, m85-d6: stop here when the sessionRefused latch is set.
 
 	began := time.Now()

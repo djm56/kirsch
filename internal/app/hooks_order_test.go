@@ -19,6 +19,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -745,9 +746,15 @@ func TestNewSessionStragglerCutAtBound(t *testing.T) {
 		t.Fatalf("NewSession: %v", err)
 	}
 	// The hook sleeps for 30 s and nothing but the cut ends it, so /new cannot have
-	// returned before the bound.
-	if d := time.Since(began); d < bound {
+	// returned before the bound. The upper bound is 10 s, far past the bound plus
+	// cutGrace (1 s) that the mechanism allows: a missed cut would leave /new
+	// waiting for the whole 30 s sleep and fail here at once, not at the test timeout.
+	d := time.Since(began)
+	if d < bound {
 		t.Errorf("NewSession returned after %v, before the bound %v", d, bound)
+	}
+	if d > 10*time.Second {
+		t.Errorf("NewSession took %v, want under 10s (the bound %v plus cutGrace %v, with a wide margin): the cut was missed", d, bound, cutGrace)
 	}
 	<-done
 
@@ -821,7 +828,7 @@ func TestStragglerWaitCapped(t *testing.T) {
 		t.Errorf("NewSession returned after %v, before the cap %v", d, bound)
 	}
 	if d > 10*time.Second {
-		t.Errorf("NewSession took %v, want within the cap %v plus cutGrace %v", d, bound, cutGrace)
+		t.Errorf("NewSession took %v, want under 10s (the cap %v plus cutGrace %v, with a wide margin)", d, bound, cutGrace)
 	}
 	<-done
 
@@ -1037,17 +1044,20 @@ func TestEndSessionReturnsItsWarnings(t *testing.T) {
 }
 
 // TestEndSessionOverlappingCallsKeepTheirOwnWarnings: two EndSession calls that
-// overlap each return exactly the lines they produced themselves. The first call's
-// session_end hooks are two: the first fails at once, the second blocks. While it
-// blocks the second EndSession call starts, and then the second hook is released
-// and fails. The first call returns both lines, in order; the second call, which
-// finds the session already ended, returns none. A collector started before opMu
-// is taken would lose the first line when the second call started it, and would be
-// turned off by whichever call returned first.
+// overlap each keep their own collector. The first call's session_end hooks are
+// two: the first fails at once, the second blocks. While it blocks the second
+// EndSession call starts and installs its collector (the test waits for both to be
+// installed), and then the second hook is released and fails. The first call still
+// returns both lines, in order: the second call's start did not clear or replace
+// its collector. The second call returns the one line produced after it started,
+// the second hook's, and not the first hook's, which came before: with a set of
+// collectors every call is handed what was produced while it was installed, so a
+// line produced during an overlap reaches both (a duplicate, never a loss). The
+// earlier design, one collector for the call that held opMu, returned none from
+// the second call, and lost a line produced while a call waited for opMu.
 //
-// Timing: the 200 ms pause only gives the second call time to reach opMu, so the
-// old ordering would show. No result depends on it: with each call owning its
-// collector, no interleaving of the two changes what either returns.
+// No sleep decides the order: the test waits on the host's installed collectors,
+// and the second call cannot get past opMu while the first holds it.
 func TestEndSessionOverlappingCallsKeepTheirOwnWarnings(t *testing.T) {
 	e := newHKEnv(t, "ask", hkHook("s1", hook.EventSessionEnd), hkHook("s2", hook.EventSessionEnd))
 	var mu sync.Mutex
@@ -1077,7 +1087,7 @@ func TestEndSessionOverlappingCallsKeepTheirOwnWarnings(t *testing.T) {
 
 	second := make(chan []string, 1)
 	go func() { second <- e.EndSession(context.Background(), EndReasonExit) }()
-	time.Sleep(200 * time.Millisecond)
+	hkUntil(t, "both calls to install a collector", func() bool { return e.collectorCount() == 2 })
 	close(release)
 
 	want := []string{
@@ -1087,8 +1097,110 @@ func TestEndSessionOverlappingCallsKeepTheirOwnWarnings(t *testing.T) {
 	if got := <-first; strings.Join(got, "|") != strings.Join(want, "|") {
 		t.Errorf("the first call returned %q, want %q", got, want)
 	}
-	if got := <-second; len(got) != 0 {
-		t.Errorf("the second call returned %q, want none: it produced no line of its own", got)
+	if got := <-second; strings.Join(got, "|") != want[1] {
+		t.Errorf("the second call returned %q, want only the line produced after it started, %q", got, want[1])
+	}
+	if n := e.collectorCount(); n != 0 {
+		t.Errorf("%d collectors still installed after both calls returned", n)
+	}
+}
+
+// TestEndSessionAfterCloseFailsHookAtOnce (2c-S, the App half of cmd/kirsch's
+// TestEndSessionLockNotCancellable): opMu is held, so EndSession waits in its
+// blocking Lock, which no context ends. Close runs meanwhile and ends the root,
+// and with it both hook contexts. Released after that, EndSession goes on, and its
+// session_end hook meets a context that has already ended: it never starts (the
+// fake runner is not called, so it cannot run for its timeout) and EndSession
+// returns at once, with no warning, since a quit has begun. The wait for the
+// result is bounded by 10 s, far above the instant the mechanism takes.
+func TestEndSessionAfterCloseFailsHookAtOnce(t *testing.T) {
+	e := newHKEnv(t, "ask", hkHook("se", hook.EventSessionEnd))
+	e.opMu.Lock()
+	endDone := make(chan []string, 1)
+	go func() { endDone <- e.EndSession(context.Background(), EndReasonExit) }()
+	hkUntil(t, "EndSession to begin and wait for opMu", func() bool {
+		return e.collectorCount() == 1 && e.hooks.isClosing()
+	})
+	e.Close()
+	select {
+	case got := <-endDone:
+		t.Fatalf("EndSession returned %q while opMu was held", got)
+	default:
+	}
+	e.opMu.Unlock()
+
+	select {
+	case got := <-endDone:
+		if len(got) != 0 {
+			t.Errorf("EndSession returned warnings %q, want none for a hook a quit cut off", got)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("EndSession did not return once released")
+	}
+	if n := len(e.callsFor(hook.EventSessionEnd)); n != 0 {
+		t.Errorf("the session_end hook started %d times under an ended context, want 0", n)
+	}
+}
+
+// collectorCount returns how many EndSession collectors are installed.
+func (e *hkEnv) collectorCount() int {
+	e.hooks.mu.Lock()
+	defer e.hooks.mu.Unlock()
+	return len(e.hooks.collectors)
+}
+
+// TestEndSessionReturnsWarningProducedWhileWaitingForOpMu: a tool-side hook of the
+// ending session fails on its own (exit 3, not a cancel) while EndSession waits for
+// an opMu that NewSession holds. The line must come back from EndSession. It is
+// produced after EndSession began and before it took opMu; while NewSession's
+// message window is open notify puts it in the /new buffer, which nothing reads
+// after exit, so a collector installed only once opMu was held would lose it.
+//
+// The hook ignores the cancel EndSession's step 2 sends and returns on a gate the
+// test opens, so its failure is its own and warns even though the quit has begun.
+// The test opens the gate only when EndSession has installed its collector and set
+// `closing`; NewSession is then still inside its straggler wait, holding opMu. No
+// sleep decides the order. NewSession gives up for the quit (errAppClosing) and
+// EndSession then runs normally.
+func TestEndSessionReturnsWarningProducedWhileWaitingForOpMu(t *testing.T) {
+	e := newHKEnv(t, "ask", hkHook("cf", hook.EventCommandFinished))
+	gate := make(chan struct{})
+	e.behave = func(context.Context, hook.Input) hook.Result {
+		<-gate // ignores ctx on purpose: the failure must be the hook's own
+		return hook.Result{ExitCode: 3, Failure: hook.FailExit, Stderr: []byte("boom")}
+	}
+	toolDone := make(chan agent.ToolResult, 1)
+	go func() { toolDone <- e.runCommandCall(context.Background(), "echo", "hi") }()
+	hkUntil(t, "the hook to start", e.hookRunning)
+
+	newDone := make(chan error, 1)
+	go func() { newDone <- e.NewSession(func(string) string { return "" }) }()
+	// NewSession holds opMu from its step 1 and then waits for the straggler hook.
+	hkUntil(t, "NewSession to open its message window", func() bool {
+		e.hooks.mu.Lock()
+		defer e.hooks.mu.Unlock()
+		return e.hooks.window
+	})
+
+	endDone := make(chan []string, 1)
+	go func() { endDone <- e.EndSession(context.Background(), EndReasonExit) }()
+	hkUntil(t, "EndSession to install its collector and begin the end", func() bool {
+		return e.collectorCount() == 1 && e.hooks.isClosing()
+	})
+	select {
+	case got := <-endDone:
+		t.Fatalf("EndSession returned %q while NewSession held opMu", got)
+	default:
+	}
+
+	close(gate)
+	<-toolDone
+	if err := <-newDone; !errors.Is(err, errAppClosing) {
+		t.Fatalf("NewSession = %v, want errAppClosing: the quit began during its wait", err)
+	}
+	const want = `hook "cf" (command_finished) failed: exit status 3: boom`
+	if got := <-endDone; len(got) != 1 || got[0] != want {
+		t.Errorf("EndSession returned %q, want [%q]", got, want)
 	}
 }
 

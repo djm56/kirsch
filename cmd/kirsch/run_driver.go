@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/djm56/kirsch/internal/app"
 	"github.com/djm56/kirsch/internal/event"
 )
 
@@ -95,8 +96,9 @@ type driveConfig struct {
 	Announce func()
 
 	// EndSession is the insertion point for the hooks lane's session_end
-	// (milestone-8.5-hooks.md D13, request A4). It is nil today and skipped. When
-	// m85-d9 sets it, drive calls it with reason "exit", "cancel" or "error"
+	// (milestone-8.5-hooks.md D13, request A4). `kirsch run` sets it to
+	// headlessEndSession(app) (m85-d4); it is nil in a test that does not care, and
+	// then skipped. Drive calls it with reason "exit", "cancel" or "error"
 	// after the turns have ended and before SendEvent(session_ended), on the
 	// goroutine that called Submit, on every path including the fallback, and
 	// waits for it to return. Its context is not cancelled by the first signal and
@@ -429,6 +431,61 @@ func (c driveConfig) endSession(ctx context.Context, reason string) {
 func (c driveConfig) sendEvent(msg any) {
 	if err := c.App.SendEvent(msg); err != nil {
 		_, _ = fmt.Fprintf(c.Stderr, "kirsch run: %T not sent: %v\n", msg, err)
+	}
+}
+
+// endSessionApp is the part of *app.App headlessEndSession calls. It is an
+// interface so a test can stand in an App whose EndSession is gated.
+type endSessionApp interface {
+	EndSession(ctx context.Context, reason string) []string
+	EndBound() time.Duration
+	CancelRoot()
+	WaitHookRuns(bound time.Duration) bool
+}
+
+// headlessEndSession returns the function `kirsch run` gives driveConfig.EndSession
+// (D13, request A4): it runs App.EndSession with the reason and the context drive
+// passes, and waits for it to return, so the hook's `hook_ran` line is queued before
+// CloseFrontend and App.Close, and the group is dead before the process exits.
+//
+// The reason is drive's: `exit` for exit codes 0, 2, 3 and 4, `cancel` for a signal,
+// `error` for 5 and an internal failure, each known before the hook runs. The
+// context drive passes is not derived from the App's root (it ends only on a second
+// signal), so the hook still runs on the fallback path, after the root was
+// cancelled. EndSession builds the hook deadline itself.
+//
+// The wait is bounded by EndBound plus HookKillGrace. A second signal cancels ctx,
+// which makes the runner kill the hook's group; the wait then shortens to
+// HookKillGrace more. When a bound runs out it cancels the root (the hook's contexts
+// end with it) and waits HookKillGrace for the runs to be over, then returns.
+//
+// EndSession's returned warning lines are dropped on purpose: the frontend already
+// delivered each as a `notice` line, and printing them too would make two lines for
+// one hook run (D7). Only the TUI path, whose program has stopped, prints them.
+func headlessEndSession(a endSessionApp) func(ctx context.Context, reason string) {
+	return func(ctx context.Context, reason string) {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = a.EndSession(ctx, reason) // already sent to the frontend as notices
+		}()
+		bound := time.NewTimer(a.EndBound() + app.HookKillGrace)
+		defer bound.Stop()
+		select {
+		case <-done:
+			return
+		case <-bound.C:
+		case <-ctx.Done():
+			grace := time.NewTimer(app.HookKillGrace)
+			defer grace.Stop()
+			select {
+			case <-done:
+				return
+			case <-grace.C:
+			}
+		}
+		a.CancelRoot()
+		a.WaitHookRuns(app.HookKillGrace)
 	}
 }
 
