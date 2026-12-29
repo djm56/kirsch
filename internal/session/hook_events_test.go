@@ -117,6 +117,11 @@ func TestCleanHookTextKeepsCharactersWhole(t *testing.T) {
 	if got := cleanHookText("exit status 3"); got != "exit status 3" {
 		t.Errorf("short text = %q, want unchanged", got)
 	}
+	// A format character (U+202E, a right-to-left override) becomes a space, as a
+	// control character does; ordinary non-ASCII letters stay.
+	if got := cleanHookText("a\u202eb\u00e9"); got != "a b\u00e9" {
+		t.Errorf("format character text = %q, want %q", got, "a b\u00e9")
+	}
 	// 199 ASCII bytes then a two-byte character: the cut at 200 lands inside it.
 	got := cleanHookText(strings.Repeat("a", 199) + "\u00e9")
 	if got != strings.Repeat("a", 199) {
@@ -200,51 +205,76 @@ func TestResumeAndRepairIgnoreHookEvents(t *testing.T) {
 	}
 }
 
-// TestHoldsNoTurnsAndHoldsOnlyChoices: entry points HoldsNoTurns and
-// HoldsOnlyChoices. HoldsNoTurns is true for no lines and for any mix of the
-// four listed types, false for any other type in any position and for a damaged
-// line. HoldsOnlyChoices is unchanged: it is false for a file with a hook_ran or
-// read_only line, whatever else is in it.
-func TestHoldsNoTurnsAndHoldsOnlyChoices(t *testing.T) {
+// holdsCases is the table both TestHoldsNoTurns and
+// TestHoldsOnlyChoicesFalseWithHookLines walk: a file's lines and the answer each
+// predicate must give for them.
+var holdsCases = []struct {
+	name        string
+	content     string
+	noTurns     bool
+	onlyChoices bool
+}{
+	{"no lines", "", true, true},
+	{"model_changed", lineModel, true, true},
+	{"agent_changed", lineAgent, true, true},
+	{"hook_ran", lineHookRan, true, false},
+	{"read_only", lineReadOnly, true, false},
+	{"hook_ran and read_only", lineHookRan + lineReadOnly, true, false},
+	{"every type", lineModel + lineAgent + lineHookRan + lineReadOnly, true, false},
+	{"hook_ran after choices", lineModel + lineAgent + lineHookRan, true, false},
+	{"read_only before choices", lineReadOnly + lineModel, true, false},
+	{"user.message after hook_ran (control)", lineHookRan + lineUser, false, false},
+	{"user.message before read_only (control)", lineUser + lineReadOnly, false, false},
+	{"user.message between hook lines (control)", lineHookRan + lineUser + lineReadOnly, false, false},
+	{"damaged line after hook_ran (control)", lineHookRan + `{"v":1,"type":"hook_ra`, false, false},
+	{"unknown type (control)", lineHookRan + `{"v":1,"type":"fallback_used"}` + "\n", false, false},
+}
+
+// writeHoldsCase writes content to a file named after the case under dir and
+// returns its path.
+func writeHoldsCase(t *testing.T, dir, name, content string) string {
+	t.Helper()
+	p := filepath.Join(dir, strings.ReplaceAll(name, " ", "_")+".jsonl")
+	if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// TestHoldsNoTurns: entry point HoldsNoTurns. It is true for no lines and for
+// any mix of the four listed types (model_changed, agent_changed, hook_ran,
+// read_only), false for any other type in any position and for a damaged line,
+// and it returns an error for a missing file.
+func TestHoldsNoTurns(t *testing.T) {
 	dir := t.TempDir()
-	for _, tc := range []struct {
-		name        string
-		content     string
-		noTurns     bool
-		onlyChoices bool
-	}{
-		{"no lines", "", true, true},
-		{"model_changed", lineModel, true, true},
-		{"agent_changed", lineAgent, true, true},
-		{"hook_ran", lineHookRan, true, false},
-		{"read_only", lineReadOnly, true, false},
-		{"hook_ran and read_only", lineHookRan + lineReadOnly, true, false},
-		{"every type", lineModel + lineAgent + lineHookRan + lineReadOnly, true, false},
-		{"hook_ran after choices", lineModel + lineAgent + lineHookRan, true, false},
-		{"read_only before choices", lineReadOnly + lineModel, true, false},
-		{"user.message after hook_ran (control)", lineHookRan + lineUser, false, false},
-		{"user.message before read_only (control)", lineUser + lineReadOnly, false, false},
-		{"user.message between hook lines (control)", lineHookRan + lineUser + lineReadOnly, false, false},
-		{"damaged line after hook_ran (control)", lineHookRan + `{"v":1,"type":"hook_ra`, false, false},
-		{"unknown type (control)", lineHookRan + `{"v":1,"type":"fallback_used"}` + "\n", false, false},
-	} {
+	for _, tc := range holdsCases {
 		t.Run(tc.name, func(t *testing.T) {
-			p := filepath.Join(dir, strings.ReplaceAll(tc.name, " ", "_")+".jsonl")
-			if err := os.WriteFile(p, []byte(tc.content), 0o600); err != nil {
-				t.Fatal(err)
-			}
+			p := writeHoldsCase(t, dir, tc.name, tc.content)
 			got, err := HoldsNoTurns(p)
 			if err != nil || got != tc.noTurns {
 				t.Errorf("HoldsNoTurns = %v, %v; want %v, nil", got, err, tc.noTurns)
-			}
-			got, err = HoldsOnlyChoices(p)
-			if err != nil || got != tc.onlyChoices {
-				t.Errorf("HoldsOnlyChoices = %v, %v; want %v, nil", got, err, tc.onlyChoices)
 			}
 		})
 	}
 	if _, err := HoldsNoTurns(filepath.Join(dir, "missing.jsonl")); err == nil {
 		t.Error("a missing file returned no error")
+	}
+}
+
+// TestHoldsOnlyChoicesFalseWithHookLines: entry point HoldsOnlyChoices. It is
+// unchanged by m85-d3: true for no lines and for model_changed and agent_changed
+// lines only, false for a file with a hook_ran or read_only line, whatever else
+// is in it.
+func TestHoldsOnlyChoicesFalseWithHookLines(t *testing.T) {
+	dir := t.TempDir()
+	for _, tc := range holdsCases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := writeHoldsCase(t, dir, tc.name, tc.content)
+			got, err := HoldsOnlyChoices(p)
+			if err != nil || got != tc.onlyChoices {
+				t.Errorf("HoldsOnlyChoices = %v, %v; want %v, nil", got, err, tc.onlyChoices)
+			}
+		})
 	}
 }
 

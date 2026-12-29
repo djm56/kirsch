@@ -519,13 +519,14 @@ func marshalReadOnly(hook, event, reason string) ([]byte, error) {
 }
 
 // cleanHookText makes text safe to keep in a hook line: every control character
-// (a newline, a tab, an escape) becomes a space, and the result is cut to
-// maxHookTextBytes bytes without splitting a UTF-8 character. The caller owns
-// what the text says; this only bounds its shape, so a hook's output cannot
-// put a long or multi-line string into the session file.
+// (a newline, a tab, an escape) and every format character (unicode.Cf, such as
+// a zero-width joiner or a bidirectional override) becomes a space, and the
+// result is cut to maxHookTextBytes bytes without splitting a UTF-8 character.
+// The caller owns what the text says; this only bounds its shape, so a hook's
+// output cannot put a long or multi-line string into the session file.
 func cleanHookText(text string) string {
 	out := strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
 			return ' '
 		}
 		return r

@@ -1493,9 +1493,9 @@ type sessionOrigin struct {
 	prevID  string
 	prevAt  time.Time
 	hadPrev bool
-	// supersedes is the origin of the session this one replaced via /new when
-	// that one held no content, or nil. It lets abandonEmpty walk past a
-	// superseded session whose file has been removed to the entry before it.
+	// supersedes is the origin of the session this one replaced via /new, or
+	// nil. It lets restorePoint walk past a superseded session whose file has
+	// been removed, or is kept but holds no turn, to the entry before it.
 	supersedes *sessionOrigin
 }
 
@@ -1832,7 +1832,8 @@ func (a *App) NewSession(getenv func(string) string) error {
 // It returns errAppClosing, installing nothing, if Close has already run;
 // Close has then dealt with the pending store itself. The old session is
 // abandoned (see abandonEmpty) if it was created by this process and holds no
-// content (zero bytes, or only model_changed and agent_changed lines); a resumed
+// content (zero bytes, or only model_changed and agent_changed lines), or kept
+// with index.json put back if it holds hook lines and no turn; a resumed
 // session has no origin and is left alone.
 func (a *App) installSession(store *session.Store, layout *session.Layout, sessionID string, origin *sessionOrigin) error {
 	a.storeMu.Lock()

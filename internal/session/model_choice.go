@@ -78,6 +78,9 @@ func HoldsNoTurns(path string) (bool, error) {
 	}
 	defer func() { _ = f.Close() }()
 
+	// The scanner keeps bufio's default 64 KiB line limit: a longer line (a turn
+	// record, never a choice or hook line, which are short) makes Scan fail, and
+	// the error below tells the caller to leave the file alone.
 	scanner := bufio.NewScanner(f)
 	for scanner.Scan() {
 		line := scanner.Bytes()

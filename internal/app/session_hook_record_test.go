@@ -68,12 +68,17 @@ func requireResumeOpens(t *testing.T, e *compactionEnv, wantID string) {
 	}
 }
 
-// TestHookOnlySessionIsKeptAndResumeStaysOnTurns: a /new session that holds
+// TestResumeAfterBlockedStartOpensLastRealSession is deferred to m85-d5 and
+// m85-d6, which build the blocked start and the refused /new that it needs; the
+// plan's Test plan row "Session file kept (C2, N4)" names it. The resume half is
+// covered here by requireResumeOpens in the tests below.
+
+// TestAbandonKeepsFileWithHookRanAndRestoresIndex: a /new session that holds
 // hook lines and no turn is kept on quit while index.json goes back to the
 // seeded session, and a fresh App resumes the seeded session. Controls: a /new
 // session with only a model_changed line is removed (the v0.3.0 behaviour), and
 // one with a hook line and a user message keeps the index on itself.
-func TestHookOnlySessionIsKeptAndResumeStaysOnTurns(t *testing.T) {
+func TestAbandonKeepsFileWithHookRanAndRestoresIndex(t *testing.T) {
 	t.Run("hook_ran and read_only only", func(t *testing.T) {
 		e := newCompactionEnv(t, 8192)
 		e.seed(2, manualSeedTokens)
@@ -186,13 +191,41 @@ func TestHookOnlySessionIsKeptAndResumeStaysOnTurns(t *testing.T) {
 	})
 }
 
-// TestRestorePointStepsOverKeptHookOnlyFile: the chain real session, /new (kept,
+// TestAbandonKeepsFileWithReadOnlyAndRestoresIndex: as the hook_ran test above,
+// for a /new session whose only lines are model_changed and read_only (no
+// hook_ran line). The file is kept on quit, index.json goes back to the seeded
+// session, and a fresh App resumes the seeded session.
+func TestAbandonKeepsFileWithReadOnlyAndRestoresIndex(t *testing.T) {
+	e := newCompactionEnv(t, 8192)
+	e.seed(2, manualSeedTokens)
+	oldID := e.a.currentSessionID
+	workspace := e.a.layout.Workspace
+
+	if err := e.a.NewSession(getenvKey); err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	keptPath := liveSessionPath(e.a)
+	e.a.storeMu.Lock()
+	store := e.a.store
+	e.a.storeMu.Unlock()
+	store.RecordModelChanged("default", "m", false)
+	store.RecordReadOnly("gate", "session_start", "exit status 3")
+	e.a.Close()
+
+	requireOnDisk(t, keptPath, "the session file with a choice and a read_only line")
+	if got := e.indexLast(workspace); got != oldID {
+		t.Errorf("index.json points at %q, want the seeded session %q", got, oldID)
+	}
+	requireResumeOpens(t, e, oldID)
+}
+
+// TestRestorePointSkipsKeptNoTurnsFile: the chain real session, /new (kept,
 // hook lines only), /new (empty), quit. The second /new removes nothing it should
 // not, quit removes the empty file, and restorePoint walks past the kept file
 // that is still on disk, so index.json lands on the real session and a fresh App
 // resumes it. The control chain has no hook lines: the first /new session is
 // removed and the result is the same.
-func TestRestorePointStepsOverKeptHookOnlyFile(t *testing.T) {
+func TestRestorePointSkipsKeptNoTurnsFile(t *testing.T) {
 	for _, withHook := range []bool{true, false} {
 		name := "control without hook lines"
 		if withHook {
@@ -276,6 +309,33 @@ func recordOneOn(t *testing.T, store *session.Store) {
 	if err := store.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
+}
+
+// TestHookOnlyStartupSessionWithPriorIsKept: entry points StartNewSession and
+// Close, on a second App over a state root that already holds a session with
+// turns (the start `kirsch` makes, no /new). A startup session whose only lines
+// are hook lines is kept, index.json goes back to the prior session, and a fresh
+// App resumes the prior session.
+func TestHookOnlyStartupSessionWithPriorIsKept(t *testing.T) {
+	e := newCompactionEnv(t, 8192)
+	e.seed(2, manualSeedTokens)
+	priorID := e.a.currentSessionID
+	workspace := e.a.layout.Workspace
+	e.a.Close() // flushes the seeded session
+
+	b := clearGrantsApp(t, e.dir)
+	if err := b.StartNewSession(); err != nil {
+		t.Fatalf("StartNewSession: %v", err)
+	}
+	keptPath := liveSessionPath(b)
+	recordHookLines(t, b)
+	b.Close()
+
+	requireOnDisk(t, keptPath, "the hook-only startup session file")
+	if got := e.indexLast(workspace); got != priorID {
+		t.Errorf("index.json points at %q, want the prior session %q", got, priorID)
+	}
+	requireResumeOpens(t, e, priorID)
 }
 
 // TestHookOnlyStartupSessionWithNoPriorIsKept: entry points StartNewSession and
