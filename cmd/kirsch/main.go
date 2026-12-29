@@ -472,8 +472,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 	announceAgentWarnings(a, log, agentWarnings)
 
 	// The session_start hooks ran in startupPostAttach above, under the same signal
-	// wrapper as the exit (startSessionHooks); m85-d6 makes a `block` failure there
-	// return before p.Run.
+	// wrapper as the exit (startSessionHooks); a `block` failure there returned its
+	// error before p.Run (D7), so the program never started.
 	finalModel, runErr := p.Run()
 	return endTUI(a, finalModel, runErr, stderr, notifyExitSignals)
 }
@@ -946,8 +946,9 @@ type startApp interface {
 // handler, so a start without hooks reads as it does in v0.3.0. A signal that
 // arrives just as the hooks finish still counts: the user asked to stop. A signal
 // is told from the root context ending by the root, which is never cancelled at
-// start. Hook failures other than a signal are warning lines the host queued, not
-// errors (m85-d6 adds the `block` stop).
+// start. A hook failure other than a signal is a warning line the host queued, and
+// a failed `block` hook is the error RunSessionStart returns, which stops the start
+// (D7): `main` prints it and exits 1.
 func startSessionHooks(a startApp, status io.Writer, sigs exitSignals) error {
 	if !a.HasSessionStartHook() {
 		return nil
@@ -1112,6 +1113,17 @@ func wireCallbacks(m *tui.Model, a *app.App, log *telemetry.Logger) {
 				})
 			}
 			return info
+		}
+		// ReadOnlyState wires the read-only status segment and the /hooks line to
+		// App.ReadOnly, read on every render (m85-d6, D7): the state, never a message,
+		// is what the user sees. App.ReadOnly is a read of an atomic pointer and is
+		// nil-safe, so the Update goroutine may call it.
+		m.ReadOnlyState = func() (hook, event, reason string, ok bool) {
+			info := a.ReadOnly()
+			if info == nil {
+				return "", "", "", false
+			}
+			return info.Hook, info.Event, info.Reason, true
 		}
 	}
 	// GetDiff wires the /diff command to read the working tree.

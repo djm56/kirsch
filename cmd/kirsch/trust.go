@@ -8,9 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
-	"unicode"
 
 	"github.com/djm56/kirsch/internal/app"
 	"github.com/djm56/kirsch/internal/command"
@@ -18,6 +16,7 @@ import (
 	"github.com/djm56/kirsch/internal/projectfiles"
 	"github.com/djm56/kirsch/internal/session"
 	"github.com/djm56/kirsch/internal/telemetry"
+	"github.com/djm56/kirsch/internal/textsafe"
 )
 
 // trustInput is where `kirsch trust` reads its answer. It is a variable so a
@@ -572,12 +571,6 @@ func say(w io.Writer, format string, args ...any) error {
 
 // visible returns s unchanged when every rune is printable, and as a Go quoted
 // string otherwise, so a control character or escape sequence in a path or an
-// entry read from a repository file cannot rewrite what the terminal shows.
-func visible(s string) string {
-	for _, r := range s {
-		if !unicode.IsPrint(r) {
-			return strconv.Quote(s)
-		}
-	}
-	return s
-}
+// entry read from a repository file cannot rewrite what the terminal shows. The
+// rule is textsafe.Visible, shared with the hook host's warning line (m85-d6).
+func visible(s string) string { return textsafe.Visible(s) }

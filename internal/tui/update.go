@@ -496,8 +496,13 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case ActivityMsg:
-		// A hook is running or has stopped (m85-d4); the ReadOnly arm is m85-d6.
+		// A hook is running or has stopped (m85-d4).
 		return m.applyActivity(msg)
+
+	case ReadOnlyMsg:
+		// A `block` hook put the process in read-only state (m85-d6, D7): one notice
+		// per transcript. The status segment does not depend on this message.
+		return m.applyReadOnly(msg)
 
 	case ContextAddedMsg:
 		// A session_start hook's context reached the model (m85-d5): a collapsed
@@ -1584,6 +1589,9 @@ func (m *Model) resetForNewSession() {
 	m.status.SessionCostUSD = 0
 	m.status.SessionCostState = ""
 	m.unknownModelNoticeShown = false
+	// The notice went with the transcript that held it; the status segment is
+	// computed from App state (ReadOnlyState) and is not touched.
+	m.readOnlyNoticeShown = false
 	if m.md != nil {
 		m.md.reset()
 	}

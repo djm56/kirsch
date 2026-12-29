@@ -651,8 +651,9 @@ var fencedCallers = map[string][]string{
 	"toolExecutor.Invoke":       {"turnGen()"},
 	"toolExecutor.Unrun":        {"turnGen()"},
 	"App.deliverItem":           {"gen"},
-	"hookHost.notify":           {"gen"}, // gen is the generation of the session the message belongs to (hookSession.gen)
-	"App.sendFencedMsg":         {"gen"}, // the one-message form of sendAsyncSequenceFenced, for the hook host
+	"hookHost.notify":           {"gen"},          // gen is the generation of the session the message belongs to (hookSession.gen)
+	"App.sendFencedMsg":         {"gen"},          // the one-message form of sendAsyncSequenceFenced, for the hook host
+	"App.sendRefusedTurn":       {"currentGen()"}, // the refused turn error (m85-d6, D7): sent from Submit and RunTurn at entry, before any lock, to the current generation
 }
 
 // calleeName returns the name a call is made through: the selector for

@@ -4,12 +4,15 @@ package tui
 // the program quit, so cmd/kirsch can give the session_end hooks the right reason,
 // and the status segment that names a running hook and the time it has left.
 //
-// What is not here: the `refused` quit reason, the event.ReadOnly arm and the
-// read-only status segment (m85-d6). The event.ContextAdded arm and /hooks are in
-// hooksview.go (m85-d5).
+// And what m85-d6 adds: the event.ReadOnly arm (one notice per transcript) and the
+// read-only status segment, computed from App state on every render (D7).
 //
-// With no hook configured the app sends no event.Activity, so none of this runs and
-// the screen is the one it was before hooks existed.
+// What is not here: the `refused` quit reason (m85-d6 build B). The
+// event.ContextAdded arm and /hooks are in hooksview.go (m85-d5).
+//
+// With no hook configured the app sends no event.Activity or event.ReadOnly and
+// Model.ReadOnlyState is nil, so none of this runs and the screen is the one it was
+// before hooks existed.
 
 import (
 	"fmt"
@@ -97,6 +100,65 @@ func (m Model) applyActivity(a ActivityMsg) (tea.Model, tea.Cmd) {
 	} else if m.hookAct != nil && m.hookAct.label == a.Label {
 		m.hookAct = nil
 	}
+	m.relayout(m.layout())
+	return m, nil
+}
+
+// ReadOnlyMsg is an event.ReadOnly: the app put the process in read-only state, or
+// took it out. The TUI shows a notice when it is entered, once per transcript. The
+// status segment does not come from this message but from Model.ReadOnlyState, so
+// it shows whatever happens to the message.
+type ReadOnlyMsg = event.ReadOnly
+
+// readOnlySegment is the status segment of the read-only state: "read-only" while
+// Model.ReadOnlyState reports the latch, else "". It reads the getter on every call,
+// so a /new that cleared the transcript, a message the outbox dropped or an event
+// that arrived in any order cannot hide it. It is a persistent condition like
+// "offline": on every rung of the status bar.
+func (m Model) readOnlySegment() string {
+	if m.ReadOnlyState == nil {
+		return ""
+	}
+	if _, _, _, ok := m.ReadOnlyState(); !ok {
+		return ""
+	}
+	return "read-only"
+}
+
+// readOnlyNoticeText words the read-only notice: the hook, its event and the
+// reason, then what is refused. Source, event and reason come from config and from
+// a hook, so each is cleaned as a single line. Any of them may be empty (an event
+// from a sender that said only why), and the text then leaves that part out.
+func readOnlyNoticeText(source, ev, reason string) string {
+	var b strings.Builder
+	b.WriteString("read-only: ")
+	if source != "" {
+		fmt.Fprintf(&b, "hook %q", SanitizeSingleLine(source))
+		if ev != "" {
+			fmt.Fprintf(&b, " (%s)", SanitizeSingleLine(ev))
+		}
+		b.WriteString(" failed")
+		if reason != "" {
+			b.WriteString(": " + SanitizeSingleLine(reason))
+		}
+	} else {
+		b.WriteString(SanitizeSingleLine(reason))
+	}
+	b.WriteString(". Patches and commands are refused until Kirsch exits; read tools still work.")
+	return b.String()
+}
+
+// applyReadOnly handles an event.ReadOnly. Entering the state appends one notice to
+// the transcript, unless this transcript already has one (readOnlyNoticeShown); the
+// flag is cleared by resetForNewSession, so each transcript gets exactly one.
+// Leaving the state (Active false) changes nothing here: the segment follows
+// Model.ReadOnlyState, and the app never leaves read-only state in this milestone.
+func (m Model) applyReadOnly(r ReadOnlyMsg) (tea.Model, tea.Cmd) {
+	if !r.Active || m.readOnlyNoticeShown {
+		return m, nil
+	}
+	m.notice(readOnlyNoticeText(r.Source, r.Event, r.Reason))
+	m.readOnlyNoticeShown = true
 	m.relayout(m.layout())
 	return m, nil
 }

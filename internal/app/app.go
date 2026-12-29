@@ -415,6 +415,16 @@ func (te *toolExecutor) ApproveLoop(ctx context.Context, c agent.ToolCall, repea
 // for the call, reusing the app-side tool ID allocated by adaptTurnEvent when
 // EventToolCallStart was seen, or allocating a new one when it was not.
 func (te *toolExecutor) Invoke(ctx context.Context, c agent.ToolCall) agent.ToolResult {
+	// Once the app has refused a new session every call is refused, read tools
+	// included, before anything is registered, run or sent (D7). The text names the
+	// hook, so the model is told too.
+	if r := te.app.Refused(); r != nil {
+		return agent.ToolResult{
+			OK:        false,
+			Content:   r.Error(),
+			ErrorKind: string(tool.KindPolicyDenied),
+		}
+	}
 	// Register with the hook session this call's turn started in (D3a), before
 	// anything else, so a call that begins after its session started ending is
 	// refused instead of running. The agent has already answered a cancelled call as
@@ -470,6 +480,11 @@ func (te *toolExecutor) Invoke(ctx context.Context, c agent.ToolCall) agent.Tool
 		// A registered tool the active profile withholds: nothing runs, and the
 		// model is told why in the profile's own words.
 		res = tool.Fail(tool.KindPolicyDenied, "%s", text)
+	} else if text, refused := te.app.hooks.readOnlyRefusal(c.Name); refused {
+		// The read-only latch is set (D7): only the read tools run. Nothing runs and
+		// no hook fires, since a refused call neither succeeded nor started. The
+		// text names the hook and the reason.
+		res = tool.Fail(tool.KindPolicyDenied, "%s", text)
 	} else {
 		res = te.app.reg.Invoke(ctx, c.Name, c.Input)
 	}
@@ -484,7 +499,11 @@ func (te *toolExecutor) Invoke(ctx context.Context, c agent.ToolCall) agent.Tool
 	// back after them and a turn cancel cannot reach them (D3a, D6). The card's
 	// elapsed time above does not include them.
 	if hs != nil {
-		te.app.hooks.fireToolEnd(hs, hookRun, toolCallView{name: c.Name, input: c.Input}, res.OK, outcome, wait)
+		failures := te.app.hooks.fireToolEnd(hs, hookRun, toolCallView{name: c.Name, input: c.Input}, res.OK, outcome, wait)
+		// A `block` hook of this call failed: the session is now read-only, and the
+		// model reads why in this call's own result, so it is not surprised by the
+		// refusal of its next patch (D7).
+		res.Content += te.app.hooks.readOnlyNote(failures)
 	}
 	// A patch a level approved without a card says so on its card and in the
 	// session log (the tool.completed content), so an auto-approved change is
@@ -3101,6 +3120,13 @@ func (a *App) onboardingRefreshMsg(epName string) tea.Msg {
 // agent.Model, assembles the system prompt, and hands everything to RunTurn.
 // The conversation is preserved across calls so later turns retain context.
 func (a *App) Submit(userText string, getenv func(string) string) {
+	// Once the app has refused a new session it takes no prompt (D7): refuse before
+	// any lock, model call or store is touched. The TUI has marked itself busy, and
+	// a TurnErrorMsg is what makes it idle again.
+	if r := a.Refused(); r != nil {
+		a.sendRefusedTurn(r)
+		return
+	}
 	// opMu is held until RunTurn has registered its goroutine with inFlight,
 	// so NewSession cannot Wait between the two. TryLock keeps a caller on the
 	// Bubble Tea goroutine from freezing behind a NewSession that is waiting
@@ -3239,6 +3265,17 @@ func (a *App) Submit(userText string, getenv func(string) string) {
 		getenv:          getenv,
 	}
 	a.RunTurn(ag, a.conv, userText, compParams)
+}
+
+// sendRefusedTurn tells the frontend a prompt was refused because the app has
+// refused a new session (D7), with the RefusedError's text, which names the hook.
+// It is a turn error, so the TUI becomes idle again. It is fenced to the current
+// generation and takes no lock, so it is safe from Submit before opMu is taken.
+func (a *App) sendRefusedTurn(r *RefusedError) {
+	a.sendAsyncSequenceFenced(a.currentGen(), []tea.Msg{tui.TurnErrorMsg{
+		Kind:    "refused",
+		Message: r.Error(),
+	}})
 }
 
 // estimateRequest estimates the tokens of the request that would be built from
@@ -3724,6 +3761,12 @@ func (a *App) CancelTurn() {
 // sends it, which need not be the main model. Compaction runs on the turn's
 // goroutine, after BeginTurn, so CancelTurn/Esc cancels it.
 func (a *App) RunTurn(ag *agent.Agent, conv *agent.Conversation, userText string, compParams compactionParams) {
+	// A refused app starts no turn, whoever calls this: before a turn context, a
+	// goroutine or a model call exists (D7).
+	if r := a.Refused(); r != nil {
+		a.sendRefusedTurn(r)
+		return
+	}
 	ctx := a.BeginTurn()
 	// Submit holds opMu here and NewSession holds it across its generation
 	// bump, so this is the generation the turn really starts under.
@@ -5273,6 +5316,10 @@ func (a *App) beginManualCompact() (ctx context.Context, conv *agent.Conversatio
 // This is the same race internal/tui/update.go records for flushStore's
 // ErrorMsg.
 func (a *App) ManualCompact(getenv func(string) string) tui.ManualCompactMsg {
+	// A refused app compacts nothing: no summary call, no turn context (D7).
+	if r := a.Refused(); r != nil {
+		return tui.ManualCompactMsg{Outcome: tui.ManualCompactFailed, Detail: r.Error()}
+	}
 	ctx, conv, done, ok := a.beginManualCompact()
 	if !ok {
 		return tui.ManualCompactMsg{Outcome: tui.ManualCompactBusy}

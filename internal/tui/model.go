@@ -327,6 +327,14 @@ type Model struct {
 	// it is the unknown-command hint, so a session with no hooks reads as it did
 	// before hooks existed (H18). cmd/kirsch sets it only when a hook is configured.
 	Hooks func() HooksInfo
+	// ReadOnlyState reports the app's read-only latch (milestone 8.5, D7): the hook,
+	// the event and the reason of the failure that put the process in read-only
+	// state, and whether it is set. It is a read of App state and starts nothing, so
+	// the status bar calls it on every render and /hooks when it opens: the segment
+	// is computed from it, not stored from an event, so a cleared transcript or a
+	// dropped message cannot hide it. Nil means no hook is configured and the state
+	// is never read-only.
+	ReadOnlyState func() (hook, event, reason string, ok bool)
 
 	projectTypes []string
 	toolCards    map[int64]ItemID // app-side tool id → transcript card
@@ -402,6 +410,11 @@ type Model struct {
 	// has been appended in this session (ui-spec §7.5). resetForNewSession
 	// clears it along with the transcript that held the notice.
 	unknownModelNoticeShown bool
+
+	// readOnlyNoticeShown is set when the read-only notice has been appended to this
+	// transcript, so an event.ReadOnly that arrives again adds none: one notice per
+	// transcript (D7). resetForNewSession clears it with the transcript.
+	readOnlyNoticeShown bool
 }
 
 // itemRow records where an item landed in the flattened transcript, which is

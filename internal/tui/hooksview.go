@@ -4,9 +4,9 @@ package tui
 // the collapsed card that says context was added, and the /hooks view that shows
 // the configured hooks and the context in full.
 //
-// What is not here: the event.ReadOnly arm, the read-only line of /hooks and the
-// read-only status segment (m85-d6). The status segment that names a running hook
-// is hookstatus.go (m85-d4).
+// The read-only line of /hooks (D9) is here (m85-d6); the event.ReadOnly arm and
+// the read-only status segment are hookstatus.go, with the status segment that names
+// a running hook (m85-d4).
 //
 // The context text never arrives in an event: event.ContextAdded.Lines is not read
 // here, whatever a sender puts in it (D12). The text is pulled, by the Hooks
@@ -15,6 +15,7 @@ package tui
 
 import (
 	"slices"
+	"strconv"
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -149,6 +150,10 @@ type HooksInfo struct {
 	// Context is the hook-provided context exactly as the model reads it, label,
 	// delimiters and nonce included, or "" when no hook supplied any.
 	Context string
+	// ReadOnly is the read-only line, or "" when the process is not read-only. The
+	// model sets it from Model.ReadOnlyState when /hooks opens, so the view shows the
+	// state the status segment shows (D9).
+	ReadOnly string
 }
 
 // openHooksView opens the /hooks modal over the transcript. It is called only when
@@ -157,7 +162,13 @@ type HooksInfo struct {
 // are read from the App when the command runs, so the view is as current as the
 // command, and a /new cannot change them under an open modal, which takes every key.
 func (m *Model) openHooksView() {
-	m.openModal(ModalState{Kind: ModalContent, Title: "hooks", Lines: hooksViewLines(m.Hooks())})
+	info := m.Hooks()
+	if m.ReadOnlyState != nil {
+		if hook, ev, reason, ok := m.ReadOnlyState(); ok {
+			info.ReadOnly = "read-only: hook " + strconv.Quote(hook) + " (" + ev + ") failed: " + reason
+		}
+	}
+	m.openModal(ModalState{Kind: ModalContent, Title: "hooks", Lines: hooksViewLines(info)})
 }
 
 // hooksRowGap separates the columns of a hook's row. Two spaces and not the bullet
@@ -201,6 +212,11 @@ func hooksViewLines(info HooksInfo) []string {
 			parts = append(parts, "not taken")
 		}
 		out = append(out, strings.Join(parts, hooksRowGap))
+	}
+	// The read-only state, when it is set, is a row of its own under the hooks: it
+	// is why a patch or command was refused, and it lasts until Kirsch exits.
+	if info.ReadOnly != "" {
+		out = append(out, SanitizeSingleLine(info.ReadOnly))
 	}
 	out = append(out, "")
 	if info.Context == "" {
