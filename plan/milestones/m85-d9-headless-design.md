@@ -110,7 +110,9 @@ call returns nil anyway (hooks.go:2175); the skip keeps a later change to either
 from starting a hook in a shadow run unnoticed, and a spy test can assert it.
 
 `headlessApp` (run_driver.go:22) gains `RunSessionStart(ctx, io.Writer) error`,
-`WaitHookRuns(time.Duration) bool` and `RootContext() context.Context`. `*app.App`
+`WaitHookRuns(time.Duration) bool`, `RootContext() context.Context` and
+`HasSessionStartHook() bool` (W-B: the driver reads it once, before the call, to decide
+whether a signal can cut the start). `*app.App`
 satisfies all three; `spyApp` in run_driver_test.go gets them (its `RootContext`
 returns a context the test owns, so a test can also cancel the root).
 
@@ -132,8 +134,10 @@ On a block failure `startSession` returns that error and `drive`:
 4. takes `endNormally` with `blocked = true`: the code is `exitDenied` (4) instead of
    `exitFailure`, in both places `endNormally` computes it (run_driver.go:390-392 and
    :413-415). `session_ended.status` is `denied`. The reason sent to `EndSession` is
-   `error`, as for any start error (run_driver.go:394-396), but the session is
-   unadmitted so no hook receives it.
+   `exit`, not `error` (S-b): it follows the code, and the reason rule gives `error`
+   only for 1 and 5 (D13, line 521), so once the code is 4 the reason is `exit`. The
+   session is unadmitted, so no hook receives it either way. A start error that is not
+   a block stays code 1 and reason `error`.
 
 Lines on stdout, in order: `session_started`, the hook's `activity` pair, a `notice`
 (the host's one warning line for the failed hook; it exists for `block` too), the
@@ -155,6 +159,17 @@ hook runs** (Q9). How, without touching the normal end path: `startSession` test
 `stopCtx.Err()` right after `RunSessionStart` returns, before it looks at the error,
 and returns a `cut` flag beside the error. A signal that comes later (after the hooks
 finished) is not a cut start: it takes today's interrupted path, `session_end` included.
+
+**When `cut` applies (W-B).** Only when a `session_start` hook is configured
+(`HasSessionStartHook()`, which `headlessApp` also gains) and the run is not shadow,
+the rule the TUI applies at main.go:1090. Without one, `RunSessionStart` returns nil
+at once (hooks.go:2179-2181), so a signal that lands during `AcquireLock` or
+`StartNewSession` is not a cut: it takes today's interrupted path, `session_end`
+included (row 39, "on SIGINT it still fires"). A run with only `session_end` hooks
+therefore keeps its `session_end` on an early SIGINT. A shadow run has no hooks at all
+and never cuts. With a start hook configured, a signal during `AcquireLock` or
+`StartNewSession` already ended `hookCtx`, so the hook does not start, the start counts
+as cut, and no `session_end` runs: it is the same decision as a signal during the hook.
 If `cut` is set:
 
 1. `WaitHookRuns(HookKillGrace)`, so the cut hook's `cancelled` record is queued,
@@ -162,16 +177,24 @@ If `cut` is set:
    signal caused is a signal, not a block: 130 wins over 4, D13 precedence),
 3. `endInterrupted` with a new argument `startCut = true`: it skips only its
    `c.endSession(...)` call. `CancelTurn`, the bounded `WaitTurns` (nothing to wait
-   for), `session_ended` (`interrupted`), `CloseFrontend` and `App.Close` run as
-   before. `endNormally` and every call of `endInterrupted` with `startCut = false`
+   for), `session_ended`, `CloseFrontend` and `App.Close` run as
+   before. `endInterrupted` keeps choosing the `session_ended` status as it does
+   today (S-d): `interrupted` for a signal, `error` for an output failure, never
+   `denied`. `endNormally` and every call of `endInterrupted` with `startCut = false`
    are unchanged, so the end paths of a started run are not weakened.
 
 An output failure during the start also cuts the hook and takes the same path, with
 exit 1 (Q7). The cut hook's `activity` and `notice` lines are not dropped, unlike the
-TUI, which writes no warnings on a signal (main.go:1083-1088): the host queues them
-while the hook runs, before the driver sees the signal, and dropping them needs a host
-change this deliverable does not make (Q9). A blocked start's file and lock follow the
-TUI (D9): `App.Close` keeps the file, restores `index.json` and releases the lock.
+TUI, which writes no warnings on a signal (main.go:1083-1088). Dropping them is
+possible in cmd/kirsch without a host change (W-C): every line passes through
+`observer.Send` (run_observe.go:193-196), so the driver could hold the start's lines
+there and release or drop them once it knew whether the start was cut. This note does
+not do that. The lines are kept because they carry no context text (the `activity`
+line names the hook, the `notice` quotes only the hook's own reason) and they help
+diagnose why the run stopped. Holding them has a cost: the start's lines would reach
+stdout late, after the hook finished, and not while it runs (Q9). A blocked start's
+file and lock follow the TUI (D9): `App.Close` keeps the file, restores `index.json`
+and releases the lock.
 
 ### 2.3 Hook deny entries and the approval file
 
@@ -258,6 +281,9 @@ no special case for `session_end`.
   a signal and an output failure still come after it, as they do for a denial today.
 - On SIGINT, `drive`'s switch (run_driver.go:353-355) makes the code 130 whatever the
   hook did; the notice is still written, `session_ended.status` is `interrupted`.
+- An output failure still gives 1 over a `session_end` block (S-a), through the same
+  switch (run_driver.go:356-357): the output failure case comes before the run's own
+  result, and 4 is only ever part of the run's own result.
 - No `read_only` line for `session_end` (D13, H31): the host does not send one
   (`TestBlockSessionEndSetsNoReadOnly`); a test asserts there is none in run.
 
@@ -336,10 +362,11 @@ opposite result, so the test cannot pass by never running the hook.
 | Package / test | Asserts | Control |
 | --- | --- | --- |
 | `cmd/kirsch` `TestDriveSessionStartOrder` | calls in order: `SetHeadless`, `SetApprovalFile`, `AcquireLock`, `StartNewSession`, `RunSessionStart`, `StartSession`, `Submit`; `RunSessionStart` gets a non-nil ctx and a nil writer | a run with no approval file has the same order minus `SetApprovalFile` |
-| `cmd/kirsch` `TestDriveSessionStartBlockExits4` | spy returns `*app.SessionStartBlockedError`: code 4, status `denied`, one `error` line (kind `hook_blocked`) before `session_ended`, no `StartSession`, `Announce` or `Submit` call, stderr has the line | spy returns a plain error: code 1, `error` kind `session_start`, same skips |
+| `cmd/kirsch` `TestDriveSessionStartBlockExits4` | spy returns `*app.SessionStartBlockedError`: code 4, status `denied`, one `error` line (kind `hook_blocked`) before `session_ended`, no `StartSession`, `Announce` or `Submit` call, stderr has the line, the `EndSession` seam gets reason `exit` (S-b) | spy returns a plain error: code 1, `error` kind `session_start`, same skips, reason `error` |
 | `cmd/kirsch` `TestDriveShadowSkipsSessionStart` | `Shadow: true`: `RunSessionStart` never called | `Shadow: false`: called once |
-| `cmd/kirsch` `TestDriveSignalDuringSessionStart` | spy blocks on its ctx (a child of the spy's `RootContext`); first signal: ctx ends while the root is alive, `WaitHookRuns` called, no `StartSession` or `Submit`, **`EndSession` not called**, code 130, status `interrupted`, no `error` line even when the spy then returns a block error | no signal: normal run, `EndSession` called. A second case: the spy cancels its root, ctx ends: same result |
-| `cmd/kirsch` `TestRunSignalDuringSessionStartRunsNoSessionEnd` (binary, real `App`; Q9) | two subtests, a cut `warn` hook and a cut `block` hook, each beside a `session_end` hook that writes a marker: SIGINT while the `session_start` hook sleeps: exit 130, the marker is absent, last line is `session_ended` (`interrupted`), no `error` line, the cut hook's `hook_ran` is in the file with `cancelled`, the group is dead before exit, no model call | the same config without the signal: the start hook finishes, the marker is present, exit 0 |
+| `cmd/kirsch` `TestDriveSignalWithoutStartHookTakesInterruptedPath` (W-B) | the spy reports no `session_start` hook and a signal lands during `StartNewSession`: `EndSession` **is** called (reason `cancel`), code 130, status `interrupted`; the same holds for a shadow run whose spy reports a start hook | the spy reports a start hook: the same signal gives no `EndSession` (the cut path) |
+| `cmd/kirsch` `TestDriveSignalDuringSessionStart` | spy (it reports a configured `session_start` hook) blocks on its ctx (a child of the spy's `RootContext`); first signal: ctx ends while the root is alive, `WaitHookRuns` called, no `StartSession` or `Submit`, **`EndSession` not called**, code 130, status `interrupted`, no `error` line even when the spy then returns a block error | no signal: normal run, `EndSession` called. A second case, which shows only that `hookCtx` descends from the root: the spy cancels its root, so its ctx ends while `stopCtx` is alive and `sigCode` stays 0. That is not a cut (2.2 decides `cut` from `stopCtx.Err()`), so it is a plain start error: code 1, status `error`, one `error` line of kind `session_start`, no `StartSession` or `Submit`, `EndSession` called with reason `error` |
+| `cmd/kirsch` `TestRunSignalDuringSessionStartRunsNoSessionEnd` (binary, real `App`; Q9) | two subtests, a cut `warn` hook and a cut `block` hook, each beside a `session_end` hook that writes a marker: SIGINT while the `session_start` hook sleeps: exit 130, the marker is absent, last line is `session_ended` (`interrupted`), no `error` line, the cut hook's `hook_ran` is in the file with `cancelled`, the group is dead before exit, no model call, and stdout holds the cut hook's `activity` pair, which is what Q9 claims (the `cancelled` notice is asserted if the host sends one, and the test says so) | the same config without the signal: the start hook finishes, the marker is present, exit 0. The W-B side (only a `session_end` hook, signal before `Submit`) cannot be timed from outside a binary, so `TestDriveSignalWithoutStartHookTakesInterruptedPath` pins it with a spy |
 | `cmd/kirsch` `TestRunSessionStartBlockExits4NoModelCall` | exit 4; model saw 0 requests; stdout order `session_started`, `activity` (active, then not), `notice`, `error`, `session_ended` (status `denied`) last; the session file holds the `hook_ran` line with the failure; no `session_end` ran; the workspace lock is released and `index.json` is as before the run | same script with `on_error = "warn"`: exit 0, model called, `notice` present |
 | `cmd/kirsch` `TestRunSessionStartContextOneLineNoText` (canary) | exactly one `context_added` line, keys `source`, `summary`, `bytes` and no `lines`; the canary is in no stdout or stderr, `--json` or plain | the model's request body contains the canary |
 | `cmd/kirsch` `TestRunSessionStartDenyReachesApprovalFile` | hook denies `ls *`; approval file allows `ls`; the model's `ls` is refused (result names the policy), run exits 4 | same without the hook: `ls` runs, exit 0 |
@@ -380,7 +407,8 @@ capture; no existing assertion changes.
 Existing tests changed in step B: `TestDriveEndSessionSeam`,
 `TestDriveFallbackWhenWaitBoundRunsOut` and the other tests that set
 `cfg.EndSession` (run_driver_test.go:615, :691) change to the new signature; the
-`fakeHeadlessEnd` in hook_signal_test.go:1066 gains `EndBlockFailure`.
+`fakeHeadlessEnd` in hook_signal_test.go:1055 gains `EndBlockFailure` and
+`HasBlockSessionEndHook` (S-c), both of which the widened `endSessionApp` needs.
 `TestExitCodeMapping` is not edited; the new table sits beside it. The usage text
 test `TestRunUsageNamesEveryExitCode` (run_test.go:248) is checked, since exit 4
 now has two causes; it is edited only if it pins the wording of the 4 line.
@@ -419,7 +447,7 @@ in the milestone file as an amendment open for the operator to overturn.
 | Q6 | A hook `deny` entry in a run with no approval file | no change: with no file every request is already denied (m8-d2) |
 | Q7 | `session_start` hook warning when the output stream has already failed | none: `stopCtx` is ended by an output failure, so the hook is cut and the run takes the interrupted path with exit 1 (output failure outranks) |
 | Q8 | Does a hook's own stderr text (the reason) risk a canary in a notice? | The host quotes unprintable characters in it (`quoteUnprintable`); a hook that prints its context on stderr and fails is outside the guarantee, which covers the `context` field. The doc step (m85-d10) says so. Not tested |
-| Q9 | A signal during `session_start`: does `session_end` run? Do the cut hook's lines reach stdout? | No `session_end`, whatever the cut hook's `on_error`: exit 130, as the TUI (main.go:467-468, :1100-1104). The cut hook's `activity` pair and `cancelled` notice do reach stdout, unlike the TUI, which drops them (main.go:1083-1088): the host queues them before the driver sees the signal and dropping needs a host change (2.2). Pinned for a `warn` and a `block` hook by `TestRunSignalDuringSessionStartRunsNoSessionEnd` |
+| Q9 | A signal during `session_start`: does `session_end` run? Do the cut hook's lines reach stdout? | No `session_end`, whatever the cut hook's `on_error`, when a start hook is configured: exit 130, as the TUI (main.go:467-468, :1100-1104). With no start hook a signal takes today's interrupted path and `session_end` runs (W-B). The cut hook's `activity` pair and `cancelled` notice do reach stdout, unlike the TUI, which drops them (main.go:1083-1088). Dropping them is possible in cmd/kirsch by holding the start's lines at `observer.Send` (run_observe.go:193-196) and releasing or dropping them once the start's result is known; it costs delaying the start's lines until the hook is done. Kept, because the lines carry no context text and help diagnose the stop (2.2). Pinned for a `warn` and a `block` hook by `TestRunSignalDuringSessionStartRunsNoSessionEnd` |
 
 ## 6. Build split
 
@@ -453,7 +481,9 @@ quietly fixed. Files: `cmd/kirsch/run_hooks_signal_test.go` (new),
 Files: `internal/doctor/hooks.go`, `internal/doctor/hooks_test.go`,
 `internal/doctor/doctor.go`, `doc/configuration.md`, `doc/troubleshooting.md`,
 `plan/milestones/milestone-8.5-hooks.md` (S-2, S-3, and the D13/H31/H35/H41
-amendments for Q1 to Q5).
+amendments for every open question, Q1 to Q9). Q9 departs from row 39's "on SIGINT it
+still fires" more than any other default (a signal during `session_start` runs no
+`session_end`), and Q6 to Q8 are amendments too, so none is left out.
 
 Out of scope for all four: `/new` in headless, the refused latch, any App outbox
 change, `doc/hooks.md` and the CHANGELOG (m85-d10), the master checklist.
