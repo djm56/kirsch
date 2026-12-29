@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/djm56/kirsch/internal/app"
@@ -32,17 +33,21 @@ func countNoun(n int, one, many string) string {
 }
 
 // notTrustedNotice is the start-up notice for project files that are not applied
-// because they are not trusted (amendment 116): it names how many allow entries,
-// project commands and project agent profiles were left out, for example
+// because they are not trusted (amendments 116 and 122): it names how many allow
+// entries, project hooks, project commands and project agent profiles were left
+// out, in that order, for example
 //
-//	project files not trusted: run kirsch trust to use 2 allow entries, 3 commands and 1 agent profile from .kirsch
+//	project files not trusted: run kirsch trust to use 2 allow entries, 1 hook and 3 commands from .kirsch
 //
 // A count of zero is left out and the rest are joined with commas and "and". It
-// returns "" when all three are zero, because nothing was left out to name.
-func notTrustedNotice(allow, commands, profiles int) string {
+// returns "" when all four are zero, because nothing was left out to name.
+func notTrustedNotice(allow, hooks, commands, profiles int) string {
 	var parts []string
 	if allow > 0 {
 		parts = append(parts, countNoun(allow, "allow entry", "allow entries"))
+	}
+	if hooks > 0 {
+		parts = append(parts, countNoun(hooks, "hook", "hooks"))
 	}
 	if commands > 0 {
 		parts = append(parts, countNoun(commands, "command", "commands"))
@@ -175,6 +180,22 @@ type projectState struct {
 	Notices []string
 }
 
+// projectHooks returns the hooks of the project config's valid [[hooks]] list, in
+// file order, named as the host names them (hook-<n> counts the global hooks first).
+// It reads the layers Load recorded, so it holds the hooks whether or not they are
+// taken; a list refused whole is not in it (hookListIgnoredNotices reports that).
+// They are parsed from the same bytes as cfg.ProjectConfigData, which is what trust
+// covers, so what is counted and listed here is what trust would let run.
+func projectHooks(cfg *config.Config) []config.HookConfig {
+	var out []config.HookConfig
+	for _, e := range cfg.HookEntries(false) {
+		if e.Hook.Source == config.HookSourceProject && e.Reason == config.HookEntryNotTrusted {
+			out = append(out, e.Hook)
+		}
+	}
+	return out
+}
+
 // resolveProject decides, for a normal start, whether the project's covered files
 // (the config, the project commands and the project agent profiles) are trusted.
 // It enumerates them once into the returned Set and compares the Set's manifest
@@ -187,8 +208,9 @@ type projectState struct {
 //
 // A project with no covered files gives an empty state. Otherwise the notices
 // (see projectState.Notices) are given only when something was left out: a project
-// whose only covered file is a config with no allow entries leaves nothing out and
-// gives none, though it is still not trusted. A data root that cannot be resolved
+// whose only covered file is a config with no allow entries and no hooks leaves
+// nothing out and gives none, though it is still not trusted. A config with hooks
+// leaves them out, so it gets the notice. A data root that cannot be resolved
 // or checked, or a trust record that cannot be read, gives a notice saying nothing
 // is trusted, then the not-trusted notice; a data root inside the workspace gives
 // insideWorkspaceNotice in the same place, and no record is read. A record in the
@@ -202,7 +224,7 @@ func resolveProject(cfg *config.Config, wsRoot, canonicalRoot string) projectSta
 	if len(set) == 0 {
 		return st
 	}
-	notTrusted := notTrustedNotice(len(cfg.Policy.ProjectAllow), len(set.ByKind(projectfiles.KindCommand)), len(set.ByKind(projectfiles.KindProfile)))
+	notTrusted := notTrustedNotice(len(cfg.Policy.ProjectAllow), len(projectHooks(cfg)), len(set.ByKind(projectfiles.KindCommand)), len(set.ByKind(projectfiles.KindProfile)))
 	// deny finishes an untrusted state: the notice about the record, if any, then
 	// the not-trusted notice, when there is something to name in it.
 	deny := func(record string) projectState {
@@ -395,15 +417,32 @@ func denyListIgnoredNotices(warnings []config.Warning) []string {
 	return notices
 }
 
+// hookListIgnoredNotices returns the start-up notice for each project [[hooks]]
+// list Load refused whole (warnings of kind config.WarnHookIgnored), in order: the
+// problem Load named, then what it cost. A refused list is dropped, so none of its
+// hooks run, and they are not in the not-trusted notice's count either (they never
+// parsed), so without this the operator who wrote them would see nothing at start.
+// The text goes through visible, as for the other project-file notices.
+func hookListIgnoredNotices(warnings []config.Warning) []string {
+	var notices []string
+	for _, w := range warnings {
+		if w.Kind == config.WarnHookIgnored {
+			notices = append(notices, visible(w.String())+": none of this project file's hooks will run, trusted or not")
+		}
+	}
+	return notices
+}
+
 // announcePolicyNotices writes each start-up policy notice to the debug log and
 // queues it to the TUI as a transcript notice, in order. The notices are the ones
 // buildApp returns: first one for each project config that was ignored whole
-// (projectIgnoredNotices), then the trust notices from resolveProject, then the
-// limit warnings: the ones Load gave for a value outside its range or of the
-// wrong type (limitIgnoredNotices), then one for each refused policy.deny entry
-// (denyRefusedNotices) and one for each project policy.deny dropped whole for its
-// type (denyListIgnoredNotices), then those of cfg.ResolveLimits (a value that
-// needs trust, a pair that broke). The program must be attached first, which is
+// (projectIgnoredNotices), then the trust notices from resolveProject (which count
+// the project's hooks), then the limit warnings: the ones Load gave for a value
+// outside its range or of the wrong type (limitIgnoredNotices), then one for each
+// refused policy.deny entry (denyRefusedNotices), one for each project policy.deny
+// dropped whole for its type (denyListIgnoredNotices) and one for each project
+// [[hooks]] list refused whole (hookListIgnoredNotices), then those of
+// cfg.ResolveLimits (a value that needs trust, a pair that broke). The program must be attached first, which is
 // why run calls it after startupPostAttach.
 func announcePolicyNotices(a *app.App, log *telemetry.Logger, notices []string) {
 	for _, n := range notices {
@@ -429,7 +468,9 @@ var kindHeadings = map[projectfiles.Kind]string{
 //
 // It lists the covered files (see projectfiles.Enumerate): the workspace, then
 // each file grouped under "config:", "commands:" and "profiles:" with its
-// workspace-relative path, and under the config each accepted allow entry. When
+// workspace-relative path, and under the config each accepted allow entry and then
+// each project hook as `    hook: <name> on <event>: <argv>`, the argv quoted
+// element by element (quotedArgv). When
 // the workspace already has a manifest in the record that differs from the
 // current set, it says which files were added, removed or changed; a record in
 // the old format is named as trusting nothing. Then it asks "trust these files?
@@ -440,7 +481,8 @@ var kindHeadings = map[projectfiles.Kind]string{
 // (a symlink or not a regular file) that line names its path and says it was
 // ignored, rather than that there is no project config. Each of these ends with
 // a nil error. Refused entries, an ignored project config (projectIgnoredText),
-// a project policy.deny dropped whole for its type (denyListIgnoredNotices) and
+// a project policy.deny dropped whole for its type (denyListIgnoredNotices), a
+// project hooks list refused whole (hookListIgnoredNotices) and
 // the loaders' skip warnings are reported on stderr. An error is
 // returned when the data root cannot be resolved or checked (the error says the
 // trust record is unavailable), when it is the workspace or inside it (the error
@@ -468,6 +510,14 @@ func runTrust(stdin io.Reader, stdout, stderr io.Writer, cfg config.Config, warn
 	// A project policy.deny of the wrong type was dropped whole, so none of its
 	// commands are denied; say so here as the start-up notice does.
 	for _, n := range denyListIgnoredNotices(warnings) {
+		if err := say(stderr, "warning: %s\n", n); err != nil {
+			return err
+		}
+	}
+
+	// A project hooks list that did not validate was dropped whole: nothing of it
+	// is listed below, so say why, as the start-up notice does.
+	for _, n := range hookListIgnoredNotices(warnings) {
 		if err := say(stderr, "warning: %s\n", n); err != nil {
 			return err
 		}
@@ -523,6 +573,13 @@ func runTrust(stdin io.Reader, stdout, stderr io.Writer, cfg config.Config, warn
 					return err
 				}
 			}
+			// Each hook, with its exact argv, before the question: this is what the
+			// operator trusts to run with their privileges (amendment 122 (5)).
+			for _, h := range projectHooks(&cfg) {
+				if err := say(stdout, "    hook: %s on %s: %s\n", visible(h.Name), visible(h.Event), quotedArgv(h.Run)); err != nil {
+					return err
+				}
+			}
 		}
 	}
 
@@ -561,6 +618,20 @@ func runTrust(stdin io.Reader, stdout, stderr io.Writer, cfg config.Config, warn
 		return err
 	}
 	return say(stdout, "trusted %d files in %s\n", len(manifest), visible(canonicalRoot))
+}
+
+// quotedArgv shows a hook's argv element by element, each as a Go quoted string and
+// separated by a space, so the operator sees where one argument ends and the next
+// begins and an argument with a space, a newline or an escape sequence cannot pass
+// for something else or move the cursor. The result goes through visible as well:
+// strconv.Quote already escapes every unprintable rune, so this is a second guard on
+// the one string that decides what `kirsch trust` lets run.
+func quotedArgv(argv []string) string {
+	quoted := make([]string, len(argv))
+	for i, a := range argv {
+		quoted[i] = strconv.Quote(a)
+	}
+	return visible(strings.Join(quoted, " "))
 }
 
 // say writes one formatted piece of output and returns the write's error.

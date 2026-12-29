@@ -2268,12 +2268,21 @@ type HookView struct {
 // configuration the App was built from and starts nothing. It is nil when no hook
 // is configured, which is the TUI's cue not to register /hooks (H18).
 //
-// A project hook is listed as not taken whatever the project's trust state says:
-// buildApp resolves the hook list with ResolveHooks(false) until m85-d7 passes the
-// real trust state, and this uses the same value, so the view never says a hook
-// runs that the host does not run. M85-d7 changes both together.
+// A project hook is shown as taken only when the host runs it. buildApp resolves
+// the hook list with ResolveHooks(projectState.Trusted) before app.New copies the
+// config, which puts every project hook in Config.Hooks when the project is trusted
+// and none when it is not. The view reads the trust state from that result (any
+// project hook in Config.Hooks means trusted) instead of keeping a second copy of
+// the flag, so it cannot say a hook runs that the host does not run.
 func (a *App) HookViews() []HookView {
-	entries := a.cfg.HookEntries(false)
+	trusted := false
+	for _, h := range a.cfg.Hooks {
+		if h.Source == config.HookSourceProject {
+			trusted = true
+			break
+		}
+	}
+	entries := a.cfg.HookEntries(trusted)
 	if len(entries) == 0 {
 		return nil
 	}

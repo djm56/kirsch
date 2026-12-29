@@ -330,8 +330,11 @@ func TestHooksOldTableRefusedInProject(t *testing.T) {
 }
 
 // TestHooksProjectRecordedNotApplied: a project file's valid [[hooks]] is
-// recorded, appears in HookEntries, and is applied by nothing. Load returns one
-// trust-independent warning, so `kirsch doctor` shows that it was recorded.
+// recorded, appears in HookEntries, and is applied by nothing until ResolveHooks
+// is given the trust state. Load returns no warning for it: the old "recorded and
+// not applied" text became false once a trusted project's hooks run, so what the
+// operator is told is the start notice's, and the WarnHookNotTrusted warning of
+// ResolveHooks(false) (TestHooksResolve).
 func TestHooksProjectRecordedNotApplied(t *testing.T) {
 	dir := t.TempDir()
 	p := write(t, dir, "p.toml", hookTable(`name = "p"`, `event = "session_end"`))
@@ -340,15 +343,8 @@ func TestHooksProjectRecordedNotApplied(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	hw := hookWarns(warns)
-	if len(hw) != 1 || hw[0].File != p || hw[0].Key != "hooks" || !strings.Contains(hw[0].Msg, "1 [[hooks]] entry is recorded and not applied") {
-		t.Fatalf("hook warnings: %v", hw)
-	}
-	if s := hw[0].String(); !strings.HasPrefix(s, p+": ") {
-		t.Errorf("String() = %q", s)
-	}
-	if len(warns) != 1 {
-		t.Fatalf("warnings: %v", warns)
+	if len(warns) != 0 {
+		t.Fatalf("warnings: %v; a valid project list gives none at Load", warns)
 	}
 	if len(cfg.Hooks) != 1 || cfg.Hooks[0].Name != "g" {
 		t.Fatalf("Hooks = %+v; want the global hook only", cfg.Hooks)
@@ -460,7 +456,7 @@ func TestHooksResolve(t *testing.T) {
 	if got := names(); !reflect.DeepEqual(got, []string{"g1", "hook-2"}) {
 		t.Fatalf("ResolveHooks(false): %v", got)
 	}
-	if len(w) != 1 || w[0].Kind != WarnHookIgnored || w[0].File == "" || !strings.Contains(w[0].Msg, "2 [[hooks]] entries are not applied") || !strings.Contains(w[0].Msg, "kirsch trust") {
+	if len(w) != 1 || w[0].Kind != WarnHookNotTrusted || w[0].File == "" || !strings.Contains(w[0].Msg, "2 [[hooks]] entries are not applied") || !strings.Contains(w[0].Msg, "kirsch trust") {
 		t.Fatalf("untrusted warning = %+v", w)
 	}
 
@@ -486,6 +482,40 @@ func TestHooksResolveOneProjectHookWarning(t *testing.T) {
 	w := cfg.ResolveHooks(false)
 	if len(w) != 1 || !strings.Contains(w[0].Msg, "1 [[hooks]] entry is not applied") {
 		t.Fatalf("warning = %+v", w)
+	}
+}
+
+// TestHooksWarningKinds: each meaning has its own Kind, so code that filters by kind
+// can tell them apart (W-A of the m85-d1 review). A refused project list is
+// WarnHookIgnored, from Load; a valid list gives no warning at Load; the untrusted
+// pass of ResolveHooks is WarnHookNotTrusted; a trusted pass and a refused list
+// under ResolveHooks give none.
+func TestHooksWarningKinds(t *testing.T) {
+	if WarnHookIgnored == WarnHookNotTrusted {
+		t.Fatal("the two kinds are equal")
+	}
+
+	cfg, warns := hooksMustLoad(t, "", hookTable()+hookTable(`event = "nope"`))
+	if len(warns) != 1 || warns[0].Kind != WarnHookIgnored {
+		t.Fatalf("refused list: Load warnings %v, want one WarnHookIgnored", warns)
+	}
+	if w := cfg.ResolveHooks(false); len(w) != 0 {
+		t.Errorf("refused list: ResolveHooks(false) = %v, want none (nothing was recorded)", w)
+	}
+
+	cfg, warns = hooksMustLoad(t, "", hookTable())
+	if len(warns) != 0 {
+		t.Fatalf("valid list: Load warnings %v, want none", warns)
+	}
+	w := cfg.ResolveHooks(false)
+	if len(w) != 1 || w[0].Kind != WarnHookNotTrusted {
+		t.Fatalf("valid list, untrusted: %v, want one WarnHookNotTrusted", w)
+	}
+	if s := w[0].String(); !strings.HasPrefix(s, w[0].File+": ") {
+		t.Errorf("String() = %q", s)
+	}
+	if w := cfg.ResolveHooks(true); len(w) != 0 {
+		t.Errorf("valid list, trusted: %v, want none", w)
 	}
 }
 

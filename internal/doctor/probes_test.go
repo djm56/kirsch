@@ -402,25 +402,22 @@ func TestRunProjectConfigIgnoredKeyWarns(t *testing.T) {
 	}
 }
 
-// TestRunProjectHooksRecordedWarns: a valid project [[hooks]] list is recorded and
-// not applied, and doctor shows that as one warn line naming the project file.
-func TestRunProjectHooksRecordedWarns(t *testing.T) {
+// TestRunProjectHooksGiveNoConfigWarn: a valid project [[hooks]] list gives no
+// config warning of its own. The old "recorded and not applied" line was false once
+// a trusted project's hooks run (m85-d7); the start notice names the hooks left out
+// and the hook listing of doctor is m85-d8's.
+func TestRunProjectHooksGiveNoConfigWarn(t *testing.T) {
 	root := gitRepo(t)
 	path := filepath.Join(root, ".kirsch", "config.toml")
 	writeFile(t, path, "[[hooks]]\nevent = \"patch_applied\"\nrun = [\"some-binary\"]\n")
 	out := Run(Options{WorkspaceFlag: root, LookPath: lookWithout(), HomeDir: t.TempDir()})
-	var warns []Result
 	for _, r := range find(out.Results, "config") {
 		if r.Status == StatusWarn {
-			warns = append(warns, r)
+			t.Errorf("config warn %+v for a valid project hook list", r)
 		}
 	}
-	if len(warns) != 1 || !strings.Contains(warns[0].Detail, path) ||
-		!strings.Contains(warns[0].Detail, "1 [[hooks]] entry is recorded and not applied") {
-		t.Errorf("config warns = %+v, want one naming %q and the recorded hook", warns, path)
-	}
 	if Failed(out.Results) {
-		t.Errorf("a recorded project hook must only warn: %+v", out.Results)
+		t.Errorf("a project hook list must not fail doctor: %+v", out.Results)
 	}
 }
 

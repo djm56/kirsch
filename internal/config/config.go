@@ -495,10 +495,15 @@ const (
 	// sends neither, so the key has no effect. Key names the key, as
 	// "provider.<endpoint>.<key>", and Msg says so.
 	WarnEndpointKeyIgnored
-	// WarnHookIgnored: a project file's [[hooks]] list is not applied: it did not
-	// validate, so every hook in the file is ignored (Msg names the problem), or it
-	// is valid and the project's files are not trusted (hooks.go). Key is "hooks".
+	// WarnHookIgnored: a project file's [[hooks]] list did not validate, so every
+	// hook in the file is ignored and the start goes on (hooks.go, H1). Msg names
+	// the problem. Key is "hooks". This kind means the refusal and nothing else.
 	WarnHookIgnored
+	// WarnHookNotTrusted: a valid project [[hooks]] list is not applied because the
+	// project's covered files are not trusted. ResolveHooks(false) returns it; Load
+	// and buildApp do not show it (the not-trusted start notice names the hooks).
+	// Key is "hooks". Added after WarnHookIgnored so no earlier value moves.
+	WarnHookNotTrusted
 )
 
 // Warning is a non-fatal configuration problem. Unknown keys produce these;
@@ -518,7 +523,7 @@ func (w Warning) String() string {
 			return fmt.Sprintf("%s: %s", w.File, w.Msg)
 		}
 		return fmt.Sprintf("%s: key %q ignored (a project config may set only [context].project_files, policy.allow and tightening [policy] values, and the tunable limits other than [ui])", w.File, w.Key)
-	case WarnModelsMainOverridesDefault, WarnAllowRefused, WarnProjectFileIgnored, WarnLimitIgnored, WarnPatchIgnored, WarnHookIgnored:
+	case WarnModelsMainOverridesDefault, WarnAllowRefused, WarnProjectFileIgnored, WarnLimitIgnored, WarnPatchIgnored, WarnHookIgnored, WarnHookNotTrusted:
 		return fmt.Sprintf("%s: %s", w.File, w.Msg)
 	case WarnEndpointKeyIgnored:
 		// The check runs on the merged config, so there may be no single file to
@@ -727,9 +732,9 @@ func Load(o Options) (Config, []Warning, error) {
 	// they would be wrong for a trusted project and that call returns them.
 	_ = cfg.ResolveLimits(false)
 	// The same for hooks: a project hook is applied by nothing until the caller
-	// passes the real trust state to ResolveHooks. The warning of this pass is
-	// dropped for the reason given above; mergeProjectHooks already returned the
-	// trust-independent "recorded and not applied" warning.
+	// passes the real trust state to ResolveHooks. The warning of this pass
+	// (WarnHookNotTrusted) is dropped for the reason given above: it would be wrong
+	// for a trusted project.
 	_ = cfg.ResolveHooks(false)
 	if cfg.Provider.defaultSet && cfg.Models.Main != "" && cfg.Models.Main != cfg.Provider.Default {
 		warns = append(warns, Warning{
@@ -940,7 +945,7 @@ func readProjectConfig(path string) (data []byte, refused string, err error) {
 // do the other [policy] keys (env_passthrough, default_command_timeout_seconds).
 //
 // [[hooks]] is validated whole by the rules of the global file and recorded in
-// cfg.hooks, applied by nothing: Config.ResolveHooks(true) applies it, and only
+// cfg.hooks, applied by nothing here: Config.ResolveHooks(true) applies it, and only
 // the caller knows the trust state. A list that does not validate is ignored whole
 // with a WarnHookIgnored warning and the load goes on (H1).
 //

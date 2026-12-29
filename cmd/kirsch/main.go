@@ -917,12 +917,13 @@ func loadStartConfig(ws *workspace.Workspace, home string) (config.Config, []con
 // config that Load ignored whole (warnings, see projectIgnoredNotices), then the
 // trust notices, then the limit warnings Load gave (a value out of range or of
 // the wrong type, see limitIgnoredNotices), then one for each refused policy.deny
-// entry (denyRefusedNotices) and one for each project policy.deny dropped whole for
-// its type (denyListIgnoredNotices), then the warnings of
+// entry (denyRefusedNotices), one for each project policy.deny dropped whole for
+// its type (denyListIgnoredNotices) and one for each project [[hooks]] list refused
+// whole (hookListIgnoredNotices), then the warnings of
 // cfg.ResolveLimits, which it calls with the trust state before the App copies
-// cfg. It also resolves the hook list with cfg.ResolveHooks(false), so the App
-// runs the global file's hooks and none of the project's (m85-d4; the trust state
-// is m85-d7's). run and the start-up tests share it: the order here is the order of
+// cfg. It also resolves the hook list with cfg.ResolveHooks(st.Trusted), so the App
+// runs the global file's hooks, and the project's only when the project is trusted
+// (m85-d7). run and the start-up tests share it: the order here is the order of
 // a real start.
 //
 // An adjust function, when one is given, runs on cfg after the limits are
@@ -942,6 +943,10 @@ func buildApp(ws *workspace.Workspace, cfg *config.Config, warnings []config.War
 	// A project policy.deny of the wrong type is dropped whole, which fails open for
 	// every entry in it; it is shown too (operator decision 2026-12-16).
 	notices = append(notices, denyListIgnoredNotices(warnings)...)
+	// A project [[hooks]] list Load refused whole is dropped, so no hook of it runs
+	// and the not-trusted notice does not count it; it is shown too (m85-d1 review 2,
+	// W2).
+	notices = append(notices, hookListIgnoredNotices(warnings)...)
 	// The tunable limits are resolved with the real trust state, before the App
 	// copies cfg: a project value that loosens a limit applies only when st.Trusted
 	// (Load left cfg with none of them). Their warnings (a value not applied, a pair
@@ -949,16 +954,13 @@ func buildApp(ws *workspace.Workspace, cfg *config.Config, warnings []config.War
 	for _, w := range cfg.ResolveLimits(st.Trusted) {
 		notices = append(notices, visible(w.String()))
 	}
-	// Hooks (m85-d4): the effective list the App runs is cfg.Hooks, which app.New
-	// copies. Only the global file's hooks are applied, so the call passes trusted =
-	// false whatever st.Trusted says; Load already did the same, and calling it here
-	// makes that the decision of this function, beside ResolveLimits. Its warning
-	// (a project file's hooks not applied) is not shown yet.
-	// Seam (m85-d7): pass st.Trusted, once `kirsch trust` records the covered bytes
-	// of the project's hooks and the start notice is built from this warning. The
-	// /hooks view lists hooks through App.HookViews, which reads HookEntries(false)
-	// for the same reason; it takes the trust state in the same change.
-	_ = cfg.ResolveHooks(false)
+	// Hooks (amendment 122): the effective list the App runs is cfg.Hooks, which
+	// app.New copies. The global file's hooks always run; the project file's run only
+	// when st.Trusted, the same trusted-bytes check that gates the allow entries. The
+	// hooks were parsed from cfg.ProjectConfigData, the bytes the check covers. The
+	// warning of the untrusted pass is dropped: the not-trusted notice above already
+	// names the hook count. The /hooks view reads the result (App.HookViews).
+	_ = cfg.ResolveHooks(st.Trusted)
 	for _, f := range adjust {
 		f(cfg)
 	}

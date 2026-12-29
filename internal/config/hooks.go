@@ -317,11 +317,12 @@ func (c *Config) noteGlobalHooks(path string) {
 }
 
 // mergeProjectHooks records the project file's `hooks` value in the project
-// layer and applies it to nothing (D2). A valid list returns one warning saying
-// how many entries are recorded and not applied. A list that does not validate is
-// refused whole: the start goes on, nothing of it is kept, and the returned
-// warning names the problem (H1). An empty array records nothing and warns of
-// nothing.
+// layer and applies it to nothing (D2): ResolveHooks(true) applies it, once the
+// caller knows the project is trusted. A valid list returns no warning; whether it
+// runs is the trust state's to say, and the start notice names the hooks left out
+// when it is not trusted. A list that does not validate is refused whole: the
+// start goes on, nothing of it is kept, and the returned WarnHookIgnored warning
+// names the problem (H1). An empty array records nothing and warns of nothing.
 func mergeProjectHooks(cfg *Config, val any, path string) []Warning {
 	list, err := parseHookList(val)
 	if err != nil {
@@ -338,17 +339,7 @@ func mergeProjectHooks(cfg *Config, val any, path string) []Warning {
 	}
 	cfg.hooks.projectPath = path
 	cfg.hooks.project = stampHooks(list, HookSourceProject, path)
-	// One notice that does not depend on trust: Load drops the untrusted-pass
-	// warning of ResolveHooks, and nothing runs a project hook yet, so without this
-	// a valid project list would leave no trace in `kirsch doctor`.
-	noun := "entries are"
-	if len(list) == 1 {
-		noun = "entry is"
-	}
-	return []Warning{{
-		File: path, Key: "hooks", Kind: WarnHookIgnored,
-		Msg: fmt.Sprintf("%d [[hooks]] %s recorded and not applied", len(list), noun),
-	}}
+	return nil
 }
 
 // ResolveHooks sets Config.Hooks to the effective list for the given trust state
@@ -358,9 +349,11 @@ func mergeProjectHooks(cfg *Config, val any, path string) []Warning {
 // n being its 1-based place in that list.
 //
 // Load calls it with false, which fails closed, as it does for ResolveLimits: a
-// project hook is applied by nothing until the caller passes the real trust state.
-// The warning, for a valid project list that is not applied, says so; an invalid
-// project list was already reported by Load as a WarnHookIgnored warning.
+// project hook is applied by nothing until the caller passes the real trust state
+// (buildApp passes projectState.Trusted). The warning, of kind WarnHookNotTrusted,
+// is for a valid project list that is not applied; an invalid project list was
+// already reported by Load as a WarnHookIgnored warning, which is a different
+// meaning and kind.
 //
 // It rebuilds the list from the layers, so it can be called again with another
 // state. A Config with no hook layers (one that holds no [[hooks]], or was built
@@ -380,7 +373,7 @@ func (c *Config) ResolveHooks(trusted bool) []Warning {
 			noun = "entry is"
 		}
 		warns = append(warns, Warning{
-			File: l.projectPath, Key: "hooks", Kind: WarnHookIgnored,
+			File: l.projectPath, Key: "hooks", Kind: WarnHookNotTrusted,
 			Msg: fmt.Sprintf("%d [[hooks]] %s not applied: a project file's hooks run only after trust; run kirsch trust", n, noun),
 		})
 	}
