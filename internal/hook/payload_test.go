@@ -259,12 +259,58 @@ func TestEncodeDiffCap(t *testing.T) {
 	})
 }
 
-// TestEncodeRefusesUnrepresentableCost pins the one error path: a NaN cost.
-func TestEncodeRefusesUnrepresentableCost(t *testing.T) {
+// TestEncodeDropsNonFiniteCost pins that a cost JSON cannot hold (NaN, an
+// infinity) is left out of the payload, as for an unpriced model, and that the
+// caller's float is not touched. A finite zero is still written.
+func TestEncodeDropsNonFiniteCost(t *testing.T) {
 	t.Parallel()
-	nan := math.NaN()
-	if got, err := Encode(SessionEnd{Common: testCommon(), Reason: "exit", CostUSD: &nan}); err == nil {
-		t.Errorf("Encode of a NaN cost = %s, want an error", got)
+	for name, v := range map[string]float64{"NaN": math.NaN(), "+Inf": math.Inf(1), "-Inf": math.Inf(-1)} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			cost := v
+			got, err := Encode(SessionEnd{Common: testCommon(), Reason: "exit", Turns: 2, CostUSD: &cost})
+			if err != nil {
+				t.Fatalf("Encode: %v", err)
+			}
+			if strings.Contains(string(got), "cost_usd") {
+				t.Errorf("payload carries cost_usd for a non-finite cost: %s", got)
+			}
+			if !json.Valid(got) {
+				t.Errorf("payload is not valid JSON: %s", got)
+			}
+			// NaN is not equal to itself, so compare the bit patterns.
+			if math.Float64bits(cost) != math.Float64bits(v) {
+				t.Errorf("the caller's cost changed from %v to %v", v, cost)
+			}
+		})
+	}
+	zero := 0.0
+	got, err := Encode(SessionEnd{Common: testCommon(), Reason: "exit", CostUSD: &zero})
+	if err != nil || !strings.Contains(string(got), `"cost_usd":0`) {
+		t.Errorf("Encode of a zero cost = %s, %v; want cost_usd 0", got, err)
+	}
+}
+
+// TestEncodeNilPayload pins that a nil payload and a nil pointer to each event
+// struct (the pointer types satisfy Payload through the value methods) give an
+// error, not a panic.
+func TestEncodeNilPayload(t *testing.T) {
+	t.Parallel()
+	cases := map[string]Payload{
+		"nil interface":        nil,
+		"nil *SessionStart":    (*SessionStart)(nil),
+		"nil *PatchApplied":    (*PatchApplied)(nil),
+		"nil *CommandFinished": (*CommandFinished)(nil),
+		"nil *SessionEnd":      (*SessionEnd)(nil),
+	}
+	for name, p := range cases {
+		if got, err := Encode(p); err == nil {
+			t.Errorf("%s: Encode = %s, want an error", name, got)
+		}
+	}
+	// Control: a pointer to a real value still encodes.
+	if got, err := Encode(&SessionEnd{Common: testCommon(), Reason: "exit"}); err != nil || !json.Valid(got) {
+		t.Errorf("Encode of a non-nil pointer = %s, %v; want a valid object", got, err)
 	}
 }
 

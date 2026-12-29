@@ -3,7 +3,10 @@ package hook
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"math"
+	"reflect"
 	"time"
 	"unicode/utf8"
 )
@@ -146,6 +149,7 @@ type SessionEnd struct {
 	Turns int `json:"turns"`
 	// CostUSD is the session's cost in US dollars. It is nil, and the field
 	// absent, unless the main model has per-token pricing; a set zero is written.
+	// Encode also leaves it out when it is NaN or an infinity.
 	CostUSD *float64 `json:"cost_usd,omitempty"`
 }
 
@@ -184,9 +188,15 @@ func (p CommandFinished) finish() Payload {
 	return p
 }
 
-// finish implements Payload.
+// finish implements Payload. A cost JSON cannot hold (NaN or an infinity) is
+// dropped, so the field is absent as it is for an unpriced model, rather than
+// making the whole payload fail to encode. The copy's pointer is cleared; the
+// caller's float is not touched.
 func (p SessionEnd) finish() Payload {
 	p.Version, p.Event = PayloadVersion, EventSessionEnd
+	if p.CostUSD != nil && (math.IsNaN(*p.CostUSD) || math.IsInf(*p.CostUSD, 0)) {
+		p.CostUSD = nil
+	}
 	return p
 }
 
@@ -195,11 +205,20 @@ func (p SessionEnd) finish() Payload {
 // reads as written. Version and event are set from the payload's type, and for a
 // patch_applied payload the diff is made valid UTF-8 and capped (MaxDiffBytes).
 // Any other string that holds invalid UTF-8 is also written with U+FFFD, which is
-// what encoding/json does; the object is always valid UTF-8.
+// what encoding/json does; the object is always valid UTF-8. A non-finite
+// cost_usd is left out (see SessionEnd).
 //
-// Encode returns an error only for a value JSON cannot hold, such as a NaN cost;
-// the caller treats that as a failed hook start.
+// Encode returns an error for a nil payload, for a nil pointer to one of the
+// event structs (their value methods make the pointer types satisfy Payload too),
+// and for a value JSON cannot hold. The caller treats an error as a failed hook
+// start. It never panics on those inputs.
 func Encode(p Payload) ([]byte, error) {
+	if p == nil {
+		return nil, errors.New("hook: encode payload: nil payload")
+	}
+	if v := reflect.ValueOf(p); v.Kind() == reflect.Pointer && v.IsNil() {
+		return nil, fmt.Errorf("hook: encode payload: nil %T", p)
+	}
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)

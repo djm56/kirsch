@@ -621,6 +621,8 @@ var knownUnfenced = map[string]string{
 	"App.ResumeLastSession":       "startup session load (cmd/kirsch/main.go), before any turn",
 	"App.CheckOnboarding":         "startup onboarding check (cmd/kirsch/main.go), before any turn",
 	"App.Resolve":                 "known unfenced: the ApprovalResolvedMsg sent on the TUI's approval callback",
+	"hookHost.activity":           "the running-hook status line (event.Activity): not transcript content, and it must show while /new waits for a hook (milestone 8.5, D6, D12)",
+	"hookHost.notify":             "a hook's warning (event.Notice) goes out unfenced like SendNotice, or into the /new buffer while NewSession runs; any other message it carries is sent fenced to its own session's generation (milestone 8.5, D3)",
 }
 
 // fencedCallers lists the functions in package app (non-test files) that may
@@ -646,6 +648,7 @@ var fencedCallers = map[string][]string{
 	"toolExecutor.Invoke":       {"turnGen()"},
 	"toolExecutor.Unrun":        {"turnGen()"},
 	"App.deliverItem":           {"gen"},
+	"hookHost.notify":           {"gen"}, // gen is the generation of the session the message belongs to (hookSession.gen)
 }
 
 // calleeName returns the name a call is made through: the selector for

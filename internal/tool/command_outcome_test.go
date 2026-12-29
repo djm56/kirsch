@@ -177,9 +177,11 @@ func TestCommandOutcomeExitCode(t *testing.T) {
 
 // TestCommandOutcomeDurationExcludesApprovalWait pins that Duration is the
 // process's own wall time: a command of about 300 ms behind a 1 s approval wait
-// reads as about 300 ms. The margins are 700 ms either side of the wait, so a
-// slow runner does not make it fail, and a Duration that counted the wait
-// (1.3 s or more) does.
+// reads as about 300 ms. The bounds are at least 300 ms (the command's own
+// sleep, which cannot end early) and under 1 s (the approval wait). A Duration
+// that counted the wait reads 1.3 s or more and fails the upper bound; the upper
+// bound leaves 700 ms of room over the command's 300 ms, so a slow runner does
+// not make it fail. The lower bound has no slack to give or need.
 func TestCommandOutcomeDurationExcludesApprovalWait(t *testing.T) {
 	approver := &originApprover{fakeApprover: newFakeApprover(policy.DecisionAllow), delay: time.Second}
 	res, out := invokeCommand(context.Background(), t, policy.New(true, true, true), approver,

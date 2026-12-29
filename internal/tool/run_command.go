@@ -291,6 +291,10 @@ func (t *RunCommand) Invoke(ctx context.Context, raw json.RawMessage) Result {
 	// Report the outcome now that the process has been waited for, whichever way
 	// the checks below grade it. A timeout or a cancel reads as -1 even if the
 	// process managed to exit with a status of its own while it was being killed.
+	// The rule is keyed to the contexts, as the Result's grade below is, so the two
+	// agree. hook.Run's is not: it reads -1 only when its group kill was really
+	// sent, since a hook that exited on its own as the deadline passed is graded by
+	// its own exit. A command whose deadline passed is a timeout here either way.
 	if outcome != nil {
 		exitCode := -1
 		if cmdCtx.Err() == nil && ctx.Err() == nil && cmd.ProcessState != nil {

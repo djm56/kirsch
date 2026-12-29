@@ -225,7 +225,11 @@ type CommandOutcome struct {
 	// Argv is the command as run.
 	Argv []string
 	// ExitCode is the exit status, or -1 when the process ended by a signal, a
-	// timeout or a cancel.
+	// timeout or a cancel. It is the process's own status, not the Result's
+	// grade: it can read 0 while the Result is a failure, when the process
+	// exited 0 and a descendant still held its output pipes past the 500 ms
+	// WaitDelay (os/exec's ErrWaitDelay, which RunCommand reports as a failed
+	// run).
 	ExitCode int
 	// Duration is the wall time of the process, from just before it started to
 	// after it was waited for. It does not count the wait for approval.
@@ -262,6 +266,13 @@ func commandOutcomeFrom(ctx context.Context) *CommandOutcome {
 // ApprovalPolicyFile and ApprovalDecider are taken; anything else, and a ctx with
 // no CommandOutcome holder, is ignored. Call it from Request, with the context
 // Request was given, before returning.
+//
+// This function serves run_command only: the holder it writes to is the
+// CommandOutcome. apply_patch has no holder in this package, so the app keeps a
+// patch's origin itself, next to the patch level that approved it, and the app's
+// headless approval path reports to both (internal/app, reportApprovalOrigin).
+// The values are the same two, and the approver calls once, with the context it
+// was given.
 func ReportApprovalOrigin(ctx context.Context, origin string) {
 	if origin != ApprovalPolicyFile && origin != ApprovalDecider {
 		return
