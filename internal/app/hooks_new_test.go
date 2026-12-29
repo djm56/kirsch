@@ -725,6 +725,74 @@ func TestHookCutByRootCancelSetsNoLatch(t *testing.T) {
 	}
 }
 
+// TestRootCancelCountsAsQuitForWarningsAndRefusal (m85-d6 review 5 S-1, D3 exit order
+// step 2, H36): the headless driver's SIGINT fallback cancels the root before
+// BeginEnd, so closing is still clear while a hook it kills fails as `cancelled`.
+// That hook shows no warning (quitBegun, not isClosing), sets no latch, and a refusal
+// is never latched for a quit that has begun this way. The control, with the root
+// live, warns for the same failure.
+func TestRootCancelCountsAsQuitForWarningsAndRefusal(t *testing.T) {
+	// run returns the app and the warning lines notify produced. A collector, not the
+	// frontend's notices, is read: with the root cancelled the outbox sends nothing,
+	// which would make "no warning" true for the wrong reason.
+	run := func(t *testing.T, cancelRoot bool) (*hkEnv, []string) {
+		t.Helper()
+		e := newHKEnv(t, "edits", hkBlock("gate", hook.EventPatchApplied))
+		stop := e.CollectWarnings()
+		started := make(chan struct{})
+		e.behave = func(ctx context.Context, _ hook.Input) hook.Result {
+			close(started)
+			if !cancelRoot {
+				return hkFail(ctx, hook.Input{})
+			}
+			<-ctx.Done()
+			return cancelledResult(ctx)
+		}
+		done := make(chan agent.ToolResult, 1)
+		go func() {
+			done <- invokeTool(context.Background(), e.App, "apply_patch", map[string]any{"diff": modifyA})
+		}()
+		<-started
+		if cancelRoot {
+			e.CancelRoot()
+		}
+		<-done
+		if e.hooks.isClosing() {
+			t.Fatal("control: closing is set")
+		}
+		return e, stop()
+	}
+
+	t.Run("cut by the root: no warning, no latch", func(t *testing.T) {
+		e, w := run(t, true)
+		if len(w) != 0 {
+			t.Errorf("warnings = %q for a hook the root's cancel cut, want none", w)
+		}
+		if e.ReadOnly() != nil {
+			t.Errorf("latch = %+v for a hook the root's cancel cut", e.ReadOnly())
+		}
+	})
+	t.Run("control: the same failure with a live root warns and latches", func(t *testing.T) {
+		e, w := run(t, false)
+		if len(w) != 1 {
+			t.Errorf("warnings = %q, want the one line", w)
+		}
+		if e.ReadOnly() == nil {
+			t.Error("a block failure with a live root set no latch")
+		}
+	})
+	t.Run("a refusal is not latched after the root is cancelled", func(t *testing.T) {
+		e := newHKEnv(t, "ask", hkHook("se", hook.EventSessionEnd))
+		e.rootCancel()
+		if r, set := e.hooks.setRefused("gate", hook.EventSessionStart, "exit status 3"); set || r != nil {
+			t.Errorf("setRefused = %v, %v with the root done, want nil and false", r, set)
+		}
+		if e.Refused() != nil {
+			t.Error("the refused latch is set for a quit")
+		}
+	})
+}
+
 // TestEndIdempotentWhenSealed (D3a, 2d-S2): end on a session that is already sealed
 // returns at once, writes no line, sets no latch and warns nothing.
 func TestEndIdempotentWhenSealed(t *testing.T) {

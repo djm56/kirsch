@@ -60,7 +60,9 @@ func (m Model) RefusedNotices() []string { return m.refusedNotices }
 
 // refusalNotices picks the lines of a refused /new's hand-over that the user must
 // still see after teardown: each NoticeMsg's text and, once, the read-only notice a
-// ReadOnlyMsg would have shown. They are cleaned the way the transcript cleans
+// ReadOnlyMsg would have shown, worded for after exit (readOnlyExitNoticeText), at
+// the place of the first active ReadOnlyMsg among the others, so it follows the
+// warning of the hook that set it. They are cleaned the way the transcript cleans
 // them. Cards (ContextAddedMsg) carry no warning and are left out.
 func refusalNotices(msgs []tea.Msg) []string {
 	var out []string
@@ -72,12 +74,19 @@ func refusalNotices(msgs []tea.Msg) []string {
 		case ReadOnlyMsg:
 			if s.Active && !readOnly {
 				readOnly = true
-				out = append(out, readOnlyNoticeText(s.Source, s.Event, s.Reason))
+				out = append(out, readOnlyExitNoticeText(s.Source, s.Event, s.Reason))
 			}
 		}
 	}
 	return out
 }
+
+// NewSessionPending reports whether a /new was still waiting for its
+// NewSessionDoneMsg when this model was returned: the message never reached the
+// handler, because the program stopped first. The hook lines that /new produced then
+// went to a hand-over nobody applied, and cmd/kirsch prints them on the exit tail.
+// Read it from the model p.Run returns.
+func (m Model) NewSessionPending() bool { return m.newSessionPending }
 
 // quitWith records reason and returns the model with tea.Quit. The reason is set
 // on the model the caller returns, which is the one p.Run hands back.
@@ -168,6 +177,20 @@ func (m Model) readOnlySegment() string {
 // a hook, so each is cleaned as a single line. Any of them may be empty (an event
 // from a sender that said only why), and the text then leaves that part out.
 func readOnlyNoticeText(source, ev, reason string) string {
+	return readOnlyLine(source, ev, reason, ". Patches and commands are refused until Kirsch exits; read tools still work.")
+}
+
+// readOnlyExitNoticeText is the read-only notice as the exit tail prints it, after
+// Kirsch has exited: the same hook, event and reason, cleaned the same way, with a
+// closing sentence that is true once the process is gone ("refused until Kirsch
+// exits" is not).
+func readOnlyExitNoticeText(source, ev, reason string) string {
+	return readOnlyLine(source, ev, reason, ". Patches and commands were refused from then on; read tools still worked.")
+}
+
+// readOnlyLine builds a read-only notice: the hook, its event and the reason, each
+// cleaned as a single line, then closing as given (it starts with the full stop).
+func readOnlyLine(source, ev, reason, closing string) string {
 	var b strings.Builder
 	b.WriteString("read-only: ")
 	if source != "" {
@@ -182,7 +205,7 @@ func readOnlyNoticeText(source, ev, reason string) string {
 	} else {
 		b.WriteString(SanitizeSingleLine(reason))
 	}
-	b.WriteString(". Patches and commands are refused until Kirsch exits; read tools still work.")
+	b.WriteString(closing)
 	return b.String()
 }
 

@@ -424,11 +424,12 @@ func (s *hookSession) end(bound time.Duration) {
 		s.waitFor(context.Background(), s.host.cutGrace, func() bool { return s.firing == 0 })
 	}
 	skipped := s.seal()
-	// A quit shows no warning for a hook it cut off, and sets no latch (closing is
-	// set). Otherwise a `block` hook that never ran because the session ended first
-	// fails closed: the session goes read-only, as for a hook that ran and failed
-	// (D3a).
-	if !s.host.isClosing() {
+	// A quit shows no warning for a hook it cut off, and sets no latch (a quit has
+	// begun: quitBegun counts a cancelled root as one, since the headless SIGINT
+	// fallback cancels the root before EndSession's BeginEnd). Otherwise a `block`
+	// hook that never ran because the session ended first fails closed: the session
+	// goes read-only, as for a hook that ran and failed (D3a).
+	if !s.host.quitBegun() {
 		for _, hc := range skipped {
 			s.host.warn(s, hc, errCancelledSessionEnded, nil)
 			if s.host.blocksToolEvent(hc) {
@@ -591,6 +592,14 @@ type hookHost struct {
 	window  bool
 	newMsgs []any
 	ready   []any
+	// newLog is the text of every event.Notice notify saw while the last /new's window
+	// was open, in order. Unlike newMsgs and ready it is not emptied by the hand-over
+	// to the TUI: it is what the exit tail prints when a quit stopped the TUI before
+	// it handled that hand-over (UndeliveredNewLines). captureAt is len(newLog) when
+	// the exit capture began, so newLog[:captureAt] are the lines the capture missed.
+	// Both are replaced by beginNew and guarded by mu.
+	newLog    []string
+	captureAt int
 
 	// ctxBlocks and ctxTag are the hook-provided context of the latest session_start
 	// run (D5): one entry per hook that supplied text, in hook order, after the clean
@@ -914,14 +923,20 @@ func (h *hookHost) refusedNow() *RefusedError {
 }
 
 // setRefused sets the sessionRefused latch for a failed `block` session_start, once,
-// under latchMu and only while closing is clear, so a quit is never turned into a
-// refusal (D7, H36). It returns the latch's value and whether this call set it or
-// found it already set; with closing set it returns nil and false and changes
-// nothing. The first latch wins: a second call returns the first one.
+// under latchMu and only while no quit has begun (closing clear and the root context
+// not done), so a quit is never turned into a refusal (D7, H36). It returns the
+// latch's value and whether this call set it or found it already set; with a quit
+// begun it returns nil and false and changes nothing. The first latch wins: a second
+// call returns the first one.
+//
+// The closing flag is read under latchMu, so a BeginEnd that is racing this call
+// either comes first (no latch) or after it (the latch stands and endTUI reads it
+// once BeginEnd has returned). The root context is read beside it without latchMu,
+// which is safe because a done context never becomes live again.
 func (h *hookHost) setRefused(hookName, ev, reason string) (*RefusedError, bool) {
 	h.latchMu.Lock()
 	defer h.latchMu.Unlock()
-	if h.closing {
+	if h.closing || h.app.rootCtx.Err() != nil {
 		return nil, false
 	}
 	if cur := h.refused.Load(); cur != nil {
@@ -1068,6 +1083,9 @@ func (h *hookHost) notify(sess *hookSession, msg any) {
 	}
 	if h.window {
 		h.newMsgs = append(h.newMsgs, msg)
+		if n, ok := msg.(event.Notice); ok {
+			h.newLog = append(h.newLog, n.Text)
+		}
 		h.mu.Unlock()
 		return
 	}
@@ -1119,7 +1137,30 @@ func (h *hookHost) beginCapture() {
 	if h.captured == nil {
 		h.captured = &warningCollector{}
 		h.collectors = append(h.collectors, h.captured)
+		h.captureAt = len(h.newLog)
 	}
+}
+
+// undeliveredNewLines returns the warning lines the last /new produced before the
+// exit capture began, in order: the ones notify put in the /new buffer that the
+// capture, which started later, does not hold. They are lines the TUI never showed
+// when it was stopped before it handled the /new hand-over; the caller decides
+// whether that is the case. Every later line is in the capture, so the two lists
+// never share a line. nil when there are none. It is safe on a nil host.
+func (h *hookHost) undeliveredNewLines() []string {
+	if h == nil {
+		return nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	n := len(h.newLog)
+	if h.captured != nil {
+		n = h.captureAt
+	}
+	if n == 0 {
+		return nil
+	}
+	return slices.Clone(h.newLog[:n])
 }
 
 // capturedLines returns a copy of the lines the exit capture holds, in order; nil
@@ -1174,6 +1215,9 @@ func (h *hookHost) beginNew() error {
 	h.latchMu.Unlock()
 	h.mu.Lock()
 	h.window = true
+	// A capture that began before this /new holds every line it produces, so none is
+	// left for undeliveredNewLines; one that begins later records its own offset.
+	h.newLog, h.captureAt = nil, 0
 	h.mu.Unlock()
 	return nil
 }
@@ -1209,7 +1253,7 @@ func (h *hookHost) endOldSession(old *hookSession) error {
 		return nil
 	}
 	old.end(h.stragglerBound())
-	if h.isClosing() {
+	if h.quitBegun() {
 		return errAppClosing
 	}
 	if !old.admittedNow() || old.markEndFired() {
@@ -1218,7 +1262,7 @@ func (h *hookHost) endOldSession(old *hookSession) error {
 	turns, cost := h.app.sessionEndFacts()
 	failures := h.fireSessionEnd(h.newCtx, old, EndReasonNew, turns, cost)
 	h.latchOnNewFailures(old, failures)
-	if h.isClosing() {
+	if h.quitBegun() {
 		return errAppClosing
 	}
 	return nil
@@ -1268,8 +1312,9 @@ func (h *hookHost) newSession(id string, gen uint64, rec hookRecorder, admitted 
 // it for the TUI to show after its reset (D7, Read-only visible from state).
 //
 // The outcome is one of three. Every hook passed, or only `warn` ones failed: the
-// session stays admitted and nil is returned. A quit has begun (closing set, whether
-// a quit cancelled the hooks or the failure landed after it began): no latch is set,
+// session stays admitted and nil is returned. A quit has begun (quitBegun: closing set
+// or the root context done, whether a quit cancelled the hooks or the failure landed
+// after it began): no latch is set,
 // whatever on_error says, and errAppClosing is returned so the quit goes on as a
 // quit (D3, H36); the session is left unadmitted when a `block` hook failed or went
 // unrun, so it gets no session_end (H37). Otherwise a `block` hook failed and no quit
@@ -1291,7 +1336,7 @@ func (h *hookHost) adoptNewSession(id string, rec hookRecorder) error {
 	if blocked != nil {
 		sess.unadmit()
 	}
-	if h.isClosing() {
+	if h.quitBegun() {
 		return errAppClosing
 	}
 	if blocked == nil {
@@ -1395,7 +1440,7 @@ func (h *hookHost) runEventRead(ctx context.Context, sess *hookSession, run *hoo
 					latch = readOnlyInfoFor(hc, errCancelledSessionEnded)
 				}
 				posted, latched := sess.writeLine(run, recordFields(hc, errCancelledSessionEnded, -1, 0), latch)
-				if posted && !h.isClosing() {
+				if posted && !h.quitBegun() {
 					h.warn(sess, hc, errCancelledSessionEnded, nil)
 				}
 				if latched {
@@ -1497,12 +1542,15 @@ func (h *hookHost) runOne(ctx context.Context, sess *hookSession, run *hookRun, 
 		return nil
 	}
 	// A hook cut off by a quit shows no warning: the process is ending (D3, exit
-	// order step 2). Any other failure shows one line, whatever on_error says, and
-	// the latch it set is announced. A line that was not posted belongs to a sealed
-	// session, whose seal has already written the `cancelled: session ended` line for
-	// this hook, warned for it and set the latch for a `block` one, so a second
-	// warning or latch here would be a second one for one run.
-	if posted && (res.Failure != hook.FailCancelled || !h.isClosing()) {
+	// order step 2). A quit is quitBegun, not only closing: the headless SIGINT
+	// fallback cancels the root before BeginEnd, and a hook it kills fails as
+	// `cancelled` while closing is still clear. Any other failure shows one line,
+	// whatever on_error says, and the latch it set is announced. A line that was not
+	// posted belongs to a sealed session, whose seal has already written the
+	// `cancelled: session ended` line for this hook, warned for it and set the latch
+	// for a `block` one, so a second warning or latch here would be a second one for
+	// one run.
+	if posted && (res.Failure != hook.FailCancelled || !h.quitBegun()) {
 		h.warn(sess, hc, reason, res.Stderr)
 	}
 	if latched {
@@ -1695,6 +1743,11 @@ func (h *hookHost) fireTool(sess *hookSession, run *hookRun, ev string, build fu
 	}
 	h.unitBegin()
 	defer h.unitDone()
+	// isClosing and not quitBegun, on purpose: the skip record is BeginEnd's contract
+	// (D3, exit order step 1, H44), and BeginEnd is what sets closing. A call that
+	// finds only the root cancelled still runs its hooks under the session's context;
+	// they fail as `cancelled`, which runOne records with no warning and no latch
+	// because it tests quitBegun.
 	if h.isClosing() {
 		for _, hc := range hooks {
 			sess.write(run, recordFields(hc, errCancelledSessionEnded, -1, 0))
@@ -2234,6 +2287,32 @@ func (a *App) CapturedWarnings() []string {
 	return nil
 }
 
+// UndeliveredNewLines returns the warning lines the last /new produced before the
+// exit capture began, in the order produced, or nil. They went to the /new buffer and
+// travel to the TUI in the NewSessionDoneMsg; when a quit stopped the TUI before it
+// handled that message they were never shown and CapturedWarnings does not hold them,
+// so cmd/kirsch prints them first on the exit tail, but only when the model says the
+// message was never handled. Call it after BeginWarningCapture: the two lists then
+// never share a line. It does nothing when no hook is configured.
+func (a *App) UndeliveredNewLines() []string {
+	return a.hooks.undeliveredNewLines()
+}
+
+// CollectWarnings starts a collector of the hook warning lines produced from now
+// on and returns the function that stops it and returns the lines, in order, nil when
+// there are none. cmd/kirsch's start path uses it around RunSessionStart: a refused
+// start never shows the TUI, which would have shown those lines, so main prints
+// them. The stop function removes only this collector and may be called once. With
+// no hook configured it returns a function that returns nil.
+func (a *App) CollectWarnings() (stop func() []string) {
+	h := a.hooks
+	if h == nil {
+		return func() []string { return nil }
+	}
+	c := h.startCollecting()
+	return func() []string { return h.stopCollecting(c) }
+}
+
 // EndSession runs the exit sequence for the live session and fires its
 // session_end hooks (D3, the order at exit). reason says why the session ended,
 // one of the EndReason values; any other value is sent as EndReasonError. ctx is
@@ -2377,8 +2456,7 @@ func (a *App) EndBound() time.Duration {
 // Not counted: a registered tool call that has not yet reached its fire site (a
 // command still in its group-kill grace). Its hook, if it starts after the store
 // is closed, finds its line dropped; waiting for the call would hold a quit for up
-// to 2.5 s. The `read_only` lines /new writes (showReadOnlyInNew,
-// latchOnNewFailures) are units of their own.
+// to 2.5 s.
 //
 // Callers pass hookKillGrace after they have cancelled the contexts. It returns
 // true at once when no hook is configured.
@@ -2424,7 +2502,8 @@ func (a *App) toolHooksPending() bool {
 // configured (D3, What the user sees after /new). The TUI's /new command calls it
 // right after NewSession returns and hands the result to its reset, so nothing a
 // hook said during /new is wiped by it. The values are the event types the
-// frontend already handles (event.Notice here).
+// frontend already handles: event.Notice (the warning lines), event.ContextAdded
+// (the context cards) and event.ReadOnly (the read-only notice).
 func (a *App) TakeNewSessionMessages() []any {
 	h := a.hooks
 	if h == nil {

@@ -233,6 +233,75 @@ func TestNewSessionDoneReshowsReadOnly(t *testing.T) {
 	})
 }
 
+// TestRefusedNoticesReadOnlyBranch (review 5-p W-1): entry point Model.Update with a
+// refused NewSessionDoneMsg. RefusedNotices holds each warning, and the read-only
+// notice once, worded for after exit, at the place of the first active ReadOnlyMsg:
+// after the warning of the hook that set it and before the later ones. A second
+// active message adds no second line, and an inactive one adds none at all.
+func TestRefusedNoticesReadOnlyBranch(t *testing.T) {
+	ro := event.ReadOnly{Active: true, Source: "gate", Event: "session_end", Reason: "exit status 3"}
+	const roLine = `read-only: hook "gate" (session_end) failed: exit status 3. Patches and commands were refused from then on; read tools still worked.`
+	for _, tc := range []struct {
+		name string
+		msgs []tea.Msg
+		want []string
+	}{
+		{"warning, read-only, warning", []tea.Msg{event.Notice{Text: "w1"}, ro, event.Notice{Text: "w2"}}, []string{"w1", roLine, "w2"}},
+		{"a second active message adds no line", []tea.Msg{event.Notice{Text: "w1"}, ro, event.Notice{Text: "w2"}, ro}, []string{"w1", roLine, "w2"}},
+		{"an inactive message adds none", []tea.Msg{event.Notice{Text: "w1"}, event.ReadOnly{Active: false, Source: "gate"}}, []string{"w1"}},
+		{"an inactive one does not use up the once", []tea.Msg{event.ReadOnly{Active: false}, ro}, []string{roLine}},
+		{"cards are left out", []tea.Msg{event.ContextAdded{Source: "hook", Summary: "record", Bytes: 1}, ro}, []string{roLine}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := readyModel(t)
+			m.newSessionPending = true
+			next, _ := m.Update(NewSessionDoneMsg{Err: refusedErr{}, Msgs: tc.msgs})
+			got := next.(Model).RefusedNotices()
+			if strings.Join(got, "\n") != strings.Join(tc.want, "\n") {
+				t.Errorf("RefusedNotices = %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	t.Run("the hook text is cleaned", func(t *testing.T) {
+		dirty := event.ReadOnly{Active: true, Source: "ga\x1b[2Jte", Event: "session_end", Reason: "bad\nreason"}
+		got := refusalNotices([]tea.Msg{dirty})
+		if len(got) != 1 || strings.ContainsAny(got[0], "\x1b\n") {
+			t.Errorf("refusalNotices = %q, want one line with no control character", got)
+		}
+	})
+}
+
+// TestReadOnlyNoticeWordings: the transcript's notice says the state lasts "until
+// Kirsch exits"; the exit tail's, printed after Kirsch has exited, does not.
+func TestReadOnlyNoticeWordings(t *testing.T) {
+	live := readOnlyNoticeText("gate", "patch_applied", "exit status 3")
+	if !strings.Contains(live, "until Kirsch exits") {
+		t.Errorf("transcript notice = %q, want the live wording", live)
+	}
+	tail := readOnlyExitNoticeText("gate", "patch_applied", "exit status 3")
+	if strings.Contains(tail, "until Kirsch exits") || !strings.HasPrefix(tail, `read-only: hook "gate" (patch_applied) failed: exit status 3.`) {
+		t.Errorf("exit notice = %q, want the same hook, event and reason with wording true after exit", tail)
+	}
+}
+
+// TestNewSessionPendingAccessor: the model says a /new's done message was never
+// handled until it is.
+func TestNewSessionPendingAccessor(t *testing.T) {
+	m := readyModel(t)
+	if m.NewSessionPending() {
+		t.Fatal("NewSessionPending is true before any /new")
+	}
+	m.newSessionPending = true
+	if !m.NewSessionPending() {
+		t.Error("NewSessionPending is false with a /new in flight")
+	}
+	m = drive(m, NewSessionDoneMsg{})
+	if m.NewSessionPending() {
+		t.Error("NewSessionPending is true after the done message was handled")
+	}
+}
+
 // TestNewSessionCommandTakesTheHandOver: entry point the /new keypress. The Cmd the
 // confirm returns calls TakeNewSessionMsgs on its goroutine right after NewSession
 // returns, and puts the result in NewSessionDoneMsg.Msgs; with no getter Msgs is nil.

@@ -377,6 +377,15 @@ type fakeStartApp struct {
 	hasHook bool
 	run     func(ctx context.Context, status io.Writer) error
 	waited  bool
+	// warnings are the lines CollectWarnings' stop function returns: what the hooks'
+	// warn lines would have been while RunSessionStart ran.
+	warnings []string
+}
+
+// CollectWarnings stands in for the app's collector: its stop function returns the
+// fake's warnings.
+func (f *fakeStartApp) CollectWarnings() func() []string {
+	return func() []string { return f.warnings }
 }
 
 func (f *fakeStartApp) RootContext() context.Context { return f.ctx }
@@ -553,6 +562,9 @@ type fakeEndApp struct {
 	// neither latch nor failure.
 	refused  *app.RefusedError
 	endBlock *app.EndBlockError
+	// undelivered is what UndeliveredNewLines reports: the /new lines from before the
+	// capture began.
+	undelivered []string
 	// undoReadAfterEnd is set when UndoRunning was called after BeginEnd, which is
 	// what makes its answer final (BeginEnd seals /undo).
 	undoReadAfterEnd bool
@@ -591,6 +603,9 @@ func (f *fakeEndApp) Refused() *app.RefusedError { return f.refused }
 
 func (f *fakeEndApp) EndBlockFailure() *app.EndBlockError { return f.endBlock }
 
+// UndeliveredNewLines reports the fake's undelivered lines. It records no call.
+func (f *fakeEndApp) UndeliveredNewLines() []string { return f.undelivered }
+
 func (f *fakeEndApp) RootContext() context.Context { return f.ctx }
 func (f *fakeEndApp) BeginEnd()                    { f.rec("BeginEnd") }
 func (f *fakeEndApp) BeginWarningCapture()         { f.rec("BeginWarningCapture") }
@@ -606,7 +621,11 @@ func (f *fakeEndApp) EndSession(ctx context.Context, reason string) []string {
 	f.mu.Lock()
 	f.reasons = append(f.reasons, reason)
 	f.mu.Unlock()
-	lines := f.end(ctx, reason)
+	// A fake with no end function returns no lines, like an app with nothing to say.
+	var lines []string
+	if f.end != nil {
+		lines = f.end(ctx, reason)
+	}
 	for _, l := range lines {
 		f.addCaptured(l)
 	}

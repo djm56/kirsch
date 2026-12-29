@@ -527,6 +527,9 @@ type endApp interface {
 	RootContext() context.Context
 	BeginWarningCapture()
 	CapturedWarnings() []string
+	// UndeliveredNewLines are the /new's warning lines from before the capture began,
+	// which the capture does not hold; read after BeginWarningCapture.
+	UndeliveredNewLines() []string
 	BeginEnd()
 	// Refused is the app's refused-session latch, read after BeginEnd, when it can no
 	// longer change; EndBlockFailure is the first `block` failure of the session_end
@@ -625,7 +628,11 @@ func endReason(final tea.Model, runErr error) string {
 //   - nil.
 //
 // A refused /new's own notice lines (tui.Model.RefusedNotices, read from final) are
-// printed first, before the capture's lines.
+// printed first, before the capture's lines. When a quit stopped the program before
+// it handled a /new's result (tui.Model.NewSessionPending), the warning lines that
+// /new produced before the capture began (App.UndeliveredNewLines) are printed
+// after those and before the capture's lines. The three lists are disjoint, so no
+// line is printed twice on any path, and each is in the order produced.
 //
 // A hook the quit cut off warns nothing. The lines come from the exit capture
 // (App.CapturedWarnings), which started at the quit, so they are printed on the
@@ -661,6 +668,18 @@ func endTUI(a endApp, final tea.Model, runErr error, stderr io.Writer, sigs exit
 	// line is printed twice. Only the refusal path sets them (D7, review 5 W-1).
 	if r, ok := final.(interface{ RefusedNotices() []string }); ok {
 		for _, w := range r.RefusedNotices() {
+			_, _ = fmt.Fprintf(stderr, "kirsch: %s\n", w)
+		}
+	}
+	// A quit that landed while /new ran stopped the program before it handled the
+	// /new's done message, so the lines /new produced before the capture began went
+	// to a hand-over nobody applied (review 5-p W-2). Print them, before the
+	// capture's lines, which came later. The model says the message was never
+	// handled; when it was, the transcript showed them or RefusedNotices printed
+	// them above, and printing here would show a line twice. A line produced after
+	// the capture began is in the capture only, so no line is in both lists.
+	if p, ok := final.(interface{ NewSessionPending() bool }); ok && p.NewSessionPending() {
+		for _, w := range a.UndeliveredNewLines() {
 			_, _ = fmt.Fprintf(stderr, "kirsch: %s\n", w)
 		}
 	}
@@ -1017,6 +1036,7 @@ type startApp interface {
 	RootContext() context.Context
 	HasSessionStartHook() bool
 	RunSessionStart(ctx context.Context, status io.Writer) error
+	CollectWarnings() func() []string
 	WaitHookRuns(bound time.Duration) bool
 }
 
@@ -1034,6 +1054,13 @@ type startApp interface {
 // start. A hook failure other than a signal is a warning line the host queued, and
 // a failed `block` hook is the error RunSessionStart returns, which stops the start
 // (D7): `main` prints it and exits 1.
+//
+// When the call fails with an error, the warning lines the hooks produced while it
+// ran are first written to status, one `kirsch: <line>` each, as the exit tail does
+// for a refused /new: the program never starts, so the TUI that would have shown
+// them never does, and without this only the refusal line would be seen. With the
+// error main prints, a refused start and a refused /new then both show the failed
+// hook's own warning, then the refusal.
 func startSessionHooks(a startApp, status io.Writer, sigs exitSignals) error {
 	if !a.HasSessionStartHook() {
 		return nil
@@ -1042,12 +1069,19 @@ func startSessionHooks(a startApp, status io.Writer, sigs exitSignals) error {
 	ctx, which, stop := sigs(root)
 	defer stop()
 
+	collect := a.CollectWarnings()
 	err := a.RunSessionStart(ctx, status)
+	lines := collect()
 	if ctx.Err() != nil && root.Err() == nil {
 		// RunSessionStart has returned, so the hook's process group is dead and its
 		// record queued; the wait only covers a record still being posted.
 		a.WaitHookRuns(app.HookKillGrace)
 		return &signalError{sig: which()}
+	}
+	if err != nil {
+		for _, l := range lines {
+			_, _ = fmt.Fprintf(status, "kirsch: %s\n", l)
+		}
 	}
 	return err
 }
