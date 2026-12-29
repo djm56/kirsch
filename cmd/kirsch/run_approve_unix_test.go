@@ -61,6 +61,48 @@ func TestRunWithAFifoExitsOneBeforeTheModel(t *testing.T) {
 	}
 }
 
+// TestApproveFileMarkerNeverOpened (10.3, TestApproveFileGitEntryKinds "never
+// opened"): the loader only ever lstats a repository marker; it never opens, reads
+// or parses one (design 5.1), which keeps text a repository controls out of the
+// decision. Each marker name is made a named pipe with no writer: an open of it
+// for reading blocks forever, so a loader that opened any marker would hang, and
+// the call runs in a goroutine with a deadline so the test fails instead. Unlike a
+// permission bit, this holds when the tests run as root, and an open that failed
+// would not be told apart from the refusal itself. The pipe is still a marker for
+// the walk (Lstat succeeds), so the expected result is the refusal naming it.
+func TestApproveFileMarkerNeverOpened(t *testing.T) {
+	other := literalWS(t, t.TempDir())
+	for _, name := range repositoryMarkers {
+		t.Run(name, func(t *testing.T) {
+			dir := plainFolder(t)
+			pipe := filepath.Join(dir, name)
+			if err := syscall.Mkfifo(pipe, 0o600); err != nil {
+				t.Skipf("named pipes are not available: %v", err)
+			}
+			path := writeIn(t, dir, "p.toml", approveValid)
+			// Release a loader stuck in an open, so a failing run leaks no goroutine.
+			t.Cleanup(func() {
+				if f, err := os.OpenFile(pipe, os.O_RDWR, 0); err == nil {
+					_ = f.Close()
+				}
+			})
+			done := make(chan error, 1)
+			go func() {
+				_, err := loadApprovalFile(path, other)
+				done <- err
+			}()
+			select {
+			case err := <-done:
+				if err == nil || !strings.Contains(err.Error(), "("+name+")") {
+					t.Errorf("err = %v, want a refusal naming (%s)", err, name)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatalf("the loader blocked on the marker %s: it opened it", name)
+			}
+		})
+	}
+}
+
 // TestApproveFileHardLinkRefused (10.3): a file hard-linked into a repository (link
 // count 2) is refused where the platform reports counts: the folder walk cannot see
 // the second name, so the count is the only evidence of it. The control is the same

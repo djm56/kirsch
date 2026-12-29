@@ -346,7 +346,8 @@ func TestApproveFileInsideDotKirschRefused(t *testing.T) {
 // TestApproveFileGitEntryKinds (10.3): a .git that is a folder, a regular file (the
 // pointer of a linked worktree) and a symlink (even a dangling one) each refuse a
 // file below the folder that holds it; a .git that cannot be statted refuses; and
-// the entry is never opened: a .git file with no read permission refuses the same.
+// the entry is never opened, which TestApproveFileMarkerNeverOpened
+// (run_approve_unix_test.go) proves with named pipes as markers.
 func TestApproveFileGitEntryKinds(t *testing.T) {
 	other := literalWS(t, t.TempDir())
 	for _, kind := range []string{"folder", "file", "symlink"} {
@@ -372,16 +373,6 @@ func TestApproveFileGitEntryKinds(t *testing.T) {
 			t.Errorf("err = %v, want a refusal because a marker cannot be statted", err)
 		}
 		mustLoad(t, path, other) // control: without the failure it is accepted
-	})
-
-	t.Run("never opened", func(t *testing.T) {
-		dir := plainFolder(t)
-		makeMarker(t, dir, ".git", "file")
-		if err := os.Chmod(filepath.Join(dir, ".git"), 0); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = os.Chmod(filepath.Join(dir, ".git"), 0o600) })
-		mustRefuse(t, writeIn(t, dir, "p.toml", approveValid), other, "(.git)")
 	})
 }
 
