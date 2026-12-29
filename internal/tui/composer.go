@@ -467,9 +467,15 @@ var SlashCommands = []string{
 // completeSlash completes a unique prefix over the built-ins and the custom
 // commands, returning the completion and whether exactly one candidate matched.
 func completeSlash(prefix string, custom ...command.Command) (string, bool) {
+	return completeSlashIn(SlashCommands, prefix, custom...)
+}
+
+// completeSlashIn is completeSlash over the given built-in names instead of
+// SlashCommands, so a model that registers /hooks completes it too.
+func completeSlashIn(names []string, prefix string, custom ...command.Command) (string, bool) {
 	var match string
 	n := 0
-	for _, c := range SlashCommands {
+	for _, c := range names {
 		if strings.HasPrefix(c, prefix) {
 			match = c
 			n++

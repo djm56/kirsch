@@ -583,6 +583,11 @@ type App struct {
 	pol      *policy.Policy
 	polFlags agent.PolicyFlags
 	polMu    sync.RWMutex
+	// hookDeny holds the deny entries session_start hooks returned, parsed by
+	// policy.ParseDeny. buildPolicy adds them to every policy it builds, so an agent
+	// switch or a headless rebuild keeps them; addHookDeny appends to it. Append-only:
+	// nothing removes an entry. Protected by polMu, like pol.
+	hookDeny []policy.DenyEntry
 	// patchLevel is the session's patch level: the configured
 	// level at start, and what /patches last set. It is held here and not only in
 	// pol because a switch of agent profile replaces pol; buildPolicy gives the new
@@ -892,6 +897,11 @@ type App struct {
 	// currentSessionID tracks the ID of the current session for /status display.
 	// Protected by storeMu.
 	currentSessionID string
+	// resumed is true once ResumeLastSession has opened the last session, the value of
+	// the session_start payload's `resumed` field and of Resumed. It is set once, at
+	// start, and never cleared (a /new session is not resumed, and Resumed is read
+	// only for the start session). Protected by storeMu.
+	resumed bool
 	// origin records how the live session was created (by ensureStore or
 	// NewSession), so a session that holds no content (zero bytes, or only
 	// model_changed and agent_changed lines) can be abandoned cleanly (see
@@ -1291,10 +1301,20 @@ func (a *App) StartSession(getenv func(string) string) {
 // the system bytes stable; it does not by itself keep the whole cache prefix
 // stable, because the tool definitions (the profile's tool list and
 // tools.max_command_timeout_seconds) come before the system text in the prefix.
+//
+// The hook-provided context block (milestone 8.5, D5) is added the same way, on
+// every read, from the host's state and not stored in systemDynamic, so a /new
+// that re-runs loadAndStoreSessionPrompt neither drops nor duplicates it. It goes
+// after the project context (which is part of systemDynamic) and before the agent
+// profile's section, in the dynamic block only: the static block's bytes are the
+// same with and without hooks. With no hook context nothing is added.
 func (a *App) promptBlocks() (static, dynamic string) {
 	a.promptMu.Lock()
 	static, dynamic = a.systemStatic, a.systemDynamic
 	a.promptMu.Unlock()
+	if block := a.hooks.contextBlock(); block != "" {
+		dynamic = strings.TrimRight(dynamic, "\n") + "\n\n" + block
+	}
 	if p, ok := a.activeProfile(); ok {
 		dynamic = strings.TrimRight(dynamic, "\n") + "\n\n" + p.PromptSection()
 	}
@@ -1839,7 +1859,9 @@ func (a *App) discardFailedCreate(layout *session.Layout, origin *sessionOrigin)
 // TakeNewSessionMessages, after the TUI's reset; after the old turn has stopped,
 // ends the old session's tool-side hooks (bounded) and fires its session_end with
 // reason `new`; returns errAppClosing, installing nothing, if a quit arrived
-// meanwhile; and gives the new session its own hook record once it is installed.
+// meanwhile; gives the new session its own hook record once it is installed; and
+// fires its session_start hooks (resumed false), whose context replaces the old
+// session's and whose deny entries add to the process's.
 //
 // The advisory lock is not released; this process keeps holding it.
 // NewSession holds opMu throughout, so Submit and ManualCompact cannot start
@@ -1913,9 +1935,16 @@ func (a *App) NewSession(getenv func(string) string) error {
 	if err := a.installSession(store, layout, sessionID, origin); err != nil {
 		return err
 	}
-	// Step 6: the new session gets its own hook record. M85-d5 fires session_start
-	// for it here and m85-d6 writes the read_only line when the latch is set.
-	a.hooks.adoptNewSession(sessionID, store)
+	// Step 6: the new session gets its own hook record and its session_start hooks
+	// run, under newCtx and with resumed false, before anything else runs in it. The
+	// context and deny entries they return replace the old session's context and add
+	// to its deny entries. M85-d6 writes the read_only line here when the latch is
+	// set and refuses the session when a `block` hook fails; until then every failure
+	// is one warning line. A quit that cancelled the hooks gives errAppClosing and the
+	// quit goes on as a quit (D3, H36).
+	if err := a.hooks.adoptNewSession(sessionID, store); err != nil {
+		return err
+	}
 	// installSession put the patch level back to the configured one. Tell the
 	// status bar when that moved it; installSession bumped the generation, so this
 	// message is fenced to the new session.
@@ -2099,6 +2128,7 @@ func (a *App) ResumeLastSession() error {
 	a.store = store
 	a.layout = layout
 	a.currentSessionID = id
+	a.resumed = true // the session_start payload says so (hooks.go, RunSessionStart)
 	// Seed the totals from this session's own log. usage.json holds the totals of
 	// every session that uses the same data root, so it is not read here. A load
 	// error leaves the totals at zero.

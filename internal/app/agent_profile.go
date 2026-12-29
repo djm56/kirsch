@@ -124,9 +124,17 @@ func (a *App) configPolicyFlags() agent.PolicyFlags {
 // well. With it false it is policy.NewWithoutAllowlist, which holds no entry at
 // all, so no command is pre-approved.
 //
-// Either way the policy holds the config's deny entries (global and project),
-// which no agent profile can drop, and the path check for allow wildcards. Deny
-// entries refuse a command even when the allowlist is off.
+// Either way the policy holds the config's deny entries (global and project) and
+// the deny entries session_start hooks returned (hookDeny), which no agent profile
+// can drop, and the path check for allow wildcards. Deny entries refuse a command
+// even when the allowlist is off. Both lists go in one WithDeny call, after the
+// two branches, because WithDeny replaces the list: a second call would silently
+// drop the first one's entries.
+//
+// buildPolicy reads hookDeny, so the caller holds polMu, as applyPolicyFor does
+// while it swaps the policy; otherwise an entry added meanwhile could land on the
+// policy being discarded. New calls it before the App is shared, which needs no
+// lock.
 func (a *App) buildPolicy(f agent.PolicyFlags) *policy.Policy {
 	var p *policy.Policy
 	if !f.UseAllowlist {
@@ -134,7 +142,8 @@ func (a *App) buildPolicy(f agent.PolicyFlags) *policy.Policy {
 	} else {
 		p = policy.New(f.AllowSessionGrants, f.RequirePatchApproval, f.RequireCommandApproval, a.cfg.Policy.AllowEntries()...)
 	}
-	return p.WithDeny(a.cfg.Policy.DenyEntries()...).
+	deny := append(a.cfg.Policy.DenyEntries(), a.hookDeny...)
+	return p.WithDeny(deny...).
 		WithPathCheck(workspacePathCheck(a.ws)).
 		WithPatchRules(a.patchRules())
 }
@@ -241,6 +250,44 @@ func (a *App) applyPolicyFor(p *agent.Profile) {
 	}
 	a.polFlags = flags
 	a.pol = a.buildPolicy(flags)
+}
+
+// addHookDeny makes entries, parsed deny entries from a session_start hook,
+// refuse commands for the rest of the process. It appends them to hookDeny, so a
+// later rebuild of the policy (an agent switch, SetHeadless) keeps them, and adds
+// them to the live policy. Both happen in one polMu hold, on the policy read in
+// that hold: applyPolicyFor swaps the policy under the same lock, so an entry can
+// never be added to a policy that is being discarded and missed by its
+// replacement, and hookDeny is never read mid-append. With no entries it does
+// nothing.
+//
+// An entry equal to one hookDeny already holds is skipped, so the session_start
+// run of every /new that returns the same entries does not grow the list (U-m85d5-1,
+// W2 of the m85-d5 review). Entries are never removed, so a deny from session N
+// still refuses in session N+1: that is stricter than "for this session only", and a
+// deny can only tighten. Equality is the entry's canonical text (DenyEntry.String).
+func (a *App) addHookDeny(entries ...policy.DenyEntry) {
+	if len(entries) == 0 {
+		return
+	}
+	a.polMu.Lock()
+	defer a.polMu.Unlock()
+	held := make(map[string]bool, len(a.hookDeny)+len(entries))
+	for _, e := range a.hookDeny {
+		held[e.String()] = true
+	}
+	var fresh []policy.DenyEntry
+	for _, e := range entries {
+		if s := e.String(); !held[s] {
+			held[s] = true // an entry repeated within entries is added once too
+			fresh = append(fresh, e)
+		}
+	}
+	if len(fresh) == 0 {
+		return
+	}
+	a.hookDeny = append(a.hookDeny, fresh...)
+	a.pol.AddDeny(fresh...)
 }
 
 // strictPolicy reports whether profile p's preset is careful or read-only, the
