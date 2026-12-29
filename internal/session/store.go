@@ -317,6 +317,39 @@ func (s *Store) RecordAgentChanged(name, source string) {
 	s.postLine(line)
 }
 
+// RecordHookRan writes a hook_ran event.
+//
+// name and event are the hook's name and the event it ran for, source is where
+// its entry came from ("global" or "project"), exitCode is how the process
+// ended, durationMS is how long it ran in milliseconds, and errText is the
+// failure reason, empty on success. errText is made one line and cut to 200
+// bytes. The hook's payload and its stdin, stdout and stderr are never
+// parameters, so none is written. Resume and repair ignore the line, and it
+// makes the file a no-turns file (HoldsNoTurns) that is kept, not removed.
+func (s *Store) RecordHookRan(name, event, source string, exitCode int, durationMS int64, errText string) {
+	line, err := marshalHookRan(name, event, source, exitCode, durationMS, errText)
+	if err != nil {
+		s.report(err)
+		return
+	}
+	s.postLine(line)
+}
+
+// RecordReadOnly writes a read_only event.
+//
+// hook and event name the hook that failed and the event it ran for, and reason
+// is why the session went read-only; reason is made one line and cut to 200
+// bytes. Resume and repair ignore the line, and it makes the file a no-turns
+// file (HoldsNoTurns) that is kept, not removed.
+func (s *Store) RecordReadOnly(hook, event, reason string) {
+	line, err := marshalReadOnly(hook, event, reason)
+	if err != nil {
+		s.report(err)
+		return
+	}
+	s.postLine(line)
+}
+
 // postLine enqueues a single JSONL line for the writer goroutine.
 func (s *Store) postLine(line []byte) {
 	if len(line) == 0 {

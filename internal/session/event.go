@@ -9,6 +9,9 @@ package session
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/djm56/kirsch/internal/agent"
 )
@@ -52,7 +55,19 @@ const (
 	// session is using, or "none". LoadAgentChoice in agent_choice.go reads it;
 	// Resume ignores it.
 	eventTypeAgentChanged = "agent_changed"
+	// eventTypeHookRan is the JSONL type recording one run of a lifecycle hook.
+	// It carries no payload and no output of the hook. Resume and repair
+	// ignore it; HoldsNoTurns counts it as a line that is not a turn.
+	eventTypeHookRan = "hook_ran"
+	// eventTypeReadOnly is the JSONL type recording that a failed hook put the
+	// session in the read-only state. Resume and repair ignore it; HoldsNoTurns
+	// counts it as a line that is not a turn.
+	eventTypeReadOnly = "read_only"
 )
+
+// maxHookTextBytes is the longest error or reason text a hook line carries,
+// in bytes (plan D9).
+const maxHookTextBytes = 200
 
 // baseEvent carries fields present on every JSONL line.
 type baseEvent struct {
@@ -143,6 +158,30 @@ type agentChangedEvent struct {
 	baseEvent
 	Name   string `json:"name"`
 	Source string `json:"source"`
+}
+
+// hookRanEvent records one run of a hook: which hook, for which event, where
+// its entry came from, how it ended and for how long. It has no field for the
+// hook's payload, stdin, stdout or stderr, so none can be written. Error is
+// omitted when empty.
+type hookRanEvent struct {
+	baseEvent
+	Name       string `json:"name"`
+	Event      string `json:"event"`
+	Source     string `json:"source"`
+	ExitCode   int    `json:"exit_code"`
+	DurationMS int64  `json:"duration_ms"`
+	Error      string `json:"error,omitempty"`
+}
+
+// readOnlyEvent records that a failed hook put the session in the read-only
+// state: the hook, the event it ran for and the reason. Like hookRanEvent it
+// has no field for a payload or for hook output.
+type readOnlyEvent struct {
+	baseEvent
+	Hook   string `json:"hook"`
+	Event  string `json:"event"`
+	Reason string `json:"reason"`
 }
 
 // toolCompletedEvent records the result of a tool call.
@@ -452,6 +491,53 @@ func marshalAgentChanged(name, source string) ([]byte, error) {
 		Name:      name,
 		Source:    source,
 	})
+}
+
+// marshalHookRan returns a JSONL line for a hook_ran event. errText is passed
+// through cleanHookText, so it is one line of at most maxHookTextBytes bytes.
+func marshalHookRan(name, event, source string, exitCode int, durationMS int64, errText string) ([]byte, error) {
+	return marshalLine(hookRanEvent{
+		baseEvent:  baseEvent{Version: eventVersion, Type: eventTypeHookRan},
+		Name:       name,
+		Event:      event,
+		Source:     source,
+		ExitCode:   exitCode,
+		DurationMS: durationMS,
+		Error:      cleanHookText(errText),
+	})
+}
+
+// marshalReadOnly returns a JSONL line for a read_only event. reason is passed
+// through cleanHookText.
+func marshalReadOnly(hook, event, reason string) ([]byte, error) {
+	return marshalLine(readOnlyEvent{
+		baseEvent: baseEvent{Version: eventVersion, Type: eventTypeReadOnly},
+		Hook:      hook,
+		Event:     event,
+		Reason:    cleanHookText(reason),
+	})
+}
+
+// cleanHookText makes text safe to keep in a hook line: every control character
+// (a newline, a tab, an escape) becomes a space, and the result is cut to
+// maxHookTextBytes bytes without splitting a UTF-8 character. The caller owns
+// what the text says; this only bounds its shape, so a hook's output cannot
+// put a long or multi-line string into the session file.
+func cleanHookText(text string) string {
+	out := strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, text)
+	if len(out) <= maxHookTextBytes {
+		return out
+	}
+	cut := maxHookTextBytes
+	for cut > 0 && !utf8.RuneStart(out[cut]) {
+		cut--
+	}
+	return out[:cut]
 }
 
 // blockKinds returns the kinds of blocks for error messages.
