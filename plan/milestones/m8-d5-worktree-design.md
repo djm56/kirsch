@@ -60,7 +60,7 @@ A name is 1 to 40 characters from `a-z`, `0-9`, `-` and `_`. The first character
 
 ### 2.3 Generated name and branch
 
-`auto` becomes `wt-<yyyymmdd>-<hhmmss>-<4 hex>`: the UTC time and two random bytes, 21 characters, valid by 2.1. It is made once per start. It always creates; it never reuses. The branch is `kirsch/<name>`. If that branch exists, or a worktree is registered at the path, creation is refused (section 3.2); there is no retry with another suffix.
+`auto` becomes `wt-<yyyymmdd>-<hhmmss>-<4 hex>`: the UTC time and two random bytes, 23 characters, valid by 2.1. It is made once per start. It always creates; it never reuses. The branch is `kirsch/<name>`. If that branch exists, or a worktree is registered at the path, creation is refused (section 3.2); there is no retry with another suffix.
 
 The branch name is built by Kirsch from a validated name, never from input. The branch is created by `git worktree add -b`, which refuses an existing branch (it is never `-B`, which would move it).
 
