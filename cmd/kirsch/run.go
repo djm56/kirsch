@@ -475,12 +475,14 @@ func startRun(f runFlags, task string, sigs <-chan os.Signal, stdout, stderr io.
 
 	if report != nil {
 		// In a shadow run the list of proposals follows the model's text. It is built
-		// from what the observer saw, after drive has ended, so every proposal the run
-		// recorded is in it (a.UnconfirmedProposals is an atomic and is read after
-		// Close too).
+		// from what the observer saw, after drive has ended. A signal's root-cancel
+		// fallback makes the outbox discard queued lines, so the list can hold fewer
+		// than the run recorded: the header gives the App's count and says how many
+		// are not listed (a.ProposedCount and a.UnconfirmedProposals are atomics and
+		// are read after Close too).
 		shadowText := ""
 		if f.shadow.on {
-			shadowText = shadowReport(obs.ShadowFacts(), approval != nil, a.UnconfirmedProposals())
+			shadowText = shadowReport(obs.ShadowFacts(), approval != nil, a.ProposedCount(), a.UnconfirmedProposals())
 		}
 		return emitReportWith(res, report.Report(), shadowText, stdout, stderr)
 	}

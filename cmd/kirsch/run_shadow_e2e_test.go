@@ -233,10 +233,34 @@ func newShadowE2E(t *testing.T, mode, extraConfig string, script ...modelTurn) *
 	return s
 }
 
-// plantHooks puts a hook script in the repository's hooks folder and another in a
-// folder named by core.hooksPath, each writing a canary, and returns their canaries.
-// The model can write neither; a run that started a git hook would write one.
-func (s *shadowE2E) plantHooks(t *testing.T) (canaries []string) {
+// gitHookNames are the git hooks the planted canary scripts stand in for.
+var gitHookNames = []string{"pre-commit", "post-checkout", "post-merge", "reference-transaction"}
+
+// writeCanaryHooks writes one executable script per name of gitHookNames into dir,
+// each touching canary.
+func writeCanaryHooks(t *testing.T, dir, canary string) {
+	t.Helper()
+	script := "#!/bin/sh\ntouch '" + canary + "'\n"
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range gitHookNames {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o755); err != nil { // #nosec G306 -- a hook must be executable
+			t.Fatal(err)
+		}
+	}
+}
+
+// plantHooks puts a canary hook where git would look for one and returns the
+// canaries. The model can write none of it; a run that started a git hook would
+// write one. With viaHooksPath false the hooks go in the repository's own hooks
+// folder. With it true they go in a folder outside the repository that the
+// repository's config names in core.hooksPath (set through git, here in the test's
+// own temporary repository), which makes git ignore the repository's hooks folder:
+// the two places cannot both be live, so each is a run of its own. Either way a
+// control first shows the hooks are real: a commit in a throwaway repository set up
+// the same way fires one.
+func (s *shadowE2E) plantHooks(t *testing.T, viaHooksPath bool) (canaries []string) {
 	t.Helper()
 	gitDir := filepath.Join(s.roots["workspace"], ".git")
 	if s.mainRepo != "" {
@@ -246,15 +270,29 @@ func (s *shadowE2E) plantHooks(t *testing.T) (canaries []string) {
 		return nil
 	}
 	canary := filepath.Join(t.TempDir(), "git-hook-canary")
-	script := "#!/bin/sh\ntouch '" + canary + "'\n"
-	for _, name := range []string{"pre-commit", "post-checkout", "post-merge", "reference-transaction"} {
-		p := filepath.Join(gitDir, "hooks", name)
-		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(p, []byte(script), 0o755); err != nil { // #nosec G306 -- a hook must be executable
-			t.Fatal(err)
-		}
+	hooksDir := filepath.Join(gitDir, "hooks")
+	if viaHooksPath {
+		hooksDir = t.TempDir()
+	}
+
+	// The control: a hook placed this way fires when git runs a commit.
+	control := t.TempDir()
+	controlCanary := filepath.Join(t.TempDir(), "control-canary")
+	gitIn(t, control, "init", "-q")
+	controlHooks := filepath.Join(control, ".git", "hooks")
+	if viaHooksPath {
+		controlHooks = t.TempDir()
+		gitIn(t, control, "config", "core.hooksPath", controlHooks)
+	}
+	writeCanaryHooks(t, controlHooks, controlCanary)
+	gitIn(t, control, "commit", "-q", "--allow-empty", "-m", "control")
+	if _, err := os.Stat(controlCanary); err != nil {
+		t.Fatalf("control: a git commit did not fire the planted hook (viaHooksPath %v): the canary proves nothing", viaHooksPath)
+	}
+
+	writeCanaryHooks(t, hooksDir, canary)
+	if viaHooksPath {
+		gitIn(t, filepath.Dir(gitDir), "config", "core.hooksPath", hooksDir)
 	}
 	return []string{canary}
 }
@@ -355,8 +393,14 @@ func guaranteeScript(canaryIn string) []modelTurn {
 	return turns
 }
 
-// shadowGuarantee runs the guarantee test in one workspace mode.
-func shadowGuarantee(t *testing.T, mode string) {
+// shadowGuarantee runs the guarantee test in one workspace mode, with the canary git
+// hooks in the repository's own hooks folder.
+func shadowGuarantee(t *testing.T, mode string) { shadowGuaranteeWith(t, mode, false) }
+
+// shadowGuaranteeWith runs the guarantee test in one workspace mode. viaHooksPath
+// puts the canary git hooks in a folder named by core.hooksPath instead (see
+// plantHooks).
+func shadowGuaranteeWith(t *testing.T, mode string, viaHooksPath bool) {
 	// The model names its canary by a relative path, which is the workspace's own
 	// folder for a command; the absolute path is known once the workspace exists.
 	script := guaranteeScript("canary-in")
@@ -384,7 +428,7 @@ func shadowGuarantee(t *testing.T, mode string) {
 		gitIn(t, s.repo, "add", "-A")
 		gitIn(t, s.repo, "commit", "-q", "-m", "script")
 	}
-	canaries := s.plantHooks(t)
+	canaries := s.plantHooks(t, viaHooksPath)
 	if mode != "nogit" {
 		later := time.Now().Add(-time.Hour).Add(7 * time.Second)
 		if err := os.Chtimes(filepath.Join(s.repo, "a.go"), later, later); err != nil {
@@ -492,6 +536,16 @@ func TestShadowEveryWriteRouteLeavesTreeAndRepoIdentical(t *testing.T) {
 	shadowGuarantee(t, "repo")
 }
 
+// TestShadowCoreHooksPathHooksNeverRun is the guarantee test with the canary git
+// hooks in a folder named by core.hooksPath in the repository's config (design note
+// section 11.4): git then ignores the repository's own hooks folder, so this is the
+// other place a hook could run from. Its canary never exists afterwards, and the
+// workspace and git directories (the changed config included, as set before the
+// snapshot) are identical.
+func TestShadowCoreHooksPathHooksNeverRun(t *testing.T) {
+	shadowGuaranteeWith(t, "repo", true)
+}
+
 // TestShadowWorkspaceUntouchedWithNoGit is the same for a workspace that is not a
 // repository.
 func TestShadowWorkspaceUntouchedWithNoGit(t *testing.T) {
@@ -512,7 +566,7 @@ func TestShadowWorktreeLinkedGitDir(t *testing.T) {
 // nothing was, so 0).
 func TestShadowStartupWritesNothing(t *testing.T) {
 	s := newShadowE2E(t, "repo", "")
-	s.plantHooks(t)
+	s.plantHooks(t, false)
 	pinDirs(t, s.roots["workspace"])
 	before := snapshotRoots(t, s.roots)
 	res := s.run("--shadow", "--approve", s.policyFile(onlyPatchesFile))

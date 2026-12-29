@@ -245,14 +245,14 @@ func notRecorded(err error) *tool.ProposeError {
 func (a *App) storeRefusal(err error) *tool.ProposeError {
 	switch {
 	case errors.Is(err, session.ErrProposalTooLarge) && errors.Is(err, session.ErrInvalidProposal):
-		return &tool.ProposeError{Kind: tool.KindToolInputInvalid, Message: diffTooLargeMessage()}
+		return &tool.ProposeError{Kind: tool.KindToolInputInvalid, Message: diffTooLargeMessage(), Cap: true}
 	case errors.Is(err, session.ErrProposalTooLarge):
-		return &tool.ProposeError{Kind: tool.KindToolInputInvalid, Message: metaTooLargeMessage()}
+		return &tool.ProposeError{Kind: tool.KindToolInputInvalid, Message: metaTooLargeMessage(), Cap: true}
 	case errors.Is(err, session.ErrProposalLimit):
 		if a.shadow.consumed >= session.MaxProposals {
-			return &tool.ProposeError{Kind: tool.KindPolicyDenied, Message: tooManyProposalsMessage()}
+			return &tool.ProposeError{Kind: tool.KindPolicyDenied, Message: tooManyProposalsMessage(), Cap: true}
 		}
-		return &tool.ProposeError{Kind: tool.KindPolicyDenied, Message: tooMuchDiffMessage()}
+		return &tool.ProposeError{Kind: tool.KindPolicyDenied, Message: tooMuchDiffMessage(), Cap: true}
 	}
 	return notRecorded(err)
 }
@@ -335,22 +335,7 @@ func (a *App) Propose(ctx context.Context, p tool.Proposal) (tool.Receipt, error
 	n := st.lastN + 1
 	keys := proposalKeys(p)
 	overlaps := st.overlapsFor(keys)
-	sum := sha256.Sum256([]byte(p.Diff))
-	line := session.Proposal{
-		N:           n,
-		Description: p.Description,
-		Paths:       p.Paths,
-		Ops:         p.Ops,
-		OldPaths:    p.OldPaths,
-		AfterSHA256: p.AfterSHA256,
-		Added:       p.Added,
-		Removed:     p.Removed,
-		Moves:       p.Moves,
-		Overlaps:    overlaps,
-		Diff:        p.Diff,
-		DiffBytes:   len(p.Diff),
-		DiffSHA256:  hex.EncodeToString(sum[:]),
-	}
+	line := proposalLine(n, p, overlaps)
 	line.Call, _ = ctx.Value(callIDKey{}).(string)
 
 	if err := rec.RecordPatchProposed(line); err != nil {
@@ -385,25 +370,53 @@ func (a *App) Propose(ctx context.Context, p tool.Proposal) (tool.Receipt, error
 // check before approval and the check after it are one rule.
 func (st *shadowState) capRefusal(p tool.Proposal) *tool.ProposeError {
 	if len(p.Diff) > session.MaxProposedDiffBytes {
-		return &tool.ProposeError{Kind: tool.KindToolInputInvalid, Message: diffTooLargeMessage()}
+		return &tool.ProposeError{Kind: tool.KindToolInputInvalid, Message: diffTooLargeMessage(), Cap: true}
 	}
 	if st.consumed >= session.MaxProposals {
-		return &tool.ProposeError{Kind: tool.KindPolicyDenied, Message: tooManyProposalsMessage()}
+		return &tool.ProposeError{Kind: tool.KindPolicyDenied, Message: tooManyProposalsMessage(), Cap: true}
 	}
 	if st.diffBytes+int64(len(p.Diff)) > session.MaxProposedTotalBytes {
-		return &tool.ProposeError{Kind: tool.KindPolicyDenied, Message: tooMuchDiffMessage()}
+		return &tool.ProposeError{Kind: tool.KindPolicyDenied, Message: tooMuchDiffMessage(), Cap: true}
 	}
 	return nil
+}
+
+// proposalLine builds the session line of proposal n for p with the given overlaps:
+// the fields Propose records, except the call id, which only the tool call's
+// context holds. CheckProposal measures this same line, so the size it checks is
+// the size Propose writes.
+func proposalLine(n int, p tool.Proposal, overlaps []int) session.Proposal {
+	sum := sha256.Sum256([]byte(p.Diff))
+	return session.Proposal{
+		N:           n,
+		Description: p.Description,
+		Paths:       p.Paths,
+		Ops:         p.Ops,
+		OldPaths:    p.OldPaths,
+		AfterSHA256: p.AfterSHA256,
+		Added:       p.Added,
+		Removed:     p.Removed,
+		Moves:       p.Moves,
+		Overlaps:    overlaps,
+		Diff:        p.Diff,
+		DiffBytes:   len(p.Diff),
+		DiffSHA256:  hex.EncodeToString(sum[:]),
+	}
 }
 
 // CheckProposal implements tool.Proposer. It is the cap check of Propose, made
 // before the approval is asked (m8-d4, review 5c S2): a patch over a cap is refused
 // with the same fixed text, and no approval_granted line is left behind with no
 // patch_proposed after it. It records nothing, uses no number and sends nothing. It
-// checks the three caps the App counts; the fields-other-than-the-diff cap
-// (session.MaxProposalMetaBytes) is the Store's and is still enforced only when
-// Propose writes the line. Propose checks again, because another proposal can land
-// between the two calls. It returns a *tool.ProposeError, or nil.
+// checks the three caps the App counts and the fields-other-than-the-diff cap
+// (session.MaxProposalMetaBytes, review 5d W2), the last with the Store's own
+// measure (session.ProposalMetaBytes) on the line Propose would write. One thing it
+// cannot see is the provider's call id, which only the call's context holds and
+// which is not part of the measure here (an id is a few dozen bytes); a patch that
+// passes this check and is then stopped by the Store for that reason is refused
+// after approval, and the tool reports that refusal too. Propose checks again,
+// because another proposal can land between the two calls. It returns a
+// *tool.ProposeError, or nil.
 func (a *App) CheckProposal(p tool.Proposal) error {
 	if !a.shadow.on.Load() {
 		return &tool.ProposeError{Kind: tool.KindInternal, Message: "patch not proposed: this is not a shadow run"}
@@ -413,6 +426,13 @@ func (a *App) CheckProposal(p tool.Proposal) error {
 	defer st.mu.Unlock()
 	if pe := st.capRefusal(p); pe != nil {
 		return pe
+	}
+	// The overlaps are part of the line, so they are measured as Propose will write
+	// them now; one that lands in between can only add a few bytes, and the Store
+	// still holds the cap.
+	line := proposalLine(st.lastN+1, p, st.overlapsFor(proposalKeys(p)))
+	if session.ProposalMetaBytes(line) > session.MaxProposalMetaBytes {
+		return &tool.ProposeError{Kind: tool.KindToolInputInvalid, Message: metaTooLargeMessage(), Cap: true}
 	}
 	return nil
 }

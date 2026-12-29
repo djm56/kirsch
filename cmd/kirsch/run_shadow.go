@@ -180,20 +180,30 @@ func indent(text string) string {
 // shadowReport renders the list of proposed patches that follows the model's text
 // in plain mode (design note section 8). haveApprovalFile says whether --approve was
 // given: with none and no proposals the report repeats the start notice's hint.
-// unconfirmed is App.UnconfirmedProposals, the proposals whose record failed after
-// the session file may have been written; when it is not zero the report says the
-// file may hold that many more patch_proposed lines than are listed.
+// recorded is App.ProposedCount, the proposals the run recorded in the session file
+// and reported as proposed; the header gives it. The list holds what the observer
+// saw on the event stream, and the stream can hold fewer: after a signal that
+// reaches the root-cancel fallback the outbox discards the lines still queued
+// (review 5d, W1). When the stream saw fewer, the report says how many are in the
+// session file and not listed here. unconfirmed is App.UnconfirmedProposals, the
+// proposals whose record failed after the session file may have been written; when
+// it is not zero the report says the file may hold that many more patch_proposed
+// lines than are listed.
 //
 // Every string of the report goes through textsafe.Scrub: a diff and a description
 // are model text and standard output may be a terminal. Scrub turns CRLF into LF, so
 // the printed diff is for reading; the exact bytes are in the session file. At most
 // reportDiffCap bytes of diff are printed in all; a diff that would pass it is left
 // out whole, with a line saying so, because a diff cut in the middle would mislead.
-func shadowReport(f shadowFacts, haveApprovalFile bool, unconfirmed int) string {
+func shadowReport(f shadowFacts, haveApprovalFile bool, recorded, unconfirmed int) string {
+	// The App counts a proposal before it queues the stream line, so recorded is never
+	// below what the stream carried; max keeps the header honest if a caller passes less.
+	recorded = max(recorded, len(f.proposals))
+	unlisted := recorded - len(f.proposals)
 	var b strings.Builder
 	b.WriteString("== kirsch shadow report ==\n")
 	fmt.Fprintf(&b, "Shadow run: %s proposed, none applied. Refused: %s, %s, %s.\n",
-		plural(len(f.proposals), "patch"),
+		plural(recorded, "patch"),
 		plural(f.refusedCommands, "command"),
 		plural(f.denied+f.refusedPatches, "patch"),
 		plural(f.refusedOther, "other tool call"))
@@ -214,12 +224,16 @@ func shadowReport(f shadowFacts, haveApprovalFile bool, unconfirmed int) string 
 	if hidden > 0 {
 		fmt.Fprintf(&b, "diffs of %s not shown (report cap %d KiB)\n", plural(hidden, "patch"), reportDiffCap>>10)
 	}
+	if unlisted > 0 {
+		fmt.Fprintf(&b, "%s recorded in the session file but not listed here: the output stream lost them after a signal.\n",
+			plural(unlisted, "patch"))
+	}
 	if unconfirmed > 0 {
 		fmt.Fprintf(&b, "The session file may hold up to %s more than are listed here: a record failed after its line may have been written.\n",
 			plural(unconfirmed, "patch_proposed line"))
 	}
 
-	if len(f.proposals) == 0 {
+	if recorded == 0 {
 		b.WriteString("\nno patch was proposed\n")
 		if !haveApprovalFile {
 			b.WriteString("no approval file: every patch is denied and none is proposed; pass --approve with a patches answer\n")

@@ -124,7 +124,7 @@ func TestShadowPatchValidatesThenAsksThenRecords(t *testing.T) {
 // proposal that is then proposed.
 func TestShadowCapsAreCheckedBeforeApproval(t *testing.T) {
 	tl, pr, ap, _ := shadowFixture(t, policy.DecisionAllow)
-	pr.checkErr = &ProposeError{Kind: KindToolInputInvalid, Message: "patch not proposed: the diff is over 256 KiB"}
+	pr.checkErr = &ProposeError{Kind: KindToolInputInvalid, Message: "patch not proposed: the diff is over 256 KiB", Cap: true}
 	res := shadowInvoke(tl, shadowModifyA, "")
 	if res.OK || res.Error == nil || res.Error.Kind != KindToolInputInvalid || res.Error.Message != "patch not proposed: the diff is over 256 KiB" {
 		t.Fatalf("result = %+v, want the proposer's refusal", res)
@@ -135,14 +135,56 @@ func TestShadowCapsAreCheckedBeforeApproval(t *testing.T) {
 	if got := strings.Join(pr.log.calls, ","); got != "check" {
 		t.Errorf("calls = %q, want only check", got)
 	}
+	// A patch stopped by a cap is a refusal: the approver is told (review 5d, W2).
+	if want := []string{"patch: patch not proposed: the diff is over 256 KiB"}; !reflect.DeepEqual(ap.refusals, want) {
+		t.Errorf("refusals = %q, want %q", ap.refusals, want)
+	}
 
 	pr.checkErr = nil
 	pr.log.calls = nil
 	if res := shadowInvoke(tl, shadowModifyA, ""); !res.OK {
 		t.Fatalf("control result = %+v", res)
 	}
+	if len(ap.refusals) != 1 {
+		t.Errorf("control: a patch under the caps was reported as refused: %q", ap.refusals)
+	}
 	if !ap.called || len(pr.got) != 1 || len(pr.checked) != 2 || !reflect.DeepEqual(pr.checked[1], pr.got[0]) {
 		t.Errorf("control: approved %v, proposed %d, checked %d; the checked proposal must be the proposed one", ap.called, len(pr.got), len(pr.checked))
+	}
+}
+
+// TestShadowCapAfterApprovalIsRefused (review 5d, W2): a patch the proposer stops
+// with a cap only when it records it, after approval was granted, is reported to the
+// approver as a refusal ("patch"), so it is counted and the run exits 4. The model
+// reads the proposer's text. Two controls: a failure to record that is not a cap
+// (a write error, or a ProposeError without Cap) is not reported as refused, and a
+// patch that records is not either.
+func TestShadowCapAfterApprovalIsRefused(t *testing.T) {
+	const msg = "patch not proposed: the description and file list of this patch take more than 64 KiB to record"
+	tl, pr, ap, _ := shadowFixture(t, policy.DecisionAllow)
+	pr.err = &ProposeError{Kind: KindToolInputInvalid, Message: msg, Cap: true}
+	res := shadowInvoke(tl, shadowModifyA, "")
+	if res.OK || res.Error == nil || res.Error.Message != msg {
+		t.Fatalf("result = %+v, want the proposer's refusal", res)
+	}
+	if got := strings.Join(pr.log.calls, ","); got != "check,approve,propose" {
+		t.Errorf("calls = %q, want the cap to be met after approval", got)
+	}
+	if want := []string{"patch: " + msg}; !reflect.DeepEqual(ap.refusals, want) {
+		t.Errorf("refusals = %q, want %q", ap.refusals, want)
+	}
+
+	ap.refusals = nil
+	pr.err = errors.New("disk on fire")
+	shadowInvoke(tl, shadowModifyA, "")
+	pr.err = &ProposeError{Kind: KindInternal, Message: "patch not proposed: could not record it: x"}
+	shadowInvoke(tl, shadowModifyA, "")
+	pr.err = nil
+	if res := shadowInvoke(tl, shadowModifyA, ""); !res.OK {
+		t.Fatalf("control result = %+v", res)
+	}
+	if len(ap.refusals) != 0 {
+		t.Errorf("a failure that is not a cap, or a recorded patch, was reported as refused: %q", ap.refusals)
 	}
 }
 

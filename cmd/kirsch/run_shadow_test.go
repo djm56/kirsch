@@ -291,7 +291,7 @@ func TestShadowPlainReport(t *testing.T) {
 		Diff: "rename from old.go\nrename to b.go\n", DiffBytes: 33,
 	}
 	f := shadowFacts{proposals: []event.PatchProposed{first, second}, refusedCommands: 1, refusedOther: 1}
-	got := shadowReport(f, true, 0)
+	got := shadowReport(f, true, 2, 0)
 	const want = "== kirsch shadow report ==\n" +
 		"Shadow run: 2 patches proposed, none applied. Refused: 1 command, 0 patches, 1 other tool call.\n" +
 		"Each patch was checked against the tree as it stood when it was proposed. The working tree and repository were not changed.\n" +
@@ -325,7 +325,7 @@ func TestShadowPlainReport(t *testing.T) {
 // stated.
 func TestShadowReportWithNoProposals(t *testing.T) {
 	f := shadowFacts{denied: 2, refusedPatches: 1}
-	got := shadowReport(f, false, 0)
+	got := shadowReport(f, false, 0, 0)
 	for _, want := range []string{
 		"Shadow run: 0 patches proposed, none applied. Refused: 0 commands, 3 patches, 0 other tool calls.", "no patch was proposed",
 		"no approval file: every patch is denied and none is proposed; pass --approve with a patches answer",
@@ -334,12 +334,68 @@ func TestShadowReportWithNoProposals(t *testing.T) {
 			t.Errorf("report lacks %q:\n%s", want, got)
 		}
 	}
-	if with := shadowReport(f, true, 0); !strings.Contains(with, "no patch was proposed") || strings.Contains(with, "no approval file") {
+	if with := shadowReport(f, true, 0, 0); !strings.Contains(with, "no patch was proposed") || strings.Contains(with, "no approval file") {
 		t.Errorf("with a file the hint must be absent:\n%s", with)
 	}
-	one := shadowReport(shadowFacts{proposals: []event.PatchProposed{proposalOf(1, "a.go", "modify", "", "d\n")}}, true, 1)
+	one := shadowReport(shadowFacts{proposals: []event.PatchProposed{proposalOf(1, "a.go", "modify", "", "d\n")}}, true, 1, 1)
 	if !strings.Contains(one, "1 patch proposed") || !strings.Contains(one, "may hold up to 1 patch_proposed line more than are listed here") {
 		t.Errorf("report:\n%s", one)
+	}
+}
+
+// TestShadowReportCountsEveryRecordedProposal (review 5d, W1): the App counts a
+// proposal before it queues the stream line, and a signal that reaches the
+// root-cancel fallback makes the outbox discard queued lines, so the observer can
+// see fewer proposals than the run recorded. The test runs drive with a spy App that
+// recorded three proposals and delivers two of them (the second line is dropped), as
+// the outbox does, then builds the report from the observer and the App's count the
+// way startRun does and writes it through emitReportWith. The header gives the
+// App's three, the report says one is recorded and not listed, and the list holds
+// the two the stream carried. The control, where all three arrive, has no such line.
+func TestShadowReportCountsEveryRecordedProposal(t *testing.T) {
+	run := func(t *testing.T, deliver []int) string {
+		t.Helper()
+		h := newHarness(t, 0)
+		h.cfg.Shadow = true
+		h.cfg.ApprovalFile = testFile(t)
+		h.spy.proposed = 3
+		h.spy.onSubmit = func(s *spyApp) {
+			for _, n := range deliver {
+				s.obs.Send(proposalOf(n, "f"+string(rune('0'+n))+".go", "modify", "", "d\n"))
+			}
+			s.obs.Send(event.TurnComplete{})
+		}
+		res := h.run(t)
+		list := shadowReport(h.obs.ShadowFacts(), true, h.spy.ProposedCount(), 0)
+		var stdout bytes.Buffer
+		emitReportWith(res, h.sink.Report(), list, &stdout, io.Discard)
+		return stdout.String()
+	}
+
+	got := run(t, []int{1, 3})
+	for _, want := range []string{
+		"Shadow run: 3 patches proposed, none applied.",
+		"1 patch recorded in the session file but not listed here",
+		"[1] f1.go (modify)", "[3] f3.go (modify)",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("report lacks %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "[2] f2.go") {
+		t.Errorf("report lists the proposal whose line was dropped:\n%s", got)
+	}
+
+	control := run(t, []int{1, 2, 3})
+	if !strings.Contains(control, "Shadow run: 3 patches proposed") || strings.Contains(control, "not listed here") {
+		t.Errorf("control: every line arrived, but the report says one is missing:\n%s", control)
+	}
+
+	// Nothing arrived at all: the header still gives the count and the report does
+	// not claim that no patch was proposed.
+	none := run(t, nil)
+	if !strings.Contains(none, "Shadow run: 3 patches proposed") || !strings.Contains(none, "3 patches recorded in the session file but not listed here") || strings.Contains(none, "no patch was proposed") {
+		t.Errorf("no lines arrived:\n%s", none)
 	}
 }
 
@@ -347,7 +403,7 @@ func TestShadowReportWithNoProposals(t *testing.T) {
 // a description and a path do not reach the report as they are.
 func TestShadowReportScrubsTheDiff(t *testing.T) {
 	p := proposalOf(1, "a\x1b[31m.go", "modify", "desc\x1b[2Jtext\r\nline", "-a\r\n+b\x1b]0;title\x07\n\x01end\n")
-	got := shadowReport(shadowFacts{proposals: []event.PatchProposed{p}}, true, 0)
+	got := shadowReport(shadowFacts{proposals: []event.PatchProposed{p}}, true, 1, 0)
 	if strings.ContainsAny(got, "\x1b\r\x07\x01") {
 		t.Errorf("the report holds a control character: %q", got)
 	}
@@ -366,7 +422,7 @@ func TestShadowReportFenceBeatsBackticks(t *testing.T) {
 	if got := fenceFor(diff); got != "`````" {
 		t.Errorf("fence for a diff with four backticks = %q, want five", got)
 	}
-	report := shadowReport(shadowFacts{proposals: []event.PatchProposed{proposalOf(1, "a.go", "modify", "", diff)}}, true, 0)
+	report := shadowReport(shadowFacts{proposals: []event.PatchProposed{proposalOf(1, "a.go", "modify", "", diff)}}, true, 1, 0)
 	if !strings.Contains(report, "    `````diff\n") || !strings.Contains(report, "\n    `````\n") {
 		t.Errorf("the block is not fenced with five backticks:\n%s", report)
 	}
@@ -384,7 +440,7 @@ func TestShadowReportCap(t *testing.T) {
 		proposalOf(2, "b.go", "modify", "", huge),
 		proposalOf(3, "c.go", "modify", "", small),
 	}}
-	got := shadowReport(f, true, 0)
+	got := shadowReport(f, true, 3, 0)
 	if !strings.Contains(got, "diffs of 1 patch not shown (report cap 256 KiB)") {
 		t.Errorf("heading lacks the cap line:\n%.400s", got)
 	}

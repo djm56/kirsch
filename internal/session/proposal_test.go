@@ -650,6 +650,44 @@ func TestRecordPatchProposedMetaAtTheCapWithWorstCaseDiff(t *testing.T) {
 	})
 }
 
+// TestProposalMetaBytesIsTheStoresMeasure (m8-d4 review 5d, W2): entry points
+// ProposalMetaBytes and RecordPatchProposed. The exported measure is the length of
+// the line with the diff left out, so it does not move with the diff, and the Store
+// refuses exactly when it is over MaxProposalMetaBytes: at the cap the Store records
+// the proposal, one byte over it refuses, and the measure says the same in both
+// cases. One rule therefore decides the App's check before approval and the
+// Store's check at the write.
+func TestProposalMetaBytesIsTheStoresMeasure(t *testing.T) {
+	small := sampleProposal(1, "d\n")
+	// description is omitted when empty, so give it one byte now: the padding below
+	// then moves the measure byte for byte.
+	small.Description = "x"
+	// The diff text is out of the measure. Its length and digest are in it (the line
+	// holds diff_bytes and diff_sha256), so the other diff has the same length.
+	other := small
+	other.Diff = "e\n"
+	if a, b := ProposalMetaBytes(small), ProposalMetaBytes(other); a != b {
+		t.Errorf("the measure moved with the diff text: %d and %d", a, b)
+	}
+	base, err := marshalProposalLine(withoutDiff(small))
+	if err != nil || ProposalMetaBytes(small) != len(base) {
+		t.Fatalf("ProposalMetaBytes = %d, want %d (%v)", ProposalMetaBytes(small), len(base), err)
+	}
+
+	for _, over := range []int{0, 1} {
+		p := small
+		p.Description = "x" + strings.Repeat("d", MaxProposalMetaBytes-len(base)+over)
+		if got := ProposalMetaBytes(p); got != MaxProposalMetaBytes+over {
+			t.Fatalf("over %d: ProposalMetaBytes = %d, want %d", over, got, MaxProposalMetaBytes+over)
+		}
+		s, _ := openTestStore(t)
+		err := s.RecordPatchProposed(p)
+		if refused := errors.Is(err, ErrProposalTooLarge); refused != (over == 1) {
+			t.Errorf("over %d: RecordPatchProposed = %v, want refused %v", over, err, over == 1)
+		}
+	}
+}
+
 // TestRecordPatchProposedRefusesInvalidUTF8: entry point RecordPatchProposed,
 // through validateProposal. A diff or any string field that is not valid UTF-8
 // is refused with ErrInvalidProposal, naming UTF-8, and nothing is written: the

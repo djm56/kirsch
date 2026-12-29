@@ -27,8 +27,9 @@ import (
 // imports this package.
 type Proposer interface {
 	// CheckProposal reports, before approval is asked, whether the proposal would
-	// pass the caps Propose enforces (the size of one diff, the number of
-	// proposals, the diff text of the run). A non-nil error means Propose would
+	// pass the caps Propose enforces (the size of one diff, the size of the fields
+	// besides the diff, the number of proposals, the diff text of the run). A
+	// non-nil error means Propose would
 	// refuse it now, and is a *ProposeError carrying the text the model is told.
 	// It records nothing and uses no proposal number. It is a courtesy to the
 	// approval trail, not a guarantee: another proposal may land before Propose, so
@@ -80,6 +81,13 @@ type Receipt struct {
 type ProposeError struct {
 	Kind    Kind
 	Message string
+	// Cap is set when the proposal was stopped by one of the run's size or count
+	// caps (the diff, the fields besides it, the number of proposals, the diff text
+	// of the run), before or after approval. ShadowApplyPatch reports such a stop
+	// through Approver.Refused, so it is counted, listed in the report and makes the
+	// run exit 4, as a patch denied by policy does. A failure to record (a write
+	// error) is not a cap.
+	Cap bool
 }
 
 // Error implements error.
@@ -159,13 +167,14 @@ func (t *ShadowApplyPatch) Invoke(ctx context.Context, raw json.RawMessage) Resu
 
 	// Step 3b: refuse a patch over a cap before approval is asked, so a patch that
 	// can never be recorded leaves no approval_granted line with no patch_proposed
-	// behind it (review 5c, S2). Propose checks the caps again after approval.
+	// behind it (review 5c, S2). Propose checks the caps again after approval. A stop
+	// by a cap, here or there, is reported as a refusal (review 5d, W2).
 	if t.Proposer == nil {
 		return Fail(KindInternal, "patch not proposed: no proposal recorder is set")
 	}
 	proposal := t.buildProposal(in, changes, resolved, val)
 	if err := t.Proposer.CheckProposal(proposal); err != nil {
-		return proposeFailure(ctx, err)
+		return t.proposeFailure(ctx, err)
 	}
 
 	// Step 4: ask for approval with the original changes, as ApplyPatch sends them.
@@ -189,7 +198,7 @@ func (t *ShadowApplyPatch) Invoke(ctx context.Context, raw json.RawMessage) Resu
 	// Step 7: record the proposal. An error means nothing was recorded.
 	rcpt, err := t.Proposer.Propose(ctx, proposal)
 	if err != nil {
-		return proposeFailure(ctx, err)
+		return t.proposeFailure(ctx, err)
 	}
 	return OKResult(proposedMessage(rcpt), "proposed", false)
 }
@@ -259,6 +268,18 @@ func moveTexts(changes []patch.FileChange, moves []patch.HunkMove) []string {
 			changes[m.Change].Path, m.Hunk, where, m.Applied, m.Declared, m.Offset()))
 	}
 	return out
+}
+
+// proposeFailure is the package-level proposeFailure, plus: when the error is a
+// *ProposeError stopped by a cap (Cap), it tells the approver the patch was refused
+// ("patch", the model's own text), so the run counts it, lists it and exits 4. A
+// patch is refused this way whether the cap stopped it before approval or after.
+func (t *ShadowApplyPatch) proposeFailure(ctx context.Context, err error) Result {
+	var pe *ProposeError
+	if errors.As(err, &pe) && pe.Cap {
+		refused(t.Approver, "patch", pe.Message)
+	}
+	return proposeFailure(ctx, err)
 }
 
 // proposeFailure turns a Proposer error into the model's result. A *ProposeError

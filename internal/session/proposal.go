@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"sync"
 	"unicode/utf8"
@@ -182,14 +183,10 @@ func (s *Store) RecordPatchProposed(p Proposal) error {
 	// Measure everything but the diff on its own: the line cap is the worst case
 	// for the diff plus MaxProposalMetaBytes, so bounding the rest here is what
 	// makes any in-cap diff fit. The line then cannot pass MaxProposalLineBytes.
-	rest := p
-	rest.Diff = ""
-	restLine, err := marshalProposalLine(rest)
-	if err != nil {
-		return err
-	}
-	if len(restLine) > MaxProposalMetaBytes {
-		return fmt.Errorf("%w: fields other than the diff take %d bytes, limit %d", ErrProposalTooLarge, len(restLine), MaxProposalMetaBytes)
+	// ProposalMetaBytes is the measure the App's check before approval uses too, so
+	// one rule decides both.
+	if n := ProposalMetaBytes(p); n > MaxProposalMetaBytes {
+		return fmt.Errorf("%w: fields other than the diff take %d bytes, limit %d", ErrProposalTooLarge, n, MaxProposalMetaBytes)
 	}
 	line, err := marshalProposalLine(p)
 	if err != nil {
@@ -218,6 +215,25 @@ func (s *Store) RecordPatchProposed(p Proposal) error {
 		st.diffBytes += int64(len(p.Diff))
 	}
 	return err
+}
+
+// ProposalMetaBytes is the length of p's patch_proposed line with the diff text
+// left out, newline included: the number RecordPatchProposed holds to
+// MaxProposalMetaBytes. It is exported so the App can refuse a patch that would
+// pass that cap before it asks for approval, with the Store's own measure, and not
+// a copy of it.
+//
+// It writes nothing. A proposal that cannot be marshalled (not possible for this
+// struct, whose fields are strings, ints and slices of them) is measured as
+// math.MaxInt, so a caller that compares the result with the cap refuses it.
+func ProposalMetaBytes(p Proposal) int {
+	rest := p
+	rest.Diff = ""
+	line, err := marshalProposalLine(rest)
+	if err != nil {
+		return math.MaxInt
+	}
+	return len(line)
 }
 
 // postAndFlush posts one line to the writer and waits for the flush. posted is
