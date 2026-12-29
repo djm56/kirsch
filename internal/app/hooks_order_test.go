@@ -1113,11 +1113,24 @@ func TestEndSessionOverlappingCallsKeepTheirOwnWarnings(t *testing.T) {
 // fake runner is not called, so it cannot run for its timeout) and EndSession
 // returns at once, with no warning, since a quit has begun. The wait for the
 // result is bounded by 10 s, far above the instant the mechanism takes.
+//
+// Two things make the test prove that (W4). The live hook session is made before
+// Close, by currentHookSession: Close sets the store to nil, and with no live
+// session EndSession would return before it reached the hook, so the test would pass
+// whatever the contexts were. And EndSession is given a context derived from the
+// App's root, as cmd/kirsch's exit tail gives it, so that Close's root cancel is
+// what ends it. Checked by mutation: with context.Background() in place of ctx the
+// fake runner is called once and the test fails on the count below.
 func TestEndSessionAfterCloseFailsHookAtOnce(t *testing.T) {
 	e := newHKEnv(t, "ask", hkHook("se", hook.EventSessionEnd))
+	if e.currentHookSession() == nil {
+		t.Fatal("setup: no live hook session before Close, so EndSession would return before the hook")
+	}
+	ctx, cancel := context.WithCancel(e.RootContext())
+	defer cancel()
 	e.opMu.Lock()
 	endDone := make(chan []string, 1)
-	go func() { endDone <- e.EndSession(context.Background(), EndReasonExit) }()
+	go func() { endDone <- e.EndSession(ctx, EndReasonExit) }()
 	hkUntil(t, "EndSession to begin and wait for opMu", func() bool {
 		return e.collectorCount() == 1 && e.hooks.isClosing()
 	})
@@ -1202,6 +1215,49 @@ func TestEndSessionReturnsWarningProducedWhileWaitingForOpMu(t *testing.T) {
 	if got := <-endDone; len(got) != 1 || got[0] != want {
 		t.Errorf("EndSession returned %q, want [%q]", got, want)
 	}
+}
+
+// TestExitCapture (W1, W2): the capture BeginWarningCapture starts keeps the
+// warning lines produced from then on, with no EndSession call in progress to own
+// them: a tool-side hook that fails on its own after the capture began is in it
+// before EndSession starts, one produced before it began is not (the TUI showed it),
+// a second BeginWarningCapture resets nothing, and the session_end hook's line
+// joins it when EndSession runs, in order. EndSession's own result holds only what
+// came after it started. With no hook configured both calls do nothing.
+func TestExitCapture(t *testing.T) {
+	t.Run("lines before and after", func(t *testing.T) {
+		e := newHKEnv(t, "ask", hkHook("cf", hook.EventCommandFinished), hkHook("se", hook.EventSessionEnd))
+		e.behave = func(context.Context, hook.Input) hook.Result {
+			return hook.Result{ExitCode: 3, Failure: hook.FailExit, Stderr: []byte("boom")}
+		}
+		if got := e.CapturedWarnings(); got != nil {
+			t.Fatalf("CapturedWarnings before the capture began = %q, want nil", got)
+		}
+		e.runCommandCall(context.Background(), "echo", "before") // its line is not captured
+		e.BeginWarningCapture()
+		e.runCommandCall(context.Background(), "echo", "after")
+		const cfLine = `hook "cf" (command_finished) failed: exit status 3: boom`
+		const seLine = `hook "se" (session_end) failed: exit status 3: boom`
+		hkUntil(t, "the tool hook's line to be captured", func() bool { return len(e.CapturedWarnings()) == 1 })
+		if got := e.CapturedWarnings(); got[0] != cfLine {
+			t.Fatalf("captured %q, want [%q]", got, cfLine)
+		}
+		e.BeginWarningCapture() // a second call keeps what is held
+		own := e.EndSession(context.Background(), EndReasonExit)
+		if len(own) != 1 || own[0] != seLine {
+			t.Errorf("EndSession returned %q, want only [%q]", own, seLine)
+		}
+		if got := e.CapturedWarnings(); strings.Join(got, "|") != cfLine+"|"+seLine {
+			t.Errorf("captured %q, want [%q %q]", got, cfLine, seLine)
+		}
+	})
+	t.Run("no hooks", func(t *testing.T) {
+		e := newHKEnv(t, "ask")
+		e.BeginWarningCapture()
+		if got := e.CapturedWarnings(); got != nil {
+			t.Errorf("CapturedWarnings = %q with no hook configured", got)
+		}
+	})
 }
 
 // ---- session_end facts (W4, D4) -----------------------------------------------------

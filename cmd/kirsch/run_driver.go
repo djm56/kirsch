@@ -456,18 +456,35 @@ type endSessionApp interface {
 //
 // The wait is bounded by EndBound plus HookKillGrace. A second signal cancels ctx,
 // which makes the runner kill the hook's group; the wait then shortens to
-// HookKillGrace more. When a bound runs out it cancels the root (the hook's contexts
-// end with it) and waits HookKillGrace for the runs to be over, then returns.
+// HookKillGrace more. When a bound runs out, the seam does three things, in this
+// order, and then returns:
+//   - It ends the context it gave EndSession (a child of ctx that the seam owns). The
+//     session_end hook runs under that context and not under the App's root, so the
+//     root cancel below does not reach it: ending the child kills a hook that is
+//     running (its process group, through the runner) and makes one that has not yet
+//     started, because EndSession is still blocked on opMu, refuse to start when it
+//     goes on (restrictive choice, D7): it is recorded `cancelled`. No session_end
+//     hook can start or run after the seam has returned on this path.
+//   - It cancels the App's root (CancelRoot), which ends the turn and the hook
+//     contexts the App owns, and which also makes the headless outbox discard the
+//     lines it still holds. Those can include `session_ended` and any queued hook
+//     notice. CloseFrontend then reports the lost lines, and on a normal end that
+//     report turns a clean run's exit status from 0 into 1 (drive, exit codes).
+//   - It waits HookKillGrace for the hook runs to be over.
 //
 // EndSession's returned warning lines are dropped on purpose: the frontend already
 // delivered each as a `notice` line, and printing them too would make two lines for
 // one hook run (D7). Only the TUI path, whose program has stopped, prints them.
 func headlessEndSession(a endSessionApp) func(ctx context.Context, reason string) {
 	return func(ctx context.Context, reason string) {
+		// endCtx is what EndSession runs the hook under; the seam cancels it when it
+		// gives up, and on return, which is harmless after a normal one.
+		endCtx, cancelEnd := context.WithCancel(ctx)
+		defer cancelEnd()
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			_ = a.EndSession(ctx, reason) // already sent to the frontend as notices
+			_ = a.EndSession(endCtx, reason) // already sent to the frontend as notices
 		}()
 		bound := time.NewTimer(a.EndBound() + app.HookKillGrace)
 		defer bound.Stop()
@@ -484,6 +501,7 @@ func headlessEndSession(a endSessionApp) func(ctx context.Context, reason string
 			case <-grace.C:
 			}
 		}
+		cancelEnd() // kill a running hook, refuse to start one: before the root cancel
 		a.CancelRoot()
 		a.WaitHookRuns(app.HookKillGrace)
 	}

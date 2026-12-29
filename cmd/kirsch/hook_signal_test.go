@@ -28,6 +28,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -91,6 +92,17 @@ type hookRun struct {
 // handler, and run's tail calls EndSession with reason `error` (Test plan, 2c-S4).
 func startHookRun(t *testing.T, bin, script string) *hookRun {
 	t.Helper()
+	return startHookRuns(t, bin, hookScript{name: "sleeper", body: script})
+}
+
+// hookScript is one session_end hook of startHookRuns: its configured name and the
+// body of its sh script.
+type hookScript struct{ name, body string }
+
+// startHookRuns is startHookRun for several session_end hooks, which run one after
+// the other in the order given. See startHookRun for the rest.
+func startHookRuns(t *testing.T, bin string, hooks ...hookScript) *hookRun {
+	t.Helper()
 	dir := t.TempDir()
 	ws := filepath.Join(dir, "ws")
 	if err := os.MkdirAll(ws, 0o750); err != nil {
@@ -99,16 +111,19 @@ func startHookRun(t *testing.T, bin, script string) *hookRun {
 	if out, err := exec.Command("git", "-C", ws, "init", "-q").CombinedOutput(); err != nil { // #nosec G204 -- fixed arguments
 		t.Skipf("git is needed for a workspace: %v\n%s", err, out)
 	}
-	scriptPath := filepath.Join(dir, "hook.sh")
-	if err := os.WriteFile(scriptPath, []byte(script), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	cfgDir := filepath.Join(dir, "config", "kirsch")
 	if err := os.MkdirAll(cfgDir, 0o750); err != nil {
 		t.Fatal(err)
 	}
-	toml := fmt.Sprintf("[[hooks]]\nname = %q\nevent = \"session_end\"\nrun = [\"sh\", %q, %q]\ntimeout = \"60s\"\n",
-		"sleeper", scriptPath, dir)
+	var toml string
+	for i, h := range hooks {
+		scriptPath := filepath.Join(dir, fmt.Sprintf("hook-%d.sh", i))
+		if err := os.WriteFile(scriptPath, []byte(h.body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		toml += fmt.Sprintf("[[hooks]]\nname = %q\nevent = \"session_end\"\nrun = [\"sh\", %q, %q]\ntimeout = \"60s\"\n",
+			h.name, scriptPath, dir)
+	}
 	if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte(toml), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -310,6 +325,42 @@ func TestTUIExitPrintsHookWarning(t *testing.T) {
 	}
 }
 
+// TestSignalPrintsWarningOfHookThatFailedOnItsOwn (W1, the Test plan's two-hook
+// case): two session_end hooks, the first fails on its own (exit 3), the second is
+// still running when SIGTERM arrives. The program exits 143 and stderr holds exactly
+// one warning line, the first hook's, and none for the second, which the signal cut
+// off. SIGTERM goes only to the process this test started, by its pid, once the
+// second hook has reported that it started.
+//
+// Timing: the program must exit within 10 s of the signal; the mechanism needs well
+// under 2 s, and the second hook sleeps 30 s.
+func TestSignalPrintsWarningOfHookThatFailedOnItsOwn(t *testing.T) {
+	bin := builtKirsch(t)
+	r := startHookRuns(t, bin,
+		hookScript{"first", "#!/bin/sh\ncat > /dev/null\necho refused >&2\nexit 3\n"},
+		hookScript{"second", sleeperHook})
+	r.waitFor(t, "started")
+	if err := r.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatalf("signal: %v", err)
+	}
+	if got := r.wait(t, 10*time.Second); got != 143 {
+		t.Errorf("exit status = %d, want 143\nstderr:\n%s", got, r.err.String())
+	}
+	const want = `kirsch: hook "first" (session_end) failed: exit status 3: refused`
+	count := 0
+	for _, l := range strings.Split(r.err.String(), "\n") {
+		if l == want {
+			count++
+		}
+		if strings.Contains(l, `"second"`) {
+			t.Errorf("a warning line for the hook the signal cut off: %q", l)
+		}
+	}
+	if count != 1 {
+		t.Errorf("stderr has %d warning lines for the first hook, want exactly 1:\n%s", count, r.err.String())
+	}
+}
+
 // fakeEndApp stands in for the App in the exit tail's tests. Its EndSession runs
 // end, so a test can make it return, wait on a gate, or block ignoring ctx the way
 // a wait for opMu does.
@@ -320,6 +371,9 @@ type fakeEndApp struct {
 	calls    []string
 	reasons  []string
 	waitedOn []time.Duration
+	// captured stands for the App's exit capture: addCaptured, and the lines
+	// EndSession returns, are appended to it, as the real collectors are.
+	captured []string
 
 	end        func(ctx context.Context, reason string) []string
 	waitHookFn func(bound time.Duration) bool
@@ -331,15 +385,34 @@ func (f *fakeEndApp) rec(s string) {
 	f.mu.Unlock()
 }
 
+// addCaptured adds a warning line to the fake's exit capture, as a hook that
+// failed on its own would.
+func (f *fakeEndApp) addCaptured(line string) {
+	f.mu.Lock()
+	f.captured = append(f.captured, line)
+	f.mu.Unlock()
+}
+
 func (f *fakeEndApp) RootContext() context.Context { return f.ctx }
 func (f *fakeEndApp) BeginEnd()                    { f.rec("BeginEnd") }
+func (f *fakeEndApp) BeginWarningCapture()         { f.rec("BeginWarningCapture") }
+
+func (f *fakeEndApp) CapturedWarnings() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.captured...)
+}
 
 func (f *fakeEndApp) EndSession(ctx context.Context, reason string) []string {
 	f.rec("EndSession")
 	f.mu.Lock()
 	f.reasons = append(f.reasons, reason)
 	f.mu.Unlock()
-	return f.end(ctx, reason)
+	lines := f.end(ctx, reason)
+	for _, l := range lines {
+		f.addCaptured(l)
+	}
+	return lines
 }
 
 func (f *fakeEndApp) WaitHookRuns(bound time.Duration) bool {
@@ -467,8 +540,8 @@ func TestEndTUIPrintsReturnedWarnings(t *testing.T) {
 		t.Errorf("stderr = %q, want %q", stderr.String(), want)
 	}
 	// p.Run failed, so the reason is `error` whatever the model says.
-	if strings.Join(f.calls, ",") != "BeginEnd,EndSession" || f.reasons[0] != app.EndReasonError {
-		t.Errorf("calls %v reasons %v, want BeginEnd then EndSession with reason error", f.calls, f.reasons)
+	if strings.Join(f.calls, ",") != "BeginWarningCapture,BeginEnd,EndSession" || f.reasons[0] != app.EndReasonError {
+		t.Errorf("calls %v reasons %v, want BeginWarningCapture, BeginEnd, then EndSession with reason error", f.calls, f.reasons)
 	}
 
 	f2 := &fakeEndApp{ctx: context.Background(), end: func(context.Context, string) []string { return nil }}
@@ -598,10 +671,83 @@ func TestSignalWaitsForHookRunReturn(t *testing.T) {
 	}
 }
 
+// TestSignalPathPrintsCapturedWarnings (W1): a line the exit capture already holds
+// (a hook that failed on its own) is printed when a signal ends the exit tail, once,
+// before the *signalError is returned, although EndSession never returned it. The
+// same holds when the signal arrives just as EndSession returns: the line the call
+// produced is already in the capture. The fake EndSession adds a line to the
+// capture before the signal, so neither case depends on an ordering race.
+func TestSignalPathPrintsCapturedWarnings(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		end   func(f *fakeEndApp, signalNow func()) func(context.Context, string) []string
+		wants string
+	}{
+		{"signal while EndSession runs", func(f *fakeEndApp, signalNow func()) func(context.Context, string) []string {
+			return func(ctx context.Context, _ string) []string {
+				signalNow()
+				<-ctx.Done() // the second hook, cut off: it adds no line
+				return nil
+			}
+		}, "kirsch: first failed\n"},
+		{"signal as EndSession returns", func(f *fakeEndApp, signalNow func()) func(context.Context, string) []string {
+			return func(ctx context.Context, _ string) []string {
+				f.addCaptured("last failed")
+				signalNow()
+				<-ctx.Done()
+				return nil
+			}
+		}, "kirsch: first failed\nkirsch: last failed\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeEndApp{ctx: context.Background()}
+			f.addCaptured("first failed")
+			sigs, signalNow, _ := cancelSignals(syscall.SIGINT)
+			f.end = tc.end(f, signalNow)
+			var stderr bytes.Buffer
+			err := endTUI(f, reasonModel{tui.QuitExit}, nil, &stderr, sigs)
+			var se *signalError
+			if !errors.As(err, &se) || exitStatus(err) != 130 {
+				t.Errorf("exit tail returned %v (status %d), want a SIGINT signalError", err, exitStatus(err))
+			}
+			if stderr.String() != tc.wants {
+				t.Errorf("stderr = %q, want %q", stderr.String(), tc.wants)
+			}
+		})
+	}
+}
+
+// TestQuitCaptureFilter (W2): the program filter starts the exit capture when a
+// QuitMsg or an InterruptMsg passes it, and for no other message, and it returns
+// every message unchanged.
+func TestQuitCaptureFilter(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		msg  tea.Msg
+		want int
+	}{
+		{"quit", tea.QuitMsg{}, 1},
+		{"interrupt", tea.InterruptMsg{}, 1},
+		{"key", tea.KeyMsg{Type: tea.KeyCtrlC}, 0},
+		{"nil", nil, 0},
+	} {
+		f := &fakeEndApp{ctx: context.Background()}
+		if got := quitCaptureFilter(f)(nil, tc.msg); !reflect.DeepEqual(got, tc.msg) {
+			t.Errorf("%s: the filter returned %v, want the message unchanged", tc.name, got)
+		}
+		if n := len(f.calls); n != tc.want {
+			t.Errorf("%s: BeginWarningCapture called %d times, want %d", tc.name, n, tc.want)
+		}
+	}
+}
+
 // fakeHeadlessEnd stands in for the App in the headless EndSession wiring's tests.
 type fakeHeadlessEnd struct {
 	end   func(ctx context.Context, reason string) []string
 	bound time.Duration
+	// onWait, when set, runs inside WaitHookRuns, where a hook run would still be
+	// going if the seam had not ended its context.
+	onWait func()
 
 	mu    sync.Mutex
 	calls []string
@@ -621,6 +767,9 @@ func (f *fakeHeadlessEnd) EndBound() time.Duration { return f.bound }
 func (f *fakeHeadlessEnd) CancelRoot()             { f.rec("CancelRoot") }
 func (f *fakeHeadlessEnd) WaitHookRuns(time.Duration) bool {
 	f.rec("WaitHookRuns")
+	if f.onWait != nil {
+		f.onWait()
+	}
 	return true
 }
 
@@ -703,4 +852,68 @@ func TestHeadlessEndSessionBounds(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestHeadlessEndSessionBoundEndsHookContext (W3): when the bound runs out, the
+// context the seam gave EndSession is ended, so a session_end hook that is running
+// is killed and one that has not started (EndSession is blocked on opMu, which no
+// context ends) finds an ended context when it goes on and does not start. The
+// context is a child of drive's, not of the App's root, which is why the root cancel
+// alone would not reach it. On a normal return the context is not ended while
+// EndSession runs. The fake reports what ctx looked like at the point the hook
+// would start, after the seam has returned.
+//
+// Timing: the seam takes about HookKillGrace (1 s) on the bound path, and each wait
+// is bounded by 10 s.
+func TestHeadlessEndSessionBoundEndsHookContext(t *testing.T) {
+	t.Run("bound runs out", func(t *testing.T) {
+		release := make(chan struct{})
+		sawEnded := make(chan bool, 1)
+		given := make(chan context.Context, 1)
+		endedAtWait := make(chan bool, 1)
+		f := &fakeHeadlessEnd{bound: 0}
+		f.end = func(ctx context.Context, _ string) []string {
+			given <- ctx
+			<-release // blocked on opMu: ignores ctx
+			sawEnded <- ctx.Err() != nil
+			return nil
+		}
+		// A running hook is killed by its context ending, which has to happen before
+		// the seam waits for the runs, not only when it returns.
+		f.onWait = func() { endedAtWait <- (<-given).Err() != nil }
+		done := make(chan struct{})
+		go func() {
+			headlessEndSession(f)(context.Background(), "exit")
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the seam did not give up on a stuck EndSession")
+		}
+		if !<-endedAtWait {
+			t.Error("the hook context was not ended when the seam waited for the hook runs")
+		}
+		close(release)
+		select {
+		case ended := <-sawEnded:
+			if !ended {
+				t.Error("the released EndSession's hook context was not ended after the seam gave up")
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("the blocked EndSession did not go on once released")
+		}
+	})
+	t.Run("normal return", func(t *testing.T) {
+		f := &fakeHeadlessEnd{bound: time.Minute}
+		duringRun := make(chan bool, 1)
+		f.end = func(ctx context.Context, _ string) []string {
+			duringRun <- ctx.Err() != nil
+			return nil
+		}
+		headlessEndSession(f)(context.Background(), "exit")
+		if <-duringRun {
+			t.Error("the hook context was ended while EndSession ran on a normal path")
+		}
+	})
 }

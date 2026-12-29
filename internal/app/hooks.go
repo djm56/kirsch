@@ -503,6 +503,10 @@ type hookHost struct {
 	// event.Notice text to every one of them, and EndSession returns what its own
 	// holds to its caller.
 	collectors []*warningCollector
+	// captured is the exit capture a caller installs with App.BeginWarningCapture, at
+	// the point the TUI stops delivering messages. It is one of collectors, never
+	// removed, and nil until begun; it is guarded by mu like them.
+	captured *warningCollector
 	// window is open while NewSession runs, from its step 1 checks to its return.
 	// While it is open, notify appends to newMsgs; when it closes, what it holds
 	// moves to ready for App.TakeNewSessionMessages (D3, What the user sees after
@@ -786,6 +790,30 @@ func (h *hookHost) stopCollecting(c *warningCollector) []string {
 	defer h.mu.Unlock()
 	h.collectors = slices.DeleteFunc(h.collectors, func(x *warningCollector) bool { return x == c })
 	return c.lines
+}
+
+// beginCapture installs the host's exit capture, once: a second call changes
+// nothing, so the lines it already holds are never reset. The capture is a
+// collector that no EndSession call owns, so it outlives each of them and a caller
+// can read it after EndSession has been cut short.
+func (h *hookHost) beginCapture() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.captured == nil {
+		h.captured = &warningCollector{}
+		h.collectors = append(h.collectors, h.captured)
+	}
+}
+
+// capturedLines returns a copy of the lines the exit capture holds, in order; nil
+// when it holds none or has not begun.
+func (h *hookHost) capturedLines() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.captured == nil || len(h.captured.lines) == 0 {
+		return nil
+	}
+	return slices.Clone(h.captured.lines)
 }
 
 // activity tells the frontend a hook is running (active) or has stopped, at once
@@ -1328,6 +1356,32 @@ func (a *App) BeginEnd() {
 	if h := a.hooks; h != nil {
 		h.beginEnd()
 	}
+}
+
+// BeginWarningCapture starts the exit capture (W1, W2): from now on every hook
+// warning line is also kept in a collector that no EndSession call owns, which
+// CapturedWarnings reads. cmd/kirsch calls it at the moment the TUI stops
+// delivering messages (the quit message passing the program's filter), and again
+// when p.Run has returned; the second call changes nothing. A line produced before
+// the call is not in it: the TUI showed those. It does nothing when no hook is
+// configured. It never blocks beyond the host's short mutex.
+func (a *App) BeginWarningCapture() {
+	if h := a.hooks; h != nil {
+		h.beginCapture()
+	}
+}
+
+// CapturedWarnings returns the warning lines the exit capture holds, in the order
+// produced: the one line of each hook that failed on its own since
+// BeginWarningCapture. A hook a quit cut off warns nothing, so it adds none. Unlike
+// EndSession's result it is complete whether EndSession returned, was left blocked
+// on opMu, or was cut short by a signal. It is nil when there are none, when the
+// capture has not begun, and when no hook is configured.
+func (a *App) CapturedWarnings() []string {
+	if h := a.hooks; h != nil {
+		return h.capturedLines()
+	}
+	return nil
 }
 
 // EndSession runs the exit sequence for the live session and fires its

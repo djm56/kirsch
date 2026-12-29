@@ -446,7 +446,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 	// returns nil when stdin is not a terminal, and tea.WithInput(nil) disables
 	// input outright. Omitting it leaves Bubble Tea to open /dev/tty for itself,
 	// which is what keeps a piped or redirected invocation driveable.
-	opts := []tea.ProgramOption{tea.WithAltScreen()}
+	opts := []tea.ProgramOption{tea.WithAltScreen(), tea.WithFilter(quitCaptureFilter(a))}
 	if in := tui.NormalizeInput(os.Stdin); in != nil {
 		opts = append(opts, tea.WithInput(in))
 	}
@@ -482,6 +482,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 // waits on a gate; *app.App satisfies it unchanged.
 type endApp interface {
 	RootContext() context.Context
+	BeginWarningCapture()
+	CapturedWarnings() []string
 	BeginEnd()
 	EndSession(ctx context.Context, reason string) []string
 	WaitHookRuns(bound time.Duration) bool
@@ -553,45 +555,82 @@ func endReason(final tea.Model, runErr error) string {
 //
 // It returns runErr unchanged (the exit status of v0.3.0), unless a signal ended the
 // hook run, when it returns a *signalError after the hook's process group is dead.
-// A hook the quit cut off warns nothing. Seam (m85-d6): App.Refused() is read after
-// BeginEnd and, when set, is returned instead, with no EndSession.
+// A hook the quit cut off warns nothing. The lines come from the exit capture
+// (App.CapturedWarnings), which started at the quit, so they are printed on the
+// signal path too, before the *signalError is returned. Seam (m85-d6):
+// App.Refused() is read after BeginEnd and, when set, is returned instead, with no
+// EndSession.
 func endTUI(a endApp, final tea.Model, runErr error, stderr io.Writer, sigs exitSignals) error {
 	reason := endReason(final, runErr)
+	// The capture normally began when the quit message passed the program's filter
+	// (quitCaptureFilter); this call covers an end that sent none (p.Run failed) and
+	// changes nothing when it had.
+	a.BeginWarningCapture()
 	a.BeginEnd()
-	warnings, sig := endOnExit(a, reason, sigs)
+	sig := endOnExit(a, reason, sigs)
+	// The capture, not EndSession's result, is what is printed, so the lines of hooks
+	// that failed on their own are shown whether EndSession returned, was cut short by
+	// a signal, or is still blocked. A hook the quit cut off added none.
+	for _, w := range a.CapturedWarnings() {
+		_, _ = fmt.Fprintf(stderr, "kirsch: %s\n", w)
+	}
 	if sig != nil {
 		return &signalError{sig: sig}
-	}
-	for _, w := range warnings {
-		_, _ = fmt.Fprintf(stderr, "kirsch: %s\n", w)
 	}
 	return runErr
 }
 
+// quitCaptureFilter returns the tea.WithFilter function that starts the exit
+// capture (W2). The program's event loop calls the filter for every message as it
+// reads it, and stops delivering messages once it has read a QuitMsg or an
+// InterruptMsg, so a notice that a tool-side hook sends after that point is dropped.
+// The capture is installed here, before the loop returns, rather than after p.Run:
+// it closes the gap between the quit and p.Run's return. It returns the message
+// unchanged and never blocks beyond the host's short mutex.
+//
+// What stays open (D7, 2026-12-29): a notice whose notify call began before the
+// filter read the quit message, but which the loop never read, was sent before the
+// capture existed and is lost. That is the interval from a hook's failure being
+// produced to the loop reading a message queued behind it, microseconds, and closing
+// it would need an acknowledgement from the TUI for each notice.
+func quitCaptureFilter(a interface{ BeginWarningCapture() }) func(tea.Model, tea.Msg) tea.Msg {
+	return func(_ tea.Model, msg tea.Msg) tea.Msg {
+		switch msg.(type) {
+		case tea.QuitMsg, tea.InterruptMsg:
+			a.BeginWarningCapture()
+		}
+		return msg
+	}
+}
+
 // endOnExit runs EndSession under the exit signal handling and waits for it in a
-// select against the same context (D6). On a normal return it hands back the
-// warning lines. When a signal ends the context first, it does not return at once:
+// select against the same context (D6). On a normal return it hands back no signal
+// (EndSession's own warning lines are not used: the exit capture holds them, and
+// more). When a signal ends the context first, it does not return at once:
 // the context ends the hook's runner too, in no fixed order, so it calls
 // WaitHookRuns(HookKillGrace) and returns only when the hook's process group is dead
 // and its record queued, or the grace is up. EndSession may still be blocked on
 // opMu, which a context cannot cancel; it is left, and Close ends the contexts it
 // would run under (D3, step 3). A signal that arrives just as EndSession returns
 // still counts: the user asked to stop.
-func endOnExit(a endApp, reason string, sigs exitSignals) (warnings []string, sig os.Signal) {
+func endOnExit(a endApp, reason string, sigs exitSignals) (sig os.Signal) {
 	ctx, which, stop := sigs(a.RootContext())
 	defer stop()
 
-	done := make(chan []string, 1)
-	go func() { done <- a.EndSession(ctx, reason) }()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = a.EndSession(ctx, reason) // the lines are read from the exit capture
+	}()
 	select {
-	case w := <-done:
+	case <-done:
 		if ctx.Err() == nil {
-			return w, nil
+			return nil
 		}
 	case <-ctx.Done():
 	}
 	a.WaitHookRuns(app.HookKillGrace)
-	return nil, which()
+	return which()
 }
 
 // withUILimits returns o with the fields that come from the [ui] config section
