@@ -961,6 +961,11 @@ type App struct {
 	// diffTimeout bounds one /diff git run; zero means defaultDiffTimeout. Set
 	// only before the App is used.
 	diffTimeout time.Duration
+
+	// checkpoints saves the state of the files of each patch before it is applied
+	// and backs /undo (m8-d6). It is set once, by New, and the registered
+	// apply_patch tool holds the same value.
+	checkpoints *checkpointer
 }
 
 // providerBuilder constructs a provider.Provider from an endpoint configuration.
@@ -997,7 +1002,8 @@ func New(ws *workspace.Workspace, cfg config.Config, log *telemetry.Logger) *App
 	a.reg.Register(&tool.SearchCode{WS: ws, Config: &a.cfg})
 	a.reg.Register(&tool.GitStatus{WS: ws})
 	a.reg.Register(&tool.GitDiff{WS: ws})
-	a.reg.Register(&tool.ApplyPatch{WS: ws, Approver: &approvalAdapter{app: a}})
+	a.checkpoints = newCheckpointer(a)
+	a.reg.Register(&tool.ApplyPatch{WS: ws, Approver: &approvalAdapter{app: a}, Checkpoints: a.checkpoints})
 	a.reg.Register(&tool.RunCommand{WS: ws, Config: &a.cfg, Policy: appCommandPolicy{app: a}, Approver: &approvalAdapter{app: a}, ProgressSink: nil})
 	// The hook host exists only when a hook is configured; the list is the one the
 	// loader resolved (config.ResolveHooks), fixed for the run.

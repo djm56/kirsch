@@ -311,6 +311,15 @@ type Model struct {
 	// calls it from the key handler. Nil means no route is wired, and /reload
 	// shows noReloadNotice.
 	Reload func() ([]command.Command, []string)
+	// UndoPlan reports what /undo would restore, or why it will not. It reads the
+	// session file and runs git, so the TUI calls it only from a tea.Cmd. Nil
+	// means no route is wired, and /undo shows "undo not available".
+	UndoPlan func() UndoPlanMsg
+	// Undo restores the files of checkpoint seq in the session the plan named. It
+	// re-checks everything and refuses when the live session is another one, or
+	// the last patch is not seq any more. It writes files, so the TUI calls it
+	// only from a tea.Cmd, and only after the user has pressed y.
+	Undo func(seq int, session string) UndoResultMsg
 
 	projectTypes []string
 	toolCards    map[int64]ItemID // app-side tool id → transcript card
@@ -374,6 +383,13 @@ type Model struct {
 	// ManualCompactMsg arrives (see the Update docblock).
 	compacting        bool
 	newSessionPending bool
+
+	// undoPending is set from /undo until its UndoResultMsg arrives, or the user
+	// declines the confirm. It spans the plan, the open confirm and the restore,
+	// and is set together with busy. While it is set /new is refused and Esc does
+	// not clear busy (an undo cannot be interrupted), so the session cannot change
+	// under a plan the user is looking at.
+	undoPending bool
 
 	// unknownModelNoticeShown is set when the unknown-model transcript notice
 	// has been appended in this session (ui-spec §7.5). resetForNewSession

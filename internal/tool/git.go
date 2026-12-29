@@ -6,9 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
+	"time"
 
 	"github.com/djm56/kirsch/internal/workspace"
 )
@@ -464,6 +468,71 @@ func RunGit(ctx context.Context, dir string, args ...string) (string, error) {
 	cmd.Env = gitEnv()
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	if err != nil && stderr.Len() > 0 {
+		return stdout.String(), fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
+	}
+	return stdout.String(), err
+}
+
+// DefaultGitWaitDelay is how long RunGitWith lets git run on after its context
+// is done and git has been sent an interrupt, before git is killed.
+const DefaultGitWaitDelay = 5 * time.Second
+
+// GitOptions changes how RunGitWith runs git.
+type GitOptions struct {
+	// IndexFile, when set, is an absolute path put in GIT_INDEX_FILE, so git
+	// reads and writes that file as the index instead of the repository's own.
+	// RunGit always removes GIT_INDEX_FILE; this is the one way to set it.
+	IndexFile string
+	// Stdout, when set, receives git's standard output as it is produced, and the
+	// returned string is empty. Use it to stream a large blob to a file without
+	// holding it in memory.
+	Stdout io.Writer
+	// WaitDelay is how long git may run on after the interrupt before it is
+	// killed. Zero means DefaultGitWaitDelay. Tests shorten it.
+	WaitDelay time.Duration
+}
+
+// RunGitWith runs git like RunGit (same literal binary, same gitEnv, `git -C
+// dir` first) with the extras of opts, and returns its output, or "" when
+// opts.Stdout took it. It differs from RunGit in how it is cancelled: when ctx
+// is done git gets SIGINT (on Windows, where that cannot be sent, a kill), and
+// is killed only after opts.WaitDelay. Git's lock-file handlers remove their
+// locks and temporary files on SIGINT; a kill removes nothing. Process.Signal
+// reaches only the parent git, not a child it started, so the graceful cancel is
+// a courtesy and not what keeps a repository safe: a caller that must not leave
+// files behind gives git a private folder it removes whole (internal/app,
+// checkpoint.go). An error carries git's stderr, as RunGit's does.
+//
+// It returns an error for an IndexFile that is not an absolute path, without
+// running git. gosec G204.
+func RunGitWith(ctx context.Context, dir string, opts GitOptions, args ...string) (string, error) {
+	if opts.IndexFile != "" && !filepath.IsAbs(opts.IndexFile) {
+		return "", fmt.Errorf("git index file %q is not an absolute path", opts.IndexFile)
+	}
+	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...) // #nosec G204 -- literal binary, resolved args
+	cmd.Env = gitEnv()
+	if opts.IndexFile != "" {
+		cmd.Env = append(cmd.Env, "GIT_INDEX_FILE="+opts.IndexFile)
+	}
+	cmd.Cancel = func() error {
+		if runtime.GOOS == "windows" {
+			return cmd.Process.Kill()
+		}
+		return cmd.Process.Signal(os.Interrupt)
+	}
+	cmd.WaitDelay = opts.WaitDelay
+	if cmd.WaitDelay <= 0 {
+		cmd.WaitDelay = DefaultGitWaitDelay
+	}
+	var stdout, stderr bytes.Buffer
+	if opts.Stdout != nil {
+		cmd.Stdout = opts.Stdout
+	} else {
+		cmd.Stdout = &stdout
+	}
+	cmd.Stderr = &stderr
 	err := cmd.Run()
 	if err != nil && stderr.Len() > 0 {
 		return stdout.String(), fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))

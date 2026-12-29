@@ -68,6 +68,12 @@ func newPatchEnv(t *testing.T, level string) *patchEnv {
 	e := &patchEnv{repo: repo}
 	e.App = New(ws, cfg, telemetry.Disabled())
 	t.Cleanup(e.Close)
+	// A patch is checkpointed before it is applied (m8-d6), and the checkpoint
+	// needs an open session file: a real run always has one by the time a tool
+	// runs. Opened before sendFn is set, so no message of it is recorded.
+	if err := e.StartNewSession(); err != nil {
+		t.Fatalf("StartNewSession: %v", err)
+	}
 	e.sendFn = func(msg any) {
 		e.mu.Lock()
 		e.msgs = append(e.msgs, msg)

@@ -405,7 +405,7 @@ const metaTTL = 2 * time.Second
 
 // Branch returns the current branch, or "" outside a Git repository.
 func (w *Workspace) Branch() string {
-	w.refreshMeta(false)
+	w.refreshMeta(false, false)
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.branch
@@ -413,14 +413,23 @@ func (w *Workspace) Branch() string {
 
 // IsDirty reports uncommitted changes.
 func (w *Workspace) IsDirty() bool {
-	w.refreshMeta(false)
+	w.refreshMeta(false, false)
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.dirty
 }
 
-// RefreshMeta forces a re-read of branch and dirty state.
-func (w *Workspace) RefreshMeta() { w.refreshMeta(true) }
+// RefreshMetaReadOnly forces a re-read of branch and dirty state, ignoring the
+// metaTTL cache. It runs git with --no-optional-locks and core.fsmonitor=false, so
+// git does not take the index lock to write refreshed stat data back and starts
+// no file system monitor. The footer comes out the same as the periodic read
+// (Branch and IsDirty), which may refresh and rewrite the user's index like any
+// `git status`. /undo uses this forced read so that it causes no index write
+// (m8-d6 design note 4.4). A clean filter of the user's may still run while status
+// hashes a file, and may write under .git, as in any status. There is no forcing
+// variant that can write the index: none is needed, and it could be called by
+// mistake.
+func (w *Workspace) RefreshMetaReadOnly() { w.refreshMeta(true, true) }
 
 // DirtyCount returns the number of uncommitted changes in the workspace.
 // It counts the entries in git status --porcelain. Returns 0 outside a repo.
@@ -451,7 +460,17 @@ func (w *Workspace) git(args ...string) (string, error) {
 	return string(out), err
 }
 
-func (w *Workspace) refreshMeta(force bool) {
+// gitReadOnly is git for a read that must not write the index: the same literal
+// binary and subcommand rules as git, plus --no-optional-locks (no opportunistic
+// index refresh) and core.fsmonitor=false (no monitor is asked or started).
+func (w *Workspace) gitReadOnly(args ...string) (string, error) {
+	full := append([]string{"--no-optional-locks", "-c", "core.fsmonitor=false"}, args...)
+	return w.git(full...)
+}
+
+// refreshMeta re-reads the branch and the dirty flag unless they are fresh and
+// force is false. readOnly makes every git call a gitReadOnly one.
+func (w *Workspace) refreshMeta(force, readOnly bool) {
 	if !w.IsGit {
 		return
 	}
@@ -461,21 +480,25 @@ func (w *Workspace) refreshMeta(force bool) {
 	if fresh && !force {
 		return
 	}
+	run := w.git
+	if readOnly {
+		run = w.gitReadOnly
+	}
 
 	// rev-parse --abbrev-ref HEAD fails in a repository with no commits, which
 	// is a normal state (git init, then start work). symbolic-ref still knows
 	// the branch name, so fall back rather than reporting none.
 	branch := ""
-	if out, err := w.git("rev-parse", "--abbrev-ref", "HEAD"); err == nil {
+	if out, err := run("rev-parse", "--abbrev-ref", "HEAD"); err == nil {
 		branch = strings.TrimSpace(out)
 	}
 	if branch == "" || branch == "HEAD" {
-		if out, err := w.git("symbolic-ref", "--short", "HEAD"); err == nil {
+		if out, err := run("symbolic-ref", "--short", "HEAD"); err == nil {
 			branch = strings.TrimSpace(out)
 		}
 	}
 	dirty := false
-	if out, err := w.git("status", "--porcelain"); err == nil {
+	if out, err := run("status", "--porcelain"); err == nil {
 		dirty = len(strings.TrimSpace(out)) > 0
 	}
 

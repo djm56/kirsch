@@ -743,13 +743,16 @@ after a project command; a row is kept within the modal's text width by cutting 
 commands exist, and a taller overlay scrolls like any modal. The left column keeps its height,
 so the minimum stays 80×28. From m6-d19 (amendment 119) `/patches` follows `/reload` on a row of
 its own, the last row of the commands column, and the blank row above the `commands` heading
-is dropped so that the overlay still fits 80×28 (screen 06 in `kirsch-ui-screens.md`). `?` is still bound, and the footer's `Esc or ?
+is dropped so that the overlay still fits 80×28 (screen 06 in `kirsch-ui-screens.md`). From m8-d6
+(amendment 123) `/undo` follows `/patches` on the same row, which adds no row. `?` is still bound, and the footer's `Esc or ?
 closes` names it.
 
 ### 4.3 Confirm prompt
 
 A one-line modal for destructive-ish actions: `/new` while a turn is in flight,
-and clearing session grants from `/approvals`. `y`/`n` only, `Esc` cancels.
+clearing session grants from `/approvals`, and `/undo` (`Undo the last patch (N files)?`,
+m8-d6). `y`/`n` only, `Esc` cancels. An open `/undo` confirm keeps `busy` on and the
+composer closed, so no `/new` can change the session under the list it shows.
 Quitting does **not** confirm — the session log is durable, so there is nothing
 to lose and a confirm-on-quit is a tax on every exit.
 
@@ -918,6 +921,7 @@ trimmed, unparsed, except for `/copy` (below).
 | `/copy code N` | Copies block N, counted from 1, in the last assistant reply (v0.1.3, amendment 101) |
 | `/reload` | Re-reads the custom command directories, and the agent profiles after them (`TestReloaderRereadsProfilesAfterCommands`); notice `reloaded <N> custom commands`, then one notice per warning, the profiles' after the commands' (m6-d12, amendment 111; profiles m6-d13, amendment 112) |
 | `/patches` | With no argument, a notice with the session's patch level, the configured one, and the level in force with its reason when that is `ask` though the session level is higher. With `ask`, `edits`, `files` or `all`, sets the session's patch level (the status bar shows ` · patches LEVEL` above `ask`; `/status` has a `patches` part); never written to a file. Refused with a notice while a turn or compaction runs, under a stricter agent profile, and for any other word (the notice lists the four names) (m6-d19, amendment 119) |
+| `/undo` | Restores the files the last applied patch changed, after a check that they are unchanged since and a `y`; refused while a turn runs. It takes no argument (`/undo x` shows the hint `/undo takes no arguments`). The plan is read in a command, not in `Update`: a notice lists the files (at most eight, then `and N more`) and the confirm prompt `Undo the last patch (N files)?` opens; `y` restores, `n` or `Esc` says `undo cancelled` and changes nothing. A refusal (a file changed after the patch, nothing to undo, git no longer holds the old content, the session changed since the list was shown) is a notice that ends `Nothing was changed.`. Success is a notice `undid the last patch: restored N files: ...; the model has not been told`. While it is in flight `busy` shows `undoing`, `Esc` does not clear it and `/new` is refused; a second `/undo` is refused with the notice `an undo is already in progress`. Not available in `kirsch run`. Each `/undo` undoes one patch, newest first; there is no redo. A built-in `/undo` hides a custom command file named `undo.md`, which the loader skips with a warning naming `built-in /undo` (m8-d6, amendment 123) |
 | `/name args` | A custom Markdown command (m6-d12, amendment 111), see below. Only a name that is not a built-in reaches it |
 
 **Custom commands (m6-d12, amendment 111).** A `.md` file in `~/.config/kirsch/commands`
@@ -1065,7 +1069,8 @@ command is unknown; a custom command is sent, but as its expansion and never as 
 `/copy` was appended last in the command list, and from amendment 111 `/reload` is
 appended after it, so `/exit  /copy  /reload` is the row above the last of the help overlay's
 commands column; from m6-d19 (amendment 119) `/patches` is appended after `/reload` and is
-the last row, and `/p` completes to it. `/c` and `/co` are ambiguous between `/compact` and `/copy`, and complete
+the last row, and `/p` completes to it; from m8-d6 (amendment 123) `/undo` is appended after
+`/patches` on that same row, so the overlay keeps its height, and `/u` completes to it. `/c` and `/co` are ambiguous between `/compact` and `/copy`, and complete
 nothing; from m6-d13 `/a` is ambiguous and completes nothing, while `/ap` and `/ag`
 complete (`TestAgentIsABuiltInCommand`).
 

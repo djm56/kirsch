@@ -1053,4 +1053,16 @@ func wireCallbacks(m *tui.Model, a *app.App, log *telemetry.Logger) {
 	m.ManualCompact = func() tui.ManualCompactMsg {
 		return a.ManualCompact(os.Getenv)
 	}
+	// UndoPlan and Undo wire /undo to App.UndoPlan and App.Undo, mapping the
+	// app's UndoPlanInfo and UndoOutcome to the TUI's messages. Both do file and
+	// git I/O, so the TUI runs them in a tea.Cmd. Undo carries the session the
+	// plan was made for, and the app refuses when the live session is another.
+	m.UndoPlan = func() tui.UndoPlanMsg {
+		p := a.UndoPlan()
+		return tui.UndoPlanMsg{Seq: p.Seq, Session: p.Session, Files: p.Files, Refusal: p.Refusal}
+	}
+	m.Undo = func(seq int, session string) tui.UndoResultMsg {
+		o := a.Undo(seq, session)
+		return tui.UndoResultMsg{Restored: o.Restored, Files: o.Files, Refusal: o.Refusal, Note: o.Note}
+	}
 }
