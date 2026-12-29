@@ -8,7 +8,7 @@ Done-when, from `milestone-8.md:35` (m8-d3):
 2. Anything the file does not answer is denied, and the run exits 4.
 3. The TUI never reads the file.
 
-The row also owns `--approve path` (`milestone-8.md:35`). The operator's acceptance line is `kirsch run --json --approve .kirsch/policy.toml --worktree t1 "add a test for X"` (`milestone-8.md:48`); section 5 says how it relates to the rule on where the file may live.
+The row also owns `--approve path` (`milestone-8.md:35`). The operator's acceptance line is `kirsch run --json --approve .kirsch/policy.toml --worktree t1 "add a test for X"` (`milestone-8.md:48`). **As written it is incompatible with the rule on where the file may live** (section 5.3): that rule refuses any file inside a repository checkout or a `.kirsch` folder. Open question U18 puts the line to the operator.
 
 Decisions already made that bind this note:
 
@@ -31,9 +31,9 @@ Every claim about the existing code names the file and line it comes from, read 
 - **Three kinds of approval are asked.** `App.Request` builds a command or patch request and calls `askApproval` (`internal/app/app.go:4193-4247`). `toolExecutor.ApproveLoop` asks for a repeated tool call through the same function with `Kind` `loop` and `policy.OperationUnspecified` (`app.go:381-393`, `event.ApprovalKindLoop` at `internal/event/event.go:96`). No other caller of `askApproval` exists (grep of `askApproval(` finds `app.go:388`, `:4233` and the definition at `:4258`). The kind string of a request is `kindString`, which returns `command` for `OperationCommand` and `patch` for every other operation, `OperationUnspecified` included (`app.go:94-99`). So the string is not a reliable key, and the file decides on the typed `policy.Operation` (`policy.go:28-34`), never on the string.
 - **`git_commit` is planned, not built.** The `commit` approval kind is m8-d9 (`milestone-8.md:41`). No code asks for it today.
 - **The headless answer is made in one place.** After `askApproval` has sent the request to the frontend it calls `h.Decide(msg)` and passes the result to `Resolve` (`app.go:4273-4275`). `approvalOutcomeFor` maps the verdict with an explicit `switch` whose `default` is a denial (`internal/app/headless.go:96-107`). The TUI path leaves `a.hfe` nil and never reaches that branch (`headless.go:64-66`, `app.go:4273`).
-- **`Decide` receives too little to decide a patch.** Its argument is the `event.ApprovalRequested` (`internal/event/frontend.go:31-37`). For a patch that value holds the first file's diff and display strings, not every file, operation, symlink alias, mode change or line count (`internal/event/event.go:116-130`; the display values come from `formatPatchDisplay` and `computeDiffDisplay`, `app.go:4224-4225`). A command's value holds `Argv` but not the working folder (`event.go:125`). The m8-d1 note says "m8-d3 changes only `Decide`" (`m8-d1-headless-driver-design.md:930`); that holds for where the answer is written but not for what the answer is computed from. Section 8 fixes it.
+- **`Decide` receives too little to decide a patch.** Its argument is the `event.ApprovalRequested` (`internal/event/frontend.go:31-37`). For a patch that value holds the first file's diff and display strings, not every file, operation, symlink alias, mode change or line count (`internal/event/event.go:116-130`; the display values come from `formatPatchDisplay` and `computeDiffDisplay`, `app.go:4224-4225`). A command's value holds `Argv` but not the working folder (`event.go:125`). The m8-d1 note says "m8-d3 changes only `Decide`" (`m8-d1-headless-driver-design.md:930`); that holds for where the answer is written but not for what the answer is computed from. Section 8 fixes it, and the amendment the build writes (section 9.3) marks that sentence as superseded.
 - **The data a decision needs exists in the App.** A patch is described by `describePatch`, which resolves every path through the workspace, collects symlink aliases and mode changes and counts changed lines (`internal/app/patch_level.go:251-312`); `decidePatch` adds the filesystem's own same-file check (`patch.CheckDistinctPaths`, `patch_level.go:428-449`). `tool.ApprovalRequest` carries `Changes` and `Argv` but no working folder (`internal/tool/apply_patch.go:78-84`); `run_command` has the cleaned `cwd` and passes it to the policy (`internal/tool/run_command.go:160`) but not to the approver (`run_command.go:168-173`).
-- **Headless is already strict.** `configPolicyFlags` returns, for a headless App, patch approval required, command approval required, grants off and the allowlist off (`internal/app/agent_profile.go:101-109`); `SetHeadless` rebuilds the policy from them (`headless.go:57-76`); `patchAutoBlocked` is always true for a headless App (`patch_level.go:459-461`). So under those flags every command that no deny entry refuses reaches `askApproval`: `ForCommandIn` checks deny entries first and refuses (`policy.go:180-182`), a shell asks (`policy.go:185-187`), an unmatchable command asks (`policy.go:189-195`), and with an empty allowlist and no grants every other segment asks (`policy.go:205-215`). A deny entry, and a path the workspace refuses, never reach `askApproval`: `run_command` returns `policy_denied` (`run_command.go:161-163`), and `apply_patch` returns the resolve failure before approval (`apply_patch.go:140-153`). Those refusals write no `approval_denied` line, so they do not count toward exit 4 today (`internal/jsonfe/jsonfe.go:693-731` writes the line only inside `Decide`; `cmd/kirsch/run_observe.go:206-217` counts only `Decide` denials). Section 12, U14 records this.
+- **Headless is already strict.** `configPolicyFlags` returns, for a headless App, patch approval required, command approval required, grants off and the allowlist off (`internal/app/agent_profile.go:101-109`); `SetHeadless` rebuilds the policy from them (`headless.go:57-76`); `patchAutoBlocked` is always true for a headless App (`patch_level.go:459-461`). So under those flags every command that no deny entry refuses reaches `askApproval`: `ForCommandIn` checks deny entries first and refuses (`policy.go:180-182`), a shell asks (`policy.go:185-187`), an unmatchable command asks (`policy.go:189-195`), and with an empty allowlist and no grants every other segment asks (`policy.go:205-215`). A deny entry, and a path the workspace refuses, never reach `askApproval`: `run_command` returns `policy_denied` (`run_command.go:161-163`), and `apply_patch` returns the resolve failure before approval (`apply_patch.go:140-153`). Those refusals write no `approval_denied` line, so they do not count toward exit 4 today (`internal/jsonfe/jsonfe.go:693-731` writes the line only inside `Decide`; `cmd/kirsch/run_observe.go:206-217` counts only `Decide` denials). With a file loaded the design counts them (section 3.2, U14); a run without a file keeps today's behaviour.
 - **Today's answer is a constant.** `jsonfe.Decide` always returns a denial with reason `no approval policy (headless default)` (`jsonfe.go:63-66`, `:693-731`). Exit 4 is `Denied > 0`, ranked below 5, 3 and 2 and above 0 (`run_observe.go:306-321`), and a signal outranks all of them (`cmd/kirsch/run_driver.go:168-171`).
 - **The matcher is one place.** `ParseAllow` and `ParseDeny` (`internal/policy/allow.go:86`, `:166`, over `parseEntry` at `:101-137`), `splitArgv` and `leadsShell` (`internal/policy/split.go:46-67`, `:73-80`), `ForCommandIn` (`policy.go:179-220`) and the path check `PathCheck` (`internal/policy/match.go:23`, `:113-135`) decide commands. `ForPatch`, `matchesAskPath`, `matchesAutoPath`, `matchGlob`, `validateGlob` and `ParsePatchGlobs` decide patches (`internal/policy/patch.go:259-286`, `:410-439`, `:457-462`, `:498-548`).
 - **`policy.New` always adds four allow entries** (`go build`, `go test`, `git log`, `ls`, `policy.go:117-128`). `NewWithoutAllowlist` adds none but cannot take entries (`policy.go:136-138`). A file-built matcher needs the second shape with entries, which only code inside the package can build (`newPolicy`, `policy.go:142-150`). That is one reason the file lives in `internal/policy`.
@@ -47,13 +47,13 @@ Every claim about the existing code names the file and line it comes from, read 
 
 ## 1. The design in short
 
-1. `kirsch run --approve <path>` reads one TOML file at start, once. A file that cannot be read, is not a plain file outside the workspace, or does not parse and validate in full stops the run before any request to the model, with exit 1.
+1. `kirsch run --approve <path>` reads one TOML file at start, once. A file that cannot be read, is not a plain file, lies inside the workspace, inside any folder that holds a `.git` entry (a repository checkout, the main one of a linked worktree included) or inside any folder named `.kirsch`, or does not parse and validate in full stops the run before any request to the model, with exit 1.
 2. The file has three parts: `paths_deny`, `[patches]` and `[commands]`. It is parsed with a strict key list, exact case and exact types; every refused entry refuses the whole file.
 3. The file answers two kinds of request, a command and a patch. A repeated-call (loop) request, a request of any other kind and a request the file cannot place are denied. No answer is ever a session grant.
 4. A command is decided by the same `ForCommandIn` matcher the config uses, over the file's entries only, with the config's deny entries added. A patch is decided by the same `ForPatch` matcher, over the file's level and paths, with the config's ask paths and the built-in build and CI list added. Anything the matcher would "ask" about is a denial, because nobody is there to ask.
 5. The file replaces every setting that makes something be approved without a person (level, auto paths, size cap, allow entries). It keeps every setting that makes something be refused or held back (deny entries, ask paths, the path denylist, shells).
-6. The App computes the answer, because it holds the data a patch decision needs; the frontend records it. `Decide` takes the answer as a second argument and can only keep it or tighten it. Anything that carries no answer is a denial.
-7. A denial writes `approval_denied` with a reason and the origin `policy-file`; an approval writes a new `approval_granted` line. The run ends with exit 4 when any request was denied, as now.
+6. The App computes the answer, in one place (`askApproval`), because it holds the data a patch decision needs; the frontend records it. `Decide` takes the answer as a second argument and can only keep it or tighten it, and the App enforces that itself: it approves only when the answer and the frontend's verdict are both allow-once. Anything that carries no answer is a denial.
+7. A denial writes `approval_denied` with a reason and the origin `policy-file`; an approval writes a new `approval_granted` line, and an approval whose line cannot be queued is denied. With a file loaded the run ends with exit 4 when any approval was refused, whatever refused it (section 3.2).
 8. The file is never read by the TUI: the flag exists only on `run`, the App refuses a file on a non-headless App, and an arch test keeps `internal/tui` from reaching `internal/policy` at all.
 
 ## 2. The file format
@@ -71,15 +71,17 @@ paths = ["internal/**", "cmd/**"]     # where a patch may be approved
 max_lines = 200                       # most changed lines in one patch
 
 [commands]
-allow = ["go test *", "go vet *", "git status"]
+allow = ["go test ./...", "go vet ./...", "git status"]
 deny  = ["git push *"]
 ```
+
+The allow entries are exact on purpose: no trailing `*`, so none of them lets the agent add a flag. Section 2.4 says why an extendable entry such as `go test *` is not a safe example.
 
 ### 2.2 Keys, types and the rules every key obeys
 
 | Key | Type | Required | Meaning |
 | --- | --- | --- | --- |
-| `paths_deny` | array of strings | no | Path globs. A patch that touches a matching path, or a command with an argument that names one, is denied. |
+| `paths_deny` | array of strings | no | Path globs, matched from the workspace root (`secrets/**` is the root `secrets` folder only; `**/secrets/**` is the nested form). A patch that touches a matching path, or a command with an argument or a working folder that names one, a folder holding one, or a folder inside one, is denied (section 2.6). |
 | `[patches]` | table | no | Which patches are approved. Absent means no patch is approved. |
 | `patches.level` | string | yes, when `[patches]` is present | `ask`, `edits`, `files` or `all`, exactly as written in lower case. `ask` approves no patch. |
 | `patches.paths` | array of strings | yes, and not empty, when `level` is not `ask` | Path globs where a patch may be approved. |
@@ -118,9 +120,14 @@ A command is approved only when every part is allowed and none is denied. The fi
 
 - the allowlist is the file's `commands.allow` entries and nothing else. The four entries `policy.New` always adds are not inherited (U10), because they are built for a person watching a card and m8-d1 turned the allowlist off for headless on purpose (`agent_profile.go:101-109`);
 - the deny list is the config's deny entries (global and project, trusted or not, `PolicyConfig.DenyEntries`, `config.go:347-350`) followed by the file's `commands.deny` entries;
-- command approval is required (`requireApprovalForCommands` true), grants are off, and the wildcard path check is the App's `workspacePathCheck` (`agent_profile.go:167-206`) with the file's `paths_deny` added (section 2.6).
+- command approval is required (`requireApprovalForCommands` true), grants are off, and the wildcard path check is the App's `workspacePathCheck` (`agent_profile.go:167-206`) unchanged. `paths_deny` is **not** added to that check: the wildcard check runs only on the words an allow wildcard covers (`match.go:124-135`), so a literal allow entry such as `cat secrets/key` would pass it. `paths_deny` is a separate step with its own rule (section 2.6).
 
-`ForCommandIn` then gives, in this order (`policy.go:179-220`):
+`FileDecider.Command` therefore runs two steps, in this order, and the first failure is the denial:
+
+1. **The file's own guards, on every word.** `paths_deny` and the code-running flag list (below) are applied to the working folder and to every element of `argv`, whatever allow entry covers it or whether any does (section 2.6). Any hit denies the command.
+2. **`ForCommandIn`**, as below.
+
+`ForCommandIn` gives, in this order (`policy.go:179-220`):
 
 1. a segment that matches a deny entry refuses the whole command, whichever allow entry also matches (`policy.go:180-182`, `match.go:165-196`). A deny entry that holds a shell or runner as its first word works (`allow.go:120`);
 2. a shell or runner leading the command or any segment asks, and asking is a denial here. An allow entry that leads with a shell or runner is refused at parse (`allow.go:120`), so the file cannot approve one;
@@ -129,7 +136,11 @@ A command is approved only when every part is allowed and none is denied. The fi
 
 So `go test ./... && git push origin main` is denied by the deny entry; `go test ./... && make` is denied because `make` is unlisted; `go test ./... | sh` is denied because `sh` leads a segment. Only an `Allow` result approves. The reason in the denial is the matcher's own text.
 
-Not a sandbox. An allowed command runs whatever code it runs: `go test *` runs the tests the agent just wrote. Plan amendment 115 (5) says the same of `[policy] deny` (`kirsch-plan.md:1556`) and amendment 115 (6) states the cost of pairing an approved patch with an allowed command (`kirsch-plan.md:1557`). The docs of m8-d11 carry both warnings. This note repeats the one that matters most here: **a file that approves patches at `edits` or above, and also allows a command that runs repository code, lets the agent run code it wrote, with no person present.** The built-in ask list (section 2.5) narrows it for build and CI files and does not remove it.
+Not a sandbox. An allowed command runs whatever code it runs: `go test ./...` runs the tests the agent just wrote. Plan amendment 115 (5) says the same of `[policy] deny` (`kirsch-plan.md:1556`) and amendment 115 (6) states the cost of pairing an approved patch with an allowed command (`kirsch-plan.md:1557`). The docs of m8-d11 carry the warnings below. Three points matter most here:
+
+- **Patch plus command.** A file that approves patches at `edits` or above, and also allows a command that runs repository code, lets the agent run code it wrote, with no person present. The built-in ask list (section 2.5) narrows it for build and CI files and does not remove it.
+- **An extendable entry alone is arbitrary code execution, with no patch at all.** An entry that ends in `*` lets the agent choose the flags. `go test -exec <program> ...` runs a program of the agent's choice in place of the test binary, and `go vet -vettool=<program> ...` does the same for the vet tool (**documented**, from the `go` command's help; not run). The wildcard path check reads the value of such a flag as a path and says nothing about what it does: a program that already exists, found on the search path or in the repository, passes it. So `go test *` or `go vet *` in a file approves "run anything", and m8-d11's page says so next to the format. This is why the example in section 2.1 uses exact entries.
+- **The code-running flag list (U16).** As a guard against the obvious forms, `FileDecider.Command` denies any command with an element that is, or starts with, `-exec`, `-vettool` or `-toolexec`, with one or two leading dashes and with or without `=value` (`go build -toolexec` is the third known form, **documented**, not run), whatever allows it. The list is a constant in `internal/policy`, tested by `TestCommandCodeRunningFlags`. It is a guard against known spellings and not a sandbox: other programs have other flags, and an entry that allows a program that runs what it is told is as open as an entry for a shell. The cost is a false denial for an argument that only looks like one of these flags.
 
 ### 2.5 `patches`
 
@@ -161,17 +172,28 @@ What is replaced and what is kept, in one rule (U7): **a setting that makes some
 
 ### 2.6 `paths_deny`
 
-`paths_deny` is checked first for a patch (section 2.5, step 4) and for every command.
+`paths_deny` is checked first for a patch (section 2.5, step 4) and for every command. **For a command there is one rule: every element of `argv`, and the working folder, is tried, whatever allow entry covers it and whether any does.** It is not part of the wildcard path check (section 2.4). A hit on any of them denies the command.
 
-For a command, each element of `argv`, the first one included, is tried as a path. The candidates for one element `w` are:
+The globs are matched from the workspace root (`matchGlob`, `patch.go:448-462`): `secrets/**` is the root `secrets` folder only, and `**/secrets/**` is the form that also matches a nested one. `secrets/**` does not match `secrets` itself (`patch.go:453-454`: a trailing `**` matches one or more segments). So a glob match alone misses the most obvious command forms (`grep -r x secrets`, `tar czf o.tgz secrets`, a working folder of `secrets` with `grep -r x .`). The rule therefore has three tests, each applied to every spelling of the word (below).
+
+For a glob `g`, its **folder root** is its leading segments up to the first one that holds `*`, `?` or `[` (`secrets/**` gives `secrets`; `a/b/*.pem` gives `a/b`; `**/*.pem` gives none; a glob with no wildcard, `secrets/key`, gives the whole path). A candidate `c` (a cleaned, slash-separated path relative to the root) is denied when any of these holds:
+
+1. **Match.** `g` matches `c`, as a patch path is matched in section 2.5, step 4 (raw and keyed).
+2. **Names the folder, or lies inside it.** `c` equals the folder root of `g` or lies below it. `secrets` and `secrets/old` are denied for `secrets/**`.
+3. **Holds the folder.** `c` is the root `.`, or a proper ancestor of the folder root of `g`. `.` and `a` are denied for `secrets/**` and `a/b/*.pem`, so `grep -r x .` is denied. A glob with no folder root (`**/*.pem`) adds no such case, because every folder might hold a match: `grep -r x .` is not caught by it, which is a stated limit and the reason to write a root folder where one exists.
+
+The candidates for one element `w` are its **spellings**, and all of them are tried:
 
 - `path.Clean(w)` when `w` is relative, and the same joined to `cwd` when `cwd` is not the root; both are tried, because a program reads a relative word from where it runs (`match.go:9-23`);
 - for an absolute `w`, the part under the workspace root, tried with the root as given and the canonical root, as `workspacePathCheck` does (`agent_profile.go:191-201`);
-- for a word of the form `--flag=value`, the part after the first `=` as well.
+- for a word of the form `--flag=value`, the part after the first `=` as well, spelled by the same rules;
+- **the resolved spelling.** A patch is matched through its resolved alias as well, so a workspace link `alias -> secrets` is caught (`patchPathSpellings`, `patch_level.go:370-390`). A command word gets the same: the App resolves each spelling through `Workspace.Resolve` (symlinks followed, the same call `patchPathSpellings` makes, `patch_level.go:378`) and adds the workspace-relative result when it differs. An absolute word that lies outside both roots is resolved through its nearest existing ancestor (as `existingAncestor` does, `trust.go:92-113`) and is tried again when the result lies under a root; otherwise it names nothing in the workspace and is not a candidate.
 
-Each candidate is matched like a patch path in step 4 above. Any hit denies the command, whatever allows it. The App supplies the roots and the `cwd`; `internal/policy` does the matching and imports nothing new.
+**Where a word cannot be placed with certainty, the command is denied.** The App's resolver reports "cannot place" for any error that is not a plain "does not exist" (a link cycle, a read error, a path the workspace refuses), and `FileDecider.Command` denies on it. A word that does not exist is placed by its cleaned spelling alone: `resolveWithin` appends a missing tail (`internal/workspace/workspace.go:240-248`), as for a patch that creates a file.
 
-A word is read as a path whatever it looks like: `id_rsa` is a path to `cat`. The cost is a false denial (an argument that is only text and happens to match a glob), which is the safe side of the error.
+**The working folder is a candidate in its own right**, by tests 1 and 2 only: a command that runs inside `secrets` or inside a folder `paths_deny` covers is denied. Test 3 is not applied to the working folder, because the usual working folder is the root and every command would then be denied whenever any glob has a folder root. The words are still tested by 3, so `grep -r x .` from the root is denied (U17 puts the choice to the operator).
+
+A word is read as a path whatever it looks like: `id_rsa` is a path to `cat`. The cost is a false denial (an argument that is only text and happens to match a glob, or a `.` where a glob has a folder root), which is the safe side of the error. `go test ./...` is not hit by test 3: `./...` cleans to `...`, which is not an ancestor of anything.
 
 Known limits, stated plainly (the deny entry of amendment 115 (5) has the same shape, `kirsch-plan.md:1556`): this guards the paths an argument names, not what a program opens on its own. `go test ./...` can read any file; a build tool can follow a link the workspace holds. `paths_deny` for commands is a guard against the obvious forms, not a sandbox. For patches it is exact, because a patch names every file it touches.
 
@@ -196,7 +218,7 @@ Every one of these stops `kirsch run` before the model is contacted, writes `kir
 
 - `--approve` given twice, or with an empty value;
 - the path is missing, unreadable, a directory, a symlink, a device, a pipe or another file that is not a regular one;
-- the file lies inside the workspace (section 5);
+- the file lies inside the workspace, inside a folder that holds a `.git` entry, or inside a folder named `.kirsch` (section 5.1);
 - the file is larger than 64 KiB, is not valid UTF-8, or holds a NUL byte;
 - the file is not valid TOML, holds an unknown key, a wrong type, a value out of range, a refused entry, a list over its limit, or approves nothing (section 2.2);
 - an agent profile with a stricter preset is in use (section 4).
@@ -215,7 +237,9 @@ The choice for a harness is exit 1 for "fix the file" and exit 4 for "the agent 
 
 - A request the file does not answer is denied: an unlisted command, a patch outside the rules, a loop, a request of any other kind. The tool gets the same result as when a person says no (`command rejected`, `patch rejected`, `run_command.go:174-175`, `apply_patch.go:183-189`).
 - A request whose answer cannot be computed is denied: the context is done, a path cannot be resolved, a count fails, or the answer function panics (it recovers and denies; the tool goroutine must not crash the run).
-- Each denial writes an `approval_denied` line (section 7), and the run ends with exit 4 when no code of higher rank applies: 5 provider, 3 budget and 2 max turns outrank 4 (`run_observe.go:306-321`), and a signal outranks everything (`run_driver.go:168-171`). That is the existing rule and this deliverable does not change it.
+- **An approval is never unrecorded.** An approval is returned only after its `approval_granted` line is queued. Where it cannot be queued, the answer is a denial. `jsonfe.Decide` already has four ways of failing to write the `approval_denied` line (`jsonfe.go:699-725`), and each has a matching rule for a grant: (1) the frontend is closed or the ID was never seen (an orphan): denied, no line; (2) the writer is latched or `session_ended` is queued: denied, the line counted as lost; (3) the line cannot be encoded: the frontend latches, denied; (4) the control lane is full: the frontend latches, denied. The denial carries source `decider` and the reason `approval not recorded: <which>`. The App also enforces the rule (section 8.1), so a frontend that returns allow-once without the answer's allow is overruled.
+- Each denial writes an `approval_denied` line (section 7), and the run ends with exit 4 when no code of higher rank applies: 5 provider, 3 budget and 2 max turns outrank 4 (`run_observe.go:306-321`), and a signal outranks everything (`run_driver.go:168-171`).
+- **With a file loaded, every refused approval counts toward exit 4, whatever source refused it** (U14). That includes a command a config deny entry refuses (`run_command.go:160-163`), a command whose working folder or a patch whose path the workspace refuses by policy (the denylist or containment, `run_command.go:152-155`, `apply_patch.go:140-153`), and any other refusal made before an approval is asked. The operator wrote the file to say what may run; a harness reading exit 0 would take a run in which the agent was refused as one in which nothing was. A malformed input, or a path that merely does not exist, is not an approval refusal and does not count. The way it is counted is in section 8.4. **A run without a file keeps m8-d2's behaviour exactly**: only a denial inside `Decide` counts.
 - The file is read once. Nothing re-reads it, and a change on disk after start has no effect on the run.
 
 ## 4. How the file combines with config, trust, agent profiles and `--agent`
@@ -238,9 +262,14 @@ The rule: **a deny from any source wins, and the file never widens what config r
 
 - **Source.** The path comes from `--approve <path>` and from nowhere else: no default path, no discovery in the workspace, no environment variable, no config key.
 - **Relative to the current folder of the process**, as `--task-file` is (`run.go:172`). It is not relative to the workspace, which `--workspace` and a later `--worktree` choose.
-- **Outside the workspace.** After the path is made absolute and its symlinks are resolved, no folder from the file up to the filesystem root may be the workspace root. The test is by file identity, not by comparing path text: `dataRootInsideWorkspace` stats the workspace and each ancestor and compares them with `os.SameFile` (`trust.go:129-152`), so another case or Unicode spelling on a case-insensitive volume, or a link, counts. The build reuses that function unchanged (or renames it in one mechanical edit); a stat error refuses the file.
+- **The location rule: outside the workspace, outside every repository checkout, outside every `.kirsch` folder.** After the path is made absolute and its symlinks are resolved (the nearest-existing-ancestor resolution of `existingAncestor`, `trust.go:92-113`), the walk goes from the file's folder up to the filesystem root, and the file is refused when **any** folder on the way meets one of three tests:
+  1. **It is the workspace root.** The test is by file identity, not by comparing path text: `dataRootInsideWorkspace` stats the workspace and each ancestor and compares them with `os.SameFile` (`trust.go:129-152`), so another case or Unicode spelling on a case-insensitive volume, or a link, counts. The build reuses that function for this test (or renames it in one mechanical edit).
+  2. **It holds a `.git` entry.** One `Lstat` of `<folder>/.git` per folder. The entry is a folder, a file (a linked worktree's pointer) or a link; any of them counts, and an error other than "does not exist" refuses the file. **The entry is never opened, read or parsed, and no `git` command is run.** This is how the repository top level of the workspace, and the main checkout when the workspace is a linked worktree, are found without running repository-controlled code (`git` would read the repository's own config, which can name programs to run) and without reading a pointer the repository controls and could make lie. Each checkout has its own `.git` folder, which is a real folder whatever a linked worktree's pointer file says, so the main checkout is refused because it is itself a checkout, found from the file's side and not by following a pointer from the workspace. A repository that holds the workspace one or more folders down (`--workspace repo/sub`), a nested repository and a worktree under `.kirsch/worktrees` are all refused for the same reason.
+  3. **Its name is `.kirsch`.** Compared through `pathkey.Key`, so case and Unicode spellings count (the same function `matchesAskPath` uses, `patch.go:411`). A `.kirsch` folder holds content the repository supplies (project config, commands and agents; amendment 116 (3), `kirsch-plan.md:1581`), wherever it sits.
+
+  The cost is that the file lives in a plain folder: not in the repository it governs, not in any other checkout, not under a `.kirsch` folder. A file kept in a dotfiles repository is refused; the operator copies it out (U2). Each test errs toward refusing: a stat error on the way refuses the file.
 - **A plain file, not a link.** The final component is checked with `Lstat`: a symlink, directory, pipe, device or socket is refused (the project-config rule, amendment 116 (4), `kirsch-plan.md:1582`).
-- **One bounded read of the open file.** The file is opened read only, without following a link, and without blocking (`O_RDONLY|O_NONBLOCK|O_NOFOLLOW`; the first two are what `countFileLines` already relies on, `patch_level.go:336`). The opened file is `fstat`ed: it must be regular and the same file (`os.SameFile`) as the `Lstat` result, so a swap between the two is refused. It is read through a limit of 64 KiB plus one byte. The bytes are checked for UTF-8 and NUL, hashed with SHA-256, parsed, and never read again.
+- **One bounded read of the open file.** The file is opened read only, without following a link, and without blocking (`O_RDONLY|O_NONBLOCK|O_NOFOLLOW`; the first two are what `countFileLines` already relies on, `patch_level.go:336`). The opened file is `fstat`ed: it must be regular and the same file (`os.SameFile`) as the `Lstat` result, so a swap between the two is refused, and where the platform reports a link count (`syscall.Stat_t`) it must be 1, so a hard link that puts the same file inside a checkout under another name is refused (the folder walk cannot see a second name). **The location walk runs after that**, on the path of the file just opened: its resolved path is `Lstat`ed again and must be the same file as the open handle, so the folders walked are the folders of the file that is read, and a move between the walk and the open is refused. It is read through a limit of 64 KiB plus one byte. The bytes are checked for UTF-8 and NUL, hashed with SHA-256, parsed, and never read again.
 - **Kept in memory only.** Section 3.2.
 
 ### 5.2 Classes of bypass
@@ -249,19 +278,26 @@ The risk this section answers: a repository the run is pointed at must not be ab
 
 | Class | How it is closed |
 | --- | --- |
-| The repository ships the file and the operator points at it unreviewed | The file is refused when it is inside the workspace. A file the repository supplies must be copied out by a person. No discovery exists to find it. |
-| The agent edits the file during the run | The file is outside the workspace, which the file tools cannot reach (`workspace.go:155`), and it is held in memory from the one read. |
-| An approved command edits the file and the next run reads the edit | **Not closed**, stated as a limit: Kirsch is not a sandbox (section 2.4). An allowed command can write anywhere its user can. The start notice carries the file's SHA-256 so a harness log records what governed the run, and m8-d11's docs tell the operator to keep the file read-only and outside any folder a run writes. |
-| A symlink as the file, or as a folder above it, that leads into the workspace | A symlink file is refused; a symlinked folder is resolved and the identity check then finds the workspace above the real path. |
-| A different spelling of the workspace on a case-insensitive volume | The identity check compares device and inode, not text. |
-| A swap between the check and the read | `Lstat`, then one open with no link following, then `fstat` and `os.SameFile` on the open file; one read of that handle. |
+| The repository ships the file and the operator points at it unreviewed | The file is refused when it is inside the workspace, inside any folder that holds a `.git` entry (the workspace's repository, a nested one, and the main checkout when the workspace is a linked worktree) or inside any `.kirsch` folder (section 5.1). Whatever the repository can commit or pull into a checkout is therefore never read. A file the repository supplies must be copied out of it by a person. No discovery exists to find it. |
+| The agent edits the file during the run | The file is outside the workspace, which the file tools cannot reach (`workspace.go:155`), outside every checkout and `.kirsch` folder, and it is held in memory from the one read. |
+| An approved command edits the file and the next run reads the edit | **Not closed**, stated as a limit: Kirsch is not a sandbox (section 2.4). An allowed command can write anywhere its user can. What the location rule does is keep the file out of every folder the run works in by design: the workspace, its repository and its `.kirsch` folders. The start notice carries the file's SHA-256 so a harness log records what governed the run, and m8-d11's docs tell the operator to keep the file read-only and in a folder no run writes. |
+| A hard link that gives the same file a second name inside a checkout | The link count of the open file must be 1 where the platform reports it (section 5.1). |
+| A symlink as the file, or as a folder above it, that leads into the workspace or a checkout | A symlink file is refused; a symlinked folder is resolved and the walk then runs over the real path, so the workspace, the `.git` entry or the `.kirsch` folder above it is found. |
+| A different spelling of the workspace on a case-insensitive volume | The workspace test compares device and inode, not text; the `.kirsch` test compares keyed names. |
+| A swap between the check and the read | `Lstat`, then one open with no link following, then `fstat` and `os.SameFile` on the open file, then the location walk over the path re-checked against that handle; one read of that handle. |
 | A pipe or device that blocks the open or the read | `O_NONBLOCK` on the open and a regular-file check on the handle. |
 | A very large file or list | The 64 KiB, 256 and 512 limits, checked before and during parsing. |
 | An ambient source, such as a variable, a project key or a second flag | None exists. A repeated `--approve` is refused rather than letting the last one win. |
 
 ### 5.3 The acceptance line
 
-`milestone-8.md:48` runs `kirsch run --json --approve .kirsch/policy.toml --worktree t1 ...`. With `--worktree` (m8-d5, `milestone-8.md:37`) the workspace root becomes `.kirsch/worktrees/t1`, and `.kirsch/policy.toml`, read from the repository root the command is run in, is not inside it: none of its ancestors is the worktree. The rule and the line agree once m8-d5 exists. Without `--worktree`, the same path is inside the workspace and is refused. This note does not edit the acceptance line. If the operator wants a file inside the workspace to work, U2 is the question; the default is the refusal.
+`milestone-8.md:48` runs `kirsch run --json --approve .kirsch/policy.toml --worktree t1 ...`. **As written, the line is incompatible with the location rule, with or without `--worktree`.** The reasons:
+
+- With `--worktree` (m8-d5, `milestone-8.md:37`) the workspace root becomes `.kirsch/worktrees/t1`, which sits inside the main checkout of the same repository. `.kirsch/policy.toml`, read from the repository root the command is run in, is therefore not inside the workspace, and an identity check against the workspace root alone would pass it. It would still be inside the main checkout and inside a `.kirsch` folder, and the repository can write to both: a file committed to the repository, or pulled into it, would be read, and the repository could supply its own approvals. That is the bypass of section 5.2, row 1, left open. The location rule (section 5.1, tests 2 and 3) refuses the file.
+- It also contradicts the advice of row 3 to keep the file out of every folder a run writes: the line puts it two folders above the worktree.
+- Without `--worktree`, the same path is inside the workspace and is refused by test 1.
+
+So the line, as written, exits 1. This note does not edit `milestone-8.md`. U18 puts the line to the operator, with the restrictive default: the line is changed at m8-d12 (the acceptance run) to name a path outside the repository, for example `--approve <policy-dir>/t1.toml`. The other way out is to relax the rule for `.kirsch/policy.toml`, which reopens the bypass; if the operator chooses it, row 1 of the bypass table is not closed and the file would join the trust manifest of amendment 116 (U2's alternative).
 
 ## 6. Grants
 
@@ -280,11 +316,13 @@ Session grants stay off, and the file cannot return one.
 
 | Case | `source` | `reason` |
 | --- | --- | --- |
-| no file | `decider` | `no approval policy (headless default)` |
-| loop, or a kind the file does not answer | `policy-file` | `not answered by the approval file: <what>` |
+| no file (every kind, loops included) | `decider` | `no approval policy (headless default)` |
+| with a file: a loop, or a kind the file does not answer | `policy-file` | `not answered by the approval file: <what>` (`repeated call` for a loop). The answer is built by the App for these too (section 8.2), so the line never says no policy exists. |
+| an approval whose `approval_granted` line could not be queued | `decider` | `approval not recorded: <orphan, closed, writer stopped, encode failed or lane full>` |
 | command not allowed | `policy-file` | `not approved by the approval file: <the matcher's reason>` |
 | command matches a deny entry | `policy-file` | `denied by the approval file: matches deny entry "<entry>"` |
-| a path matches `paths_deny` | `policy-file` | `denied by the approval file: "<path>" matches paths_deny "<glob>"` |
+| a word or the working folder matches `paths_deny` (by match, naming or holding the folder, or its resolved spelling), or cannot be placed | `policy-file` | `denied by the approval file: "<word>" matches paths_deny "<glob>"`, or `... cannot be placed` |
+| a command carries a code-running flag | `policy-file` | `denied by the approval file: "<flag>" runs a program` |
 | patch not allowed | `policy-file` | `not approved by the approval file: <ForPatch's reason>` |
 | the lock, a profile, a cancelled context | `policy-file` | `not approved by the approval file: <why>` |
 | approved command | `policy-file` | `allowed by commands.allow` |
@@ -292,7 +330,7 @@ Session grants stay off, and the file cannot return one.
 
 - **Cleaning.** Reason text goes through the same string cleaning as every other line field (m8-d1 design 3.5, `m8-d1-headless-driver-design.md:1252`); an entry cannot hold a control character in the first place (section 2.2).
 - **Start notice.** One notice at start, through the existing announce route (`run.go:341-344`): `approval file loaded: <N> allow, <M> deny, patches <level>, sha256 <first 12 hex>`. The path is written to standard error only, not into the JSON stream.
-- **Progress lines.** `observer.observe` says `approval requested, denied by default` for every request (`run_observe.go:235`). That is false once requests can be approved. The line becomes `approval requested: <description>`, and the observer's `Decide` adds `approval granted (<source>)` or `approval denied (<source>): <reason>` (`run_observe.go:206-217`).
+- **Progress lines.** `observer.observe` says `approval requested, denied by default` for every request (`run_observe.go:235`). That is false once requests can be approved. The line becomes `approval requested: <description>`, and the observer's `Decide` adds `approval granted (<source>)` or `approval denied (<source>): <reason>` (`run_observe.go:206-217`). The observer counts a denial when the returned `Verdict` is anything other than `ApprovalOnce`, not only when it equals `ApprovalDeny` (`run_observe.go:211`), so an unknown verdict value, which the App treats as a denial, counts as one. A refusal made before an approval was asked (section 8.4) writes a progress line `approval refused (<source>): <reason>`.
 
 ## 8. How the answer reaches the frontend, and what the TUI never does
 
@@ -301,7 +339,8 @@ Session grants stay off, and the file cannot return one.
 `event.ApprovalDecider.Decide` becomes `Decide(req ApprovalRequested, answer ApprovalDecision) ApprovalDecision`. The App computes `answer`; the frontend decides what to record. The contract:
 
 - A frontend may keep the answer or tighten it, never loosen it. `jsonfe` returns `ApprovalOnce` only when `answer.Verdict` is `ApprovalOnce`, and a denial for everything else, `ApprovalSession` included.
-- The zero `ApprovalDecision` is a denial. A caller that forgets to compute an answer, a kind the App does not know and the loop request all pass the zero value, so the default is deny.
+- **The App enforces that rule itself and does not rely on the frontend.** In `askApproval`, after `Decide` returns, the outcome is allow-once only when **both** `answer.Verdict` and the returned `Verdict` are `ApprovalOnce`. Any other pair, including a frontend that returns allow-once for a denying answer, or `ApprovalSession` for any answer, resolves as a denial. The App computed the answer, so it can hold every frontend to it.
+- The zero `ApprovalDecision` is a denial. A caller that forgets to compute an answer passes the zero value, so the default is deny. With no file loaded the zero value is the whole answer, and the recorded source is `decider`. With a file loaded the App always computes an answer, for a loop and an unknown kind too (section 8.2), so the zero value is not what is recorded then.
 - The orphan rule, the seen set and the lost-request count of m8-d1 are unchanged: a request `Send` never wrote is denied and writes no line even when `answer` says allow (`jsonfe.go:693-731`, m8-d1 design 3.2).
 
 Why a second argument and not a field of the event or a side table: an argument is checked by the compiler in every implementation (`jsonfe`, the observer in `run_observe.go`, the test stub in `internal/app/headless_test.go`), so no frontend can ignore it by accident; a field on the event would put a value that is not on the wire into the wire type, and a side table keyed by ID would be a hidden second channel (U1). The change touches every caller of `Decide` (about 25 test call sites, mechanical) and conflicts in textual terms with M8.5's use of `ApprovalDecision.Source`, which it keeps.
@@ -309,11 +348,10 @@ Why a second argument and not a field of the event or a side table: an argument 
 ### 8.2 The App side
 
 - `tool.ApprovalRequest` gains `Cwd string`; `run_command` sets it to the cleaned folder it already passes to the policy (`run_command.go:160`, `:168-173`). `app.ApprovalRequest` carries it through `RequestToolApproval` (`app.go:4401-4407`).
-- `App.Request` computes the answer when the App is headless and the file is set, and passes it to `askApproval` as a new parameter. `ApproveLoop` passes none. The branch `if h := a.hfe; h != nil` becomes `Resolve(id, approvalOutcomeFor(h.Decide(msg, answer)))` (`app.go:4273-4275`).
+- **The answer is computed in one place: `askApproval`, inside the `a.hfe != nil` branch** (`app.go:4273`). The `approval` record (built at `app.go:383-387` for a loop) carries the typed operation it already has and, new, the data the decision needs: the argv and working folder of a command, the changes of a patch (`App.Request` fills it; `ApproveLoop` fills nothing, `app.go:381-393`). `askApproval` calls `a.fileAnswer(ctx, app)`, which switches on the typed operation: command, patch, and a `default` that covers `OperationUnspecified` (the loop), every other value and a record with no data, all denied with source `policy-file` and the reason of section 7. With no file set it returns the zero value. The branch becomes `v := h.Decide(msg, answer)` followed by `Resolve(id, approvalOutcomeFor(answer, v))`, where `approvalOutcomeFor` allows once only when both verdicts are `ApprovalOnce` (section 8.1). `App.Request` and `ApproveLoop` compute nothing, so 8.2 and 8.3 name the same single call site.
 - `App.SetApprovalFile(f *policy.File) error` is called by the driver right after `SetHeadless` and before `AcquireLock` and the first `Submit` (`run_driver.go:195-240`), so no request can arrive before it. It returns `ErrNotHeadless` on an App that `SetHeadless` has not connected (`headless.go:36`), an error when a file is already set, and an error when a stricter agent profile is in use. `headlessApp` gains the method (`run_driver.go:20-34`).
-- The answer function, `App.fileAnswer(ctx, req)`, runs the checks of sections 2.4 and 2.5 and builds the decider from: the file; `workspacePathCheck`; the roots; the config's deny entries (`DenyEntries`) and ask paths (`PatchAskPaths`); and the live `lockForcesAsk`. It has a `defer recover` that denies. It never returns `ApprovalSession`.
+- The answer function, `App.fileAnswer(ctx, app)`, runs the checks of sections 2.4 and 2.5 and builds the decider from: the file; `workspacePathCheck`; the roots; a `Spellings` function built on `Workspace.Resolve` for the command-word rule of section 2.6; the config's deny entries (`DenyEntries`) and ask paths (`PatchAskPaths`); and the live `lockForcesAsk`. It has a `defer recover` that denies. It never returns `ApprovalSession`.
 - `kindString` is not used for the decision. A comment at `app.go:94` says why.
-
 ### 8.3 The TUI never reads the file
 
 Four layers, each with a test:
@@ -322,6 +360,15 @@ Four layers, each with a test:
 2. **No App entry on the TUI path.** `SetApprovalFile` refuses a non-headless App, and `fileAnswer` is called only inside the `a.hfe != nil` branch of `askApproval` (`app.go:4273`), which is nil for the TUI.
 3. **No import.** The arch table forbids `internal/tui` from importing `internal/policy` (new entry beside `internal/arch/imports_test.go:42-48`), and a new test, in the style of `TestJSONFrontendDepsExcludeTUI` (`imports_test.go:318-341`), asserts that `go list -deps` of `internal/tui` does not list `internal/policy`. Today the TUI reaches it through none of its dependencies, so the rule holds without a code change.
 4. **One caller for the loader.** The loader lives in `cmd/kirsch/run_approve.go` and `startRun` is its only caller. A test reads the non-test Go files of `cmd/kirsch` and fails if the loader's name appears anywhere except its own file and `run.go`, so the TUI's start path in `main.go` cannot grow a second caller unnoticed.
+
+### 8.4 Counting the refusals that never reach `Decide`
+
+With a file loaded, a refusal made before an approval is asked still counts toward exit 4 (section 3.2). The mechanism:
+
+- The `Approver` interface the tools call (`apply_patch.go:67`; the `Approver` field at `run_command.go:84`) gains one method, `Refused(kind string, reason string)`. `run_command` calls it where it returns `policy_denied` for a deny entry (`run_command.go:160-163`) or refuses the working folder (`:152-155`); `apply_patch` calls it where the workspace refuses a path (`:140-153`). The build reads which workspace errors are policy refusals (the denylist and containment, `workspace.go:167-190`) and which are not (a malformed path), and only the first kind calls it.
+- The App counts the calls only when a file is loaded (`SetApprovalFile` sets the flag) and exposes the count. The driver adds it to `runOutcome.Denied` when it builds the final outcome (`run_observe.go:220-224`). No event line is written for these: there is no request ID to attach it to, and the tool result already reaches the stream. A progress line goes to standard error.
+- A run without a file: `Refused` does nothing, the count stays zero, and m8-d2's behaviour is exactly as built.
+- The change touches every implementation of `Approver`: the App and the test stubs (mechanical).
 
 ## 9. Build plan
 
@@ -335,7 +382,7 @@ API (each with a docblock saying what it refuses):
 
 - `ParseFile(data []byte) (*File, error)`: pure. Applies section 2.2 to the bytes: UTF-8, NUL, size, TOML syntax, exact keys and types, every entry parser, the limits, "approves nothing". Returns a `*File` that is immutable. Every error names the key and, where the library gives one, the line.
 - `(*File).Summary() FileSummary`: counts and the level, for the start notice.
-- `type FileEnv struct`: `PathCheck PathCheck`, `Roots []string` (the workspace root as given and canonical), `ExtraDeny []DenyEntry` (the config's), `AskPaths []string` (the config's effective list).
+- `type FileEnv struct`: `PathCheck PathCheck`, `Roots []string` (the workspace root as given and canonical), `ExtraDeny []DenyEntry` (the config's), `AskPaths []string` (the config's effective list), and `Spellings func(cwd, word string) (rels []string, ok bool)`, the App's resolver for section 2.6 (the cleaned and resolved workspace-relative spellings of a word; `ok` false means "cannot place", which denies). Like `PathCheck` it is injected, so `internal/policy` imports nothing new. A nil `Spellings` denies every path-like word.
 - `(*File).Decider(env FileEnv) *FileDecider`: builds the two internal policies (a `newPolicy` over the file's allow entries with grants off, command approval on, the file's and the config's deny entries, and the combined path check; a second policy for `ForPatch` with the rules of section 2.5).
 - `(*FileDecider).Command(cwd string, argv []string) FileAnswer` and `(*FileDecider).Patch(desc PatchDescription) FileAnswer`.
 - `type FileAnswer struct { Allow bool; Reason string }`. There is no session value and no "ask": the zero value is a denial.
@@ -345,7 +392,7 @@ API (each with a docblock saying what it refuses):
 
 ### 9.2 Step B: the seam, the tool, the App and the observer
 
-Files: `internal/event/frontend.go` (the `Decide` signature, `ApprovalDecision.Reason`), `internal/event/event.go` (`ApprovalDenied.Source`, `ApprovalGranted`), `internal/jsonfe/jsonfe.go` (`Decide`, `Types`), `internal/tool/run_command.go` and `internal/tool/apply_patch.go` (`Cwd` on `ApprovalRequest`), `internal/app/app.go` (`Request`, `askApproval`, a comment at `kindString`), new `internal/app/approval_file.go` (`SetApprovalFile`, `fileAnswer`), `internal/app/headless.go` and `agent_profile.go` and `patch_level.go` (stale comments), `cmd/kirsch/run_driver.go` (`headlessApp`), `cmd/kirsch/run_observe.go` (`Decide`, progress lines), and the test files that call `Decide`. The `Decide` call sites are listed by `grep -rn 'Decide(' internal cmd`.
+Files: `internal/event/frontend.go` (the `Decide` signature, `ApprovalDecision.Reason`), `internal/event/event.go` (`ApprovalDenied.Source`, `ApprovalGranted`), `internal/jsonfe/jsonfe.go` (`Decide`, `Types`), `internal/tool/run_command.go` and `internal/tool/apply_patch.go` (`Cwd` on `ApprovalRequest`; the `Refused` method of section 8.4), `internal/app/app.go` (`Request`, `askApproval`, a comment at `kindString`), `internal/app/headless.go` (`approvalOutcomeFor` takes the answer too, `headless.go:96-107`), new `internal/app/approval_file.go` (`SetApprovalFile`, `fileAnswer`, the refusal count), `internal/app/headless.go` and `agent_profile.go` and `patch_level.go` (stale comments), `cmd/kirsch/run_driver.go` (`headlessApp`), `cmd/kirsch/run_observe.go` (`Decide`, progress lines), and the test files that call `Decide`. The `Decide` call sites are listed by `grep -rn 'Decide(' internal cmd`.
 
 Nothing in this step reads a file from disk or adds a flag. The driver does not yet call `SetApprovalFile`, so every behaviour a run has is unchanged apart from the stale strings.
 
@@ -353,7 +400,7 @@ Nothing in this step reads a file from disk or adds a flag. The driver does not 
 
 Files: `cmd/kirsch/run.go` (the flag, the usage text, the file comment), new `cmd/kirsch/run_approve.go` (the loader of section 5), `cmd/kirsch/run_driver.go` (call `SetApprovalFile` after `SetHeadless`, announce the notice), `internal/arch/imports_test.go` (the two rules of 8.3), `plan/spec/kirsch-plan.md` (one amendment, below), and the tests. A repeated `--approve` is refused through a flag value type that counts its calls.
 
-Plan text: one amendment in `plan/spec/kirsch-plan.md` recording the format, the replace-and-keep rule, the loader rules and the open questions U1 to U15, numbered at merge (the next free number, as PR #46 and m8-d6 also take theirs). Amendment 115 (8) is left as written. `plan/PROGRESS.md` is updated by the tracker step after the merge, not by this deliverable's branch. No master-checklist tick (ADR 0009).
+Plan text: one amendment in `plan/spec/kirsch-plan.md` recording the format, the replace-and-keep rule, the loader and location rules and the open questions U1 to U18. **The merge step assigns the amendment number** (the next free one, as PR #46 and m8-d6 also take theirs); the build leaves it as a placeholder and does not pick one. The amendment text marks the m8-d1 sentence "m8-d3 changes only `Decide`" (`m8-d1-headless-driver-design.md:930`) as superseded: `Decide` takes the App's answer (section 8.1). Amendment 115 (8) is left as written. `plan/PROGRESS.md` is updated by the tracker step after the merge, not by this deliverable's branch. No master-checklist tick (ADR 0009).
 
 ### 9.4 Docs
 
@@ -374,7 +421,7 @@ Fail-closed cases come first in each table. Every test uses temporary folders on
 | Test | What it proves |
 | --- | --- |
 | `TestParseFileRefuses` | A table, each row an error naming its key: empty bytes; only comments; unknown top-level key (`allow`, `commit`, `version`); unknown key under `[patches]` and under `[commands]`; `Level` and `PATCHES` in the wrong case; `level` an integer; `paths` a string; `max_lines` as `200.0`, `"200"`, `0`, `-1`, `10001`; `allow` a string, an array holding an integer; `paths_deny = [1]`; `level` as `"ALL"`, `"auto"`, `""`; `[patches]` with no `level`; `level = "edits"` with no `paths` and with `paths = []`; a refused allow entry (empty, `*`, `sh -c x`, `go test ;`, `g* test`, `go [`), a refused deny entry (empty, `*`); a bad glob (`/abs`, `../x`, `a//b`, a backslash, four `**`, 257 bytes); a control character through a TOML escape; 257 entries; a 513-byte entry; a file that approves nothing (only `deny`, only `paths_deny`, `level = "ask"` alone); a duplicate key; a date value; invalid UTF-8; a NUL; a file over 64 KiB |
-| `TestParseFileAcceptsTheExample` | The example of section 2.1 parses, and `Summary` says 3 allow, 1 deny, level `edits` |
+| `TestParseFileAcceptsTheExample` | The example of section 2.1 parses, and `Summary` says 3 allow, 1 deny, level `edits`; none of its allow entries is extendable |
 | `TestParseFileReportsTheLine` | A TOML syntax error carries a line number and no file content |
 | `TestCommandDeniesTheUnlisted` | An empty file-allow set approves nothing; `ls`, `go build`, `go test` and `git log` (the four built-ins) are denied unless listed |
 | `TestCommandExactAndExtendable` | `go test` listed exactly approves `go test` and denies `go test ./...`; `go test *` approves both |
@@ -384,11 +431,18 @@ Fail-closed cases come first in each table. Every test uses temporary folders on
 | `TestCommandPathWords` | A wildcard-covered word `../x`, an absolute path outside the roots, `~/x` and `id_rsa` (the injected check says no) deny; an inside path approves; a nil `PathCheck` denies a path-like word |
 | `TestCommandFirstWordIsExact` | `GO test` does not match the entry `go test *` (allow entries compare exactly), while a deny entry `Git push *` matches `git push` and `/usr/bin/git push` |
 | `TestCommandPathsDeny` | A word matching a glob denies, in the relative form, the cwd-joined form, the absolute-under-root form (given root and canonical root), the `--out=secrets/x` form, with `./`, a `..` that cleans into the folder, and a case variant; a word that does not match is untouched |
+| `TestCommandPathsDenyLiteralAllow` | With `paths_deny = ["secrets/**"]`, the allow entries `cat secrets/key` (literal, covering no wildcard word) and `cat *` both leave `cat secrets/key` denied: the rule covers every word, whatever allows it (section 2.6). A literal entry for a word outside every glob still approves |
+| `TestCommandPathsDenyFolderForms` | With `secrets/**`: `grep -r x secrets`, `tar czf o.tgz secrets`, `ls secrets/old` and `cat ./secrets` deny (test 2); `grep -r x .` and `ls a/..` deny (test 3); `go test ./...` and `ls other` do not. With `a/b/*.pem`, the word `a` denies. With `**/*.pem` alone the word `.` is not denied by test 3 (the stated limit) while `x/k.pem` is. A glob with no wildcard, `secrets/key`, denies the word `secrets` |
+| `TestCommandPathsDenyWorkingFolder` | cwd `secrets` with `grep -r x .` denies; cwd `secrets/old` denies; cwd `.` with `ls other` approves even though a glob has a folder root (test 3 is not applied to the working folder, U17); cwd `other` approves |
+| `TestCommandPathsDenyResolvedSpelling` | A workspace link `alias -> secrets` denies `cat alias/key` and `grep -r x alias`, as `patchPathSpellings` catches it for a patch; an absolute word outside both roots that resolves into `secrets` denies; one that resolves elsewhere approves |
+| `TestCommandPathsDenyUnplaceable` | A `Spellings` that returns `ok` false (link cycle, read error, a path the workspace refuses) denies the command; a word that does not exist is placed by its spelling and approves when nothing matches; a nil `Spellings` denies a path-like word |
+| `TestCommandCodeRunningFlags` | `go test -exec x`, `go test --exec=x`, `go vet -vettool=x`, `go build -toolexec x`, each with an allow entry that would cover it (`go test *`), deny; the exact entry `go test ./...` still approves `go test ./...` |
 | `TestCommandEmptyArgvDenied` | no argv, an empty element |
 | `TestPatchLevelsAndOperations` | `ask` approves nothing; `edits` approves a modify only; `files` a modify and a create; `all` a delete and a rename; each wrong operation denies |
 | `TestPatchPathsRequired` | A hand-built file with a level above `ask` and no paths denies every patch, not "the whole workspace"; `paths = ["**"]` approves every inside path; `*.go` matches a root file and not `a/b.go` |
 | `TestPatchDeniesWhatInteractiveWouldAsk` | At `all`: `Makefile`, `go.mod`, `.github/x`, `scripts/a.sh`, a nested `x/Makefile`, a path from `AskPaths`, `.kirsch/x`, `.git/x`, a mode change, an executable create, two changes to one path (also by case and NFD), an empty file list, an unknown operation, a patch one line over `max_lines` (exactly at the cap approves) each deny |
 | `TestPatchPathsDenyTheSpellings` | `paths_deny` denies on the path, a rename's old path, an alias, a case variant and an NFD variant |
+| `TestPathsDenyNestedForm` | `secrets/**` denies `secrets/k` and not `a/secrets/k`; `**/secrets/**` denies both (root-only matching, section 2.6) |
 | `TestPatchMultiFile` | One failing file denies the patch |
 | `TestPatchIgnoresTheConfigsAutoSettings` | A decider built with a config whose auto paths exclude the patch still approves it by the file's own paths |
 | `TestAnswerHasNoSessionAndZeroIsDenial` | `FileAnswer{}` denies, and no function returns anything but allow or deny |
@@ -402,6 +456,8 @@ Fail-closed cases come first in each table. Every test uses temporary folders on
 | `TestDecideKeepsOnlyOnce` | jsonfe | `ApprovalSession`, `3` and `0xff` become denials; `ApprovalOnce` is kept |
 | `TestDecideWritesGrantedAndDeniedLines` | jsonfe | the line, its `source`, its `reason`, after the request line, in the control lane |
 | `TestDecideOrphanWithAnAllowAnswerDenies` | jsonfe | an unseen ID with `ApprovalOnce` is denied and writes nothing; a repeated ID likewise; after `Close` likewise |
+| `TestDecideGrantedNotQueuedDenies` | jsonfe | an allow-once answer is returned as a denial, with reason `approval not recorded: ...` and source `decider`, in each case of `jsonfe.go:699-725` for a grant: orphan, closed, latched writer, `session_ended` queued, encode failure, full control lane; the last three latch and count the line as lost; no `approval_granted` line is written in any of them |
+| `TestAskApprovalOverrulesALoosenFrontend` | app | a stub frontend returns `ApprovalOnce` for a denying answer, and `ApprovalSession` for an allowing one: both resolve as denials; the tool gets `command rejected` or `patch rejected` and no process starts or file changes (section 8.1) |
 | `TestDecideUnknownSourceBecomesDecider` | jsonfe | a source string outside the two known |
 | `TestDecideCleansTheReason` | jsonfe | a control character in a reason is cleaned |
 | `TestEventTypesListed` and the schema tests | event, jsonfe | `approval_granted` is in `Types`; `ApprovalDecision` stays a seam type |
@@ -413,6 +469,7 @@ Fail-closed cases come first in each table. Every test uses temporary folders on
 | `TestFileIgnoresInteractiveAutoSettings` | app | with `patch_approval = "all"`, auto paths, `allow = ["ls"]` and both `require_approval_*` false in the config, and a file at `level = "ask"` with no allow entry, the patch and the command are denied |
 | `TestConfigAskPathsHoldTheFilesPatches` | app | a config ask path denies a patch the file allows |
 | `TestLoopIsDeniedWithAFile` | app | `ApproveLoop` returns false with a file loaded |
+| `TestLoopUnderAFileIsRecordedAsPolicyFile` | app, jsonfe | with a file loaded, the loop's `approval_denied` line has source `policy-file` and reason `not answered by the approval file: repeated call`, not `no approval policy (headless default)`; without a file the old source and reason stay (`TestDecideWithoutAnAnswerDenies` and `TestHeadlessWithoutAFileDeniesEverything` pin that) |
 | `TestEveryOperationHasAnAnswer` | app | every `policy.Operation` value from 0 to 255 other than command and patch is denied; `OperationUnspecified` with kind string `patch` is denied |
 | `TestFileDeniedWhenTheLockIsNotHeld` | app | `lockForcesAsk` true denies a command and a patch the file allows, with the lock's reason |
 | `TestFileRefusedUnderAStrictProfile` | app | `SetApprovalFile` errors for `careful` and `read-only`, not for `default` or none; a decision-time check denies too |
@@ -420,7 +477,9 @@ Fail-closed cases come first in each table. Every test uses temporary folders on
 | `TestTUIPathNeverConsultsTheFile` | app | an App with no headless frontend sends the card and calls no decider |
 | `TestAnswerPanicDenies` | app | a decider that panics yields a denial and the run goes on |
 | `TestNoGrantFromAFile` | app | `Grants()` is empty after a run of approvals |
-| `TestObserverCountsTheDenialsOfAFile`, `TestObserverGrantedIsNotADenial` | cmd/kirsch | exit 4 counts only denials; the progress lines of 7 |
+| `TestObserverCountsTheDenialsOfAFile`, `TestObserverGrantedIsNotADenial` | cmd/kirsch | exit 4 counts only denials; the progress lines of 7; a verdict that is not `ApprovalOnce` (an unknown value) counts as a denial |
+| `TestRefusedApprovalsCountWithAFile` | app, tool, cmd/kirsch | with a file loaded, a command a config deny entry matches, a command whose cwd the workspace refuses and a patch to a denylisted or outside path each add one to the count and the run's `Denied`; a malformed path or a missing file adds nothing |
+| `TestRefusedApprovalsIgnoredWithoutAFile` | app, tool, cmd/kirsch | the same three refusals in a run without a file leave `Denied` at 0 (m8-d2's behaviour, pinned) |
 
 ### 10.3 Step C
 
@@ -428,7 +487,13 @@ Fail-closed cases come first in each table. Every test uses temporary folders on
 | --- | --- |
 | `TestApproveFlagRepeatedOrEmpty` | refused before anything starts |
 | `TestApproveFileMissingDirFifoSymlink` | each refused, with exit 1 and no model call; the FIFO test must not hang |
-| `TestApproveFileInsideWorkspaceRefused` | a plain path inside, a path through `.`, and a symlinked folder that leads inside are all refused; a file outside is accepted. Case and Unicode spellings are checked where the volume folds them and skipped where it does not |
+| `TestApproveFileInsideWorkspaceRefused` | a plain path inside, a path through `.`, and a symlinked folder that leads inside are all refused; a file outside every checkout is accepted. Case and Unicode spellings are checked where the volume folds them and skipped where it does not |
+| `TestApproveFileInsideRepositoryRefused` | a repository with a `.git` folder: a file at its top level is refused when the workspace is the top level and when it is `--workspace <top>/sub`; a file in a sibling folder of the same repository is refused; a file in a nested repository is refused; the same file copied to a plain folder is accepted |
+| `TestApproveFileInsideMainWorktreeRefused` | a real linked worktree made by `git worktree add` (the test skips when `git` is not installed): with the workspace at the linked worktree, a file in the main checkout (top level and a subfolder) is refused, and so is one in the linked worktree; the main checkout is found from its own `.git` folder. Another case, with the linked worktree's `.git` pointer file rewritten to name nothing real: the main checkout is still refused, and no `git` command is run by the loader |
+| `TestApproveFileInsideDotKirschRefused` | `<top>/.kirsch/policy.toml` with the workspace at `<top>/.kirsch/worktrees/t1` (the acceptance-line layout) is refused, exit 1; a `.kirsch` folder in a plain folder with no `.git` anywhere is refused; the spelling `.KIRSCH` on a case-folding volume is refused where the volume folds, skipped where not |
+| `TestApproveFileGitEntryKinds` | a `.git` that is a folder, a regular file and a symlink each refuse a file below the folder that holds it; a `.git` that cannot be statted (a permission error) refuses; the entry is never opened (the test makes it unreadable and the refusal is the same) |
+| `TestApproveFileHardLinkRefused` | a file hard-linked into the repository (link count 2) is refused where the platform reports counts |
+| `TestApproveFileMovedBetweenWalkAndOpen` | through a test seam: the path re-pointed at another file after the open is refused (the walk runs over the handle's identity, section 5.1) |
 | `TestApproveFileSwappedBetweenCheckAndOpen` | through a test seam between `Lstat` and open: a link put in place is refused |
 | `TestApproveFileTooLargeNotUTF8Nul` | refused |
 | `TestApproveFileReadOnce` | after load, overwrite the file with an allow-all; the run's answers do not change |
@@ -436,6 +501,7 @@ Fail-closed cases come first in each table. Every test uses temporary folders on
 | `TestRunDenialExitsFour` | a file that allows nothing the model asks for: `approval_denied` with `source` `policy-file`, exit 4 |
 | `TestRunApprovalExitsZero` | an allowed command and patch run; `approval_granted` lines; exit 0; `tool_completed` follows |
 | `TestRunMixedAllowAndDeny` | one allowed, one denied: the run completes and exits 4 |
+| `TestRunRefusedByConfigDenyExitsFour` | with a file loaded, the model asks for a command a config deny entry matches (never reaching approval) and for a patch to a denylisted path: no `approval_denied` line, exit 4; the same run without `--approve` exits 0 (U14) |
 | `TestExitPrecedenceUnchanged` | 5, 3 and 2 outrank 4; a signal outranks all |
 | `TestApproveWithStrictAgentExitsOne` | `--agent careful --approve f` |
 | `TestTUIDoesNotKnowApprove` | `run([]string{"--approve", "x"}, ...)` in `main.go` returns a flag error and starts no program |
@@ -450,7 +516,7 @@ Fail-closed cases come first in each table. Every test uses temporary folders on
 - No change to `[policy]` config, to the m6-d11 splitting rules, to the deny matching, or to any patch level rule. The file calls them; it does not edit them.
 - No `commit` key and no `commit` approval kind: m8-d9.
 - No carrying of the origin into hook payloads: M8.5 (`milestone-8.5-hooks.md:290`, `:294`, `:481`, `:502`) reads `ApprovalDecision.Source`, and the way it reaches the hook host is its own change. The fallback in A2 (every headless approval reported as `decider`) does not apply: the field exists.
-- No exit code for a command that a config deny entry refuses (U14).
+- No change to exit codes or counting for a run without a file: m8-d2's rule stays there (U14).
 - No `--approve` for the TUI, no `kirsch approve` subcommand, no environment variable, no config key, no discovery of a file, no reload while a run is going.
 - No second matcher, no new glob syntax, no new entry grammar.
 - No sandbox. Section 2.4 and the last row of section 5.2 say what an allowed command can do.
@@ -465,7 +531,7 @@ Each takes the more restrictive choice. The operator may overturn any of them. "
 | # | Question | Choice taken | The alternative |
 | --- | --- | --- | --- |
 | U1 | How does the App's answer reach the frontend? | `Decide(req, answer)`, a second argument, compiler-checked. Cost: every implementation and about 25 test call sites change. | A non-wire field on `ApprovalRequested`, or a side table keyed by ID: no signature change, but easy to ignore by accident. |
-| U2 | May the file live inside the workspace? | No: refused. A file the repository can write could approve its own commands. Cost: `--approve .kirsch/policy.toml` works only when the workspace root is elsewhere (`--worktree`, m8-d5), section 5.3. | Allow it when it lies under `.kirsch/` and the project's files are trusted, which would add it to the trust manifest of amendment 116. |
+| U2 | May the file live inside the workspace, inside a repository checkout, or inside a `.kirsch` folder? | No to all three: refused. A file the repository can write, commit or pull in could approve its own commands, and the main checkout of a linked worktree is as writable by the repository as the worktree is. Cost: the file lives in a plain folder outside every checkout, and `--approve .kirsch/policy.toml` is refused whatever the workspace is (section 5.3, U18). | Allow a file under `.kirsch/` when the project's files are trusted, which would add it to the trust manifest of amendment 116 and leave row 1 of the bypass table (section 5.2) closed only by trust. |
 | U3 | A symlink as the file itself? | Refused. | Follow it when the target is outside the workspace. |
 | U4 | `--approve` with a `careful` or `read-only` agent? | Start error, exit 1. | Let the file answer for a profile that asks for everything; or ignore the file under such a profile. |
 | U5 | The workspace lock not held by this Kirsch? | The file approves nothing, commands included (`kirsch-plan.md:466`). | Patches only, as `decidePatch` does. |
@@ -477,5 +543,8 @@ Each takes the more restrictive choice. The operator may overturn any of them. "
 | U11 | May the file approve a loop request? | No, and there is no key. | A key such as `loop = "allow"`. |
 | U12 | The limits: 64 KiB, 256 entries a list, 512 bytes an entry, 1 to 10000 lines | These constants, refused when exceeded. | Other figures, or none. |
 | U13 | A `version` key? | None. Unknown keys are errors, so a newer file fails on an older Kirsch. | `version = 1`, required. |
-| U14 | A command refused by a config deny entry, and a path the workspace refuses, write no `approval_denied` line and so do not make exit 4 (section 0). Should they? | Unchanged: only a denial in `Decide` counts, as m8-d2 built it. A file deny entry does count, because it is decided in `Decide`. The two differ and the docs of m8-d11 say so. | Count both, which needs a typed event or a counter in the tool layer. |
-| U15 | The loader reuses `dataRootInsideWorkspace` for "inside the workspace". | Reuse it, renamed in a mechanical edit if the reviewer prefers, with no behaviour change. | A second function of the same shape. |
+| U14 | A command refused by a config deny entry, and a path the workspace refuses, write no `approval_denied` line and so do not make exit 4 today (section 0). Should they count when a file is loaded? | Yes, with a file loaded every refused approval counts toward exit 4, whatever source refused it (section 3.2), through a counter in the tool layer (section 8.4). Runs without a file keep m8-d2's behaviour. This is not an exception to the restrictive rule: it is the restrictive choice. Cost: a run that is refused something harmless exits 4. | Count only denials made in `Decide`, as m8-d2 built it, and say in m8-d11's docs that the two differ. |
+| U15 | The loader reuses `dataRootInsideWorkspace` for the workspace test of the location rule. | Reuse it, renamed in a mechanical edit if the reviewer prefers, with no behaviour change. The `.git` and `.kirsch` tests are new, in the loader. | A second function of the same shape. |
+| U16 | Refuse known code-running flags (`-exec`, `-vettool`, `-toolexec`) on every command, whatever allows it? | Yes (section 2.4). Cost: a false denial for an argument that only looks like one of these flags. | No flag list; the file's author owns every extendable entry, and m8-d11's page carries the warning. |
+| U17 | Is the working folder tested by the rule "the folder holds a denied path" (test 3 of section 2.6)? | No, only by match and by naming or lying inside a denied folder. A cwd of `.` would otherwise deny every command whenever a glob has a folder root. Words are tested by all three. This is the one place the note does not take the most restrictive reading, and the reason is that it would make the usual run unusable. | Apply test 3 to the working folder too: every command from the root is denied while such a glob exists. |
+| U18 | The acceptance line (`milestone-8.md:48`) names `.kirsch/policy.toml`, which the location rule refuses (section 5.3). | Keep the rule. The line is changed at m8-d12 to a path outside the repository and every `.kirsch` folder, for example `--approve <policy-dir>/t1.toml`. `milestone-8.md` is not edited by this deliverable. | Relax the rule for `.kirsch/policy.toml` (U2's alternative), which reopens the bypass of section 5.2, row 1, and needs the operator's decision recorded as such. |
