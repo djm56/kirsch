@@ -184,8 +184,10 @@ type projectState struct {
 // file order, named as the host names them (hook-<n> counts the global hooks first).
 // It reads the layers Load recorded, so it holds the hooks whether or not they are
 // taken; a list refused whole is not in it (hookListIgnoredNotices reports that).
-// They are parsed from the same bytes as cfg.ProjectConfigData, which is what trust
-// covers, so what is counted and listed here is what trust would let run.
+// They are parsed from cfg.ProjectConfigData, the bytes of the config file, which is
+// one file of the covered set. Trust is decided on the whole set's manifest (config,
+// commands and agent profiles), so these hooks run only when every covered file is
+// as it was when the set was trusted.
 func projectHooks(cfg *config.Config) []config.HookConfig {
 	var out []config.HookConfig
 	for _, e := range cfg.HookEntries(false) {
@@ -209,8 +211,8 @@ func projectHooks(cfg *config.Config) []config.HookConfig {
 // A project with no covered files gives an empty state. Otherwise the notices
 // (see projectState.Notices) are given only when something was left out: a project
 // whose only covered file is a config with no allow entries and no hooks leaves
-// nothing out and gives none, though it is still not trusted. A config with hooks
-// leaves them out, so it gets the notice. A data root that cannot be resolved
+// nothing out and gives none, though it is still not trusted. A config with valid
+// hooks leaves them out, so it gets the notice. A data root that cannot be resolved
 // or checked, or a trust record that cannot be read, gives a notice saying nothing
 // is trusted, then the not-trusted notice; a data root inside the workspace gives
 // insideWorkspaceNotice in the same place, and no record is read. A record in the

@@ -131,7 +131,7 @@ func TestProjectHooksNeedTrust(t *testing.T) {
 // row is taken only when the hook is in the list the host was given. A trusted
 // project whose list an adjust function then clears shows every row as not taken
 // (not "taken" because the project is trusted), the project row with the reason
-// "not applied" since the project is trusted; and an untrusted project that is the
+// "not loaded at start" since the project is trusted; and an untrusted project that is the
 // only source of hooks (no global hook, so no host) shows its one row as not taken
 // and not trusted.
 func TestHookViewsFollowTheHostList(t *testing.T) {
@@ -163,8 +163,8 @@ func TestHookViewsFollowTheHostList(t *testing.T) {
 		}
 		a := build(t, e, func(c *config.Config) { c.Hooks = nil })
 		want := []app.HookView{
-			{Name: "audit", Event: "session_end", Source: "global", Reason: "not applied"},
-			{Name: "gate", Event: "session_start", Source: "project", Reason: "not applied"},
+			{Name: "audit", Event: "session_end", Source: "global", Reason: "not loaded at start"},
+			{Name: "gate", Event: "session_start", Source: "project", Reason: "not loaded at start"},
 		}
 		if got := a.HookViews(); !sameViews(got, want) {
 			t.Errorf("views = %+v, want %+v", got, want)

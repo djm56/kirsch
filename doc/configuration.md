@@ -699,11 +699,11 @@ the debug log) that names the counts, leaving out any that are zero:
 project files not trusted: run kirsch trust to use 2 allow entries, 3 commands and 1 agent profile from .kirsch
 ```
 
-A project whose only file is a config with no allow entries and no hooks leaves
-nothing out, so it gets no notice; a config with hooks does, and the notice
-counts them (`1 hook`, `2 hooks`). If the folder of the trust record cannot be worked out,
-the record cannot be read, or the folder lies inside the workspace, a notice
-about the record comes first. Naming a
+A project whose only file is a config with no allow entries and no valid hooks
+leaves nothing out, so it gets no notice; a config with valid hooks does, and the
+notice counts them (`1 hook`, `2 hooks`). If the folder of the trust record
+cannot be worked out, the record cannot be read, or the folder lies inside the
+workspace, a notice about the record comes first. Naming a
 project-only profile with `--agent` while it is not trusted stops the start with
 `--agent: "<name>" is a project profile that is not trusted; run kirsch trust to
 use it`.
@@ -717,7 +717,10 @@ you trusted them (with their paths), a record in an old format, a record that
 cannot be read, a record folder that cannot be worked out, or a record folder
 inside the workspace. It never prints file
 contents, and it is a warning, not a failure, because an untrusted project does
-not stop Kirsch starting.
+not stop Kirsch starting. When any hook is configured, doctor also prints a
+`hooks` line with the counts and one `hook` line for each hook, just before the
+`trust` line. A project hook that is not trusted is listed too, as a warning that
+says `ignored until kirsch trust`. See [`[[hooks]]`](#hooks).
 
 **What trust covers.** Trust covers the bytes of those files and nothing else.
 It does not cover what a trusted entry runs. A trusted `make *`, for
@@ -950,6 +953,23 @@ calls can change without untrusting anything. If the list is not valid, the whol
 list is ignored with a warning that names the problem, and Kirsch starts as
 usual. The effective order is the global file's hooks, then the project file's,
 each in file order.
+
+`kirsch doctor` lists the hooks without running any of them. When at least one
+hook is configured, it prints a `hooks` line with the counts and one `hook` line
+for each, in the effective order, just before the `trust` line. With no hooks,
+the report has no such lines. A `hook` line gives the hook's name, its event, the
+file it came from, whether the project is trusted, and whether the first word of
+`run` is found: a bare name is looked up on `PATH`, and a word with a `/` is
+checked as a file, a relative one against the workspace root, where Kirsch
+starts the hook. A project hook that is not trusted is listed too. The status is:
+
+- `ok`: the program is found and the hook is taken.
+- `fail`: the program is not found, and the hook is taken with `on_error =
+  "block"` on `session_start`, because the session would not start.
+- `warn`: the program is not found in any other case; or a project hook is not
+  taken because the project is not trusted (`ignored until kirsch trust`); or a
+  project hook runs a file inside the workspace (`trust does not cover that
+  file`).
 
 ## The model catalog
 

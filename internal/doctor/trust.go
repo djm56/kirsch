@@ -6,7 +6,6 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/djm56/kirsch/internal/config"
 	"github.com/djm56/kirsch/internal/projectfiles"
 	"github.com/djm56/kirsch/internal/session"
 )
@@ -21,7 +20,7 @@ type trustState int
 const (
 	// trustNotChecked: no decision was made: the config did not load, there is no
 	// workspace, there are no covered files, or the record's location was not
-	// checked. A project hook notice says nothing in this state.
+	// checked. A project hook is listed as not taken in this state.
 	trustNotChecked trustState = iota
 	// trustTrusted: the trust record holds exactly the current covered files.
 	trustTrusted
@@ -39,7 +38,8 @@ const (
 // Every state kirsch can start in is a line, and none is a fail, because an
 // untrusted project never stops kirsch starting; it makes kirsch ignore the
 // project's allow entries, commands, profiles and hooks. The second return value
-// is the decision itself (trustState), for the hook notice:
+// is the decision itself (trustState), which the hook lines read to say whether a
+// project hook is taken (hooks.go):
 //   - config not loaded or no workspace: a warn, nothing checked, as the lines
 //     around it;
 //   - no covered files: ok, nothing to trust;
@@ -79,34 +79,6 @@ func trustResult(out Outcome, o Options) (Result, trustState) {
 		res.Status = StatusWarn
 	}
 	return res, state
-}
-
-// withHookNotice adds the count of project hooks that are not applied to the
-// trust line, as a warn, when the project files are untrusted and the config holds
-// valid hooks (amendment 122 (2): an untrusted project's hooks are ignored with a
-// doctor warning). It adds nothing when state is not trustUntrusted (trusted, or
-// no decision was made), when there are no valid project hooks, or when the config
-// did not load. A project hooks list refused whole is not counted: Load already
-// warns about it.
-//
-// This is a stopgap: m85-d8's hook listing in doctor replaces it.
-func withHookNotice(out Outcome, res Result, state trustState) Result {
-	if !out.ConfigLoaded || state != trustUntrusted {
-		return res
-	}
-	n := 0
-	for _, e := range out.Config.HookEntries(false) {
-		if e.Reason == config.HookEntryNotTrusted {
-			n++
-		}
-	}
-	if n == 0 {
-		return res
-	}
-	res.Status = StatusWarn
-	// The line already says that nothing is trusted, so the notice does not repeat it.
-	res.Detail += "; " + plural(n, "project hook", "project hooks") + " not applied"
-	return res
 }
 
 // maxSkippedShown is how many skip warnings the trust line spells out; the rest
