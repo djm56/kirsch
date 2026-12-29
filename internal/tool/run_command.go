@@ -125,7 +125,9 @@ func (t *RunCommand) Schema() json.RawMessage {
 }`, t.commandLimits().maxTimeoutSeconds))
 }
 
-// Invoke implements Tool.
+// Invoke implements Tool. When ctx carries a CommandOutcome (WithCommandOutcome),
+// it is filled once cmd.Wait has returned, whatever the Result; a command that
+// never started leaves it untouched. Without one, Invoke behaves as before.
 func (t *RunCommand) Invoke(ctx context.Context, raw json.RawMessage) Result {
 	var in runCommandInput
 	if e := DecodeInput(raw, &in); e != nil {
@@ -164,7 +166,16 @@ func (t *RunCommand) Invoke(ctx context.Context, raw json.RawMessage) Result {
 
 	// Request approval if needed.
 	// The approval ID is the app-side tool invocation ID carried in ctx.
+	// approval says how the command got here, for the outcome holder: the policy
+	// let it through unless the approver was asked.
+	outcome := commandOutcomeFrom(ctx)
+	approval := ApprovalPolicy
 	if decision == policy.DecisionAskUser {
+		if outcome != nil {
+			// An origin left by an earlier call that used the same holder must not
+			// be taken for this approver's.
+			outcome.origin = ""
+		}
 		appDecision := t.Approver.Request(ctx, ApprovalRequest{
 			ID:          ToolIDFrom(ctx),
 			Operation:   policy.OperationCommand,
@@ -173,6 +184,13 @@ func (t *RunCommand) Invoke(ctx context.Context, raw json.RawMessage) Result {
 		})
 		if appDecision != policy.DecisionAllow && appDecision != policy.DecisionSession {
 			return Fail(KindPolicyDenied, "command rejected")
+		}
+		approval = ApprovalManual
+		if appDecision == policy.DecisionSession {
+			approval = ApprovalSession
+		}
+		if outcome != nil && outcome.origin != "" {
+			approval = outcome.origin
 		}
 	}
 
@@ -255,7 +273,9 @@ func (t *RunCommand) Invoke(ctx context.Context, raw json.RawMessage) Result {
 	// enough to prevent indefinite hangs from detached descendants.
 	cmd.WaitDelay = 500 * time.Millisecond
 
-	// Start the command.
+	// Start the command. The clock starts here, after the approval wait above, so
+	// the outcome's Duration is the process's own time.
+	began := time.Now()
 	startErr := cmd.Start()
 	if startErr != nil {
 		return Fail(KindCommandFailed, "failed to start command: %v", startErr)
@@ -266,6 +286,21 @@ func (t *RunCommand) Invoke(ctx context.Context, raw json.RawMessage) Result {
 	// descendants still hold output pipes open. os/exec copies Stdout/Stderr
 	// to our outputWriter during Wait(), so we must call Wait() before reading output.
 	waitErr := cmd.Wait()
+	elapsed := time.Since(began)
+
+	// Report the outcome now that the process has been waited for, whichever way
+	// the checks below grade it. A timeout or a cancel reads as -1 even if the
+	// process managed to exit with a status of its own while it was being killed.
+	if outcome != nil {
+		exitCode := -1
+		if cmdCtx.Err() == nil && ctx.Err() == nil && cmd.ProcessState != nil {
+			exitCode = cmd.ProcessState.ExitCode() // -1 when ended by a signal
+		}
+		outcome.Argv = append([]string(nil), in.Argv...)
+		outcome.ExitCode = exitCode
+		outcome.Duration = elapsed
+		outcome.Approval = approval
+	}
 
 	// Now safe to read the accumulated output from our writer.
 	output := outputWriter.String()

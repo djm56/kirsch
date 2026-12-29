@@ -147,8 +147,9 @@ type Result struct {
 // ended on its own.
 //
 // A run is graded FailTimeout or FailCancelled only when the group kill was
-// actually sent. os/exec can take the context result while it drains pipes
-// after the hook has already exited; the hook's own exit then decides the grade.
+// actually sent. os/exec takes the context result once, at reap, so a deadline
+// that ends while Run is only draining pipes, after the hook has already exited,
+// does not send the kill; the hook's own exit then decides the grade.
 // The kill can in principle land just after os/exec reaps the leader, a window
 // of microseconds; a kill that finds the group gone counts as not sent.
 //
