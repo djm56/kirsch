@@ -583,6 +583,11 @@ type App struct {
 	pol      *policy.Policy
 	polFlags agent.PolicyFlags
 	polMu    sync.RWMutex
+	// hookDeny holds the deny entries session_start hooks returned, parsed by
+	// policy.ParseDeny. buildPolicy adds them to every policy it builds, so an agent
+	// switch or a headless rebuild keeps them; addHookDeny appends to it. Append-only:
+	// nothing removes an entry. Protected by polMu, like pol.
+	hookDeny []policy.DenyEntry
 	// patchLevel is the session's patch level: the configured
 	// level at start, and what /patches last set. It is held here and not only in
 	// pol because a switch of agent profile replaces pol; buildPolicy gives the new

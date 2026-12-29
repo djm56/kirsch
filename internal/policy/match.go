@@ -163,13 +163,21 @@ func (e DenyEntry) matchesKey(key string, seg []string) bool {
 // named in the arguments of an unmatchable command, such as in an echo, is
 // denied too. A deny only refuses, so the extra reach cannot run anything.
 func (p *Policy) denied(argv []string) (DenyEntry, bool) {
-	if len(p.deny) == 0 {
+	// Read the list under the read lock, since AddDeny can append while a command
+	// is decided. The list is append-only, so the slice taken here is a fixed
+	// view: AddDeny writes only past its length (or to a new array), and the
+	// matching below needs no lock. An entry added after this point applies from
+	// the next decision.
+	p.mu.RLock()
+	deny := p.deny
+	p.mu.RUnlock()
+	if len(deny) == 0 {
 		return DenyEntry{}, false
 	}
 	segments, unmatchable := splitArgv(argv)
 	if !unmatchable {
 		for _, seg := range segments {
-			if e, ok := p.denyHit(seg); ok {
+			if e, ok := denyHit(deny, seg); ok {
 				return e, true
 			}
 		}
@@ -188,20 +196,21 @@ func (p *Policy) denied(argv []string) (DenyEntry, bool) {
 				end++
 			}
 		}
-		if e, ok := p.denyHit(argv[i:end]); ok {
+		if e, ok := denyHit(deny, argv[i:end]); ok {
 			return e, true
 		}
 	}
 	return DenyEntry{}, false
 }
 
-// denyHit returns the first deny entry seg matches.
-func (p *Policy) denyHit(seg []string) (DenyEntry, bool) {
+// denyHit returns the first entry of deny that seg matches. deny is the view
+// denied took under the lock.
+func denyHit(deny []DenyEntry, seg []string) (DenyEntry, bool) {
 	if len(seg) == 0 {
 		return DenyEntry{}, false
 	}
 	key := shellKey(filepath.Base(seg[0]))
-	for _, e := range p.deny {
+	for _, e := range deny {
 		if e.matchesKey(key, seg) {
 			return e, true
 		}
