@@ -120,33 +120,69 @@ func TestWarnShowsOneLineAndGoesOn(t *testing.T) {
 }
 
 // TestWarnStderrFirstLineCutAt120Bytes: the warning line carries the first line of
-// stderr only, cut at 120 bytes, with every control character shown quoted (D7).
+// stderr only, with every control character shown quoted and the quoted text cut to
+// at most 120 bytes (D7, H16). The cut is made after the quoting and falls between
+// characters: a stderr of escapes cannot make the shown text longer than 120 bytes,
+// and neither a UTF-8 character nor an escape is split.
 func TestWarnStderrFirstLineCutAt120Bytes(t *testing.T) {
-	e := newHKEnv(t, "edits", hkHook("gate", hook.EventPatchApplied))
-	long := strings.Repeat("a", 130)
-	e.behave = func(context.Context, hook.Input) hook.Result {
-		return hook.Result{ExitCode: 3, Failure: hook.FailExit, Stderr: []byte("x\x1b[31m" + long + "\nsecond line")}
-	}
-	if res := applyPatchCall(t, e.App, modifyA); !res.OK {
-		t.Fatalf("the patch failed: %s", res.Content)
-	}
-	got := e.noticeTexts(t)
-	if len(got) != 1 {
-		t.Fatalf("warning lines = %q", got)
-	}
-	prefix := `hook "gate" (patch_applied) failed: exit status 3: `
-	if !strings.HasPrefix(got[0], prefix) {
-		t.Fatalf("line = %q, want prefix %q", got[0], prefix)
-	}
-	rest := strings.TrimPrefix(got[0], prefix)
-	// The cut is on the raw stderr (120 bytes: x, ESC, "[31m", then 114 a's), and the
-	// ESC is then written as \x1b, which makes the shown text longer than 120.
-	wantRest := `x\x1b[31m` + strings.Repeat("a", 120-len("x\x1b[31m"))
-	if rest != wantRest {
-		t.Errorf("stderr part = %q, want %q", rest, wantRest)
-	}
-	if strings.ContainsAny(got[0], "\x1b\n") || strings.Contains(got[0], "second") {
-		t.Errorf("the line holds a raw control character or the second stderr line: %q", got[0])
+	const prefix = `hook "gate" (patch_applied) failed: exit status 3: `
+	for _, tc := range []struct {
+		name   string
+		stderr string
+		want   string // the stderr part of the line
+	}{
+		{
+			// x, ESC (shown as \x1b: 4 bytes), "[31m" and a's: the quoted text is cut at
+			// 120 bytes, not the raw text, so 111 a's follow the 9 bytes before them.
+			"escape and a long run", "x\x1b[31m" + strings.Repeat("a", 130) + "\nsecond line",
+			`x\x1b[31m` + strings.Repeat("a", 120-len(`x\x1b[31m`)),
+		},
+		{
+			// 40 escapes quote to 160 bytes; 30 of them fit in 120 and none is cut in
+			// two. The old rule (cut the raw text at 120, then quote) gave 480 bytes.
+			"only escapes", strings.Repeat("\x1b", 40) + "\nmore",
+			strings.Repeat(`\x1b`, 30),
+		},
+		{
+			// 119 a's then a two-byte character: the character would end at byte 121, so
+			// it is left out whole.
+			"a character straddling the limit", strings.Repeat("a", 119) + "é" + "tail",
+			strings.Repeat("a", 119),
+		},
+		{
+			// An escape that would end past the limit is left out whole too, not shown
+			// as a stub such as \x1.
+			"an escape straddling the limit", strings.Repeat("a", 118) + "\x1b" + "tail",
+			strings.Repeat("a", 118),
+		},
+		{
+			"exactly 120 bytes", strings.Repeat("a", 120) + "\nmore",
+			strings.Repeat("a", 120),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newHKEnv(t, "edits", hkHook("gate", hook.EventPatchApplied))
+			e.behave = func(context.Context, hook.Input) hook.Result {
+				return hook.Result{ExitCode: 3, Failure: hook.FailExit, Stderr: []byte(tc.stderr)}
+			}
+			if res := applyPatchCall(t, e.App, modifyA); !res.OK {
+				t.Fatalf("the patch failed: %s", res.Content)
+			}
+			got := e.noticeTexts(t)
+			if len(got) != 1 || !strings.HasPrefix(got[0], prefix) {
+				t.Fatalf("warning lines = %q, want one with prefix %q", got, prefix)
+			}
+			rest := strings.TrimPrefix(got[0], prefix)
+			if rest != tc.want {
+				t.Errorf("stderr part = %q, want %q", rest, tc.want)
+			}
+			if len(rest) > 120 {
+				t.Errorf("stderr part is %d bytes, want at most 120", len(rest))
+			}
+			if strings.ContainsAny(got[0], "\x1b\n") || strings.Contains(got[0], "second") {
+				t.Errorf("the line holds a raw control character or the second stderr line: %q", got[0])
+			}
+		})
 	}
 }
 
@@ -618,7 +654,15 @@ func TestRefusedLatchFailsClosed(t *testing.T) {
 	const text = `new session refused by hook "gate": exit status 3`
 
 	e.Submit("hello", getenvKey)
-	e.RunTurn(&agent.Agent{}, &agent.Conversation{}, "hello", compactionParams{})
+	// RunTurn gets an agent whose model counts its calls: were the refused check
+	// missing, the turn would reach it and the assertion below fails, where an agent
+	// with no model panics in the turn's goroutine instead (m85-d6 review S4).
+	probe := &probeModel{}
+	e.RunTurn(&agent.Agent{Model: probe}, &agent.Conversation{}, "hello", compactionParams{})
+	e.inFlight.Wait()
+	if n := probe.calls.Load(); n != 0 {
+		t.Errorf("RunTurn called the model %d times for a refused app", n)
+	}
 	e.noticeTexts(t) // flush the outbox
 	e.mu.Lock()
 	var errs []tui.TurnErrorMsg

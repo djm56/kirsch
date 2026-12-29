@@ -388,17 +388,7 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case NewSessionDoneMsg:
-		m.newSessionPending = false
-		m.busy = Busy{}
-		if msg.Err != nil {
-			// No new session exists, so the transcript and counters still
-			// describe the live one and are left alone.
-			m.notice("new session failed: " + SanitizeSingleLine(msg.Err.Error()))
-		} else {
-			m.resetForNewSession()
-		}
-		m.relayout(m.layout())
-		return m, nil
+		return m.applyNewSessionDone(msg)
 
 	case UndoPlanMsg:
 		return m.applyUndoPlan(msg)
@@ -1531,14 +1521,21 @@ func (m Model) applyConfirm(c *ConfirmState, lay Layout) (Model, tea.Cmd) {
 		// no-op, so no Submit can race the swap.
 		m.busy = Busy{Active: true, Verb: "new session"}
 		m.newSessionPending = true
-		newSession := m.NewSession
+		newSession, take := m.NewSession, m.TakeNewSessionMsgs
 		run := func() tea.Msg {
 			// Wrap os.LookupEnv to convert (string, bool) to just string
 			getenv := func(key string) string {
 				v, _ := os.LookupEnv(key)
 				return v
 			}
-			return NewSessionDoneMsg{Err: newSession(getenv)}
+			done := NewSessionDoneMsg{Err: newSession(getenv)}
+			// The hook messages /new produced are taken here, on this goroutine and
+			// right after NewSession returned, and travel with the done message: the
+			// outbox cannot deliver them after the reset (milestone 8.5, D3, H45).
+			if take != nil {
+				done.Msgs = take()
+			}
+			return done
 		}
 		return m, tea.Batch(run, m.tickSpinnerOnce())
 	case ConfirmClearGrants:

@@ -552,8 +552,8 @@ func TestNoSessionEndAfterNewSessionGaveUp(t *testing.T) {
 // again `block`. EndSession cancels newCtx, then takes opMu, and returns well
 // before the hook's timeout; the hook is recorded `cancelled` in the old file with
 // no warning; no new session is installed; the old session gets no second
-// session_end. Cases (b) and (c) are about session_start (m85-d5, m85-d6), and the
-// no-latch assertions about the read-only and refused latches (m85-d6): not here.
+// session_end, and neither latch is set. Cases (b) and (c) are about session_start:
+// TestEndSessionDuringNewSessionStart.
 func TestEndSessionDuringNewSessionHooks(t *testing.T) {
 	for _, onError := range []string{config.HookOnErrorWarn, config.HookOnErrorBlock} {
 		t.Run("on_error "+onError, func(t *testing.T) {
@@ -602,14 +602,19 @@ func TestEndSessionDuringNewSessionHooks(t *testing.T) {
 			if got := e.noticeTexts(t); len(got) != 0 {
 				t.Errorf("a quit-cancelled hook showed warnings: %v", got)
 			}
+			if e.Refused() != nil || e.ReadOnly() != nil {
+				t.Errorf("a quit set a latch: refused %v, read-only %+v", e.Refused(), e.ReadOnly())
+			}
+			if l := e.sessionLinesOfType(t, oldID, "read_only"); len(l) != 0 {
+				t.Errorf("read_only lines = %v after a quit", l)
+			}
 		})
 	}
 }
 
 // TestNewSessionRefusesWhenClosing: with `closing` set, and again with newCtx
 // cancelled and `closing` clear, NewSession returns errAppClosing, fires no hook
-// and creates no session file. (That it sets no latch is m85-d6's, which has none
-// to set yet.)
+// and creates no session file, and sets neither latch.
 func TestNewSessionRefusesWhenClosing(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -638,13 +643,16 @@ func TestNewSessionRefusesWhenClosing(t *testing.T) {
 			if got := e.sessionID(); got != oldID {
 				t.Errorf("the live session changed to %q", got)
 			}
+			if e.Refused() != nil || e.ReadOnly() != nil {
+				t.Errorf("a refused /new set a latch: refused %v, read-only %+v", e.Refused(), e.ReadOnly())
+			}
 		})
 	}
 }
 
 // TestNewSessionAfterEndSessionFiresNoSecondEnd: a NewSession that takes opMu
 // after EndSession has released it fires no second session_end for the old
-// session and creates no file. (App.Refused() staying nil is m85-d6's.)
+// session, creates no file and leaves App.Refused() nil.
 func TestNewSessionAfterEndSessionFiresNoSecondEnd(t *testing.T) {
 	e := newHKEnv(t, "ask", hkHook("se", hook.EventSessionEnd))
 	e.EndSession(context.Background(), EndReasonExit)
@@ -658,6 +666,9 @@ func TestNewSessionAfterEndSessionFiresNoSecondEnd(t *testing.T) {
 	if got := e.sessionFileCount(t); got != before {
 		t.Errorf("session files = %d, want %d", got, before)
 	}
+	if e.Refused() != nil {
+		t.Errorf("a NewSession after EndSession set the refused latch: %v", e.Refused())
+	}
 }
 
 // ---- /new during a running command (D3a) --------------------------------------------
@@ -666,10 +677,10 @@ func TestNewSessionAfterEndSessionFiresNoSecondEnd(t *testing.T) {
 // not reached its fire site at the bound (its approval card is still open) gets
 // one `cancelled: session ended` line per patch_applied hook in the old file, and
 // one warning per hook; when it is released afterwards the patch is applied but no
-// hook starts and no line is written anywhere. (The read-only latch for a `block`
-// hook is m85-d6's.)
+// hook starts and no line is written anywhere. Hook b is `block`: the seal sets the
+// read-only latch for it (fail closed, D3a), naming b and `cancelled: session ended`.
 func TestStragglerOutstandingAtSealIsRecorded(t *testing.T) {
-	e := newHKEnv(t, "ask", hkHook("a", hook.EventPatchApplied), hkHook("b", hook.EventPatchApplied))
+	e := newHKEnv(t, "ask", hkHook("a", hook.EventPatchApplied), hkBlock("b", hook.EventPatchApplied))
 	id := e.sessionID()
 	sess := e.currentHookSession()
 	gate := make(chan struct{})
@@ -700,6 +711,12 @@ func TestStragglerOutstandingAtSealIsRecorded(t *testing.T) {
 	if got := e.noticeTexts(t); len(got) != 2 {
 		t.Errorf("warnings = %v, want one per hook", got)
 	}
+	if got := e.ReadOnly(); got == nil || got.Hook != "b" || got.Reason != errCancelledSessionEnded {
+		t.Errorf("ReadOnly() = %+v, want the block hook b, cancelled: session ended", got)
+	}
+	if l := e.sessionLinesOfType(t, id, "read_only"); len(l) != 1 {
+		t.Errorf("read_only lines = %v, want one", l)
+	}
 
 	close(gate)
 	if res := <-done; !res.OK {
@@ -723,8 +740,9 @@ func TestStragglerOutstandingAtSealIsRecorded(t *testing.T) {
 // while NewSession ran. The bound is shortened through the host's stragglerCap
 // field. The hook's background child would create a marker 1 s after the hook
 // started; the check is made 1.5 s after NewSession returned, so a child the kill
-// missed would have written it by then. (The `block` read-only latch is m85-d6's;
-// the transcript wiring of TestNewSessionTranscriptAfterReset is m85-d6's too.)
+// missed would have written it by then. The read-only latch of a cut `block` hook is
+// TestStragglerWaitCapped's, and the same case through the TUI's reset is
+// cmd/kirsch's TestNewSessionTranscriptAfterReset.
 func TestNewSessionStragglerCutAtBound(t *testing.T) {
 	const bound = 300 * time.Millisecond
 	dir := t.TempDir()
@@ -790,7 +808,8 @@ func TestNewSessionStragglerCutAtBound(t *testing.T) {
 // host's stragglerCap field, two command_finished hooks sleep. At the cap the
 // running one is killed and recorded `cancelled`, the second never starts and is
 // recorded `cancelled: session ended`, and /new goes on to session_end within the
-// cap plus cutGrace. (The read-only latch the `block` hooks set is m85-d6's.)
+// cap plus cutGrace. Both hooks are `block`, so the read-only latch is set, by the
+// cut running one first, with a read_only line in the old file and one in the new.
 //
 // Timing: the hook returns only when it is cancelled, so /new cannot return before
 // the cap; the upper bound is 10 s, far past the cap plus cutGrace (1 s) that the
@@ -850,6 +869,16 @@ func TestStragglerWaitCapped(t *testing.T) {
 	}
 	if n := len(e.callsFor(hook.EventSessionEnd)); n != 1 {
 		t.Errorf("session_end ran %d times, want once", n)
+	}
+	// Fail closed (D3a invariant 3): the cut `block` hook set the latch, which the
+	// new session shows from its first screen.
+	if got := e.ReadOnly(); got == nil || got.Hook != "cf1" || !strings.HasPrefix(got.Reason, "cancelled") {
+		t.Errorf("ReadOnly() = %+v, want the cut hook cf1", got)
+	}
+	for _, id := range []string{oldID, e.sessionID()} {
+		if l := e.sessionLinesOfType(t, id, "read_only"); len(l) != 1 {
+			t.Errorf("session %s read_only lines = %v, want one", id, l)
+		}
 	}
 }
 

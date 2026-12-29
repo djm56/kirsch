@@ -549,6 +549,10 @@ type fakeEndApp struct {
 	waitHookFn func(bound time.Duration) bool
 	// undoRunning is what UndoRunning reports: an /undo restore in progress.
 	undoRunning bool
+	// refused and endBlock are what Refused and EndBlockFailure report; nil for
+	// neither latch nor failure.
+	refused  *app.RefusedError
+	endBlock *app.EndBlockError
 	// undoReadAfterEnd is set when UndoRunning was called after BeginEnd, which is
 	// what makes its answer final (BeginEnd seals /undo).
 	undoReadAfterEnd bool
@@ -580,6 +584,12 @@ func (f *fakeEndApp) addCaptured(line string) {
 	f.captured = append(f.captured, line)
 	f.mu.Unlock()
 }
+
+// Refused and EndBlockFailure report the fake's latch and session_end failure. They
+// record no call, so the call order the tests pin is unchanged.
+func (f *fakeEndApp) Refused() *app.RefusedError { return f.refused }
+
+func (f *fakeEndApp) EndBlockFailure() *app.EndBlockError { return f.endBlock }
 
 func (f *fakeEndApp) RootContext() context.Context { return f.ctx }
 func (f *fakeEndApp) BeginEnd()                    { f.rec("BeginEnd") }

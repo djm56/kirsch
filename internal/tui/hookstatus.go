@@ -7,14 +7,17 @@ package tui
 // And what m85-d6 adds: the event.ReadOnly arm (one notice per transcript) and the
 // read-only status segment, computed from App state on every render (D7).
 //
-// What is not here: the `refused` quit reason (m85-d6 build B). The
-// event.ContextAdded arm and /hooks are in hooksview.go (m85-d5).
+// And the end of /new (build B): the `refused` quit reason, and the
+// NewSessionDoneMsg handler, which shows the hook messages /new produced after the
+// reset and quits when the app refused the new session. The event.ContextAdded arm
+// and /hooks are in hooksview.go (m85-d5).
 //
 // With no hook configured the app sends no event.Activity or event.ReadOnly and
 // Model.ReadOnlyState is nil, so none of this runs and the screen is the one it was
 // before hooks existed.
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"strings"
@@ -25,20 +28,25 @@ import (
 	"github.com/djm56/kirsch/internal/event"
 )
 
-// The reasons Model.QuitReason reports. They are the session_end reasons a quit
-// that the TUI itself chose maps to; cmd/kirsch decides the others (signal,
-// interrupt, error) from how p.Run ended. M85-d6 adds `refused`.
+// The reasons Model.QuitReason reports. The first two are the session_end reasons a
+// quit that the TUI itself chose maps to; cmd/kirsch decides the others (signal,
+// interrupt, error) from how p.Run ended. QuitRefused is not a session_end reason:
+// no session_end runs for a refused session.
 const (
 	// QuitExit is /quit and /exit.
 	QuitExit = "exit"
 	// QuitCancel is the double Ctrl+C force quit.
 	QuitCancel = "cancel"
+	// QuitRefused is the quit after /new when the app refused the new session
+	// because a `block` session_start hook failed (D7). cmd/kirsch does not depend
+	// on it: it reads the app's own latch.
+	QuitRefused = "refused"
 )
 
-// QuitReason returns why the TUI asked the program to quit: QuitExit or QuitCancel,
-// or "" when it did not. An empty reason on a model that p.Run returned normally
-// means something outside the TUI ended the program (a SIGTERM, which Bubble Tea
-// turns into a QuitMsg). Read it from the model p.Run returns.
+// QuitReason returns why the TUI asked the program to quit: QuitExit, QuitCancel or
+// QuitRefused, or "" when it did not. An empty reason on a model that p.Run
+// returned normally means something outside the TUI ended the program (a SIGTERM,
+// which Bubble Tea turns into a QuitMsg). Read it from the model p.Run returns.
 func (m Model) QuitReason() string { return m.quitReason }
 
 // quitWith records reason and returns the model with tea.Quit. The reason is set
@@ -161,6 +169,77 @@ func (m Model) applyReadOnly(r ReadOnlyMsg) (tea.Model, tea.Cmd) {
 	m.readOnlyNoticeShown = true
 	m.relayout(m.layout())
 	return m, nil
+}
+
+// sessionRefusal is what the app's refusal error implements. internal/tui cannot
+// import internal/app, so the handler finds the error with errors.As against this
+// interface and not against the app's sentinel (D7).
+type sessionRefusal interface{ SessionRefused() bool }
+
+// applyNewSessionDone handles the end of /new (D3, D7). In every branch busy and
+// the pending flag are cleared first, and the hook messages /new produced
+// (msg.Msgs) are applied through the same case arms as when they come from the
+// app's outbox, in the order produced, so a card stays a card and the read-only
+// notice still appears once per transcript.
+//
+//   - The app refused the new session (the error implements SessionRefused): a
+//     session exists and the app has refused it, so the process must end. Msgs are
+//     applied, then the error text is the last notice, then the program quits with
+//     QuitRefused. busy is not left set and the user is not given a prompt to type
+//     into: the app would refuse it anyway.
+//   - Any other error: no new session was started, so the transcript and counters
+//     still describe the live one and are kept; the failure notice, then Msgs.
+//   - Success: reset, then Msgs, then the read-only notice from state if none of
+//     them showed one (D7, Read-only visible from state).
+func (m Model) applyNewSessionDone(msg NewSessionDoneMsg) (tea.Model, tea.Cmd) {
+	m.newSessionPending = false
+	m.busy = Busy{}
+	var refusal sessionRefusal
+	switch {
+	case msg.Err != nil && errors.As(msg.Err, &refusal) && refusal.SessionRefused():
+		m = m.applyNewSessionMsgs(msg.Msgs)
+		m.notice(SanitizeSingleLine(msg.Err.Error()))
+		m.relayout(m.layout())
+		return m.quitWith(QuitRefused)
+	case msg.Err != nil:
+		m.notice("new session failed: " + SanitizeSingleLine(msg.Err.Error()))
+		m = m.applyNewSessionMsgs(msg.Msgs)
+	default:
+		m.resetForNewSession()
+		m = m.applyNewSessionMsgs(msg.Msgs)
+		// The app's latch, not a message, is what the user must see: when no buffered
+		// message showed the notice (a message the app never sent, or one that landed in
+		// the old transcript before the reset), show it from state.
+		if !m.readOnlyNoticeShown && m.ReadOnlyState != nil {
+			if hook, ev, reason, ok := m.ReadOnlyState(); ok {
+				m.notice(readOnlyNoticeText(hook, ev, reason))
+				m.readOnlyNoticeShown = true
+			}
+		}
+	}
+	m.relayout(m.layout())
+	return m, nil
+}
+
+// applyNewSessionMsgs passes each hook message /new produced through update, in
+// order. Only the three kinds the host buffers are applied: a notice, the
+// context-added card and the read-only event. Anything else is dropped, so a
+// hand-over cannot carry a message that does something else (a quit, a second
+// NewSessionDoneMsg) into the handler.
+func (m Model) applyNewSessionMsgs(msgs []tea.Msg) Model {
+	for _, sub := range msgs {
+		switch sub.(type) {
+		case NoticeMsg, ContextAddedMsg, ReadOnlyMsg:
+		default:
+			continue
+		}
+		if next, _ := m.update(sub); next != nil {
+			if nm, ok := next.(Model); ok {
+				m = nm
+			}
+		}
+	}
+	return m
 }
 
 // hookStatus returns the status segment for the running hook, or "" when none is

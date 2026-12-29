@@ -973,6 +973,11 @@ type App struct {
 	// has stopped and before installSession. Tests use it to hold NewSession
 	// at that point so Close provably runs first; production leaves it nil.
 	beforeInstallHook func()
+	// beforeSubmitLockHook, when set, is called by Submit after its first refused
+	// check and before it takes opMu. Tests use it to set the refused latch in that
+	// window, which is how a /new that finishes between the two refuses a prompt
+	// that already passed the first check; production leaves it nil.
+	beforeSubmitLockHook func()
 	// pending is the session NewSession has created but not yet installed
 	// because it is still waiting for the old turn to stop. It lives on the
 	// App, not in NewSession's locals, so Close can find and abandon it.
@@ -1873,14 +1878,21 @@ func (a *App) discardFailedCreate(layout *session.Layout, origin *sessionOrigin)
 // the parked session and NewSession returns errAppClosing, installing nothing.
 //
 // With hooks configured it also, in this order (milestone 8.5, D3): refuses with
-// errAppClosing, before creating anything, once a quit has begun; opens the
-// message window, so what hooks say while it runs reaches the TUI with
-// TakeNewSessionMessages, after the TUI's reset; after the old turn has stopped,
-// ends the old session's tool-side hooks (bounded) and fires its session_end with
-// reason `new`; returns errAppClosing, installing nothing, if a quit arrived
-// meanwhile; gives the new session its own hook record once it is installed; and
-// fires its session_start hooks (resumed false), whose context replaces the old
-// session's and whose deny entries add to the process's.
+// errAppClosing, before creating anything, once a quit has begun, and with the
+// *RefusedError once the refused-session latch is set (no hook runs and no file is
+// made either way); opens the message window, so what hooks say while it runs
+// reaches the TUI with TakeNewSessionMessages, after the TUI's reset; after the old
+// turn has stopped, ends the old session's tool-side hooks (bounded) and fires its
+// session_end with reason `new`; returns errAppClosing, installing nothing, if a
+// quit arrived meanwhile; gives the new session its own hook record once it is
+// installed, with a `read_only` line and the read-only notice when the read-only
+// latch is set; and fires its session_start hooks (resumed false), whose context
+// replaces the old session's and whose deny entries add to the process's. If a
+// `block` session_start hook fails and no quit has begun, the app refuses the new
+// session by itself: NewSession returns the *RefusedError (errors.Is
+// ErrSessionRefused) and from then on Submit, RunTurn, ManualCompact and every tool
+// call are refused (D7). The new session is installed by then, so the returned
+// error is not "nothing changed": the caller is to end the process.
 //
 // The advisory lock is not released; this process keeps holding it.
 // NewSession holds opMu throughout, so Submit and ManualCompact cannot start
@@ -1957,10 +1969,10 @@ func (a *App) NewSession(getenv func(string) string) error {
 	// Step 6: the new session gets its own hook record and its session_start hooks
 	// run, under newCtx and with resumed false, before anything else runs in it. The
 	// context and deny entries they return replace the old session's context and add
-	// to its deny entries. M85-d6 writes the read_only line here when the latch is
-	// set and refuses the session when a `block` hook fails; until then every failure
-	// is one warning line. A quit that cancelled the hooks gives errAppClosing and the
-	// quit goes on as a quit (D3, H36).
+	// to its deny entries. When the read-only latch is set a `read_only` line goes
+	// into the new file first; a `block` hook that fails refuses the session
+	// (*RefusedError), a `warn` one is one warning line. A quit that cancelled the
+	// hooks gives errAppClosing and the quit goes on as a quit (D3, H36).
 	if err := a.hooks.adoptNewSession(sessionID, store); err != nil {
 		return err
 	}
@@ -3127,6 +3139,9 @@ func (a *App) Submit(userText string, getenv func(string) string) {
 		a.sendRefusedTurn(r)
 		return
 	}
+	if h := a.beforeSubmitLockHook; h != nil {
+		h()
+	}
 	// opMu is held until RunTurn has registered its goroutine with inFlight,
 	// so NewSession cannot Wait between the two. TryLock keeps a caller on the
 	// Bubble Tea goroutine from freezing behind a NewSession that is waiting
@@ -3147,6 +3162,13 @@ func (a *App) Submit(userText string, getenv func(string) string) {
 		return
 	}
 	defer a.opMu.Unlock()
+	// The check above ran before the lock, and a /new that held opMu until just now
+	// may have set the refused latch in between: check again, under the lock, so a
+	// prompt that raced a refusal cannot reach the refused session (D7).
+	if r := a.Refused(); r != nil {
+		a.sendRefusedTurn(r)
+		return
+	}
 	// Every message Submit sends from here on is fenced to this generation.
 	// NewSession holds opMu across its bump, so it cannot change under us.
 	gen := a.currentGen()

@@ -23,11 +23,14 @@ package app
 // and toolExecutor.Invoke are here too, and EndSession reads it. Every failure
 // still shows one warning line whatever on_error says (D7).
 //
-// What is not here, and which deliverable adds it:
-//   - what /new does with the latches (the straggler wait's fail-closed rule, the
-//     read-only line in the new session's file, the refused-session latch being
-//     set by a `block` session_start): m85-d6 build B. This file has the methods
-//     it calls (enterReadOnly, setRefused).
+// And what /new does with the latches (build B): beginNew refuses at once when the
+// refused latch is set; endOldSession puts the process in read-only state for a
+// `block` failure of the old session's session_end; adoptNewSession writes the
+// `read_only` line and buffers the notice in the new session when the latch is
+// set, and refuses the new session (setRefused, RefusedError) when a `block`
+// session_start hook fails while no quit has begun (D3, D7). A `block` failure of
+// the exit's session_end is kept for the caller (EndBlockFailure), which in the TUI
+// ends the process with exit 1 (D7, H10).
 
 import (
 	"context"
@@ -124,8 +127,8 @@ const (
 	// the config layer's own cap (H15), applied again here so the record does not
 	// depend on it.
 	maxRecordNameBytes = 64
-	// maxWarningStderrBytes is how much of a failed hook's first stderr line goes
-	// in the warning line (D7).
+	// maxWarningStderrBytes is how many bytes of a failed hook's first stderr line,
+	// after its control characters are quoted, go in the warning line (D7, H16).
 	maxWarningStderrBytes = 120
 	// maxRecordStderrBytes is how much of it goes in the hook_ran error text before
 	// the store cleans and cuts the whole text (D9).
@@ -487,8 +490,9 @@ func (s *hookSession) unadmit() {
 
 // writeReadOnly posts one read_only line to the session's store whatever the
 // session's state, as write does for a session-event run: it is called by end, after
-// the seal and inside end's record unit, and by /new (build B) for the session being
-// replaced or installed, so the seal cannot be what stops it.
+// the seal and inside end's record unit, and by /new (showReadOnlyInNew for the
+// session being installed, enterReadOnly for the one being replaced), so the seal
+// cannot be what stops it.
 func (s *hookSession) writeReadOnly(r hookRecord, reason string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -550,11 +554,14 @@ type hookHost struct {
 	latchMu sync.Mutex
 	closing bool
 	// readOnly is the read-only latch (D7): the first `block` failure of a tool-side
-	// hook (or of a /new's session_end, build B) wins by compare-and-swap, and it is
-	// never cleared, so it lasts until the process ends (H9). refused is the
-	// sessionRefused latch: set once, never cleared. Both are read without a lock.
+	// hook (or of a /new's session_end) wins by compare-and-swap, and it is never
+	// cleared, so it lasts until the process ends (H9). refused is the sessionRefused
+	// latch: set once, never cleared. Both are read without a lock. endBlock is the
+	// first `block` failure of the exit's session_end, kept for EndBlockFailure: at
+	// exit there is nothing left to restrict, so it is only reported (D7, H10).
 	readOnly atomic.Pointer[ReadOnlyInfo]
 	refused  atomic.Pointer[RefusedError]
+	endBlock atomic.Pointer[EndBlockError]
 
 	// mu guards live, the record-unit count, the warning collector and the /new
 	// message buffer. It is never held together with a hookSession's mutex: no code
@@ -874,6 +881,20 @@ func (e *RefusedError) Is(target error) bool { return target == ErrSessionRefuse
 // refusal with errors.As against an interface that has this one method.
 func (e *RefusedError) SessionRefused() bool { return true }
 
+// EndBlockError says a `block` hook failed on the exit's session_end (D7, H10). At
+// exit there is nothing left to restrict, so no state is entered; the failure is
+// reported, and in the TUI `run` returns it so the process exits 1.
+type EndBlockError struct {
+	// Hook is the hook's name and Reason why it failed.
+	Hook   string
+	Reason string
+}
+
+// Error is the line main prints after `kirsch: `.
+func (e *EndBlockError) Error() string {
+	return fmt.Sprintf("session_end hook %q failed and its on_error is \"block\": %s", e.Hook, e.Reason)
+}
+
 // readOnlyNow returns the read-only latch, nil when it is not set or the host is
 // nil. The value is shared and must not be changed.
 func (h *hookHost) readOnlyNow() *ReadOnlyInfo {
@@ -917,11 +938,22 @@ func readOnlyInfoFor(hc config.HookConfig, reason string) *ReadOnlyInfo {
 	return &ReadOnlyInfo{Hook: hc.Name, Event: hc.Event, Reason: quoteUnprintable(reason)}
 }
 
+// quitBegun reports whether a quit has begun: BeginEnd has set closing, or the root
+// context is done. The second matters because a caller can end the root before
+// EndSession's own BeginEnd runs (the headless driver's SIGINT fallback cancels the
+// root first, so a hook it kills fails as `cancelled` while closing is still clear);
+// a hook cut by that is a hook cut by a quit and sets no latch (D3 exit order
+// step 2).
+func (h *hookHost) quitBegun() bool {
+	return h.isClosing() || h.app.rootCtx.Err() != nil
+}
+
 // blocksToolEvent reports whether a failure of hc puts the session in read-only
 // state (D7): hc has on_error = "block", its event is a tool-side one
-// (patch_applied, command_finished), and no quit has begun, since a hook cut off by
-// a quit sets no latch (D3 exit order step 2). A `block` session_start stops the
-// start instead, and a `block` session_end restricts nothing at exit (H10).
+// (patch_applied, command_finished), and no quit has begun (quitBegun), since a hook
+// cut off by a quit sets no latch (D3 exit order step 2). A `block` session_start
+// stops the start instead, and a `block` session_end restricts nothing at exit
+// (H10); on /new it sets the latch through blocksOnNew.
 func (h *hookHost) blocksToolEvent(hc config.HookConfig) bool {
 	if hc.OnError != config.HookOnErrorBlock {
 		return false
@@ -929,7 +961,15 @@ func (h *hookHost) blocksToolEvent(hc config.HookConfig) bool {
 	if hc.Event != hook.EventPatchApplied && hc.Event != hook.EventCommandFinished {
 		return false
 	}
-	return !h.isClosing()
+	return !h.quitBegun()
+}
+
+// blocksOnNew reports whether a failure of the old session's session_end, fired by
+// /new, puts the process in read-only state: hc has on_error = "block" and no quit
+// has begun, because the process goes on after a /new and a quit that cut the hook
+// short leaves nothing to restrict (D3 /new step 5, D7, H38).
+func (h *hookHost) blocksOnNew(hc config.HookConfig) bool {
+	return hc.OnError == config.HookOnErrorBlock && !h.quitBegun()
 }
 
 // announceReadOnly tells the frontend the process is read-only: event.ReadOnly
@@ -946,7 +986,7 @@ func (h *hookHost) announceReadOnly(sess *hookSession, info *ReadOnlyInfo) {
 
 // enterReadOnly sets the read-only latch for a failure of hc that has no hook_ran
 // line of its own to write beside it: a hook cut at the seal (end), or a `session_end`
-// that fails during /new (build B). If no earlier failure has set it (compare-and-
+// that fails during /new (latchOnNewFailures). If no earlier failure has set it (compare-and-
 // swap, the first wins; a later one is only logged) it writes one `read_only` line
 // to sess's file and announces it. It reports whether this call set the latch. The
 // caller decides that the failure counts; enterReadOnly does not look at closing.
@@ -1113,10 +1153,11 @@ func (h *hookHost) activity(label string, active bool) {
 }
 
 // beginNew is NewSession's step 1 for the host (D3, /new): under latchMu, refuse
-// with errAppClosing when a quit has begun or newCtx is done, so no hook runs, no
-// session file is created and no latch is set; otherwise open the message window.
-// M85-d6 adds the refused-session check here. It is safe on a nil host and then
-// does nothing.
+// with errAppClosing when a quit has begun or newCtx is done, and with the
+// *RefusedError when the refused-session latch is set (a second /new after a
+// refusal: no session_end or session_start fires again), so in either case no hook
+// runs, no session file is created and no latch is set; otherwise open the message
+// window. It is safe on a nil host and then does nothing.
 func (h *hookHost) beginNew() error {
 	if h == nil {
 		return nil
@@ -1125,6 +1166,10 @@ func (h *hookHost) beginNew() error {
 	if h.closing || h.newCtx.Err() != nil {
 		h.latchMu.Unlock()
 		return errAppClosing
+	}
+	if r := h.refused.Load(); r != nil {
+		h.latchMu.Unlock()
+		return r
 	}
 	h.latchMu.Unlock()
 	h.mu.Lock()
@@ -1153,9 +1198,12 @@ func (h *hookHost) endNew() {
 // newCtx, to its own file, before installSession resets the counters (5). It
 // returns errAppClosing when a quit arrived, in step 4 or while the session_end
 // hook ran; the old session then has had its one session_end, which is recorded
-// `cancelled` with no warning when the quit cut it short. M85-d6 adds the
-// read-only latch for a `block` failure of a straggler or of this session_end. It
-// is safe on a nil host, and with no old session it does nothing.
+// `cancelled` with no warning when the quit cut it short. A `block` failure of a
+// straggler's hook, a cut one included, sets the read-only latch inside end (D3a);
+// a `block` failure of this session_end sets it here, with its `read_only` line in
+// the old session's file and the notice buffered for the new transcript, unless a
+// quit has begun (blocksOnNew). It is safe on a nil host, and with no old session it
+// does nothing.
 func (h *hookHost) endOldSession(old *hookSession) error {
 	if h == nil || old == nil {
 		return nil
@@ -1168,17 +1216,32 @@ func (h *hookHost) endOldSession(old *hookSession) error {
 		return nil
 	}
 	turns, cost := h.app.sessionEndFacts()
-	h.fireSessionEnd(h.newCtx, old, EndReasonNew, turns, cost)
+	failures := h.fireSessionEnd(h.newCtx, old, EndReasonNew, turns, cost)
+	h.latchOnNewFailures(old, failures)
 	if h.isClosing() {
 		return errAppClosing
 	}
 	return nil
 }
 
+// latchOnNewFailures sets the read-only latch for the first `block` failure among
+// failures, the failures of the old session's session_end that /new fired (D3 step
+// 5, D7). The `read_only` line is one hook record unit (D6): it is counted until it
+// is posted, so a signal exit that waits for hook runs cannot close the store first.
+func (h *hookHost) latchOnNewFailures(old *hookSession, failures []hookFailure) {
+	h.unitBegin()
+	defer h.unitDone()
+	for _, f := range failures {
+		if h.blocksOnNew(f.hook) {
+			h.enterReadOnly(old, f.hook, f.reason)
+		}
+	}
+}
+
 // newSession makes the hookSession for a session whose store is rec. admitted is
-// true for a session that is not held back by a failed session_start hook: every
-// caller passes true today, because m85-d6 is the step that decides it, when a
-// `block` hook fails.
+// true for a session that is not held back by a failed session_start hook; a
+// session starts admitted, and adoptNewSession and RunSessionStart call unadmit on
+// it when a `block` session_start hook fails.
 func (h *hookHost) newSession(id string, gen uint64, rec hookRecorder, admitted bool) *hookSession {
 	ctx, cancel := context.WithCancel(h.hookCtx)
 	return &hookSession{
@@ -1196,11 +1259,24 @@ func (h *hookHost) newSession(id string, gen uint64, rec hookRecorder, admitted 
 // adoptNewSession makes a new hookSession for the session installSession just
 // installed, sets it live, and fires its session_start hooks under newCtx with
 // resumed false (D3, /new step 6). The context they return replaces the old
-// session's, and their deny entries are added to the process's. M85-d6 writes the
-// read_only line into its file when the latch is set and, for a `block` failure,
-// leaves it unadmitted; until then it is admitted at once. It returns errAppClosing
-// when a quit began while the hooks ran, so the quit goes on as a quit (D3, H36); a
-// hook failure is only a warning line. It is safe on a nil host.
+// session's, and their deny entries are added to the process's.
+//
+// Before any hook runs, when the read-only latch is set (by a straggler, by the old
+// session's session_end or by any earlier failure) it makes the state visible in
+// the new session: one `read_only` line naming the latch's hook, event and reason in
+// the new session's file, and the read-only notice, passed to notify, which buffers
+// it for the TUI to show after its reset (D7, Read-only visible from state).
+//
+// The outcome is one of three. Every hook passed, or only `warn` ones failed: the
+// session stays admitted and nil is returned. A quit has begun (closing set, whether
+// a quit cancelled the hooks or the failure landed after it began): no latch is set,
+// whatever on_error says, and errAppClosing is returned so the quit goes on as a
+// quit (D3, H36); the session is left unadmitted when a `block` hook failed or went
+// unrun, so it gets no session_end (H37). Otherwise a `block` hook failed and no quit
+// has begun: the session is left unadmitted, the refused-session latch is set and
+// the *RefusedError is returned (D7); setRefused reads closing under latchMu, so a
+// quit that begins in between wins and gives errAppClosing instead. It is safe on a
+// nil host.
 func (h *hookHost) adoptNewSession(id string, rec hookRecorder) error {
 	if h == nil {
 		return nil
@@ -1209,11 +1285,39 @@ func (h *hookHost) adoptNewSession(id string, rec hookRecorder) error {
 	h.mu.Lock()
 	h.live = sess
 	h.mu.Unlock()
-	h.fireSessionStart(h.newCtx, sess, false)
+	h.showReadOnlyInNew(sess)
+	failures := h.fireSessionStart(h.newCtx, sess, false)
+	blocked := firstBlock(failures)
+	if blocked != nil {
+		sess.unadmit()
+	}
 	if h.isClosing() {
 		return errAppClosing
 	}
-	return nil
+	if blocked == nil {
+		return nil
+	}
+	r, set := h.setRefused(blocked.hook.Name, hook.EventSessionStart, blocked.reason)
+	if !set {
+		return errAppClosing // a quit began between the check above and the latch
+	}
+	return r
+}
+
+// showReadOnlyInNew carries a set read-only latch into the new session sess (D7,
+// /new step 6): a `read_only` line in its file and the notice through notify. It
+// does nothing when the latch is not set. The line is one hook record unit (D6, unit
+// (d)), counted until it is posted. It runs once the new session is installed, so
+// the line follows installSession as the plan says.
+func (h *hookHost) showReadOnlyInNew(sess *hookSession) {
+	info := h.readOnlyNow()
+	if info == nil {
+		return
+	}
+	h.unitBegin()
+	defer h.unitDone()
+	sess.writeReadOnly(hookRecord{name: boundText(info.Hook, maxRecordNameBytes), event: info.Event}, info.Reason)
+	h.announceReadOnly(sess, info)
 }
 
 // identity returns the host name and the account name for the payload's common
@@ -1303,6 +1407,14 @@ func (h *hookHost) runEventRead(ctx context.Context, sess *hookSession, run *hoo
 		}
 		if f := h.runOne(ctx, sess, run, hc, body, encErr, read); f != nil {
 			failures = append(failures, *f)
+			// A `block` session_start hook that fails stops the start, so the hooks after
+			// it are not run: each would be handed a session_start payload for a session
+			// that will not start (m85-d6 review W2; the orchestrator's restrictive
+			// choice, open question H46). None of them has a hook_ran line: they never
+			// ran, and the failed hook's line in the same file is the record of why.
+			if ev == hook.EventSessionStart && hc.OnError == config.HookOnErrorBlock {
+				return failures
+			}
 		}
 	}
 	return failures
@@ -1370,8 +1482,11 @@ func (h *hookHost) runOne(ctx context.Context, sess *hookSession, run *hookRun, 
 	// A tool-side `block` failure sets the read-only latch (D7), unless a quit has
 	// begun: its read_only line is written in the same hold of the session's mutex
 	// as the hook_ran line, so a seal cannot fall between them. A session event
-	// (run nil) never does here: a failed `session_start` stops the start in its
-	// caller, and a `session_end` restricts nothing at exit (H10).
+	// (run nil) sets no latch here: its `block` failure is returned in failures, and
+	// the caller acts on it. A failed `session_start` stops the start (RunSessionStart)
+	// or refuses the /new session (adoptNewSession); a `session_end` at exit restricts
+	// nothing (H10) and is kept for EndBlockFailure, which makes the TUI exit 1; the
+	// one `/new` fires sets the latch through latchOnNewFailures.
 	var latch *ReadOnlyInfo
 	if failed && run != nil && h.blocksToolEvent(hc) {
 		latch = readOnlyInfoFor(hc, reason)
@@ -1409,15 +1524,34 @@ func (h *hookHost) specFor(hc config.HookConfig) hook.Spec {
 }
 
 // warn shows the one warning line of a failed hook (D7): `hook "<name>" (<event>)
-// failed: <reason>`, then `: <first stderr line>` cut at 120 bytes when there is
-// one. Every control character, format character and line separator in it is
-// shown quoted, so no hook text can break the line. It goes through notify.
+// failed: <reason>`, then `: <first stderr line>` when there is one. Every control
+// character, format character and line separator in it is shown quoted, so no hook
+// text can break the line, and the quoted text of the stderr line is at most 120
+// bytes (H16): the cut is made after the quoting, at a character boundary, so a
+// stderr full of escapes cannot grow the line to four times that. It goes through
+// notify.
 func (h *hookHost) warn(sess *hookSession, hc config.HookConfig, reason string, stderr []byte) {
 	line := fmt.Sprintf("hook %q (%s) failed: %s", hc.Name, hc.Event, reason)
-	if first := firstLine(stderr, maxWarningStderrBytes); first != "" {
+	if first := quoteCut(firstLine(stderr, len(stderr)), maxWarningStderrBytes); first != "" {
 		line += ": " + first
 	}
 	h.notify(sess, event.Notice{Text: quoteUnprintable(line)})
+}
+
+// quoteCut returns s with each character that is not printable written as its Go
+// escape (quoteUnprintable), cut to at most limit bytes of that quoted text. The cut
+// falls between characters: it never splits a UTF-8 character and never splits an
+// escape such as \x1b in two.
+func quoteCut(s string, limit int) string {
+	var b strings.Builder
+	for _, r := range s {
+		piece := quoteUnprintable(string(r))
+		if b.Len()+len(piece) > limit {
+			break
+		}
+		b.WriteString(piece)
+	}
+	return b.String()
 }
 
 // hookFailureReason is why a run failed, in the words of D7: `exit status 3`,
@@ -1669,8 +1803,9 @@ func patchFiles(changes []patch.FileChange) []string {
 
 // fireSessionEnd fires the session_end hooks for sess under ctx, to sess's own
 // file. The caller has ended and sealed sess (hookSession.end) and chose ctx:
-// the end context for EndSession, newCtx for /new (D6). It returns the failures
-// for m85-d6's `block` handling.
+// the end context for EndSession, newCtx for /new (D6). It returns the failures,
+// which EndSession keeps for a `block` one (EndBlockFailure) and /new turns into the
+// read-only latch (latchOnNewFailures).
 func (h *hookHost) fireSessionEnd(ctx context.Context, sess *hookSession, reason string, turns int, cost *float64) []hookFailure {
 	if len(h.byEvent[hook.EventSessionEnd]) == 0 {
 		return nil
@@ -1775,8 +1910,10 @@ func (h *hookHost) models() hook.Models {
 // file, and applies what they said (D5, D10): their deny entries go to the policy,
 // and their context replaces the previous run's, labelled with a fresh nonce. It
 // returns the hooks that failed, those whose response was refused and, when the
-// system random source fails, those that supplied context, for m85-d6's `block`
-// handling. With no session_start hook it does nothing.
+// system random source fails, those that supplied context, for the `block`
+// handling of its callers (RunSessionStart, adoptNewSession). A `block` hook that
+// fails ends the run there: the hooks after it do not run and what the earlier ones
+// supplied is not applied (W2). With no session_start hook it does nothing.
 //
 // The whole call is one hook record unit (D6): the failures it adds after the
 // hooks have run, the random-source one, are warned for inside it.
@@ -1792,6 +1929,13 @@ func (h *hookHost) fireSessionStart(ctx context.Context, sess *hookSession, resu
 		Resumed: resumed,
 		Models:  h.models(),
 	}, c.read)
+	if firstBlock(failures) != nil {
+		// A `block` hook failed: the session will not start, and the hooks after it did
+		// not run (runEventRead). What the earlier hooks supplied is not applied: no
+		// model call is made in a session that did not start, and a card saying
+		// context was added would be wrong.
+		return failures
+	}
 	return append(failures, h.applySessionStartContext(sess, c)...)
 }
 
@@ -1923,8 +2067,8 @@ func (h *hookHost) contextBlock() string {
 // `main` prints with exit 1. The program never starts, so no model call is made.
 // The session file made a moment before holds the failed run's hook_ran line, so it
 // is kept as the audit record and index.json is put back by Close (D9, H21). The
-// other hooks of the event have still run: the hooks of one event run in order
-// whatever one of them does.
+// hooks after the failed `block` one do not run, since the session will not start;
+// none of them has a hook_ran line (m85-d6 review W2, open question H46).
 //
 // It returns an error when there is no session to start, and when a `block` hook
 // failed. It does nothing, and returns nil, when no hook is configured, and nothing
@@ -2177,8 +2321,29 @@ func (a *App) EndSession(ctx context.Context, reason string) (warnings []string)
 	endCtx, cancel := context.WithTimeout(ctx, h.endHookBound())
 	defer cancel()
 	turns, cost := a.sessionEndFacts()
-	h.fireSessionEnd(endCtx, live, reason, turns, cost)
+	// A `block` failure restricts nothing at exit (H10); it is kept for the caller,
+	// which in the TUI ends the process with exit 1 (EndBlockFailure). The first one
+	// wins. A failure cut short by a signal is kept too: the caller gives the signal's
+	// status precedence.
+	if f := firstBlock(h.fireSessionEnd(endCtx, live, reason, turns, cost)); f != nil {
+		h.endBlock.CompareAndSwap(nil, &EndBlockError{Hook: f.hook.Name, Reason: quoteUnprintable(f.reason)})
+	}
 	return nil // the deferred collector sets the result
+}
+
+// EndBlockFailure returns the first `block` failure of the session_end hooks the
+// exit's EndSession ran, or nil when none failed, none ran, or no hook is
+// configured. It returns a typed pointer, so a caller tests it for nil before it
+// returns it as an error. In the TUI `run` reads it after EndSession and returns it,
+// so the process exits 1 with the hook named (D7, H10); the failure's warning line
+// has been shown as for any hook. It does not cover the session_end that /new fires,
+// whose `block` failure sets the read-only latch instead. `kirsch run` does not read
+// it: its exit 4 for the same failure is wired by m85-d9.
+func (a *App) EndBlockFailure() *EndBlockError {
+	if a.hooks == nil {
+		return nil
+	}
+	return a.hooks.endBlock.Load()
 }
 
 // EndBound is the longest EndSession can take once it holds opMu:
@@ -2205,12 +2370,15 @@ func (a *App) EndBound() time.Duration {
 //   - a tool's skip records after BeginEnd (fireTool), from its check of closing to
 //     the last skip line, and its hand-over to the hook run;
 //   - a session's end (hookSession.end), from entry through the cut and the seal's
-//     `cancelled: session ended` lines to the last warning.
+//     `cancelled: session ended` lines to the last warning;
+//   - a `read_only` line written by /new, for the new session (showReadOnlyInNew)
+//     or for the old one (latchOnNewFailures).
 //
 // Not counted: a registered tool call that has not yet reached its fire site (a
 // command still in its group-kill grace). Its hook, if it starts after the store
 // is closed, finds its line dropped; waiting for the call would hold a quit for up
-// to 2.5 s. M85-d6's `read_only` line of /new is a unit of its own, added there.
+// to 2.5 s. The `read_only` lines /new writes (showReadOnlyInNew,
+// latchOnNewFailures) are units of their own.
 //
 // Callers pass hookKillGrace after they have cancelled the contexts. It returns
 // true at once when no hook is configured.

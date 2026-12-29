@@ -335,6 +335,13 @@ type Model struct {
 	// dropped message cannot hide it. Nil means no hook is configured and the state
 	// is never read-only.
 	ReadOnlyState func() (hook, event, reason string, ok bool)
+	// TakeNewSessionMsgs returns the hook messages the last /new produced and clears
+	// them (milestone 8.5, D3, What the user sees after /new). The /new command's
+	// tea.Cmd calls it right after NewSession returns, on the same goroutine, and
+	// returns what it got in NewSessionDoneMsg.Msgs, so the messages are shown after
+	// the reset and not wiped by it. Nil means no hook is configured: Msgs is then
+	// always nil and /new reads as it did before hooks existed.
+	TakeNewSessionMsgs func() []tea.Msg
 
 	projectTypes []string
 	toolCards    map[int64]ItemID // app-side tool id → transcript card
