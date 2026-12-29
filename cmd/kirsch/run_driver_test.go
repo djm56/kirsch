@@ -1,0 +1,683 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/djm56/kirsch/internal/event"
+	"github.com/djm56/kirsch/internal/jsonfe"
+)
+
+// goroutineID returns the id of the calling goroutine, read from its stack
+// header ("goroutine 18 [running]:"). Tests use it to show which goroutine made
+// each App call; nothing outside tests does.
+func goroutineID() uint64 {
+	buf := make([]byte, 64)
+	buf = buf[:runtime.Stack(buf, false)]
+	f := strings.Fields(string(buf))
+	id, _ := strconv.ParseUint(f[1], 10, 64)
+	return id
+}
+
+// spyApp is a headlessApp that records each call, in order, with the goroutine
+// that made it, and stands in for the app's outbox by passing events straight to
+// the observer. onSubmit plays the model: it sends the events a turn would.
+type spyApp struct {
+	obs *observer
+
+	mu    sync.Mutex
+	calls []string
+	gids  map[string]uint64 // call name to the goroutine of its last call
+
+	onSubmit       func(s *spyApp)
+	submitGate     chan struct{} // when set, Submit waits for it to close
+	submitEntered  chan struct{} // when set, Submit closes it on entry
+	waitTurns      func(call int, ctx context.Context) error
+	waitTurnsCalls int
+	waitEntered    chan struct{} // when set, WaitTurns closes it on its first call
+	acquireErr     error
+	closeFEErr     error
+	setHeadlessErr error
+}
+
+func newSpy(obs *observer) *spyApp {
+	return &spyApp{obs: obs, gids: map[string]uint64{}}
+}
+
+// rec records one call.
+func (s *spyApp) rec(name string) {
+	s.mu.Lock()
+	s.calls = append(s.calls, name)
+	s.gids[name] = goroutineID()
+	s.mu.Unlock()
+}
+
+// Calls returns a copy of the call log.
+func (s *spyApp) Calls() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.calls)
+}
+
+func (s *spyApp) gid(name string) uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.gids[name]
+}
+
+func (s *spyApp) SetHeadless(fe event.HeadlessFrontend) error {
+	s.rec("SetHeadless")
+	return s.setHeadlessErr
+}
+func (s *spyApp) SetSessionID(string) { s.rec("SetSessionID") }
+func (s *spyApp) SetVersion(string)   { s.rec("SetVersion") }
+func (s *spyApp) AcquireLock() error  { s.rec("AcquireLock"); return s.acquireErr }
+func (s *spyApp) StartNewSession() error {
+	s.rec("StartNewSession")
+	return nil
+}
+func (s *spyApp) StartSession(func(string) string) { s.rec("StartSession") }
+func (s *spyApp) Submit(text string, _ func(string) string) {
+	s.rec("Submit")
+	if s.submitEntered != nil {
+		close(s.submitEntered)
+	}
+	if s.submitGate != nil {
+		<-s.submitGate
+	}
+	if s.onSubmit != nil {
+		s.onSubmit(s)
+	}
+}
+func (s *spyApp) CancelTurn() { s.rec("CancelTurn") }
+func (s *spyApp) WaitTurns(ctx context.Context) error {
+	s.rec("WaitTurns")
+	s.mu.Lock()
+	s.waitTurnsCalls++
+	n := s.waitTurnsCalls
+	s.mu.Unlock()
+	if n == 1 && s.waitEntered != nil {
+		close(s.waitEntered)
+	}
+	if s.waitTurns != nil {
+		return s.waitTurns(n, ctx)
+	}
+	return nil
+}
+
+// SendEvent records the event by its line type and hands it to the observer, as
+// the outbox would.
+func (s *spyApp) SendEvent(msg any) error {
+	name := "SendEvent:?"
+	switch msg.(type) {
+	case event.SessionStarted:
+		name = "SendEvent:session_started"
+	case event.SessionEnded:
+		name = "SendEvent:session_ended"
+	case barrierMsg:
+		name = "SendEvent:barrier"
+	}
+	s.rec(name)
+	s.obs.Send(msg)
+	return nil
+}
+
+func (s *spyApp) CloseFrontend(context.Context) error {
+	s.rec("CloseFrontend")
+	return errors.Join(s.obs.Close(), s.closeFEErr)
+}
+func (s *spyApp) Close() { s.rec("Close") }
+
+// harness is one drive run with a real jsonfe frontend writing to out.
+type harness struct {
+	spy  *spyApp
+	obs  *observer
+	out  *syncBuf
+	sink *reportSink
+	cfg  driveConfig
+	sigs chan os.Signal
+}
+
+// syncBuf is a bytes.Buffer safe for the jsonfe writer goroutine and the test.
+type syncBuf struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (b *syncBuf) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.b.Write(p)
+}
+
+func (b *syncBuf) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.b.String()
+}
+
+func newHarness(t *testing.T, capUSD float64) *harness {
+	t.Helper()
+	h := &harness{out: &syncBuf{}, sigs: make(chan os.Signal, 4)}
+	fe := jsonfe.New(io.MultiWriter(h.out, h.sinkWriter()))
+	h.obs = newObserver(fe, capUSD, nil)
+	h.spy = newSpy(h.obs)
+	h.cfg = driveConfig{
+		App:       h.spy,
+		Obs:       h.obs,
+		Failed:    fe.Failed(),
+		Sigs:      h.sigs,
+		Task:      "do it",
+		Getenv:    func(string) string { return "" },
+		Version:   "1.2.3",
+		SessionID: "sess",
+		Endpoint:  "ep",
+		Model:     "m",
+		CapUSD:    capUSD,
+		Stderr:    io.Discard,
+		// Short bounds keep the fallback tests quick.
+		WaitBound:        50 * time.Millisecond,
+		CloseBound:       time.Second,
+		NormalCloseBound: time.Second,
+	}
+	return h
+}
+
+// sinkWriter creates the report sink the harness tees the stream into.
+func (h *harness) sinkWriter() io.Writer {
+	h.sink = &reportSink{}
+	return h.sink
+}
+
+// run calls drive and fails the test if it does not return within 10s.
+func (h *harness) run(t *testing.T) driveResult {
+	t.Helper()
+	done := make(chan driveResult, 1)
+	go func() { done <- drive(h.cfg) }()
+	select {
+	case r := <-done:
+		return r
+	case <-time.After(10 * time.Second):
+		t.Fatalf("drive did not return; calls so far: %v", h.spy.Calls())
+		return driveResult{}
+	}
+}
+
+// lines parses the stream into its lines' type and data.
+func (h *harness) lines(t *testing.T) []struct {
+	Type string
+	Data map[string]any
+} {
+	t.Helper()
+	var out []struct {
+		Type string
+		Data map[string]any
+	}
+	for _, l := range strings.Split(strings.TrimSpace(h.out.String()), "\n") {
+		if l == "" {
+			continue
+		}
+		var v struct {
+			Type string         `json:"type"`
+			Data map[string]any `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(l), &v); err != nil {
+			t.Fatalf("bad line %q: %v", l, err)
+		}
+		out = append(out, struct {
+			Type string
+			Data map[string]any
+		}{v.Type, v.Data})
+	}
+	return out
+}
+
+// TestDriveCallOrder pins the order the design fixes: SetHeadless before the
+// lock and the session start, session_started before Submit, then WaitTurns,
+// session_ended, CloseFrontend, App.Close. The barrier is the driver's own event
+// between WaitTurns and session_ended. It fails if SetHeadless moves after
+// AcquireLock (the lock warnings would be dropped) or Close comes before
+// CloseFrontend (queued events would be discarded).
+func TestDriveCallOrder(t *testing.T) {
+	h := newHarness(t, 0)
+	h.spy.onSubmit = func(s *spyApp) { s.obs.Send(event.TurnComplete{}) }
+	res := h.run(t)
+	want := []string{
+		"SetHeadless", "SetSessionID", "SetVersion", "SendEvent:session_started",
+		"AcquireLock", "StartNewSession", "StartSession",
+		"Submit", "WaitTurns", "SendEvent:barrier",
+		"SendEvent:session_ended", "CloseFrontend", "Close",
+	}
+	if got := h.spy.Calls(); !slices.Equal(got, want) {
+		t.Errorf("calls:\n got %v\nwant %v", got, want)
+	}
+	if res.Code != exitDone || res.Status != statusDone {
+		t.Errorf("result = %+v, want done", res)
+	}
+	ls := h.lines(t)
+	if len(ls) < 2 || ls[0].Type != "session_started" || ls[len(ls)-1].Type != "session_ended" {
+		t.Fatalf("stream = %+v, want session_started first and session_ended last", ls)
+	}
+	if s := ls[len(ls)-1].Data["status"]; s != "done" {
+		t.Errorf("session_ended status = %v, want done", s)
+	}
+}
+
+// TestDriveExitCodes runs the driver against a model that ends each way and
+// checks the exit code, the Status in session_ended (read off the observed
+// events by the barrier, before the lines are all written) and the Turns count.
+func TestDriveExitCodes(t *testing.T) {
+	approval := func(s *spyApp) {
+		s.obs.Send(event.ApprovalRequested{ID: 7, Description: "run ls"})
+		s.obs.Decide(event.ApprovalRequested{ID: 7})
+		s.obs.Send(event.TurnComplete{})
+	}
+	cases := []struct {
+		name       string
+		capUSD     float64
+		submit     func(*spyApp)
+		wantCode   int
+		wantStatus string
+		wantTurns  float64
+	}{
+		{"done", 0, func(s *spyApp) { s.obs.Send(event.TurnComplete{}) }, 0, "done", 1},
+		{"max turns", 0, func(s *spyApp) {
+			s.obs.Send(event.TurnError{Kind: "max_turns_exceeded", Message: "x"})
+		}, 2, "max_turns", 1},
+		{"budget refused", 5, func(s *spyApp) {
+			s.obs.Send(event.Notice{Text: "budget cap reached — $5.00 spent of $5.00; this turn could cost up to $1.00"})
+			s.obs.Send(event.TurnComplete{})
+		}, 3, "budget", 0},
+		{"budget overrun", 1, func(s *spyApp) {
+			s.obs.Send(event.SessionUsage{CostUSD: 1.5, CostState: "per_token"})
+			s.obs.Send(event.TurnComplete{})
+		}, 3, "budget", 1},
+		{"denied", 0, approval, 4, "denied", 1},
+		{"provider in turn", 0, func(s *spyApp) {
+			s.obs.Send(event.TurnError{Kind: "turn_error", Message: "boom"})
+		}, 5, "provider_error", 1},
+		{"provider no key", 0, func(s *spyApp) {
+			s.obs.Send(event.TurnError{Kind: "auth", Message: "no key"})
+		}, 5, "provider_error", 0},
+		{"other failure", 0, func(s *spyApp) {
+			s.obs.Send(event.TurnError{Kind: "session_store", Message: "x"})
+		}, 1, "error", 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, tc.capUSD)
+			h.spy.onSubmit = tc.submit
+			res := h.run(t)
+			if res.Code != tc.wantCode || res.Status != tc.wantStatus {
+				t.Errorf("result = %+v, want code %d status %s", res, tc.wantCode, tc.wantStatus)
+			}
+			ls := h.lines(t)
+			end := ls[len(ls)-1]
+			if end.Type != "session_ended" || end.Data["status"] != tc.wantStatus || end.Data["turns"] != tc.wantTurns {
+				t.Errorf("session_ended = %+v, want status %s turns %v", end, tc.wantStatus, tc.wantTurns)
+			}
+		})
+	}
+}
+
+// TestDriveDeniedCountMatchesDeniedLines runs three approvals through the real
+// jsonfe and checks that the observer's count equals the number of approval_denied
+// lines in the stream, which is how exit 4 is defined (design 3.2).
+func TestDriveDeniedCountMatchesDeniedLines(t *testing.T) {
+	h := newHarness(t, 0)
+	h.spy.onSubmit = func(s *spyApp) {
+		for id := int64(1); id <= 3; id++ {
+			s.obs.Send(event.ApprovalRequested{ID: id})
+			s.obs.Decide(event.ApprovalRequested{ID: id})
+		}
+		// An orphan: Send never saw ID 99, so jsonfe writes no line and it is not counted.
+		s.obs.Decide(event.ApprovalRequested{ID: 99})
+		s.obs.Send(event.TurnComplete{})
+	}
+	res := h.run(t)
+	n := 0
+	for _, l := range h.lines(t) {
+		if l.Type == "approval_denied" {
+			n++
+		}
+	}
+	if n != 3 || h.obs.Outcome().Denied != 3 || res.Code != exitDenied {
+		t.Errorf("lines %d, counted %d, code %d; want 3, 3, 4", n, h.obs.Outcome().Denied, res.Code)
+	}
+}
+
+// TestDriveFinalReportIsLastTextEvent sends two text blocks with a tool event
+// between them and checks that the report is the text of the last text line, the
+// whole closing block, and that it matches the last text line of the stream.
+func TestDriveFinalReportIsLastTextEvent(t *testing.T) {
+	h := newHarness(t, 0)
+	h.spy.onSubmit = func(s *spyApp) {
+		s.obs.Send(event.AssistantTextDelta{BlockID: 1, Delta: "looking "})
+		s.obs.Send(event.AssistantTextDelta{BlockID: 1, Delta: "around"})
+		s.obs.Send(event.ToolStarted{ID: 1, Name: "read_file"})
+		s.obs.Send(event.AssistantTextDelta{BlockID: 2, Delta: "The final "})
+		s.obs.Send(event.AssistantTextDelta{BlockID: 2, Delta: "report."})
+		s.obs.Send(event.TurnComplete{})
+	}
+	h.run(t)
+	if got := h.sink.Report(); got != "The final report." {
+		t.Errorf("report = %q, want the last text block", got)
+	}
+	var last string
+	for _, l := range h.lines(t) {
+		if l.Type == "text" {
+			last = l.Data["text"].(string)
+		}
+	}
+	if last != "The final report." {
+		t.Errorf("last text line = %q", last)
+	}
+}
+
+// TestDriveStartFailure: a session that cannot start submits nothing, still ends
+// the stream and closes in order, and exits 1.
+func TestDriveStartFailure(t *testing.T) {
+	h := newHarness(t, 0)
+	h.spy.acquireErr = errors.New("lock broke")
+	res := h.run(t)
+	want := []string{
+		"SetHeadless", "SetSessionID", "SetVersion", "SendEvent:session_started",
+		"AcquireLock", "SendEvent:session_ended", "CloseFrontend", "Close",
+	}
+	if got := h.spy.Calls(); !slices.Equal(got, want) {
+		t.Errorf("calls:\n got %v\nwant %v", got, want)
+	}
+	if res.Code != exitFailure {
+		t.Errorf("code = %d, want 1", res.Code)
+	}
+}
+
+// TestDriveSetHeadlessFailure: a refused frontend closes the App and exits 1
+// without starting a session.
+func TestDriveSetHeadlessFailure(t *testing.T) {
+	h := newHarness(t, 0)
+	h.spy.setHeadlessErr = errors.New("already connected")
+	res := h.run(t)
+	if got := h.spy.Calls(); !slices.Equal(got, []string{"SetHeadless", "Close"}) || res.Code != exitFailure {
+		t.Errorf("calls %v, code %d", got, res.Code)
+	}
+}
+
+// TestDriveCloseErrorIsNeverExitZero: lost lines on a run that was otherwise
+// done must not exit 0 (design open question 7); a more specific code is kept.
+func TestDriveCloseErrorIsNeverExitZero(t *testing.T) {
+	h := newHarness(t, 0)
+	h.spy.closeFEErr = errors.New("events dropped: 2 items")
+	h.spy.onSubmit = func(s *spyApp) { s.obs.Send(event.TurnComplete{}) }
+	if res := h.run(t); res.Code != exitFailure {
+		t.Errorf("done with a close error: code = %d, want 1", res.Code)
+	}
+
+	h = newHarness(t, 0)
+	h.spy.closeFEErr = errors.New("events dropped: 2 items")
+	h.spy.onSubmit = func(s *spyApp) { s.obs.Send(event.TurnError{Kind: "max_turns_exceeded"}) }
+	if res := h.run(t); res.Code != exitMaxTurns {
+		t.Errorf("max turns with a close error: code = %d, want 2", res.Code)
+	}
+}
+
+// TestDriveInterruptRunsOnSubmitGoroutineAfterSubmit sends SIGINT while Submit is
+// still running. Nothing of the shutdown may run until Submit has returned, and
+// then every call of it, WaitTurns included, runs on the goroutine that called
+// Submit and never on the signal watcher (A4; WaitTurns must not overlap
+// Submit). Run under -race. It fails if the watcher calls CancelTurn or any
+// other App method itself.
+func TestDriveInterruptRunsOnSubmitGoroutineAfterSubmit(t *testing.T) {
+	h := newHarness(t, 0)
+	h.spy.submitGate = make(chan struct{})
+	h.spy.submitEntered = make(chan struct{})
+	done := make(chan driveResult, 1)
+	go func() { done <- drive(h.cfg) }()
+
+	<-h.spy.submitEntered
+	h.sigs <- syscall.SIGINT
+	// Give the watcher time to act on the signal. A watcher that called the App
+	// would show up here; the test can only miss a bug this way, never fail wrongly.
+	time.Sleep(100 * time.Millisecond)
+	for _, c := range h.spy.Calls() {
+		if c == "CancelTurn" || c == "WaitTurns" || c == "SendEvent:session_ended" || c == "CloseFrontend" || c == "Close" {
+			t.Fatalf("%s ran while Submit was still running: %v", c, h.spy.Calls())
+		}
+	}
+	close(h.spy.submitGate)
+
+	var res driveResult
+	select {
+	case res = <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("drive did not return: %v", h.spy.Calls())
+	}
+	want := []string{"CancelTurn", "WaitTurns", "SendEvent:session_ended", "CloseFrontend", "Close"}
+	calls := h.spy.Calls()
+	i := slices.Index(calls, "Submit")
+	if i < 0 || !slices.Equal(calls[i+1:], want) {
+		t.Fatalf("calls after Submit = %v, want %v", calls[i+1:], want)
+	}
+	submitG := h.spy.gid("Submit")
+	for _, name := range want {
+		if g := h.spy.gid(name); g != submitG {
+			t.Errorf("%s ran on goroutine %d, Submit on %d", name, g, submitG)
+		}
+	}
+	if res.Code != exitInterrupted || res.Status != statusInterrupted {
+		t.Errorf("result = %+v, want 130 interrupted", res)
+	}
+}
+
+// TestDriveInterruptWhileWaiting is the usual case: Submit has returned and the
+// driver is in its WaitTurns when SIGINT arrives. The sequence is CancelTurn,
+// a second, bounded WaitTurns, session_ended, CloseFrontend, Close, with no barrier
+// and no wait for the turn, and the exit is 130 whatever CloseFrontend returns.
+func TestDriveInterruptWhileWaiting(t *testing.T) {
+	h := newHarness(t, 0)
+	h.spy.waitEntered = make(chan struct{})
+	h.spy.waitTurns = func(call int, ctx context.Context) error {
+		if call == 1 {
+			<-ctx.Done() // the turn is still running
+			return ctx.Err()
+		}
+		return nil // CancelTurn ended it
+	}
+	h.spy.closeFEErr = errors.New("events dropped: 1 items") // the normal SIGINT outcome
+	done := make(chan driveResult, 1)
+	go func() { done <- drive(h.cfg) }()
+	<-h.spy.waitEntered
+	h.sigs <- syscall.SIGINT
+
+	res := <-done
+	calls := h.spy.Calls()
+	i := slices.Index(calls, "Submit")
+	want := []string{"WaitTurns", "CancelTurn", "WaitTurns", "SendEvent:session_ended", "CloseFrontend", "Close"}
+	if !slices.Equal(calls[i+1:], want) {
+		t.Errorf("calls after Submit = %v, want %v", calls[i+1:], want)
+	}
+	if res.Code != exitInterrupted {
+		t.Errorf("code = %d, want 130", res.Code)
+	}
+	ls := h.lines(t)
+	if end := ls[len(ls)-1]; end.Type != "session_ended" || end.Data["status"] != "interrupted" {
+		t.Errorf("last line = %+v, want session_ended interrupted", end)
+	}
+}
+
+// TestDriveSignalExitCodes: SIGTERM and SIGHUP are handled like SIGINT, with the
+// shell's 128+n codes.
+func TestDriveSignalExitCodes(t *testing.T) {
+	for _, tc := range []struct {
+		sig  os.Signal
+		want int
+	}{{syscall.SIGINT, 130}, {syscall.SIGTERM, 143}, {syscall.SIGHUP, 129}} {
+		h := newHarness(t, 0)
+		h.spy.waitEntered = make(chan struct{})
+		h.spy.waitTurns = func(call int, ctx context.Context) error {
+			if call == 1 {
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			return nil
+		}
+		done := make(chan driveResult, 1)
+		go func() { done <- drive(h.cfg) }()
+		<-h.spy.waitEntered
+		h.sigs <- tc.sig
+		if res := <-done; res.Code != tc.want {
+			t.Errorf("%v: code = %d, want %d", tc.sig, res.Code, tc.want)
+		}
+	}
+}
+
+// TestDriveFallbackWhenWaitBoundRunsOut: after the first signal the turn does not
+// end inside WaitBound. The driver then cancels the root (App.Close, the only
+// route) before EndSession and session_ended, and the final App.Close is not a
+// second call. It fails if the fallback is missing (Close would come last) or if
+// it runs twice.
+func TestDriveFallbackWhenWaitBoundRunsOut(t *testing.T) {
+	h := newHarness(t, 0)
+	var reasons []string
+	h.cfg.EndSession = func(ctx context.Context, reason string) {
+		reasons = append(reasons, reason)
+		h.spy.rec("EndSession")
+	}
+	h.spy.waitEntered = make(chan struct{})
+	h.spy.waitTurns = func(call int, ctx context.Context) error {
+		<-ctx.Done() // never ends in time, both waits
+		return ctx.Err()
+	}
+	done := make(chan driveResult, 1)
+	go func() { done <- drive(h.cfg) }()
+	<-h.spy.waitEntered
+	h.sigs <- syscall.SIGINT
+	res := <-done
+
+	calls := h.spy.Calls()
+	i := slices.Index(calls, "Submit")
+	want := []string{"WaitTurns", "CancelTurn", "WaitTurns", "Close", "EndSession", "SendEvent:session_ended", "CloseFrontend"}
+	if !slices.Equal(calls[i+1:], want) {
+		t.Errorf("calls after Submit = %v, want %v", calls[i+1:], want)
+	}
+	if res.Code != exitInterrupted {
+		t.Errorf("code = %d, want 130", res.Code)
+	}
+	if !slices.Equal(reasons, []string{"cancel"}) {
+		t.Errorf("EndSession reasons = %v, want [cancel]", reasons)
+	}
+}
+
+// TestDriveSecondSignalHurries: a second signal cancels the contexts the driver
+// made, so a long WaitBound does not hold the exit, and the fallback runs.
+func TestDriveSecondSignalHurries(t *testing.T) {
+	h := newHarness(t, 0)
+	h.cfg.WaitBound = time.Minute
+	h.spy.waitEntered = make(chan struct{})
+	h.spy.waitTurns = func(call int, ctx context.Context) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	done := make(chan driveResult, 1)
+	go func() { done <- drive(h.cfg) }()
+	<-h.spy.waitEntered
+	h.sigs <- syscall.SIGINT
+	// Wait until the driver is in the bounded wait after CancelTurn.
+	deadline := time.After(5 * time.Second)
+	for !slices.Contains(h.spy.Calls(), "CancelTurn") {
+		select {
+		case <-deadline:
+			t.Fatal("driver never reached CancelTurn")
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	h.sigs <- syscall.SIGINT
+	select {
+	case res := <-done:
+		if res.Code != exitInterrupted {
+			t.Errorf("code = %d, want 130", res.Code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a second signal did not end the bounded wait")
+	}
+	if n := countOf(h.spy.Calls(), "Close"); n != 1 {
+		t.Errorf("Close called %d times, want 1", n)
+	}
+}
+
+// TestDriveEndSessionSeam: the hooks lane's insertion point is called with
+// reason "exit" at a normal end, after the barrier and before session_ended, and
+// is skipped when nil (every other test).
+func TestDriveEndSessionSeam(t *testing.T) {
+	h := newHarness(t, 0)
+	h.spy.onSubmit = func(s *spyApp) { s.obs.Send(event.TurnError{Kind: "turn_error"}) }
+	var reasons []string
+	h.cfg.EndSession = func(_ context.Context, reason string) {
+		reasons = append(reasons, reason)
+		h.spy.rec("EndSession")
+	}
+	h.run(t)
+	calls := h.spy.Calls()
+	if !slices.Equal(reasons, []string{"error"}) {
+		t.Errorf("reasons = %v, want [error] for a provider failure", reasons)
+	}
+	i, j := slices.Index(calls, "EndSession"), slices.Index(calls, "SendEvent:session_ended")
+	if i < 0 || j != i+1 || calls[i-1] != "SendEvent:barrier" {
+		t.Errorf("EndSession is not between the barrier and session_ended: %v", calls)
+	}
+}
+
+// TestDriveOutputFailure: when the output stream fails the driver ends the run
+// and exits 1, and a signal on top of it still wins with 130.
+func TestDriveOutputFailure(t *testing.T) {
+	h := newHarness(t, 0)
+	failed := make(chan struct{})
+	close(failed)
+	h.cfg.Failed = failed
+	h.spy.waitTurns = func(call int, ctx context.Context) error {
+		if call == 1 {
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		return nil
+	}
+	if res := h.run(t); res.Code != exitFailure {
+		t.Errorf("output failure: code = %d, want 1", res.Code)
+	}
+
+	h = newHarness(t, 0)
+	h.cfg.Failed = failed
+	h.sigs <- syscall.SIGINT
+	h.spy.waitTurns = func(call int, ctx context.Context) error {
+		if call == 1 {
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		return nil
+	}
+	if res := h.run(t); res.Code != exitInterrupted {
+		t.Errorf("output failure and SIGINT: code = %d, want 130", res.Code)
+	}
+}
+
+func countOf(s []string, v string) int {
+	n := 0
+	for _, x := range s {
+		if x == v {
+			n++
+		}
+	}
+	return n
+}

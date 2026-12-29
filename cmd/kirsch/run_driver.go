@@ -1,0 +1,384 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"os"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/djm56/kirsch/internal/event"
+)
+
+// headlessApp is the part of *app.App the headless driver calls. It is an
+// interface so a test can spy on the order and the goroutine of the calls; the
+// real App satisfies it unchanged.
+type headlessApp interface {
+	SetHeadless(fe event.HeadlessFrontend) error
+	SetSessionID(id string)
+	SetVersion(v string)
+	AcquireLock() error
+	StartNewSession() error
+	StartSession(getenv func(string) string)
+	Submit(userText string, getenv func(string) string)
+	CancelTurn()
+	WaitTurns(ctx context.Context) error
+	SendEvent(msg any) error
+	CloseFrontend(ctx context.Context) error
+	Close()
+}
+
+// The defaults of driveConfig's bounds. interruptWaitBound is Lane A's suggested
+// 2s, used for WaitTurns and for CloseFrontend after a signal. normalCloseBound
+// bounds the drain at a normal end, where a slow but live consumer may still be
+// reading the last lines; it equals jsonfe's write timeout, the longest the
+// frontend lets one line wait before it latches a failure.
+//
+// The two bounds of design 2.5 ("Two points, two bounds"), for a first signal:
+//
+//   - CloseFrontend returns at most CloseBound (2s) plus jsonfe's close limit
+//     (15s) after it is called, or CloseBound plus jsonfe's close timeout (5s)
+//     against a consumer that has stopped reading. That point is the end of the
+//     close of the output stream.
+//   - The process exits (130, 129 or 143) after App.Close, whose wait for
+//     in-flight work adds its own 2s: at most 2s + 15s + 2s = 19s, or
+//     2s + 5s + 2s = 9s against a stopped consumer, counted from the end of the
+//     WaitTurns bound. That point is the end of the process.
+//
+// A second signal cancels every context the driver made, so only jsonfe's own
+// close limit and App.Close's 2s remain.
+const (
+	interruptWaitBound = 2 * time.Second
+	normalCloseBound   = 30 * time.Second
+)
+
+// driveConfig is everything drive needs, so a test can supply fakes for all of it.
+type driveConfig struct {
+	// App is what drive calls; Obs is the frontend it connects (the observer
+	// around the real one).
+	App headlessApp
+	Obs *observer
+	// Failed closes when the output stream has failed (jsonfe's Failed); nil for
+	// none. Sigs delivers the signals to handle.
+	Failed <-chan struct{}
+	Sigs   <-chan os.Signal
+
+	// Task is the prompt to submit. Getenv is the environment lookup Submit and
+	// StartSession use.
+	Task   string
+	Getenv func(string) string
+
+	// Version, SessionID, Endpoint and Model fill session_started. CapUSD is the
+	// session cost cap in force, 0 for none.
+	Version, SessionID, Endpoint, Model string
+	CapUSD                              float64
+
+	// Announce, when not nil, runs once the session is initialised and before
+	// Submit: start-up notices go to the frontend there, after session_started.
+	Announce func()
+
+	// EndSession is the insertion point for the hooks lane's session_end
+	// (milestone-8.5-hooks.md D13, request A4). It is nil today and skipped. When
+	// m85-d9 sets it, drive calls it with reason "exit", "cancel" or "error"
+	// after the turns have ended and before SendEvent(session_ended), on the
+	// goroutine that called Submit, on every path including the fallback, and
+	// waits for it to return. Its context is not cancelled by the first signal and
+	// is cancelled by a second.
+	EndSession func(ctx context.Context, reason string)
+
+	// WaitBound and CloseBound bound WaitTurns and CloseFrontend after a signal,
+	// and NormalCloseBound bounds CloseFrontend at a normal end. Zero means the
+	// defaults above.
+	WaitBound, CloseBound, NormalCloseBound time.Duration
+
+	// Stderr gets the driver's own diagnostics.
+	Stderr io.Writer
+}
+
+// driveResult is how a run ended: the process exit code and the matching
+// session_ended status.
+type driveResult struct {
+	Code   int
+	Status string
+}
+
+// signalExitCode is 128 plus the signal number, the shell's convention, which for
+// SIGINT is the milestone's 130. SIGTERM and SIGHUP are handled like SIGINT (the
+// more restrictive reading: a process stopped by the system gets the same
+// orderly end and a non-zero code, not a bare kill) and exit 143 and 129. Any
+// other signal that reaches the channel is treated as an interrupt.
+func signalExitCode(s os.Signal) int32 {
+	switch s {
+	case syscall.SIGTERM:
+		return exitSIGTERM
+	case syscall.SIGHUP:
+		return exitSIGHUP
+	default:
+		return exitInterrupted
+	}
+}
+
+// drive runs one headless session from SetHeadless to App.Close and returns how
+// it ended. The call order is the one the design fixes (m8-d1 design 2.4 and
+// 2.5): SetHeadless before AcquireLock and the session start, then
+// session_started, Submit, WaitTurns, session_ended, CloseFrontend, App.Close.
+//
+// Every App call that follows Submit, WaitTurns included, is made on the
+// goroutine that called drive, which is the one that called Submit, never on the
+// signal watcher: WaitTurns must not overlap Submit, and A4 says the handler only
+// signals. The watcher records a signal or an output failure and cancels a
+// context; it calls nothing of the App.
+//
+// A normal end: WaitTurns, a barrier event (below), EndSession, session_ended,
+// CloseFrontend, App.Close.
+//
+// On the first signal, or when the output stream fails, the same goroutine runs
+// CancelTurn, WaitTurns bounded by WaitBound, EndSession, session_ended,
+// CloseFrontend bounded by CloseBound, App.Close. CancelTurn comes first because
+// cancelling the root first would make the outbox discard the final events. The
+// fallback is the root cancel: when that WaitTurns bound runs out, or the
+// hurry context is already cancelled by a second signal, drive cancels the root
+// before EndSession and carries on in the same order, accepting that queued
+// lines are then discarded and reported by CloseFrontend. The only exported route
+// to the App's root cancel today is App.Close (which also closes the session
+// store and releases the lock), so the fallback calls it, once: m85-d9 adds a
+// cancel-only call and should switch to it before it sets EndSession, so the
+// hook can still write its record.
+//
+// Exit codes, first match: a signal (130, 143 or 129), an output failure (1),
+// then the run's own result (exitCodeFor), where a clean run whose CloseFrontend
+// reported lost or unfinished lines is 1, never 0.
+//
+// Each shutdown step gets a context of its own (WaitTurns, EndSession,
+// CloseFrontend), made when the step starts and never reused. CloseFrontend runs
+// WaitTurns and then the drain wait on the one context it is given (m8-d1 review
+// 4b, S3: step 3 shares ctx with step 1), so handing it a context that WaitTurns
+// had already spent would start its drain with nothing left.
+func drive(c driveConfig) driveResult {
+	if c.WaitBound <= 0 {
+		c.WaitBound = interruptWaitBound
+	}
+	if c.CloseBound <= 0 {
+		c.CloseBound = interruptWaitBound
+	}
+	if c.NormalCloseBound <= 0 {
+		c.NormalCloseBound = normalCloseBound
+	}
+	// App.Close is not safe to call twice for its own sake and the fallback calls
+	// it early, so every call goes through one Once.
+	closeApp := sync.OnceFunc(c.App.Close)
+
+	if err := c.App.SetHeadless(c.Obs); err != nil {
+		closeApp()
+		_, _ = fmt.Fprintf(c.Stderr, "kirsch run: %v\n", err)
+		return driveResult{exitFailure, statusError}
+	}
+
+	// stopCtx ends on the first signal or an output failure; hurryCtx on a second
+	// signal. Neither is the App's root context, which the driver never cancels
+	// before the fallback.
+	stopCtx, stop := context.WithCancel(context.Background())
+	defer stop()
+	hurryCtx, hurry := context.WithCancel(context.Background())
+	defer hurry()
+	var sigCode atomic.Int32
+	var outFailed atomic.Bool
+	watchDone := make(chan struct{})
+	defer close(watchDone)
+	go func() {
+		failed := c.Failed
+		signals := 0
+		for {
+			select {
+			case s := <-c.Sigs:
+				signals++
+				sigCode.CompareAndSwap(0, signalExitCode(s))
+				stop()
+				if signals > 1 {
+					hurry()
+				}
+			case <-failed:
+				outFailed.Store(true)
+				stop()
+				failed = nil // a closed channel would fire forever
+			case <-watchDone:
+				return
+			}
+		}
+	}()
+
+	// Session start. SetHeadless came first so the lock warnings AcquireLock and
+	// the session start send are not dropped, and session_started is queued before
+	// them so it opens the stream.
+	c.App.SetSessionID(c.SessionID)
+	c.App.SetVersion(c.Version)
+	c.sendEvent(event.SessionStarted{SessionID: c.SessionID, Endpoint: c.Endpoint, Model: c.Model, Version: c.Version})
+	startErr := c.startSession()
+	if startErr != nil {
+		_, _ = fmt.Fprintf(c.Stderr, "kirsch run: %v\n", startErr)
+	}
+
+	submitted := false
+	if startErr == nil && stopCtx.Err() == nil {
+		c.App.Submit(c.Task, c.Getenv)
+		submitted = true
+	}
+
+	// Wait for the turn. stopCtx ends the wait on a signal, and the interrupted
+	// path below takes over. WaitTurns runs here, after Submit has returned.
+	if submitted && stopCtx.Err() == nil && c.App.WaitTurns(stopCtx) == nil && stopCtx.Err() == nil {
+		// Every turn's final event is in the outbox, not yet delivered. The barrier
+		// is queued behind them; when the observer sees it they have all been
+		// observed, so session_ended's status can be read off the outcome.
+		if c.App.SendEvent(barrierMsg{}) == nil {
+			select {
+			case <-c.Obs.barrier:
+			case <-stopCtx.Done():
+			}
+		}
+	}
+
+	var closeErr error
+	var result driveResult
+	if stopCtx.Err() != nil {
+		result = c.endInterrupted(hurryCtx, closeApp, &closeErr, sigCode.Load() != 0, submitted)
+	} else {
+		result = c.endNormally(hurryCtx, closeApp, &closeErr, startErr, submitted)
+	}
+
+	// Exit-code precedence (S9): a signal, then an output failure, then the run.
+	switch {
+	case sigCode.Load() != 0:
+		result.Code = int(sigCode.Load())
+	case outFailed.Load() || chanClosed(c.Failed):
+		result.Code = exitFailure
+	case result.Code == exitDone && closeErr != nil:
+		// The stream lost lines or the close did not finish: not a clean run.
+		result.Code = exitFailure
+	}
+	result.Status = statusFor(result.Code)
+	if sigCode.Load() == 0 && closeErr != nil {
+		_, _ = fmt.Fprintf(c.Stderr, "kirsch run: closing the output: %v\n", closeErr)
+	}
+	return result
+}
+
+// endNormally is the end of a run nobody interrupted: EndSession, session_ended,
+// CloseFrontend, App.Close, in that order. startErr and submitted say how far
+// the run got; a session that did not start, or a barrier that never came, is a
+// failure whatever the observer saw.
+func (c driveConfig) endNormally(hurryCtx context.Context, closeApp func(), closeErr *error, startErr error, submitted bool) driveResult {
+	out := c.Obs.Outcome()
+	code := exitCodeFor(out, c.CapUSD)
+	if startErr != nil {
+		code = exitFailure
+	}
+	reason := "exit"
+	if code == exitProvider || code == exitFailure {
+		reason = "error"
+	}
+	c.endSession(hurryCtx, reason)
+	turns := 0
+	if submitted {
+		turns = out.turnsRan()
+	}
+	c.sendEvent(event.SessionEnded{Status: statusFor(code), Turns: turns})
+
+	// A context of its own for CloseFrontend (see drive).
+	ctx, cancel := context.WithTimeout(hurryCtx, c.NormalCloseBound)
+	*closeErr = c.App.CloseFrontend(ctx)
+	cancel()
+	closeApp()
+
+	// The code from what the observer saw by the end, which includes every event
+	// the drain delivered after session_ended was queued.
+	final := exitCodeFor(c.Obs.Outcome(), c.CapUSD)
+	if startErr != nil {
+		final = exitFailure
+	}
+	return driveResult{Code: final}
+}
+
+// endInterrupted is the end of a run a signal or an output failure cut short:
+// CancelTurn, a bounded WaitTurns, EndSession, session_ended, a bounded
+// CloseFrontend, App.Close. Its result is overwritten by drive's precedence
+// switch; only the status written to session_ended is chosen here: "interrupted"
+// when signalled is true, "error" for an output failure.
+func (c driveConfig) endInterrupted(hurryCtx context.Context, closeApp func(), closeErr *error, signalled, submitted bool) driveResult {
+	c.App.CancelTurn()
+
+	waitCtx, cancelWait := context.WithTimeout(hurryCtx, c.WaitBound)
+	waitErr := c.App.WaitTurns(waitCtx)
+	cancelWait()
+	if waitErr != nil {
+		// Fallback: the turn did not end in its bound, or a second signal came.
+		// Cancel the root (App.Close, see drive) so the turn is cut off, then go on
+		// in the same order.
+		closeApp()
+	}
+
+	reason, status, code := "cancel", statusInterrupted, exitInterrupted
+	if !signalled {
+		reason, status, code = "error", statusError, exitFailure
+	}
+	c.endSession(hurryCtx, reason)
+	turns := 0
+	if submitted {
+		turns = c.Obs.Outcome().turnsRan()
+	}
+	c.sendEvent(event.SessionEnded{Status: status, Turns: turns})
+
+	// A context of its own for CloseFrontend (see drive).
+	closeCtx, cancelClose := context.WithTimeout(hurryCtx, c.CloseBound)
+	*closeErr = c.App.CloseFrontend(closeCtx)
+	cancelClose()
+	closeApp()
+	return driveResult{Code: code, Status: status}
+}
+
+// startSession acquires the workspace lock, starts a fresh session (a headless
+// run never resumes one: the more restrictive reading, a run starts from nothing
+// but its task), assembles the session prompt and runs Announce.
+func (c driveConfig) startSession() error {
+	if err := c.App.AcquireLock(); err != nil {
+		return err
+	}
+	if err := c.App.StartNewSession(); err != nil {
+		return err
+	}
+	c.App.StartSession(c.Getenv)
+	if c.Announce != nil {
+		c.Announce()
+	}
+	return nil
+}
+
+// endSession calls the EndSession seam when it is set, and does nothing when it
+// is not. See driveConfig.EndSession.
+func (c driveConfig) endSession(ctx context.Context, reason string) {
+	if c.EndSession != nil {
+		c.EndSession(ctx, reason)
+	}
+}
+
+// sendEvent queues an event the driver owns. A refusal is reported on stderr and
+// otherwise ignored: the run's exit code does not depend on a driver line, and
+// CloseFrontend reports what the stream lost.
+func (c driveConfig) sendEvent(msg any) {
+	if err := c.App.SendEvent(msg); err != nil {
+		_, _ = fmt.Fprintf(c.Stderr, "kirsch run: %T not sent: %v\n", msg, err)
+	}
+}
+
+// chanClosed reports whether ch is closed. A nil channel is not.
+func chanClosed(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
