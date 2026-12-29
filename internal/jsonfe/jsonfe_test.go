@@ -259,6 +259,22 @@ func TestContextAddedWritesNoLines(t *testing.T) {
 	}
 }
 
+// TestReadOnlyLineCarriesSourceAndEvent: the read_only line of m85-d6 holds the
+// hook's name as source and the event it was handling, beside active and reason
+// (D12). This is the golden for that line.
+func TestReadOnlyLineCarriesSourceAndEvent(t *testing.T) {
+	w := &testWriter{}
+	f := New(w)
+	f.Send(event.ReadOnly{Active: true, Reason: "exit status 3", Source: "gate", Event: "patch_applied"})
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	want := `{"type":"read_only","seq":1,"data":{"active":true,"reason":"exit status 3","source":"gate","event":"patch_applied"}}` + "\n"
+	if got := w.out.String(); got != want {
+		t.Errorf("got  %s\nwant %s", got, want)
+	}
+}
+
 // ---- text ------------------------------------------------------------------
 
 // TestTextCoalescing: deltas of two blocks and then Close give two text lines,

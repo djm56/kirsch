@@ -84,6 +84,33 @@ func TestHooksCommandWiredOnlyWithHooks(t *testing.T) {
 	}
 }
 
+// TestReadOnlyStateWiredFromApp: entry point wireCallbacks. With a hook configured
+// Model.ReadOnlyState is set and reports no latch on a fresh App; with none it stays
+// nil, so the screen is the one it was before hooks existed.
+func TestReadOnlyStateWiredFromApp(t *testing.T) {
+	log := telemetry.Disabled()
+
+	none := hooksWiringApp(t, false)
+	m := tui.New(tui.Options{Version: "0.1.0-test", Caps: tui.Caps{Colour: false, Unicode: true}})
+	wireCallbacks(&m, none, log)
+	if m.ReadOnlyState != nil {
+		t.Error("Model.ReadOnlyState is set with no hook configured")
+	}
+
+	with := hooksWiringApp(t, true)
+	m = tui.New(tui.Options{Version: "0.1.0-test", Caps: tui.Caps{Colour: false, Unicode: true}})
+	wireCallbacks(&m, with, log)
+	if m.ReadOnlyState == nil {
+		t.Fatal("Model.ReadOnlyState is nil with a hook configured")
+	}
+	if _, _, _, ok := m.ReadOnlyState(); ok {
+		t.Error("a fresh App reports the read-only latch")
+	}
+	if with.ReadOnly() != nil {
+		t.Error("App.ReadOnly() is set on a fresh App")
+	}
+}
+
 // projectOnlyHooksApp builds an App whose only hook configuration is a project
 // file holding body, loaded the way run loads it: through config.Load, so the
 // project layer is untrusted and applies to nothing.

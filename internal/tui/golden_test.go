@@ -422,6 +422,19 @@ func scenarios() []scenario {
 			m.openHooksView()
 		}},
 
+		// Screen 17c (m85-d6): a `block` hook failed after a patch, so the process is
+		// read-only. The notice is the one event.ReadOnly leaves and the status row
+		// carries the read-only segment the App's state gives.
+		{Screen: "17c", Unicode: true, Build: func(m *Model) {
+			m.tr.Append(Item{Kind: KindUser, Text: &TextBlock{
+				Lines: []string{"Fix the Divide validation"},
+			}})
+			m.ReadOnlyState = func() (string, string, string, bool) {
+				return "gate", "patch_applied", "exit status 3", true
+			}
+			m.notice(readOnlyNoticeText("gate", "patch_applied", "exit status 3"))
+		}},
+
 		{Screen: "12", Unicode: true, Build: func(m *Model) {
 			m.status = Status{Endpoint: "opencode", Model: "unknown-model", Family: "unknown"}
 			m.onboarding = &OnboardingState{

@@ -55,6 +55,9 @@ const outputReserve = 4096
 // " · offline" after those, and is never dropped: it stays on every rung, the
 // family-only and bare-spinner ones included, because a bar that stopped saying
 // the run is offline would hide a mode the operator chose for a safety reason.
+// While Model.ReadOnlyState reports the read-only latch of a failed `block` hook
+// (m85-d6), " · read-only" follows " · offline" the same way and is never dropped,
+// for the same reason: a bar that stopped saying changes are refused would hide it.
 //
 // While a hook runs (m85-d4), `hook "NAME": Ns left` follows the state on every rung
 // that has a state, and is gone when the hook ends; with no hook running the row is
@@ -215,6 +218,12 @@ func (m Model) statusRow(lay Layout) string {
 	offWord := ""
 	if m.status.Offline {
 		offWord = dot + "offline"
+	}
+	// The read-only state of a failed `block` hook follows "offline" the same way
+	// (m85-d6, D7): a persistent condition on every rung, computed from App state on
+	// every render, so nothing that happens to the transcript can hide it.
+	if ro := m.readOnlySegment(); ro != "" {
+		offWord += dot + ro
 	}
 	withOff := func(s string) string { return s + offWord }
 

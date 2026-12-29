@@ -472,10 +472,43 @@ func run(args []string, stdout, stderr io.Writer) error {
 	announceAgentWarnings(a, log, agentWarnings)
 
 	// The session_start hooks ran in startupPostAttach above, under the same signal
-	// wrapper as the exit (startSessionHooks); m85-d6 makes a `block` failure there
-	// return before p.Run.
+	// wrapper as the exit (startSessionHooks); a `block` failure there returned its
+	// error before p.Run (D7), so the program never started.
 	finalModel, runErr := p.Run()
 	return endTUI(a, finalModel, runErr, stderr, notifyExitSignals)
+}
+
+// readOnlyState adapts the app's read-only latch to the getter the TUI reads on
+// every render: the hook, event and reason, and whether the latch is set. get is
+// App.ReadOnly; it is a parameter so a test can pin that each field reaches the
+// place the TUI reads it from, and that a nil latch reads as not set.
+func readOnlyState(get func() *app.ReadOnlyInfo) func() (hook, event, reason string, ok bool) {
+	return func() (hook, event, reason string, ok bool) {
+		info := get()
+		if info == nil {
+			return "", "", "", false
+		}
+		return info.Hook, info.Event, info.Reason, true
+	}
+}
+
+// newSessionMsgs adapts App.TakeNewSessionMessages to the getter the TUI's /new
+// command calls right after NewSession returns. The values the host buffers are
+// already the TUI's message types (a notice, the context-added card, the read-only
+// event, which are aliases of the event types), so this only changes the slice's
+// element type. It returns nil, not an empty slice, when there is nothing.
+func newSessionMsgs(take func() []any) func() []tea.Msg {
+	return func() []tea.Msg {
+		got := take()
+		if len(got) == 0 {
+			return nil
+		}
+		out := make([]tea.Msg, len(got))
+		for i, g := range got {
+			out[i] = g
+		}
+		return out
+	}
 }
 
 // undoExitNotice is the line a quit prints, in the `kirsch: <line>` style, when an
@@ -494,7 +527,16 @@ type endApp interface {
 	RootContext() context.Context
 	BeginWarningCapture()
 	CapturedWarnings() []string
+	// UndeliveredNewLines are the /new's warning lines from before the capture began,
+	// which the capture does not hold; read after BeginWarningCapture.
+	UndeliveredNewLines() []string
 	BeginEnd()
+	// Refused is the app's refused-session latch, read after BeginEnd, when it can no
+	// longer change; EndBlockFailure is the first `block` failure of the session_end
+	// EndSession ran. Both are typed pointers: test them for nil before returning
+	// either as an error.
+	Refused() *app.RefusedError
+	EndBlockFailure() *app.EndBlockError
 	EndSession(ctx context.Context, reason string) []string
 	WaitHookRuns(bound time.Duration) bool
 	UndoRunning() bool
@@ -537,7 +579,10 @@ func notifyExitSignals(parent context.Context) (context.Context, func() os.Signa
 // error with the model's QuitReason `exit` or `cancel` gives that reason; a nil
 // error with none is `signal`, the SIGTERM that Bubble Tea turns into a QuitMsg.
 // final is the model p.Run returned; it may be nil or lack QuitReason, which reads
-// as no reason. Seam (m85-d6): the TUI's `refused` quit reason is mapped there.
+// as no reason. The TUI's `refused` quit reason maps to `error`: no session_end runs
+// for a refused session whatever the reason (EndSession reads the latch itself, and
+// endTUI does not call it), so the value is only a safe default for a latch that
+// is not set.
 func endReason(final tea.Model, runErr error) string {
 	switch {
 	case errors.Is(runErr, tea.ErrInterrupted):
@@ -551,6 +596,8 @@ func endReason(final tea.Model, runErr error) string {
 			return app.EndReasonExit
 		case tui.QuitCancel:
 			return app.EndReasonCancel
+		case tui.QuitRefused:
+			return app.EndReasonError
 		}
 	}
 	return app.EndReasonSignal
@@ -565,13 +612,33 @@ func endReason(final tea.Model, runErr error) string {
 // m85-d4 Done-when: a failure shows one warning line); the headless path does not
 // print them, because its frontend already delivered them.
 //
-// It returns runErr unchanged (the exit status of v0.3.0), unless a signal ended the
-// hook run, when it returns a *signalError after the hook's process group is dead.
+// What it returns, in this order of precedence (D7):
+//   - the app's *RefusedError when the refused-session latch is set, read after
+//     BeginEnd so it is final and not taken from QuitReason; EndSession is then not
+//     called (it would fire no session_end for a refused session anyway). Main
+//     prints it and exits 1;
+//   - a *signalError when a signal ended the hook run, after the hook's process
+//     group is dead;
+//   - runErr when p.Run failed (the exit status of v0.3.0), after printing the
+//     session_end `block` failure, if there was one, as its own line, so neither
+//     hides the other;
+//   - the session_end `block` failure (App.EndBlockFailure), so the process exits
+//     1 with the hook named (H10); the screen has gone by now, so main prints it on
+//     stderr;
+//   - nil.
+//
+// A refused /new's own notice lines (tui.Model.RefusedNotices, read from final) are
+// printed first, before the capture's lines. When a quit stopped the program before
+// it handled a /new's result (tui.Model.NewSessionPending), the warning lines that
+// /new produced before the capture began (App.UndeliveredNewLines) are printed
+// after those and before the capture's lines. The three lists are disjoint, so no
+// line is printed twice on any path, and each is in the order produced.
+//
 // A hook the quit cut off warns nothing. The lines come from the exit capture
 // (App.CapturedWarnings), which started at the quit, so they are printed on the
-// signal path too, before the *signalError is returned. Seam (m85-d6):
-// App.Refused() is read after BeginEnd and, when set, is returned instead, with no
-// EndSession.
+// signal path too, before the *signalError is returned. The nil test on each typed
+// pointer comes first: a nil *RefusedError inside an error would exit 1 for every
+// run.
 func endTUI(a endApp, final tea.Model, runErr error, stderr io.Writer, sigs exitSignals) error {
 	reason := endReason(final, runErr)
 	// The capture normally began when the quit message passed the program's filter
@@ -587,15 +654,52 @@ func endTUI(a endApp, final tea.Model, runErr error, stderr io.Writer, sigs exit
 	if a.UndoRunning() {
 		_, _ = fmt.Fprintf(stderr, "kirsch: %s\n", undoExitNotice)
 	}
-	sig := endOnExit(a, reason, sigs)
+	// BeginEnd has set closing, so the refused-session latch can no longer change: a
+	// read here is final (D3, step 1).
+	refused := a.Refused()
+	var sig os.Signal
+	if refused == nil {
+		sig = endOnExit(a, reason, sigs)
+	}
+	// A refused /new quit the program at once, so the lines it handed over (the old
+	// session's session_end warnings, the read-only notice) were written to a
+	// transcript nobody saw, and went through notify before the capture began. Print
+	// them first, in the order produced; the capture holds only what came later, so no
+	// line is printed twice. Only the refusal path sets them (D7, review 5 W-1).
+	if r, ok := final.(interface{ RefusedNotices() []string }); ok {
+		for _, w := range r.RefusedNotices() {
+			_, _ = fmt.Fprintf(stderr, "kirsch: %s\n", w)
+		}
+	}
+	// A quit that landed while /new ran stopped the program before it handled the
+	// /new's done message, so the lines /new produced before the capture began went
+	// to a hand-over nobody applied (review 5-p W-2). Print them, before the
+	// capture's lines, which came later. The model says the message was never
+	// handled; when it was, the transcript showed them or RefusedNotices printed
+	// them above, and printing here would show a line twice. A line produced after
+	// the capture began is in the capture only, so no line is in both lists.
+	if p, ok := final.(interface{ NewSessionPending() bool }); ok && p.NewSessionPending() {
+		for _, w := range a.UndeliveredNewLines() {
+			_, _ = fmt.Fprintf(stderr, "kirsch: %s\n", w)
+		}
+	}
 	// The capture, not EndSession's result, is what is printed, so the lines of hooks
 	// that failed on their own are shown whether EndSession returned, was cut short by
 	// a signal, or is still blocked. A hook the quit cut off added none.
 	for _, w := range a.CapturedWarnings() {
 		_, _ = fmt.Fprintf(stderr, "kirsch: %s\n", w)
 	}
+	if refused != nil {
+		return refused
+	}
 	if sig != nil {
 		return &signalError{sig: sig}
+	}
+	if failure := a.EndBlockFailure(); failure != nil {
+		if runErr == nil {
+			return failure
+		}
+		_, _ = fmt.Fprintf(stderr, "kirsch: %s\n", failure)
 	}
 	return runErr
 }
@@ -932,6 +1036,7 @@ type startApp interface {
 	RootContext() context.Context
 	HasSessionStartHook() bool
 	RunSessionStart(ctx context.Context, status io.Writer) error
+	CollectWarnings() func() []string
 	WaitHookRuns(bound time.Duration) bool
 }
 
@@ -946,8 +1051,16 @@ type startApp interface {
 // handler, so a start without hooks reads as it does in v0.3.0. A signal that
 // arrives just as the hooks finish still counts: the user asked to stop. A signal
 // is told from the root context ending by the root, which is never cancelled at
-// start. Hook failures other than a signal are warning lines the host queued, not
-// errors (m85-d6 adds the `block` stop).
+// start. A hook failure other than a signal is a warning line the host queued, and
+// a failed `block` hook is the error RunSessionStart returns, which stops the start
+// (D7): `main` prints it and exits 1.
+//
+// When the call fails with an error, the warning lines the hooks produced while it
+// ran are first written to status, one `kirsch: <line>` each, as the exit tail does
+// for a refused /new: the program never starts, so the TUI that would have shown
+// them never does, and without this only the refusal line would be seen. With the
+// error main prints, a refused start and a refused /new then both show the failed
+// hook's own warning, then the refusal.
 func startSessionHooks(a startApp, status io.Writer, sigs exitSignals) error {
 	if !a.HasSessionStartHook() {
 		return nil
@@ -956,12 +1069,19 @@ func startSessionHooks(a startApp, status io.Writer, sigs exitSignals) error {
 	ctx, which, stop := sigs(root)
 	defer stop()
 
+	collect := a.CollectWarnings()
 	err := a.RunSessionStart(ctx, status)
+	lines := collect()
 	if ctx.Err() != nil && root.Err() == nil {
 		// RunSessionStart has returned, so the hook's process group is dead and its
 		// record queued; the wait only covers a record still being posted.
 		a.WaitHookRuns(app.HookKillGrace)
 		return &signalError{sig: which()}
+	}
+	if err != nil {
+		for _, l := range lines {
+			_, _ = fmt.Fprintf(status, "kirsch: %s\n", l)
+		}
 	}
 	return err
 }
@@ -1113,6 +1233,15 @@ func wireCallbacks(m *tui.Model, a *app.App, log *telemetry.Logger) {
 			}
 			return info
 		}
+		// ReadOnlyState wires the read-only status segment and the /hooks line to
+		// App.ReadOnly, read on every render (m85-d6, D7): the state, never a message,
+		// is what the user sees. App.ReadOnly is a read of an atomic pointer and is
+		// nil-safe, so the Update goroutine may call it.
+		m.ReadOnlyState = readOnlyState(a.ReadOnly)
+		// TakeNewSessionMsgs hands the hook messages a /new produced to the TUI along
+		// with NewSessionDoneMsg, so its reset cannot wipe them (D3, H45). Set only
+		// when a hook is configured: with none the getter is nil and /new is as it was.
+		m.TakeNewSessionMsgs = newSessionMsgs(a.TakeNewSessionMessages)
 	}
 	// GetDiff wires the /diff command to read the working tree.
 	m.GetDiff = func() tui.DiffResult {

@@ -4,14 +4,20 @@ package tui
 // the program quit, so cmd/kirsch can give the session_end hooks the right reason,
 // and the status segment that names a running hook and the time it has left.
 //
-// What is not here: the `refused` quit reason, the event.ReadOnly arm and the
-// read-only status segment (m85-d6). The event.ContextAdded arm and /hooks are in
-// hooksview.go (m85-d5).
+// And what m85-d6 adds: the event.ReadOnly arm (one notice per transcript) and the
+// read-only status segment, computed from App state on every render (D7).
 //
-// With no hook configured the app sends no event.Activity, so none of this runs and
-// the screen is the one it was before hooks existed.
+// And the end of /new (build B): the `refused` quit reason, and the
+// NewSessionDoneMsg handler, which shows the hook messages /new produced after the
+// reset and quits when the app refused the new session. The event.ContextAdded arm
+// and /hooks are in hooksview.go (m85-d5).
+//
+// With no hook configured the app sends no event.Activity or event.ReadOnly and
+// Model.ReadOnlyState is nil, so none of this runs and the screen is the one it was
+// before hooks existed.
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"strings"
@@ -22,21 +28,65 @@ import (
 	"github.com/djm56/kirsch/internal/event"
 )
 
-// The reasons Model.QuitReason reports. They are the session_end reasons a quit
-// that the TUI itself chose maps to; cmd/kirsch decides the others (signal,
-// interrupt, error) from how p.Run ended. M85-d6 adds `refused`.
+// The reasons Model.QuitReason reports. The first two are the session_end reasons a
+// quit that the TUI itself chose maps to; cmd/kirsch decides the others (signal,
+// interrupt, error) from how p.Run ended. QuitRefused is not a session_end reason:
+// no session_end runs for a refused session.
 const (
 	// QuitExit is /quit and /exit.
 	QuitExit = "exit"
 	// QuitCancel is the double Ctrl+C force quit.
 	QuitCancel = "cancel"
+	// QuitRefused is the quit after /new when the app refused the new session
+	// because a `block` session_start hook failed (D7). cmd/kirsch does not depend
+	// on it: it reads the app's own latch.
+	QuitRefused = "refused"
 )
 
-// QuitReason returns why the TUI asked the program to quit: QuitExit or QuitCancel,
-// or "" when it did not. An empty reason on a model that p.Run returned normally
-// means something outside the TUI ended the program (a SIGTERM, which Bubble Tea
-// turns into a QuitMsg). Read it from the model p.Run returns.
+// QuitReason returns why the TUI asked the program to quit: QuitExit, QuitCancel or
+// QuitRefused, or "" when it did not. An empty reason on a model that p.Run
+// returned normally means something outside the TUI ended the program (a SIGTERM,
+// which Bubble Tea turns into a QuitMsg). Read it from the model p.Run returns.
 func (m Model) QuitReason() string { return m.quitReason }
+
+// RefusedNotices returns the one-line notices a refused /new produced (the old
+// session's session_end warnings, the read-only notice, earlier session_start
+// warnings), cleaned as single lines and in the order produced, or nil when the
+// session was not refused. The program quits the moment the refusal arrives, so the
+// transcript they were written to is torn down unseen; cmd/kirsch prints these on
+// stderr after teardown. Read it from the model p.Run returns. The refusal's own
+// error text is not included: main prints that.
+func (m Model) RefusedNotices() []string { return m.refusedNotices }
+
+// refusalNotices picks the lines of a refused /new's hand-over that the user must
+// still see after teardown: each NoticeMsg's text and, once, the read-only notice a
+// ReadOnlyMsg would have shown, worded for after exit (readOnlyExitNoticeText), at
+// the place of the first active ReadOnlyMsg among the others, so it follows the
+// warning of the hook that set it. They are cleaned the way the transcript cleans
+// them. Cards (ContextAddedMsg) carry no warning and are left out.
+func refusalNotices(msgs []tea.Msg) []string {
+	var out []string
+	readOnly := false
+	for _, sub := range msgs {
+		switch s := sub.(type) {
+		case NoticeMsg:
+			out = append(out, SanitizeSingleLine(s.Text))
+		case ReadOnlyMsg:
+			if s.Active && !readOnly {
+				readOnly = true
+				out = append(out, readOnlyExitNoticeText(s.Source, s.Event, s.Reason))
+			}
+		}
+	}
+	return out
+}
+
+// NewSessionPending reports whether a /new was still waiting for its
+// NewSessionDoneMsg when this model was returned: the message never reached the
+// handler, because the program stopped first. The hook lines that /new produced then
+// went to a hand-over nobody applied, and cmd/kirsch prints them on the exit tail.
+// Read it from the model p.Run returns.
+func (m Model) NewSessionPending() bool { return m.newSessionPending }
 
 // quitWith records reason and returns the model with tea.Quit. The reason is set
 // on the model the caller returns, which is the one p.Run hands back.
@@ -99,6 +149,152 @@ func (m Model) applyActivity(a ActivityMsg) (tea.Model, tea.Cmd) {
 	}
 	m.relayout(m.layout())
 	return m, nil
+}
+
+// ReadOnlyMsg is an event.ReadOnly: the app put the process in read-only state, or
+// took it out. The TUI shows a notice when it is entered, once per transcript. The
+// status segment does not come from this message but from Model.ReadOnlyState, so
+// it shows whatever happens to the message.
+type ReadOnlyMsg = event.ReadOnly
+
+// readOnlySegment is the status segment of the read-only state: "read-only" while
+// Model.ReadOnlyState reports the latch, else "". It reads the getter on every call,
+// so a /new that cleared the transcript, a message the outbox dropped or an event
+// that arrived in any order cannot hide it. It is a persistent condition like
+// "offline": on every rung of the status bar.
+func (m Model) readOnlySegment() string {
+	if m.ReadOnlyState == nil {
+		return ""
+	}
+	if _, _, _, ok := m.ReadOnlyState(); !ok {
+		return ""
+	}
+	return "read-only"
+}
+
+// readOnlyNoticeText words the read-only notice: the hook, its event and the
+// reason, then what is refused. Source, event and reason come from config and from
+// a hook, so each is cleaned as a single line. Any of them may be empty (an event
+// from a sender that said only why), and the text then leaves that part out.
+func readOnlyNoticeText(source, ev, reason string) string {
+	return readOnlyLine(source, ev, reason, ". Patches and commands are refused until Kirsch exits; read tools still work.")
+}
+
+// readOnlyExitNoticeText is the read-only notice as the exit tail prints it, after
+// Kirsch has exited: the same hook, event and reason, cleaned the same way, with a
+// closing sentence that is true once the process is gone ("refused until Kirsch
+// exits" is not).
+func readOnlyExitNoticeText(source, ev, reason string) string {
+	return readOnlyLine(source, ev, reason, ". Patches and commands were refused from then on; read tools still worked.")
+}
+
+// readOnlyLine builds a read-only notice: the hook, its event and the reason, each
+// cleaned as a single line, then closing as given (it starts with the full stop).
+func readOnlyLine(source, ev, reason, closing string) string {
+	var b strings.Builder
+	b.WriteString("read-only: ")
+	if source != "" {
+		fmt.Fprintf(&b, "hook %q", SanitizeSingleLine(source))
+		if ev != "" {
+			fmt.Fprintf(&b, " (%s)", SanitizeSingleLine(ev))
+		}
+		b.WriteString(" failed")
+		if reason != "" {
+			b.WriteString(": " + SanitizeSingleLine(reason))
+		}
+	} else {
+		b.WriteString(SanitizeSingleLine(reason))
+	}
+	b.WriteString(closing)
+	return b.String()
+}
+
+// applyReadOnly handles an event.ReadOnly. Entering the state appends one notice to
+// the transcript, unless this transcript already has one (readOnlyNoticeShown); the
+// flag is cleared by resetForNewSession, so each transcript gets exactly one.
+// Leaving the state (Active false) changes nothing here: the segment follows
+// Model.ReadOnlyState, and the app never leaves read-only state in this milestone.
+func (m Model) applyReadOnly(r ReadOnlyMsg) (tea.Model, tea.Cmd) {
+	if !r.Active || m.readOnlyNoticeShown {
+		return m, nil
+	}
+	m.notice(readOnlyNoticeText(r.Source, r.Event, r.Reason))
+	m.readOnlyNoticeShown = true
+	m.relayout(m.layout())
+	return m, nil
+}
+
+// sessionRefusal is what the app's refusal error implements. internal/tui cannot
+// import internal/app, so the handler finds the error with errors.As against this
+// interface and not against the app's sentinel (D7).
+type sessionRefusal interface{ SessionRefused() bool }
+
+// applyNewSessionDone handles the end of /new (D3, D7). In every branch busy and
+// the pending flag are cleared first, and the hook messages /new produced
+// (msg.Msgs) are applied through the same case arms as when they come from the
+// app's outbox, in the order produced, so a card stays a card and the read-only
+// notice still appears once per transcript.
+//
+//   - The app refused the new session (the error implements SessionRefused): a
+//     session exists and the app has refused it, so the process must end. Msgs are
+//     applied, their notice lines are kept for the exit tail (RefusedNotices: the
+//     screen goes at once), then the error text is the last notice, then the program
+//     quits with QuitRefused. busy is not left set and the user is not given a prompt to type
+//     into: the app would refuse it anyway.
+//   - Any other error: no new session was started, so the transcript and counters
+//     still describe the live one and are kept; the failure notice, then Msgs.
+//   - Success: reset, then Msgs, then the read-only notice from state if none of
+//     them showed one (D7, Read-only visible from state).
+func (m Model) applyNewSessionDone(msg NewSessionDoneMsg) (tea.Model, tea.Cmd) {
+	m.newSessionPending = false
+	m.busy = Busy{}
+	var refusal sessionRefusal
+	switch {
+	case msg.Err != nil && errors.As(msg.Err, &refusal) && refusal.SessionRefused():
+		m = m.applyNewSessionMsgs(msg.Msgs)
+		m.refusedNotices = refusalNotices(msg.Msgs)
+		m.notice(SanitizeSingleLine(msg.Err.Error()))
+		m.relayout(m.layout())
+		return m.quitWith(QuitRefused)
+	case msg.Err != nil:
+		m.notice("new session failed: " + SanitizeSingleLine(msg.Err.Error()))
+		m = m.applyNewSessionMsgs(msg.Msgs)
+	default:
+		m.resetForNewSession()
+		m = m.applyNewSessionMsgs(msg.Msgs)
+		// The app's latch, not a message, is what the user must see: when no buffered
+		// message showed the notice (a message the app never sent, or one that landed in
+		// the old transcript before the reset), show it from state.
+		if !m.readOnlyNoticeShown && m.ReadOnlyState != nil {
+			if hook, ev, reason, ok := m.ReadOnlyState(); ok {
+				m.notice(readOnlyNoticeText(hook, ev, reason))
+				m.readOnlyNoticeShown = true
+			}
+		}
+	}
+	m.relayout(m.layout())
+	return m, nil
+}
+
+// applyNewSessionMsgs passes each hook message /new produced through update, in
+// order. Only the three kinds the host buffers are applied: a notice, the
+// context-added card and the read-only event. Anything else is dropped, so a
+// hand-over cannot carry a message that does something else (a quit, a second
+// NewSessionDoneMsg) into the handler.
+func (m Model) applyNewSessionMsgs(msgs []tea.Msg) Model {
+	for _, sub := range msgs {
+		switch sub.(type) {
+		case NoticeMsg, ContextAddedMsg, ReadOnlyMsg:
+		default:
+			continue
+		}
+		if next, _ := m.update(sub); next != nil {
+			if nm, ok := next.(Model); ok {
+				m = nm
+			}
+		}
+	}
+	return m
 }
 
 // hookStatus returns the status segment for the running hook, or "" when none is
