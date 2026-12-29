@@ -1082,9 +1082,11 @@ func (d *FileDecider) folderReason(cwd string, budget *pathsBudget) string {
 // a candidate (wordParts), in every spelling, and the first failure denies:
 //
 //   - a word past pathsWordMaxBytes or pathsWordMaxSeparators;
-//   - a ".." component in the word or any part (Resolve and path.Clean cut a
-//     ".." as text before the disk is walked, so `alias/../key` would read as
-//     `key` while the program follows `alias` first);
+//   - a ".." in the word or any part, as a component or glued after other text
+//     (hasGluedDotDot: `-cvC..`, `-xC../x`). Resolve and path.Clean cut a ".."
+//     as text before the disk is walked, so `alias/../key` would read as `key`
+//     while the program follows `alias` first, and a glued `..` is a folder
+//     above the workspace that no part yields as a path of its own;
 //   - an absolute part that no workspace root places byte for byte
 //     (absoluteReason): a folder above the workspace, the filesystem root
 //     included (`-C/abs/parent`), a case or normalisation spelling of a root,
@@ -1105,7 +1107,7 @@ func (d *FileDecider) wordReason(cwd, w string, budget *pathsBudget) string {
 	}
 	parts := wordParts(w)
 	for _, p := range parts {
-		if hasDotDotPart(p) {
+		if hasGluedDotDot(p) {
 			return label + " has a \"..\" part, which paths_deny cannot place"
 		}
 	}
@@ -1240,9 +1242,39 @@ func (d *FileDecider) denied(c *pathCandidate, skipHolds bool) (glob string, hit
 }
 
 // hasDotDotPart reports whether s, split on "/", has a component that is
-// exactly "..".
+// exactly "..". It is the rule for a working folder and a patch path, which
+// carry no flag letters; a command word takes hasGluedDotDot.
 func hasDotDotPart(s string) bool {
 	return slices.Contains(strings.Split(s, "/"), "..")
+}
+
+// hasGluedDotDot reports whether w holds a ".." that a program may read as the
+// parent folder, glued to other text or not. w is cut into pieces at every "/"
+// and at every separator wordParts reads (`=`, `:`, `@`, `,`), and a piece
+// counts when it ends with ".." and is not made of dots alone. So it catches
+// "..", "../x", "a/..", "--dir=a/../..", and a ".." glued after any number
+// of flag letters ("-cvC..", "-xC../x", "-Wl,-L..,-lz"), where no reading of
+// the cluster can tell that the letters end before the dots. A piece of three
+// or more dots alone ("...", "./...") names a plain file and does not count,
+// and neither does ".." with text after it in the same piece ("a..b",
+// "HEAD~5..HEAD").
+//
+// Cost: a false denial, while paths_deny is set, for a piece that only ends
+// with ".." as text: a git range open on the right ("HEAD~5..", "main..."),
+// and a file or folder name that ends with "..".
+func hasGluedDotDot(w string) bool {
+	start := 0
+	for i := 0; i <= len(w); i++ {
+		if i < len(w) && w[i] != '/' && !isPartSeparator(w[i]) {
+			continue
+		}
+		piece := w[start:i]
+		if piece == ".." || (strings.HasSuffix(piece, "..") && strings.Trim(piece, ".") != "") {
+			return true
+		}
+		start = i + 1
+	}
+	return false
 }
 
 // wordParts returns the parts of one argv element that can carry a path inside

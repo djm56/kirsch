@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 	"unicode"
+	"unicode/utf8"
 
 	"golang.org/x/text/unicode/norm"
 )
@@ -603,6 +604,10 @@ func TestCommandPathsDenyDotDot(t *testing.T) {
 	for _, line := range []string{
 		"cat alias/../key", "cat a/../b", "cat ..", "cat x/..", "tool --out=../x",
 		"git show HEAD:../x", "tool -C..", "cat ../x", "cat docs/../secrets/key",
+		// W1 of review 5-s2: a ".." glued after more than one flag letter is a
+		// folder above the workspace that no part yields on its own.
+		"tar -cvC.. -f o.tgz ws/secrets", "tar -xC../x", "tool --dir=a/../..",
+		"tool -cvC..", "tool -Wl,-L..,-lz", "tool -x...", "git log HEAD~5..",
 	} {
 		wantCommand(t, d, ".", line, false, `".." part`)
 	}
@@ -611,7 +616,9 @@ func TestCommandPathsDenyDotDot(t *testing.T) {
 	for _, cwd := range []string{"a/..", "..", "../x", "a/../b"} {
 		wantCommand(t, d, cwd, "ls other", false, `".." part`)
 	}
-	for _, line := range []string{"go test ...", "go test ./...", "echo ...", "git log HEAD~5..HEAD"} {
+	// A ".." with text after it in the same piece, and a piece of dots alone,
+	// is not a folder above.
+	for _, line := range []string{"go test ...", "go test ./...", "echo ...", "git log HEAD~5..HEAD", "echo a..b", "cat a..b/c", "echo -a..b", "ls ...."} {
 		wantCommand(t, d, ".", line, true, "")
 	}
 
@@ -1894,6 +1901,18 @@ func FuzzCommand(f *testing.F) {
 		{"ls\x00-cC/work/proj", "."},
 		{"ls\x00-Wl,/work/proj/ws/secrets", "."},
 		{"go\x00env\x00-w=true\x00GOFLAGS=x", "."},
+		// Approved commands holding absolute parts, so that the invariant
+		// below runs under plain go test (W2 of review 5-s2).
+		{"cat\x00if=/work/proj/ws/docs/a", "."},
+		{"ls\x00-Wl,/real/proj/ws/docs", "."},
+		{"ls\x00-cC/work/proj/ws/docs", "."},
+		{"ls\x00a,/work/proj/ws/docs", "."},
+		{"ls\x00--/work/proj/ws/docs", "."},
+		// Denied only through the "," separator and the cluster rule: if either
+		// were dropped from wordParts, these would be approved, and the
+		// invariant's own extraction would fail them.
+		{"ls\x00a,/work/proj", "."},
+		{"ls\x00-cC/etc", "."},
 	} {
 		f.Add(s[0], s[1])
 	}
@@ -1908,6 +1927,42 @@ func FuzzCommand(f *testing.F) {
 			}
 		}
 		return false
+	}
+	// absParts restates, independently of wordParts, which absolute texts in
+	// a word paths_deny must place: from the start of the word and from after
+	// each "=", ":", "@" and ",", the text itself when it starts with "/";
+	// when the text starts with a dash, what follows the dash and one rune,
+	// if that starts with "/" (`--/x`, `-C/x`); and, when the text is a
+	// single-dash word, the text from its first "/" (the cluster rule). It
+	// reads bytes by index and calls nothing from the package under test, so
+	// a part that wordParts stops yielding is still checked here.
+	absParts := func(w string) []string {
+		var out []string
+		starts := []int{0}
+		for i := 0; i < len(w); i++ {
+			switch w[i] {
+			case '=', ':', '@', ',':
+				starts = append(starts, i+1)
+			}
+		}
+		for _, s := range starts {
+			rest := w[s:]
+			if strings.HasPrefix(rest, "/") {
+				out = append(out, rest)
+			}
+			if !strings.HasPrefix(rest, "-") || len(rest) < 2 {
+				continue
+			}
+			if _, n := utf8.DecodeRuneInString(rest[1:]); strings.HasPrefix(rest[1+n:], "/") {
+				out = append(out, rest[1+n:])
+			}
+			if rest[1] != '-' {
+				if j := strings.IndexByte(rest, '/'); j >= 0 {
+					out = append(out, rest[j:])
+				}
+			}
+		}
+		return out
 	}
 	f.Fuzz(func(t *testing.T, argvText, cwd string) {
 		argv := strings.Split(argvText, "\x00")
@@ -1932,8 +1987,8 @@ func FuzzCommand(f *testing.F) {
 			}
 			// paths_deny is set, so every absolute part of an approved word
 			// must lie in the workspace by its exact text.
-			for _, p := range wordParts(w) {
-				if strings.HasPrefix(p, "/") && !byteExact(p) {
+			for _, p := range absParts(w) {
+				if !byteExact(p) {
 					t.Fatalf("approved %q, whose part %q is not inside a root as written", argv, p)
 				}
 			}
