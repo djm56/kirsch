@@ -189,7 +189,7 @@ func Run(o Options) Outcome {
 	out.Results = append(out.Results, offlineResult(out, o))
 	out.Results = append(out.Results, resolvedResults(out, o)...)
 	out.Results = append(out.Results, stateResults(out, o.HomeDir)...)
-	out.Results = append(out.Results, trustResult(out, o))
+	out.Results = append(out.Results, withHookNotice(out, trustResult(out, o)))
 	return out
 }
 

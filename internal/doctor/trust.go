@@ -6,6 +6,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/djm56/kirsch/internal/config"
 	"github.com/djm56/kirsch/internal/projectfiles"
 	"github.com/djm56/kirsch/internal/session"
 )
@@ -60,6 +61,32 @@ func trustResult(out Outcome, o Options) Result {
 	if res.Status == StatusOK {
 		res.Status = StatusWarn
 	}
+	return res
+}
+
+// withHookNotice adds the count of project hooks that are not applied to the
+// trust line, as a warn, when the project config is untrusted and holds valid
+// hooks (amendment 122 (2): an untrusted project's hooks are ignored with a
+// doctor warning). It adds nothing when the line reads "trusted", when there are
+// no valid project hooks, or when the config did not load. A project hooks list
+// refused whole is not counted: Load already warns about it.
+//
+// This is a stopgap: m85-d8's hook listing in doctor replaces it.
+func withHookNotice(out Outcome, res Result) Result {
+	if !out.ConfigLoaded || strings.HasPrefix(res.Detail, "trusted:") {
+		return res
+	}
+	n := 0
+	for _, e := range out.Config.HookEntries(false) {
+		if e.Reason == config.HookEntryNotTrusted {
+			n++
+		}
+	}
+	if n == 0 {
+		return res
+	}
+	res.Status = StatusWarn
+	res.Detail += "; " + plural(n, "project hook", "project hooks") + " not applied: not trusted, run kirsch trust"
 	return res
 }
 

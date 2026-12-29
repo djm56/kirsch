@@ -402,22 +402,52 @@ func TestRunProjectConfigIgnoredKeyWarns(t *testing.T) {
 	}
 }
 
-// TestRunProjectHooksGiveNoConfigWarn: a valid project [[hooks]] list gives no
-// config warning of its own. The old "recorded and not applied" line was false once
-// a trusted project's hooks run (m85-d7); the start notice names the hooks left out
-// and the hook listing of doctor is m85-d8's.
-func TestRunProjectHooksGiveNoConfigWarn(t *testing.T) {
-	root := gitRepo(t)
-	path := filepath.Join(root, ".kirsch", "config.toml")
-	writeFile(t, path, "[[hooks]]\nevent = \"patch_applied\"\nrun = [\"some-binary\"]\n")
-	out := Run(Options{WorkspaceFlag: root, LookPath: lookWithout(), HomeDir: t.TempDir()})
-	for _, r := range find(out.Results, "config") {
-		if r.Status == StatusWarn {
-			t.Errorf("config warn %+v for a valid project hook list", r)
-		}
+// TestRunProjectHooksWarnWhenUntrusted: a valid project [[hooks]] list gives no
+// config warning of its own (the old "recorded and not applied" line was false
+// once a trusted project's hooks run, m85-d7), but while the project is not
+// trusted the trust line warns with the count of hooks not applied and names
+// kirsch trust, singular or plural. It does not warn once the files are trusted,
+// and never fails doctor. m85-d8's hook listing replaces this warning.
+func TestRunProjectHooksWarnWhenUntrusted(t *testing.T) {
+	one := "[[hooks]]\nevent = \"patch_applied\"\nrun = [\"some-binary\"]\n"
+	two := one + "\n" + one
+	cases := []struct {
+		name    string
+		cfg     string
+		trusted bool
+		want    string // "" means no hook notice
+	}{
+		{"one untrusted", one, false, "1 project hook not applied: not trusted, run kirsch trust"},
+		{"two untrusted", two, false, "2 project hooks not applied: not trusted, run kirsch trust"},
+		{"trusted control", two, true, ""},
+		{"no hooks control", "[context]\nproject_files = [\"AGENTS.md\"]\n", false, ""},
 	}
-	if Failed(out.Results) {
-		t.Errorf("a project hook list must not fail doctor: %+v", out.Results)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newTrustFix(t, map[string]string{trustCfg: tc.cfg})
+			if tc.trusted {
+				f.trust(t)
+			}
+			out, line := f.run(t, outside)
+			for _, r := range find(out.Results, "config") {
+				if r.Status == StatusWarn {
+					t.Errorf("config warn %+v for a valid project hook list", r)
+				}
+			}
+			if Failed(out.Results) {
+				t.Errorf("a project hook list must not fail doctor: %+v", out.Results)
+			}
+			has := strings.Contains(line.Detail, "not applied")
+			if tc.want == "" {
+				if has {
+					t.Errorf("trust line %+v carries a hook notice, want none", line)
+				}
+				return
+			}
+			if line.Status != StatusWarn || !strings.Contains(line.Detail, tc.want) {
+				t.Errorf("trust line = %+v, want a warn containing %q", line, tc.want)
+			}
+		})
 	}
 }
 

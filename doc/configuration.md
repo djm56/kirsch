@@ -80,8 +80,9 @@ A project file may set these keys and no others:
   [Patch approval levels](#patch-approval-levels).
 - The [tunable limits](#tunable-limits) of `[agent]`, `[compaction]`, `[tools]`
   and `[provider]`, under the rules in that section. `[ui]` is global only.
-- `[[hooks]]`, which is read and checked but applied by nothing: a project hook
-  does not run. See [`[[hooks]]`](#hooks).
+- `[[hooks]]`, which run only after `kirsch trust` has recorded the config's
+  exact bytes: until then a project hook does not run. See
+  [`[[hooks]]`](#hooks).
 
 `policy.deny`, the two `require_approval` keys and `allow_session_scoped_grants` can only tighten the policy, so they need no trust. A
 project file may not set `policy.env_passthrough` or
@@ -671,11 +672,13 @@ When you do, it also prints a line that says what changed since you trusted it:
 with only the parts that apply. Trust for one workspace does not carry to
 another.
 
-**What trust gates.** The trust decision covers three things together. The
+**What trust gates.** The trust decision covers four things together. The
 project's `policy.allow` entries apply only when the set is trusted. The
-project's slash commands (`.kirsch/commands`) and agent profiles
-(`.kirsch/agents`) load only when the set is trusted. Until then none of them
-loads, and the global commands, the global profiles and the built-in `review`
+project config's `[[hooks]]` run only when the set is trusted; `kirsch trust`
+lists each hook's event and argv before it asks, and trust does not cover the
+files a hook runs. The project's slash commands (`.kirsch/commands`) and agent
+profiles (`.kirsch/agents`) load only when the set is trusted. Until then none
+of them loads or runs, and the global commands, the global profiles and the built-in `review`
 profile still do. A project file named like a global command or a built-in
 keeps the global or built-in meaning, because the project file is not read at
 all. Tightening values in the project config need no trust.
@@ -935,10 +938,14 @@ on_error = "warn"
 
 Hooks are read once, at start, and `/reload` does not read them again.
 
-A project file's `[[hooks]]` is read and checked but not applied: no project
-hook runs. If the list is not valid, the whole list is ignored with a warning
-that names the problem, and Kirsch starts as usual. The effective order is the
-global file's hooks, then the project file's, each in file order.
+A project file's `[[hooks]]` run only once `kirsch trust` has recorded the
+project config's exact bytes. `kirsch trust` lists each hook's event and argv
+before it asks, and editing the config by one byte untrusts the hooks again.
+Trust covers the config file, not the files a hook runs: a script a hook calls
+can change without untrusting anything. If the list is not valid, the whole
+list is ignored with a warning that names the problem, and Kirsch starts as
+usual. The effective order is the global file's hooks, then the project file's,
+each in file order.
 
 ## The model catalog
 
