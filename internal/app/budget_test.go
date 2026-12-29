@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/djm56/kirsch/internal/agent"
@@ -180,6 +181,11 @@ func TestCostCapNoticeText(t *testing.T) {
 	want := "budget cap reached — $1.50 spent of $2.00; this turn could cost up to $0.75"
 	if got != want {
 		t.Errorf("costCapNotice = %q, want %q", got, want)
+	}
+	// cmd/kirsch/run_observe.go (budgetNoticePrefix) recognises a refused turn by
+	// this prefix to exit 3. Changing the wording must change that constant too.
+	if !strings.HasPrefix(got, "budget cap reached") {
+		t.Errorf("costCapNotice %q lost the prefix cmd/kirsch/run_observe.go matches", got)
 	}
 }
 
