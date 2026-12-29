@@ -111,7 +111,10 @@ are asked. A patch that would not apply is refused, so you are never asked to ap
 a change that cannot be written. Kirsch does not track what the model has read. If
 a hunk's old lines no longer match the file within 10 lines of where the patch says
 they are, the patch fails with `patch_conflict`. The model receives that as a result
-and can read the file again.
+and can read the file again. The same applies if a file the patch touches changes
+while the approval card is open: Kirsch checks the files again just before it writes,
+and if one has changed it applies nothing, keeps your edit and tells the model which
+file changed.
 
 Each patch shows on an approval card, and `d` opens the diff. You can set a patch
 approval level for some kinds of change, such as edits to existing files. The

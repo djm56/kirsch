@@ -2,7 +2,9 @@ package patch
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -29,6 +31,10 @@ const (
 	ErrInvalidState       ApplyErrorKind = "invalid_state"
 	// ErrDuplicatePath means two changes of one patch resolve to the same path.
 	ErrDuplicatePath ApplyErrorKind = "duplicate_path"
+	// ErrTargetChanged means a file the patch reads or writes is not as Stage found
+	// it: someone edited, created, moved or deleted it while the patch waited for
+	// approval. Commit refuses the whole patch and writes nothing.
+	ErrTargetChanged ApplyErrorKind = "target_changed"
 )
 
 func (e *ApplyError) Error() string {
@@ -60,6 +66,87 @@ type pendingRename struct {
 	// disposition records what this entry represents after commit:
 	// "rename", "restore", "create-or-modify", or "delete"
 	disposition string
+	// expect is the state of every file this entry's change reads or replaces, as
+	// Stage found it before it built the new content. Commit compares the disk
+	// with it before it changes anything (see Commit).
+	expect []fileState
+}
+
+// fileState is what Stage saw at one path: whether it existed, and for a regular
+// file its mode, size and a SHA-256 of its bytes. Two states are equal when the
+// file is, for the purposes of the patch, unchanged. The struct is comparable.
+type fileState struct {
+	path   string
+	exists bool
+	mode   os.FileMode
+	size   int64
+	sum    [sha256.Size]byte
+	// unreadable is set for a file that exists but could not be read to hash it;
+	// two unreadable states of one path compare equal, so such a file is not
+	// reported as changed for being unreadable twice.
+	unreadable bool
+}
+
+// snapshotFile returns the current state of path. Any stat error counts as
+// "does not exist", the same reading applyCreate gives it, so a file that
+// appears where Stage found none is a change. It reads the whole file to hash
+// it; it writes nothing.
+func snapshotFile(path string) fileState {
+	st := fileState{path: path}
+	info, err := os.Stat(path)
+	if err != nil {
+		return st
+	}
+	st.exists = true
+	st.mode = info.Mode()
+	st.size = info.Size()
+	if !info.Mode().IsRegular() {
+		return st
+	}
+	// #nosec G304 -- path is workspace-resolved by resolve(t.WS, …) in internal/tool/apply_patch.go before Stage, as for every other read in this file.
+	f, err := os.Open(path)
+	if err != nil {
+		st.unreadable = true
+		return st
+	}
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		st.unreadable = true
+		return st
+	}
+	copy(st.sum[:], h.Sum(nil))
+	return st
+}
+
+// expectedStates returns the state, now, of every file change reads or
+// replaces: the target for a create, modify or delete, and both the source and
+// the target for a rename (Commit moves an existing file at the target aside).
+// Stage calls it before it reads those files to build the new content, so a file
+// edited in between makes Commit refuse the patch; the other order would let the
+// patch be built from newer bytes than the ones Commit checks.
+func expectedStates(change *FileChange) []fileState {
+	if change.Op == OpRename {
+		return []fileState{snapshotFile(change.OldPath), snapshotFile(change.Path)}
+	}
+	return []fileState{snapshotFile(change.Path)}
+}
+
+// changedSince returns the paths whose state on disk now differs from the state
+// recorded in pending's expect lists, each once and in patch order.
+func changedSince(pending []pendingRename) []string {
+	var changed []string
+	seen := make(map[string]bool)
+	for _, p := range pending {
+		for _, want := range p.expect {
+			if seen[want.path] || snapshotFile(want.path) == want {
+				continue
+			}
+			seen[want.path] = true
+			changed = append(changed, want.path)
+		}
+	}
+	return changed
 }
 
 // commitRename moves an entry's content into its final path during Phase 2
@@ -382,6 +469,9 @@ func Stage(changes []FileChange) (*StageHandle, error) {
 		var changeMoves []HunkMove
 		var err error
 
+		// Snapshot before the apply functions read the files (see expectedStates).
+		expect := expectedStates(&change)
+
 		switch change.Op {
 		case OpCreate:
 			tempPath, err = applyCreate(&change)
@@ -419,6 +509,7 @@ func Stage(changes []FileChange) (*StageHandle, error) {
 				tempPath:    "",
 				finalPath:   change.Path,
 				disposition: "delete",
+				expect:      expect,
 			})
 		case OpRename:
 			pending = append(pending, pendingRename{
@@ -426,12 +517,14 @@ func Stage(changes []FileChange) (*StageHandle, error) {
 				finalPath:   change.Path,
 				oldPath:     change.OldPath,
 				disposition: "rename",
+				expect:      expect,
 			})
 		default:
 			pending = append(pending, pendingRename{
 				tempPath:    tempPath,
 				finalPath:   change.Path,
 				disposition: "create-or-modify",
+				expect:      expect,
 			})
 		}
 	}
@@ -443,6 +536,11 @@ func Stage(changes []FileChange) (*StageHandle, error) {
 // For each entry, preserves the original before replacing it, then restores
 // on failure. After successful commit, cleans up all backups. It is an error
 // to call Commit after the handle has been used (committed or discarded).
+//
+// Before it changes anything, Commit checks that every file the patch reads or
+// replaces is still as Stage found it (existence, mode, size and content hash).
+// If any is not, it returns an ErrTargetChanged error naming the files, removes
+// the staged temp files and writes nothing; the handle is then in StateFailed.
 func (h *StageHandle) Commit() error {
 	// Ensure this handle is in the staged state
 	if h.state != StateStaged {
@@ -458,6 +556,29 @@ func (h *StageHandle) Commit() error {
 	if len(pending) == 0 {
 		h.state = StateCommitted
 		return nil
+	}
+
+	// Before anything on disk changes, check that every file the patch reads or
+	// replaces is still as Stage found it. Stage built the new content from those
+	// files, and the patch may have waited a long time for approval; swapping that
+	// content in over a file the user has since edited would silently discard the
+	// edit. One changed file refuses the whole patch: nothing is written, only the
+	// temp files Stage made are removed.
+	//
+	// This is a check, not a lock. An edit that lands after it and before the
+	// rename of that file is not caught, a window of a few filesystem calls for
+	// the first entry and up to the whole commit for a later one. The file is not
+	// lost even then (it is moved to a backup before the new content goes in), but
+	// the backup is deleted once the commit succeeds. Closing the window fully
+	// would need an advisory lock the user's editor would also have to honour.
+	if changed := changedSince(pending); len(changed) > 0 {
+		h.state = StateFailed
+		msg := fmt.Sprintf("%s changed since the patch was prepared, so nothing was applied",
+			strings.Join(changed, ", "))
+		if leftover := rollback(nil, pending); len(leftover) > 0 {
+			msg += fmt.Sprintf("; temp files left behind: %v", leftover)
+		}
+		return &ApplyError{Kind: ErrTargetChanged, Message: msg}
 	}
 
 	// Phase 2: Commit all changes atomically with backup/restore

@@ -15,7 +15,8 @@ import (
 // The order of operations is critical: parse → resolve → dry-run → approval → commit.
 // No approval prompt is shown for patches that would fail or escape the workspace.
 // A context done by the time approval returns stops the patch before commit,
-// with nothing written.
+// with nothing written. So does a target file that changed while the patch
+// waited for approval: Commit refuses the whole patch and the user's edit stays.
 type ApplyPatch struct {
 	WS       *workspace.Workspace
 	Approver Approver
@@ -222,6 +223,10 @@ func (t *ApplyPatch) mapApplyError(err error) Result {
 		return Fail(KindToolInputInvalid, "binary files cannot be patched: %s", applyErr.Message)
 	case patch.ErrDuplicatePath:
 		return Fail(KindToolInputInvalid, "patch refused: %s", applyErr.Message)
+	case patch.ErrTargetChanged:
+		// A file was edited while the patch waited for approval. The model should
+		// read the file again and send a new patch.
+		return Fail(KindPatchConflict, "patch not applied: %s", applyErr.Message)
 	case patch.ErrInvalidState:
 		return Fail(KindInternal, "internal error: %s", applyErr.Message)
 	default:
@@ -238,7 +243,7 @@ func (t *ApplyPatch) mapApplyErrorKind(kind patch.ApplyErrorKind, message string
 	// Map the error kind to a tool.Kind. Every kind from patch is listed explicitly.
 	switch kind {
 	// Already handled above
-	case patch.ErrPatchConflict, patch.ErrLineEnding, patch.ErrBinaryNotSupported, patch.ErrDuplicatePath, patch.ErrInvalidState:
+	case patch.ErrPatchConflict, patch.ErrLineEnding, patch.ErrBinaryNotSupported, patch.ErrDuplicatePath, patch.ErrTargetChanged, patch.ErrInvalidState:
 		return Fail(KindInternal, "error kind already handled: %s", kind)
 
 	// IO and file errors
