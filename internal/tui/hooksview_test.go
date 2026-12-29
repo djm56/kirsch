@@ -128,6 +128,30 @@ func TestContextCardRowFitsItsWidth(t *testing.T) {
 	}
 }
 
+// TestContextCardRowNeverWiderThanItsWidth: entry point renderItem on a KindContext
+// item at every width from 0 to 23, below and around the 15 cells the glyph and
+// label need alone. The row is one row and never wider than the width, with and
+// without a source and summary, in both glyph sets.
+func TestContextCardRowNeverWiderThanItsWidth(t *testing.T) {
+	cards := []*ContextCard{
+		{Source: "hook", Summary: "record, audit; truncated", Bytes: 16384},
+		{Bytes: 5},
+	}
+	for _, c := range cards {
+		for _, unicode := range []bool{true, false} {
+			for w := 0; w < 24; w++ {
+				row := contextCardRow(t, c, w, unicode)
+				if got := cellWidth(row); got > w {
+					t.Errorf("card %+v unicode=%v width %d: row is %d cells: %q", *c, unicode, w, got, row)
+				}
+			}
+		}
+	}
+	if row := contextCardRow(t, cards[0], 10, true); !strings.HasPrefix(row, "▸ context") {
+		t.Errorf("width 10: the row does not keep the start of the label: %q", row)
+	}
+}
+
 // TestContextCardStoredClean: entry point Model.Update with an event.ContextAdded
 // whose source and summary carry an escape sequence and a line break, and whose size
 // is negative. Both strings are stored as clean single lines and the size is zero, so
@@ -237,6 +261,49 @@ func TestHelpOverlayUnchangedWithoutHooks(t *testing.T) {
 	}
 	if want := strings.Join(helpLinesFor(BuiltinCommands(true)), "\n"); got != want {
 		t.Errorf("help with a hook = \n%s\nwant\n%s", got, want)
+	}
+}
+
+// helpFrameAt80x28 opens /help on m resized to the reference 80x28 and returns the
+// frame with the colour taken out.
+func helpFrameAt80x28(t *testing.T, m Model) string {
+	t.Helper()
+	m = send(m, tea.WindowSizeMsg{Width: 80, Height: 28})
+	m = typeCmd(m, "/help")
+	if m.modal == nil || m.modal.Kind != ModalHelp {
+		t.Fatal("/help did not open the help modal")
+	}
+	return stripSGR(m.View())
+}
+
+// TestHelpOverlayWithHooksFitsAt80x28: entry point /help at the 80x28 reference size.
+// With a hook configured the overlay lists /hooks on screen and is not clipped: no
+// scroll footer, no "more" marker. The control, with no hook, is the same: one screen.
+func TestHelpOverlayWithHooksFitsAt80x28(t *testing.T) {
+	plain, _ := customModel(t)
+	hooked, _ := hooksModel(t, sampleHooks)
+	for _, tc := range []struct {
+		name  string
+		m     Model
+		hooks bool
+	}{
+		{"without hooks", plain, false},
+		{"with hooks", hooked, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			frame := helpFrameAt80x28(t, tc.m)
+			if got := strings.Contains(frame, "/hooks"); got != tc.hooks {
+				t.Errorf("frame shows /hooks = %v, want %v:\n%s", got, tc.hooks, frame)
+			}
+			// The version footer is the unclipped one; a clipped overlay swaps it for
+			// the scroll keys and a "↓ N more" marker on the rule.
+			if !strings.Contains(frame, "kirsch v") || strings.Contains(frame, " more") {
+				t.Errorf("the overlay is clipped (no version footer, or a more marker):\n%s", frame)
+			}
+			if !strings.Contains(frame, "/patches") || !strings.Contains(frame, "/undo") {
+				t.Errorf("the overlay lost the last built-in commands:\n%s", frame)
+			}
+		})
 	}
 }
 

@@ -1666,8 +1666,8 @@ func (h *hookHost) contextBlock() string {
 // while the call runs, because the TUI is not drawn yet (D12); nil sends the status
 // as an event.Activity instead. No headless caller exists yet: `kirsch run` does not
 // call RunSessionStart until m85-d9 wires it, and that is the caller that passes
-// nil. The writer is dropped when the call returns. A failed hook is one warning line, queued as a notice that the
-// TUI shows when it starts; m85-d6 adds `block`.
+// nil. The writer is dropped when the call returns. A failed hook is one warning
+// line, queued as a notice that the TUI shows when it starts; m85-d6 adds `block`.
 //
 // It returns an error only when there is no session to start. It does nothing, and
 // returns nil, when no hook is configured, and nothing when none is for

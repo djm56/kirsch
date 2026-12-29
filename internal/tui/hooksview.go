@@ -79,8 +79,9 @@ const contextCardMinWhat = 8
 // renderContext draws the collapsed card on one row, `▸ context added · hook: a, b ·
 // 1,204 bytes · /hooks to view`. The tail is what gives way when the row is too
 // narrow: first the pointer to /hooks, then the size, and only then is the source and
-// summary cut with the truncation glyph, so the row never runs past ctx.W. The card
-// is always collapsed: it has nothing to expand, since the text is shown by /hooks.
+// summary cut with the truncation glyph, so the row never runs past ctx.W. Below the
+// width of the glyph and label alone, the end of the row is cut. The card is always
+// collapsed: it has nothing to expand, since the text is shown by /hooks.
 func renderContext(c *ContextCard, ctx renderCtx) []string {
 	dot := " " + ctx.G.Bullet + " "
 	label := "context added"
@@ -114,7 +115,18 @@ func renderContext(c *ContextCard, ctx renderCtx) []string {
 		row += ctx.Sty.Muted(dot + truncEnd(what, room, ctx.G.Trunc))
 	}
 	row += ctx.Sty.Muted(tail)
-	return []string{row}
+	// Narrower than the fixed head (glyph and "context added"), nothing above can
+	// make the row fit, so the end of the row is cut, glyph and all. Rows already
+	// within ctx.W come back from truncEnd untouched.
+	if ctx.W < 1 {
+		return []string{""}
+	}
+	// The ASCII marker is three cells; where even it does not fit, cut with none.
+	marker := ctx.G.Trunc
+	if cellWidth(marker) > ctx.W {
+		marker = ""
+	}
+	return []string{truncEnd(row, ctx.W, marker)}
 }
 
 // HookRow is one configured hook in the /hooks view.

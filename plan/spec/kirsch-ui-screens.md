@@ -1192,6 +1192,9 @@ status+composer     unchanged, still live                    muted       248  #a
   help overlay is the one screen 06 shows, and a custom command of that name runs
   (`TestHelpOverlayUnchangedWithoutHooks`, `TestHooksCommandRegisteredOnlyWithHooks`).
   With one, `/hooks` is listed last in help and completes with Tab. It takes no arguments.
+  The sixteenth command needs a seventh row, so the help overlay's right column drops the
+  blank row between its approval and modal groups and the overlay stays one screen at 80×28
+  (`TestHelpOverlayWithHooksFitsAt80x28`).
 - The view is an ordinary content modal. Its first rows list each hook as `name  event
   source  taken`, or `not taken: reason` (a project list refused whole is one row named
   `(project hooks)`); then comes the hook-provided context exactly as the model reads it,
