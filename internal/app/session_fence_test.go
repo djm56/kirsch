@@ -588,6 +588,7 @@ var unfencedSenders = map[string]bool{
 	"enqueue":           true,
 	"deliverOne":        true,
 	"SendNotice":        true,
+	"SendActivity":      true,
 	"SendStatusWarning": true,
 	"sendFn":            true,
 	"Send":              true,
@@ -598,6 +599,7 @@ var unfencedSenders = map[string]bool{
 var fencedSenders = map[string]bool{
 	"send":                    true,
 	"sendAsyncSequenceFenced": true,
+	"sendFencedMsg":           true,
 	"flushStore":              true,
 	"recordCompactionUsage":   true,
 	"deliverIfCurrent":        true,
@@ -615,14 +617,15 @@ var knownUnfenced = map[string]string{
 	"App.deliverItem":             "the outbox goroutine's delivery: unfenced items directly, fenced items through deliverIfCurrent",
 	"App.SendNotice":              "unfenced helper; its callers in package app are checked here",
 	"App.SendStatusWarning":       "unfenced helper; its callers in package app are checked here",
+	"App.SendActivity":            "unfenced helper for the running-hook status (event.Activity); its callers in package app are checked here",
 	"App.sendAsyncSequenceFenced": "fenced sender: its sendSequence call queues fenced items, which deliverItem delivers through deliverIfCurrent",
 	"App.AcquireLock":             "startup lock warnings (cmd/kirsch/main.go), before any turn",
 	"App.sendPatchLevelChanged":   "the status-bar level after the startup lock outcome (AcquireLock only), before any turn; the lock belongs to the process, not to a session generation",
 	"App.ResumeLastSession":       "startup session load (cmd/kirsch/main.go), before any turn",
 	"App.CheckOnboarding":         "startup onboarding check (cmd/kirsch/main.go), before any turn",
 	"App.Resolve":                 "known unfenced: the ApprovalResolvedMsg sent on the TUI's approval callback",
-	"hookHost.activity":           "the running-hook status line (event.Activity): not transcript content, and it must show while /new waits for a hook (milestone 8.5, D6, D12)",
-	"hookHost.notify":             "a hook's warning (event.Notice) goes out unfenced like SendNotice, or into the /new buffer while NewSession runs; any other message it carries is sent fenced to its own session's generation (milestone 8.5, D3)",
+	"hookHost.activity":           "the running-hook status line (event.Activity), through SendActivity only: not transcript content, and it must show while /new waits for a hook (milestone 8.5, D6, D12)",
+	"hookHost.notify":             "a hook's warning (event.Notice) goes out unfenced through SendNotice, and only that call may be unfenced here (TestHookHostUnfencedCallsAreNamed pins it), or into the /new buffer while NewSession runs; any other message it carries is sent fenced to its own session's generation (milestone 8.5, D3)",
 }
 
 // fencedCallers lists the functions in package app (non-test files) that may
@@ -649,6 +652,7 @@ var fencedCallers = map[string][]string{
 	"toolExecutor.Unrun":        {"turnGen()"},
 	"App.deliverItem":           {"gen"},
 	"hookHost.notify":           {"gen"}, // gen is the generation of the session the message belongs to (hookSession.gen)
+	"App.sendFencedMsg":         {"gen"}, // the one-message form of sendAsyncSequenceFenced, for the hook host
 }
 
 // calleeName returns the name a call is made through: the selector for

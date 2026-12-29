@@ -62,6 +62,9 @@ type hkEnv struct {
 	calls []fakeCall
 	// behave, when set, answers a run; the default answers success at once.
 	behave func(ctx context.Context, in hook.Input) hook.Result
+	// approvalGate, when set (under mu), holds every approval card unanswered until
+	// the channel is closed; the default answers "once" at once.
+	approvalGate chan struct{}
 }
 
 // hkOK is the result of a hook that started and exited 0. The zero Result is not
@@ -114,9 +117,17 @@ func buildHKEnv(t *testing.T, level string, headless bool, hooks []config.HookCo
 		e.sendFn = func(msg any) {
 			e.mu.Lock()
 			e.msgs = append(e.msgs, msg)
+			gate := e.approvalGate
 			e.mu.Unlock()
 			if req, ok := msg.(tui.ApprovalRequestedMsg); ok {
-				e.Resolve(req.ID, ApprovalOutcomeOnce)
+				if gate == nil {
+					e.Resolve(req.ID, ApprovalOutcomeOnce)
+					return
+				}
+				go func() {
+					<-gate
+					e.Resolve(req.ID, ApprovalOutcomeOnce)
+				}()
 			}
 		}
 	}
@@ -705,46 +716,205 @@ func TestEndAndStragglerBounds(t *testing.T) {
 	}
 }
 
-// gatedRecorder holds RecordHookRan until its gate closes.
+// gatedRecorder holds RecordHookRan until its gate closes. When entered is set,
+// each held write first sends on it (without blocking), so a test can wait until a
+// line is really held at the store before it checks anything.
 type gatedRecorder struct {
 	hookRecorder
-	gate chan struct{}
+	gate    chan struct{}
+	entered chan struct{}
 }
 
 func (g gatedRecorder) RecordHookRan(name, ev, source string, exitCode int, durationMS int64, errText string) {
+	if g.entered != nil {
+		select {
+		case g.entered <- struct{}{}:
+		default:
+		}
+	}
 	<-g.gate
 	g.hookRecorder.RecordHookRan(name, ev, source, exitCode, durationMS, errText)
 }
 
-// TestWaitHookRunsCoversTheRecord: a hook record unit is counted until its line
-// has been handed to the store, not until the runner returns (D6).
-func TestWaitHookRunsCoversTheRecord(t *testing.T) {
-	e := newHKEnv(t, "ask", hkHook("se", hook.EventSessionEnd))
-	sess := e.currentHookSession()
-	gate := make(chan struct{})
-	sess.rec = gatedRecorder{hookRecorder: sess.rec, gate: gate}
+// gateRecords replaces sess's recorder with a gated one and returns the gate (the
+// test closes it to let the held lines through) and the channel that reports a
+// line arriving at the gate.
+func gateRecords(sess *hookSession) (gate, entered chan struct{}) {
+	gate, entered = make(chan struct{}), make(chan struct{}, 16)
+	sess.rec = gatedRecorder{hookRecorder: sess.rec, gate: gate, entered: entered}
+	return gate, entered
+}
 
-	done := make(chan struct{})
-	go func() {
-		e.hooks.runEvent(context.Background(), sess, nil, hook.EventSessionEnd,
-			hook.SessionEnd{Common: e.hooks.common(sess), Reason: EndReasonExit})
-		close(done)
-	}()
-	hkUntil(t, "the record unit to begin", func() bool {
-		e.hooks.mu.Lock()
-		defer e.hooks.mu.Unlock()
-		return e.hooks.units > 0
+// TestWaitHookRunsCoversRecord (D6, 2e-W-B): every hook record unit is counted
+// until its line has been handed to the store, not until the runner or the step
+// that owes it returns. Each subtest holds the line at a gated recorder, checks
+// that WaitHookRuns does not return while it is held, opens the gate, and checks
+// that it returns and the line is in the file. The negative checks wait 200 ms,
+// the bound passed to WaitHookRuns; they never fail falsely, since a unit that is
+// counted keeps the wait from returning true at any bound.
+func TestWaitHookRunsCoversRecord(t *testing.T) {
+	// held checks the gate half of the test once a line is held at the recorder.
+	held := func(t *testing.T, e *hkEnv, entered chan struct{}) {
+		t.Helper()
+		select {
+		case <-entered:
+		case <-time.After(10 * time.Second):
+			t.Fatal("no line reached the recorder")
+		}
+		if e.WaitHookRuns(200 * time.Millisecond) {
+			t.Error("WaitHookRuns returned true while a line was held at the store")
+		}
+	}
+
+	t.Run("a hook run", func(t *testing.T) {
+		e := newHKEnv(t, "ask", hkHook("se", hook.EventSessionEnd))
+		sess := e.currentHookSession()
+		gate, entered := gateRecords(sess)
+		done := make(chan struct{})
+		go func() {
+			e.hooks.runEvent(context.Background(), sess, nil, hook.EventSessionEnd,
+				hook.SessionEnd{Common: e.hooks.common(sess), Reason: EndReasonExit})
+			close(done)
+		}()
+		held(t, e, entered)
+		close(gate)
+		if !e.WaitHookRuns(10 * time.Second) {
+			t.Error("WaitHookRuns = false after the record was handed over")
+		}
+		<-done
+		if n := len(e.hookLines(t, e.sessionID())); n != 1 {
+			t.Errorf("hook_ran lines = %d, want 1", n)
+		}
 	})
-	// Negative check: the runner has returned, the line is held at the store, so
-	// the wait must time out. It times out at its own 200 ms bound.
-	if e.WaitHookRuns(200 * time.Millisecond) {
-		t.Error("WaitHookRuns returned true while the record was not handed over")
-	}
-	close(gate)
-	if !e.WaitHookRuns(10 * time.Second) {
-		t.Error("WaitHookRuns = false after the record was handed over")
-	}
-	<-done
+
+	t.Run("a tool-side hook run", func(t *testing.T) {
+		e := newHKEnv(t, "ask", hkHook("pa", hook.EventPatchApplied))
+		sess := e.currentHookSession()
+		run, _ := sess.begin("apply_patch")
+		gate, entered := gateRecords(sess)
+		done := make(chan struct{})
+		go func() {
+			e.hooks.fireTool(sess, run, hook.EventPatchApplied, func() hook.Payload {
+				return hook.PatchApplied{Common: e.hooks.common(sess), Approval: "manual"}
+			})
+			close(done)
+		}()
+		held(t, e, entered)
+		close(gate)
+		if !e.WaitHookRuns(10 * time.Second) {
+			t.Error("WaitHookRuns = false after the record was handed over")
+		}
+		<-done
+		sess.finish(run)
+		if n := len(e.hookLines(t, e.sessionID())); n != 1 {
+			t.Errorf("hook_ran lines = %d, want 1", n)
+		}
+	})
+
+	t.Run("the gap between two hooks of one event", func(t *testing.T) {
+		// Hook one's fake runner queues a taker of the one-hook slot before it
+		// returns. The runner's slot is released after the run, and the queued taker
+		// is first in line, so hook two finds the slot taken and waits for it with no
+		// hook running and no line held. A count kept per hook reads zero there; the
+		// event's own unit does not. The runner holds the slot for 200 ms after it
+		// starts the taker, which is what lets the taker reach its blocked send
+		// first. If it did not (a stalled goroutine), hook two would win the slot, and
+		// the check is skipped rather than failed: the test then proves nothing about
+		// the gap, but it can never fail falsely.
+		e := newHKEnv(t, "ask", hkHook("one", hook.EventPatchApplied), hkHook("two", hook.EventPatchApplied))
+		sess := e.currentHookSession()
+		run, _ := sess.begin("apply_patch")
+		taken := make(chan struct{})
+		first := true
+		e.behave = func(context.Context, hook.Input) hook.Result {
+			if first {
+				first = false
+				go func() {
+					e.hooks.slot <- struct{}{}
+					close(taken)
+				}()
+				time.Sleep(200 * time.Millisecond)
+			}
+			return hkOK()
+		}
+		done := make(chan struct{})
+		go func() {
+			e.hooks.runEvent(sess.ctx, sess, run, hook.EventPatchApplied,
+				hook.PatchApplied{Common: e.hooks.common(sess), Approval: "manual"})
+			close(done)
+		}()
+		<-taken // the taker holds the slot
+		if n := len(e.callsFor(hook.EventPatchApplied)); n == 1 {
+			if e.WaitHookRuns(200 * time.Millisecond) {
+				t.Error("WaitHookRuns returned true while the second hook of the event was still to run")
+			}
+		} else {
+			t.Logf("hook two won the slot (%d runs): the gap was not exercised", n)
+		}
+		e.hooks.release() // the taker gives the slot back; hook two runs
+		if !e.WaitHookRuns(10 * time.Second) {
+			t.Error("WaitHookRuns = false after the second hook ran")
+		}
+		<-done
+		sess.finish(run)
+		if n := len(e.hookLines(t, e.sessionID())); n != 2 {
+			t.Errorf("hook_ran lines = %d, want 2", n)
+		}
+	})
+
+	t.Run("end's step 4 lines", func(t *testing.T) {
+		e := newHKEnv(t, "ask", hkHook("a", hook.EventPatchApplied), hkHook("b", hook.EventPatchApplied))
+		sess := e.currentHookSession()
+		sess.begin("apply_patch") // a run that never reaches its fire site
+		gate, entered := gateRecords(sess)
+		done := make(chan struct{})
+		go func() {
+			sess.end(10 * time.Millisecond)
+			close(done)
+		}()
+		held(t, e, entered)
+		close(gate)
+		if !e.WaitHookRuns(10 * time.Second) {
+			t.Error("WaitHookRuns = false after the seal's lines were handed over")
+		}
+		<-done
+		lines := e.hookLines(t, e.sessionID())
+		if len(lines) != 2 {
+			t.Fatalf("hook_ran lines = %v, want one per hook", lines)
+		}
+		for _, l := range lines {
+			if l["error"] != errCancelledSessionEnded {
+				t.Errorf("line %v: error = %v", l["name"], l["error"])
+			}
+		}
+	})
+
+	t.Run("a skip record between BeginEnd and the seal", func(t *testing.T) {
+		e := newHKEnv(t, "ask", hkHook("pa", hook.EventPatchApplied))
+		sess := e.currentHookSession()
+		run, _ := sess.begin("apply_patch")
+		gate, entered := gateRecords(sess)
+		e.BeginEnd()
+		done := make(chan struct{})
+		go func() {
+			e.hooks.fireTool(sess, run, hook.EventPatchApplied, func() hook.Payload {
+				t.Error("a payload was built after BeginEnd")
+				return nil
+			})
+			close(done)
+		}()
+		held(t, e, entered)
+		close(gate)
+		if !e.WaitHookRuns(10 * time.Second) {
+			t.Error("WaitHookRuns = false after the skip record was handed over")
+		}
+		<-done
+		sess.finish(run)
+		lines := e.hookLines(t, e.sessionID())
+		if len(lines) != 1 || lines[0]["error"] != errCancelledSessionEnded {
+			t.Errorf("hook_ran lines = %v, want one skip record", lines)
+		}
+	})
 }
 
 // TestNewSessionBuffersHookMessages: what a hook says while /new runs is held for

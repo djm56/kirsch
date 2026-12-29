@@ -3608,6 +3608,21 @@ func (a *App) SendNotice(text string) {
 	a.sendAsyncSequence([]tea.Msg{tui.NoticeMsg{Text: text}})
 }
 
+// SendActivity queues a running-status event (a hook started or stopped) to the
+// frontend, unfenced: it is status, not transcript content, and it must show
+// while /new waits for a hook (milestone 8.5, D6, D12). It is safe to call from
+// any goroutine and does not block.
+func (a *App) SendActivity(act event.Activity) {
+	a.sendAsyncSequence([]tea.Msg{act})
+}
+
+// sendFencedMsg queues one message fenced to gen, as sendAsyncSequenceFenced does
+// for a sequence. It takes any message, so the hook host can send an event type
+// without importing Bubble Tea (milestone 8.5, D12).
+func (a *App) sendFencedMsg(gen uint64, msg any) {
+	a.sendAsyncSequenceFenced(gen, []tea.Msg{msg})
+}
+
 // SendStatusWarning queues a persistent warning to the status bar. It is safe
 // to call from outside the Bubble Tea event loop.
 func (a *App) SendStatusWarning(text string) {

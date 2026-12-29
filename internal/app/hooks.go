@@ -37,8 +37,6 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	tea "github.com/charmbracelet/bubbletea"
-
 	"github.com/djm56/kirsch/internal/config"
 	"github.com/djm56/kirsch/internal/event"
 	"github.com/djm56/kirsch/internal/hook"
@@ -348,10 +346,20 @@ func (s *hookSession) write(run *hookRun, r hookRecord) bool {
 // none, D3). All of the session's lines are in its file when end returns, so
 // before its session_end and before installSession closes its store.
 //
+// end is one hook record unit (D6, unit (b)) from its first statement until its
+// last line is posted and warned, the cut and the seal included. It is counted
+// from the start, and not from the seal, so there is no moment between the last
+// killed hook's own unit ending and the seal's records being owed in which
+// WaitHookRuns could read zero. The waits inside it end when the session's
+// context does, and a quit and Close both cancel that.
+//
 // end is idempotent: on a sealed session it returns at once, writes nothing and
 // warns nothing. Its callers (NewSession, EndSession) hold opMu, so they do not
 // overlap.
 func (s *hookSession) end(bound time.Duration) {
+	s.host.unitBegin()
+	defer s.host.unitDone()
+
 	s.mu.Lock()
 	if s.state == hookSealed {
 		s.mu.Unlock()
@@ -384,7 +392,8 @@ func (s *hookSession) end(bound time.Duration) {
 // for each hook, of the event its tool would fire, that has no line yet, for each
 // run still outstanding. It drops those runs, and returns the hooks it wrote for.
 // M85-d6 sets the read-only latch for a `block` hook among them (D3a, fail
-// closed); here they are only recorded.
+// closed); here they are only recorded. It is called only from end, inside end's
+// record unit, so its lines are counted until they are posted.
 func (s *hookSession) seal() []config.HookConfig {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -472,14 +481,21 @@ type hookHost struct {
 	latchMu sync.Mutex
 	closing bool
 
-	// mu guards live, the record-unit count, and the /new message buffer.
+	// mu guards live, the record-unit count, the warning collector and the /new
+	// message buffer. It is never held together with a hookSession's mutex: no code
+	// takes one while holding the other, so there is no lock order to get wrong.
 	mu   sync.Mutex
 	live *hookSession
 	// units counts the hook record units in progress (D6): a unit is one piece of
 	// work that ends in a session line, counted until that line has been handed to
-	// the store. zero is closed whenever the count is zero.
+	// the store. zero is closed whenever the count is zero. The units are listed on
+	// App.WaitHookRuns.
 	units int
 	zero  chan struct{}
+	// collecting is set while EndSession runs; notify then also copies each
+	// event.Notice text to collected, which EndSession returns to its caller.
+	collecting bool
+	collected  []string
 	// window is open while NewSession runs, from its step 1 checks to its return.
 	// While it is open, notify appends to newMsgs; when it closes, what it holds
 	// moves to ready for App.TakeNewSessionMessages (D3, What the user sees after
@@ -597,7 +613,8 @@ func (h *hookHost) beginEnd() {
 	h.latchMu.Unlock()
 }
 
-// unitBegin and unitDone count a hook record unit (D6).
+// unitBegin and unitDone count a hook record unit (D6). Every unitBegin is paired
+// with a unitDone, by defer, so the count cannot stay up on an early return.
 func (h *hookHost) unitBegin() {
 	h.mu.Lock()
 	if h.units == 0 {
@@ -638,10 +655,21 @@ func (h *hookHost) waitRuns(bound time.Duration) bool {
 	}
 }
 
-// acquire takes the one-hook slot, or reports false when ctx ends first.
+// acquire takes the one-hook slot, or reports false when ctx ends first. A ctx
+// that is already done never gets the slot: a select picks at random among ready
+// cases, so a free slot and a done ctx together could otherwise start a hook under
+// a cancelled context (which the runner then reports as a start failure). The
+// check after the take closes the same race for a ctx that ends between the two.
 func (h *hookHost) acquire(ctx context.Context) bool {
+	if ctx.Err() != nil {
+		return false
+	}
 	select {
 	case h.slot <- struct{}{}:
+		if ctx.Err() != nil {
+			<-h.slot
+			return false
+		}
 		return true
 	case <-ctx.Done():
 		return false
@@ -692,8 +720,16 @@ func (h *hookHost) endHookBound() time.Duration {
 // of the session it belongs to, which is sess's, so a replaced session's message
 // is dropped (M85-d5 and m85-d6 send event.ContextAdded and event.ReadOnly this
 // way). event.Activity never comes here.
+//
+// While EndSession runs, each event.Notice text is also copied to the collector
+// EndSession returns (W3: a warning at TUI exit is sent after p.Run has returned,
+// where the program drops it, so the caller needs it handed back). The copy does
+// not replace the send: a headless frontend still gets its notice line.
 func (h *hookHost) notify(sess *hookSession, msg any) {
 	h.mu.Lock()
+	if n, ok := msg.(event.Notice); ok && h.collecting {
+		h.collected = append(h.collected, n.Text)
+	}
 	if h.window {
 		h.newMsgs = append(h.newMsgs, msg)
 		h.mu.Unlock()
@@ -705,14 +741,32 @@ func (h *hookHost) notify(sess *hookSession, msg any) {
 		return
 	}
 	gen := sess.gen // the generation the message's session was created under
-	h.app.sendAsyncSequenceFenced(gen, []tea.Msg{msg})
+	h.app.sendFencedMsg(gen, msg)
+}
+
+// collectWarnings starts (on) or stops (off) copying the warning lines notify
+// handles. Stopping returns what was copied, in order, and clears it. EndSession
+// is the only caller; two overlapping EndSession calls would share one
+// collector, which is harmless since the second blocks on opMu until the first
+// has returned.
+func (h *hookHost) collectWarnings(on bool) []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.collecting = on
+	if on {
+		h.collected = nil
+		return nil
+	}
+	out := h.collected
+	h.collected = nil
+	return out
 }
 
 // activity tells the frontend a hook is running (active) or has stopped, at once
 // in every case: running status is not transcript content and must show while
 // /new waits (D6, D12).
 func (h *hookHost) activity(label string, active bool) {
-	h.app.sendAsyncSequence([]tea.Msg{event.Activity{Kind: "hook", Label: label, Active: active}})
+	h.app.SendActivity(event.Activity{Kind: "hook", Label: label, Active: active})
 }
 
 // beginNew is NewSession's step 1 for the host (D3, /new): under latchMu, refuse
@@ -838,11 +892,20 @@ func (h *hookHost) common(sess *hookSession) hook.Common {
 // each hook: a sealed session starts nothing (end already wrote the rest); a
 // cutting one writes a `cancelled: session ended` line for the hook instead of
 // starting it.
+//
+// The whole call is one hook record unit (D6, unit (a)): counted from entry until
+// the last hook's line has been posted (or dropped by a sealed session) and its
+// warning passed to notify. That covers each hook's wait for the one-hook slot,
+// the hooks themselves, the cutting-state records written here and the gap between
+// one hook of the event and the next, where a count kept per hook would read zero
+// with the next line still owed.
 func (h *hookHost) runEvent(ctx context.Context, sess *hookSession, run *hookRun, ev string, p hook.Payload) []hookFailure {
 	hooks := h.byEvent[ev]
 	if len(hooks) == 0 {
 		return nil
 	}
+	h.unitBegin()
+	defer h.unitDone()
 	body, encErr := hook.Encode(p)
 	var failures []hookFailure
 	for _, hc := range hooks {
@@ -853,8 +916,7 @@ func (h *hookHost) runEvent(ctx context.Context, sess *hookSession, run *hookRun
 			case hookSealed:
 				return failures
 			case hookCutting:
-				sess.write(run, recordFields(hc, errCancelledSessionEnded, -1, 0))
-				if !h.isClosing() {
+				if sess.write(run, recordFields(hc, errCancelledSessionEnded, -1, 0)) && !h.isClosing() {
 					h.warn(sess, hc, errCancelledSessionEnded, nil)
 				}
 				failures = append(failures, hookFailure{hook: hc, failure: hook.FailCancelled, reason: errCancelledSessionEnded})
@@ -868,19 +930,20 @@ func (h *hookHost) runEvent(ctx context.Context, sess *hookSession, run *hookRun
 	return failures
 }
 
-// runOne runs one hook and records it. It is one hook record unit, counted from
-// before the runner starts the process until the line has been posted (or dropped
-// by a sealed session) and the warning, if any, has been passed to notify (D6).
-// The wait for the one-hook slot ends with ctx and counts as no unit. It returns
-// the failure, or nil when the hook ran clean.
+// runOne runs one hook and records it. It runs inside runEvent's record unit, so
+// the hook, its line and its warning are counted until runEvent returns (D6). The
+// wait for the one-hook slot ends with ctx and is inside that unit: every context
+// the host gives a hook is a descendant of the root, which Close cancels before
+// it waits, and the other waiters give WaitHookRuns a bound. It returns the
+// failure, or nil when the hook ran clean.
+//
+// One warning per hook run, whichever path writes its line (D7). A tool-side
+// line the session dropped because it was sealed was written, and warned for, by
+// seal (a quit shows none), so it is not warned for again here.
 func (h *hookHost) runOne(ctx context.Context, sess *hookSession, run *hookRun, hc config.HookConfig, body []byte, encErr error) *hookFailure {
 	got := h.acquire(ctx)
-	h.unitBegin()
 	sess.firingAdd()
-	defer func() {
-		sess.firingDone()
-		h.unitDone()
-	}()
+	defer sess.firingDone()
 
 	var res hook.Result
 	switch {
@@ -909,7 +972,7 @@ func (h *hookHost) runOne(ctx context.Context, sess *hookSession, run *hookRun, 
 		reason = hookFailureReason(hc, res)
 	}
 	rec := recordFields(hc, joinReason(reason, res.Stderr, maxRecordStderrBytes), res.ExitCode, res.Duration)
-	sess.write(run, rec)
+	posted := sess.write(run, rec)
 
 	if !failed {
 		return nil
@@ -917,8 +980,10 @@ func (h *hookHost) runOne(ctx context.Context, sess *hookSession, run *hookRun, 
 	// A hook cut off by a quit shows no warning: the process is ending (D3, exit
 	// order step 2). Any other failure shows one line, whatever on_error says;
 	// m85-d6 adds the read-only latch for on_error = "block" here, unless a quit
-	// has begun.
-	if res.Failure != hook.FailCancelled || !h.isClosing() {
+	// has begun. A line that was not posted belongs to a sealed session, whose seal
+	// has already written the `cancelled: session ended` line for this hook and
+	// warned for it, so a second warning here would be a second line for one run.
+	if posted && (res.Failure != hook.FailCancelled || !h.isClosing()) {
 		h.warn(sess, hc, reason, res.Stderr)
 	}
 	return &hookFailure{hook: hc, failure: res.Failure, reason: reason}
@@ -1091,22 +1156,23 @@ func quoteUnprintable(s string) string {
 // the hooks will run, so a quit that has begun marshals nothing: once closing is
 // set the tool records a skip instead, one `cancelled: session ended` line per
 // hook of the event, through its own session, with no warning and no latch (D3,
-// exit order step 1; H44). That skip is a hook record unit from the check of
-// closing until its lines are posted.
+// exit order step 1; H44). The whole call is one hook record unit (D6, unit (c)):
+// counted from before the check of closing, through the skip lines or through the
+// hand-over to runEvent (which holds its own unit), so the count never reads zero
+// between the check and the first line.
 func (h *hookHost) fireTool(sess *hookSession, run *hookRun, ev string, build func() hook.Payload) {
 	hooks := h.byEvent[ev]
 	if len(hooks) == 0 {
 		return
 	}
 	h.unitBegin()
+	defer h.unitDone()
 	if h.isClosing() {
 		for _, hc := range hooks {
 			sess.write(run, recordFields(hc, errCancelledSessionEnded, -1, 0))
 		}
-		h.unitDone()
 		return
 	}
-	h.unitDone()
 	h.runEvent(sess.ctx, sess, run, ev, build())
 }
 
@@ -1254,16 +1320,27 @@ func (a *App) BeginEnd() {
 // returns once they have run or ctx has ended them. It does nothing when no hook
 // is configured. The wait for opMu cannot be cancelled: a caller that must not
 // wait stops waiting for EndSession and calls WaitHookRuns instead.
-func (a *App) EndSession(ctx context.Context, reason string) {
+//
+// It returns the warning lines of this call, in the order they were produced: the
+// one line of each hook that failed (the session_end hooks, and any tool-side hook
+// of the ending session that failed while it waited), as the TUI would have shown
+// them. The same lines are also sent to the frontend as notices, which a
+// headless frontend delivers; the TUI has stopped by the time EndSession runs and
+// drops them, so cmd/kirsch prints the returned lines instead (the m85-d4
+// Done-when: a failure shows one warning line). A hook a quit cut off shows none.
+// The result is nil when there is none, and when no hook is configured.
+func (a *App) EndSession(ctx context.Context, reason string) (warnings []string) {
 	h := a.hooks
 	if h == nil {
-		return
+		return nil
 	}
 	switch reason {
 	case EndReasonExit, EndReasonNew, EndReasonCancel, EndReasonError, EndReasonSignal, EndReasonInterrupt:
 	default:
 		reason = EndReasonError
 	}
+	h.collectWarnings(true)
+	defer func() { warnings = h.collectWarnings(false) }()
 
 	h.beginEnd() // step 1
 	a.CancelTurn()
@@ -1278,7 +1355,7 @@ func (a *App) EndSession(ctx context.Context, reason string) {
 	h.waitInFlight(h.endGrace) // step 5
 	live := a.currentHookSession()
 	if live == nil {
-		return
+		return nil
 	}
 	live.end(max(h.endGrace-time.Since(began), 0)) // step 6
 	// Step 7: a session gets at most one session_end, and none when it was never
@@ -1286,13 +1363,14 @@ func (a *App) EndSession(ctx context.Context, reason string) {
 	// session_start hook failed or went unrun; until then every session is
 	// admitted when it is created).
 	if !live.admittedNow() || live.markEndFired() {
-		return
+		return nil
 	}
 	// Step 8: the deadline is built here, just before the first hook.
 	endCtx, cancel := context.WithTimeout(ctx, h.endHookBound())
 	defer cancel()
 	turns, cost := a.sessionEndFacts()
 	h.fireSessionEnd(endCtx, live, reason, turns, cost)
+	return nil // the deferred collector sets the result
 }
 
 // EndBound is the longest EndSession can take once it holds opMu:
@@ -1308,13 +1386,26 @@ func (a *App) EndBound() time.Duration {
 }
 
 // WaitHookRuns waits until every hook record unit in progress has finished or
-// bound has passed, and reports whether none is left. A unit is a hook run, from
-// before its process starts until its hook_ran line has been handed to the store
-// (or dropped by a sealed session) and its warning passed to notify; it also
-// covers the skip and seal records written outside a run (D6). Counting to the
-// hand-over, not to the runner's return, means a caller that then closes the
-// store loses no line. Callers pass hookKillGrace after they have cancelled the
-// contexts. It returns true at once when no hook is configured.
+// bound has passed, and reports whether none is left. A unit is one piece of work
+// that ends in session lines, counted until the last of them has been handed to
+// the store (or dropped by a sealed session) and its warning passed to notify.
+// Counting to the hand-over, not to the runner's return, means a caller that then
+// closes the store loses no line the unit owed. The units are:
+//   - one run of the hooks of an event (runEvent): from its start through the wait
+//     for the one-hook slot, each hook, the cutting-state records it writes and the
+//     gaps between one hook and the next, to the last hook's line;
+//   - a tool's skip records after BeginEnd (fireTool), from its check of closing to
+//     the last skip line, and its hand-over to the hook run;
+//   - a session's end (hookSession.end), from entry through the cut and the seal's
+//     `cancelled: session ended` lines to the last warning.
+//
+// Not counted: a registered tool call that has not yet reached its fire site (a
+// command still in its group-kill grace). Its hook, if it starts after the store
+// is closed, finds its line dropped; waiting for the call would hold a quit for up
+// to 2.5 s. M85-d6's `read_only` line of /new is a unit of its own, added there.
+//
+// Callers pass hookKillGrace after they have cancelled the contexts. It returns
+// true at once when no hook is configured.
 func (a *App) WaitHookRuns(bound time.Duration) bool {
 	return a.hooks.waitRuns(bound)
 }
@@ -1347,6 +1438,9 @@ func (a *App) currentHookSession() *hookSession {
 	if h == nil {
 		return nil
 	}
+	// Lock order: h.mu and storeMu are taken one after the other and never held
+	// together (each is released before the next is taken), and newSession, called
+	// under h.mu below, takes no lock, so no caller of either can deadlock here.
 	h.mu.Lock()
 	live := h.live
 	h.mu.Unlock()
@@ -1392,13 +1486,22 @@ func (a *App) hookBegin(ctx context.Context, toolName string) (hs *hookSession, 
 // session: its turn count, and its cost when the main model has per-token pricing,
 // as the figure /status shows (D4). NewSession reads it before installSession
 // resets the counters.
+//
+// The model is the main model with the session's model override applied
+// (mainEndpointConfig), and it is priced through lookupModel: the route
+// recordUsage and buildSessionUsageMsg take, which is what /status reads, and
+// which prices an override found by discovery as a discovered model. It does not
+// use the a.modelInfo field, the capability seam Submit budgets against, so a
+// change to that seam cannot make cost_usd disagree with /status. When a fallback
+// model answered the last call, /status prices that call's model; this prices the
+// main model (D4 says the main model).
 func (a *App) sessionEndFacts() (turns int, cost *float64) {
 	turns = int(a.turnCount.Load())
 	a.storeMu.Lock()
 	spent := a.sessionCostUSD
 	a.storeMu.Unlock()
 	if _, ep, ok := a.mainEndpointConfig(); ok {
-		if model.CostState(a.modelInfo(ep.Model).Pricing) == "per_token" {
+		if model.CostState(a.lookupModel(ep.Model).Pricing) == "per_token" {
 			cost = &spent
 		}
 	}
