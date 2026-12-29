@@ -267,6 +267,11 @@ func (m *Model) clearApprovalRelease() {
 // busy, Enter reached Submit, and the app's "busy" refusal showed as a stray
 // error card.
 //
+// /undo gets the same hold. While undoPending is set, busy belongs to the undo
+// until its result, a refusal or a declined confirm ends it, and a late message
+// from the cancelled turn cannot clear it. The two holds are independent: each is
+// applied only to a message after which its own flag is still set.
+//
 // TurnCancelledMsg does not depend on the hold: update hands it to cancelTurn,
 // which returns before its busy write while /new is pending.
 //
@@ -288,12 +293,14 @@ func (m *Model) clearApprovalRelease() {
 // (compacting cleared, its notice) are kept.
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	next, cmd := m.update(msg)
-	if !m.newSessionPending {
+	if !m.newSessionPending && !m.undoPending {
 		return next, cmd
 	}
-	if nm, ok := next.(Model); ok && nm.newSessionPending {
-		nm.busy = m.busy
-		return nm, cmd
+	if nm, ok := next.(Model); ok {
+		if (m.newSessionPending && nm.newSessionPending) || (m.undoPending && nm.undoPending) {
+			nm.busy = m.busy
+			return nm, cmd
+		}
 	}
 	return next, cmd
 }
@@ -1291,10 +1298,14 @@ func (m Model) declineConfirm() Model {
 	return m
 }
 
-// endUndo clears the state /undo holds from the command to its result.
+// endUndo clears the state /undo holds from the command to its result. It clears
+// busy only while busy is still the "undoing" state /undo set, so it never wipes
+// the busy state of something else.
 func (m *Model) endUndo() {
 	m.undoPending = false
-	m.busy = Busy{}
+	if m.busy.Active && m.busy.Verb == "undoing" {
+		m.busy = Busy{}
+	}
 }
 
 // undoFileListMax is how many paths the /undo confirm notice lists before "and N
@@ -2070,6 +2081,8 @@ func (m Model) runSlash(cmd, args string, lay Layout) (tea.Model, tea.Cmd) {
 			// Hint-only, like an unknown command: nothing is added to the transcript.
 			m.setHint("/undo takes no arguments", false)
 			return m, nil
+		case m.undoPending:
+			m.notice("an undo is already in progress")
 		case m.busy.Active:
 			m.notice("cannot undo while a turn is running")
 		case m.UndoPlan == nil:

@@ -958,6 +958,7 @@ not complete either, because `/agent` and `/approvals` share it.
 | `/reload` | Read the global custom command folder and the global agent profile folder again, and report what it found. The project's folders are not read again; a project edit needs `kirsch trust` and a restart. See [Custom slash commands](#custom-slash-commands) and [Agent profiles](#agent-profiles) |
 | `/patches` | Show the session's patch approval level and the configured one |
 | `/patches LEVEL` | Set the patch approval level for this session only: `ask`, `edits`, `files` or `all`. See [Patches](#patches) |
+| `/undo` | Restore the files the last applied patch changed. It first checks that they are unchanged since the patch, then asks for a `y`. Refused while a turn is running |
 
 An unknown command produces a dim hint under the composer, never an error card,
 and is **never sent to the model**. A name that matches a custom command is run as

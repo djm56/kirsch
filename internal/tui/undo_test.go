@@ -473,3 +473,65 @@ func TestCustomCommandNamedUndoIsShadowed(t *testing.T) {
 		t.Errorf("notice = %q, want the built-in's", got)
 	}
 }
+
+// TestUndoHoldsBusyAgainstLateMessages: a message from the cancelled turn that
+// arrives while an undo is pending cannot clear busy, so Enter still cannot reach
+// Submit. The hold covers the plan, the open confirm and the restore.
+func TestUndoHoldsBusyAgainstLateMessages(t *testing.T) {
+	m := readyModel(t)
+	stub := &undoStub{plan: threeFilePlan()}
+	stub.wire(&m)
+	m, _ = submitSlash(t, m, "/undo")
+	m = drive(m, TurnCompleteMsg{})
+	if !m.busy.Active || m.busy.Verb != "undoing" || !m.undoPending {
+		t.Fatalf("a late TurnCompleteMsg during the plan: busy = %+v, undoPending = %v", m.busy, m.undoPending)
+	}
+	m = drive(m, threeFilePlan())
+	m = drive(m, TurnCompleteMsg{})
+	if m.confirm == nil || !m.busy.Active || m.busy.Verb != "undoing" || !m.undoPending {
+		t.Errorf("a late TurnCompleteMsg with the confirm open: confirm = %+v, busy = %+v, undoPending = %v", m.confirm, m.busy, m.undoPending)
+	}
+	// The result is not held: it ends the undo.
+	m = drive(m, UndoResultMsg{Restored: 3, Files: []string{"a.txt"}})
+	if m.busy.Active || m.undoPending {
+		t.Errorf("after the result: busy = %+v, undoPending = %v", m.busy, m.undoPending)
+	}
+}
+
+// TestUndoRefusedWhileUndoPending: a second /undo while one is open is refused,
+// starts no plan, and leaves the first undo's state as it was.
+func TestUndoRefusedWhileUndoPending(t *testing.T) {
+	m := readyModel(t)
+	stub := &undoStub{plan: threeFilePlan()}
+	stub.wire(&m)
+	m, _ = submitSlash(t, m, "/undo")
+	next, cmd := m.runSlash("undo", "", m.layout())
+	m = next.(Model)
+	if got := lastNotice(t, m); got != "an undo is already in progress" {
+		t.Errorf("notice = %q", got)
+	}
+	if cmd != nil || stub.planCalls.Load() != 0 {
+		t.Errorf("a second /undo ran something: cmd %v, plan calls %d", cmd != nil, stub.planCalls.Load())
+	}
+	if !m.busy.Active || m.busy.Verb != "undoing" || !m.undoPending {
+		t.Errorf("the first undo's state changed: busy = %+v, undoPending = %v", m.busy, m.undoPending)
+	}
+}
+
+// TestEndUndoClearsOnlyItsOwnBusy: ending an undo clears the "undoing" busy it
+// set, and leaves any other busy state alone.
+func TestEndUndoClearsOnlyItsOwnBusy(t *testing.T) {
+	m := readyModel(t)
+	m.undoPending = true
+	m.busy = Busy{Active: true, Verb: "thinking"}
+	m.endUndo()
+	if m.undoPending || !m.busy.Active || m.busy.Verb != "thinking" {
+		t.Errorf("endUndo over another busy: busy = %+v, undoPending = %v, want busy thinking kept", m.busy, m.undoPending)
+	}
+	m.undoPending = true
+	m.busy = Busy{Active: true, Verb: "undoing"}
+	m.endUndo()
+	if m.undoPending || m.busy.Active {
+		t.Errorf("endUndo over its own busy: busy = %+v, undoPending = %v", m.busy, m.undoPending)
+	}
+}
