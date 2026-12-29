@@ -1,0 +1,1 @@
+{"version":1,"event":"session_end","time":"2026-12-24T10:00:00Z","session_id":"{{session_id}}","kirsch_version":"0.0.0-test","repo_root":"{{repo_root}}","host":"test-host","user":"test-user","reason":"exit","turns":3,"cost_usd":0.25}

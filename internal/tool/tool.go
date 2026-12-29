@@ -193,6 +193,95 @@ func progressSinkFrom(ctx context.Context) func(chunk string) {
 	return sink
 }
 
+// The values of CommandOutcome.Approval. The first three are set by RunCommand
+// itself from the policy decision and the approver's answer. The last two are
+// origins a non-interactive approver reports with ReportApprovalOrigin (milestone
+// 8.5, D4 and D12); any other reported origin is ignored.
+const (
+	// ApprovalPolicy means the policy allowed the command without asking: an allow
+	// entry, a session grant, or command approval switched off.
+	ApprovalPolicy = "policy"
+	// ApprovalManual means the user approved this one command.
+	ApprovalManual = "manual"
+	// ApprovalSession means the user approved it and chose a session grant.
+	ApprovalSession = "session"
+	// ApprovalPolicyFile means a headless run approved it by its policy file.
+	ApprovalPolicyFile = "policy-file"
+	// ApprovalDecider means a headless run approved it by another non-interactive
+	// decider.
+	ApprovalDecider = "decider"
+)
+
+// CommandOutcome is what RunCommand reports about one command it ran, for a
+// caller that wants more than the Result carries. The caller puts a pointer to
+// one in the context with WithCommandOutcome, and reads it after Invoke returns.
+//
+// RunCommand fills it once, after the process has been waited for. A command
+// that never started (refused by input checks, policy or the approver, or one
+// that failed to start) leaves it untouched, so an empty Argv means "no command
+// ran". The struct is written on the goroutine that runs Invoke and is not safe
+// to read while Invoke is still running.
+type CommandOutcome struct {
+	// Argv is the command as run.
+	Argv []string
+	// ExitCode is the exit status, or -1 when the process ended by a signal, a
+	// timeout or a cancel. It is the process's own status, not the Result's
+	// grade: it can read 0 while the Result is a failure, when the process
+	// exited 0 and a descendant still held its output pipes past the 500 ms
+	// WaitDelay (os/exec's ErrWaitDelay, which RunCommand reports as a failed
+	// run).
+	ExitCode int
+	// Duration is the wall time of the process, from just before it started to
+	// after it was waited for. It does not count the wait for approval.
+	Duration time.Duration
+	// Approval says how the command was approved: one of ApprovalPolicy,
+	// ApprovalManual, ApprovalSession, ApprovalPolicyFile or ApprovalDecider.
+	Approval string
+	// origin is the approval origin an approver reported (see
+	// ReportApprovalOrigin), empty when none did.
+	origin string
+}
+
+// commandOutcomeKey is the context key for a CommandOutcome holder.
+type commandOutcomeKey struct{}
+
+// WithCommandOutcome attaches out to ctx. RunCommand.Invoke fills it after the
+// command has run; with no holder in the context it behaves as it always did.
+// It is the same pattern as WithProgressSink: the tool stays free of any caller
+// concern, and the caller reads what it needs from its own pointer.
+func WithCommandOutcome(ctx context.Context, out *CommandOutcome) context.Context {
+	return context.WithValue(ctx, commandOutcomeKey{}, out)
+}
+
+// commandOutcomeFrom returns the holder in ctx, or nil.
+func commandOutcomeFrom(ctx context.Context) *CommandOutcome {
+	out, _ := ctx.Value(commandOutcomeKey{}).(*CommandOutcome)
+	return out
+}
+
+// ReportApprovalOrigin lets an approver say where its answer came from, for a
+// non-interactive approver that is not a person at a prompt. RunCommand reads it
+// when the approver approved a command, and then reports origin, instead of
+// ApprovalManual or ApprovalSession, as the command's Approval. Only
+// ApprovalPolicyFile and ApprovalDecider are taken; anything else, and a ctx with
+// no CommandOutcome holder, is ignored. Call it from Request, with the context
+// Request was given, before returning.
+//
+// This function serves run_command only: the holder it writes to is the
+// CommandOutcome. apply_patch has no holder in this package, so the app keeps a
+// patch's origin itself, next to the patch level that approved it, and the app's
+// headless approval path reports to both (internal/app, reportApprovalOrigin).
+// The values are the same two, and the approver calls once, with the context it
+// was given.
+func ReportApprovalOrigin(ctx context.Context, origin string) {
+	if origin != ApprovalPolicyFile && origin != ApprovalDecider {
+		return
+	}
+	if out := commandOutcomeFrom(ctx); out != nil {
+		out.origin = origin
+	}
+}
+
 // DecodeInput unmarshals tool input strictly.
 //
 // Unknown fields are rejected rather than ignored, and the message names the

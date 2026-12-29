@@ -444,8 +444,17 @@ func TestRunCancelKillsProcessGroup(t *testing.T) {
 // TestRunExitedHookIsNotGradedByDrainTimeout pins that a deadline ending inside
 // the wait for pipes, after the hook has exited on its own, does not turn its
 // own result into a timeout. orphan.sh exits at once and leaves a child holding
-// the pipes for 2 s; the 150 ms timeout ends well inside the 500 ms drain, so
-// Cancel never runs.
+// the pipes for 2 s; the timeout ends inside the 500 ms drain, so Cancel never
+// runs.
+//
+// The timeout must fall in the window between the hook's exit (e, a few
+// milliseconds after the start) and the end of the drain (e + 500 ms). A timeout
+// that is too short fires before sh has started, exited and been reaped, and the
+// test fails although the code is right; one that is too long outlasts the drain,
+// and the test then passes without testing the case. 300 ms leaves a margin of
+// about 300 ms on the first side (sh may take that long to start, exit and be
+// reaped on a loaded runner) and about 200 ms on the second, which can only make
+// the test pass vacuously, never fail.
 func TestRunExitedHookIsNotGradedByDrainTimeout(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
@@ -461,7 +470,7 @@ func TestRunExitedHookIsNotGradedByDrainTimeout(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			res := Run(context.Background(),
-				spec(t, t.TempDir(), 150*time.Millisecond, "orphan.sh", tc.args...), Input{})
+				spec(t, t.TempDir(), 300*time.Millisecond, "orphan.sh", tc.args...), Input{})
 			if res.Failure != tc.wantFailure || res.ExitCode != tc.wantExitCode {
 				t.Fatalf("run = %+v, want failure %q and exit code %d", res, tc.wantFailure, tc.wantExitCode)
 			}

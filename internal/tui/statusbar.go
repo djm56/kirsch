@@ -56,6 +56,10 @@ const outputReserve = 4096
 // family-only and bare-spinner ones included, because a bar that stopped saying
 // the run is offline would hide a mode the operator chose for a safety reason.
 //
+// While a hook runs (m85-d4), `hook "NAME": Ns left` follows the state on every rung
+// that has a state, and is gone when the hook ends; with no hook running the row is
+// as described here. Only the bare-spinner rung drops it.
+//
 // Narrower than the wide layout no token figure is shown. The per-call figure
 // (Status.Tokens) is never a fallback once session totals exist.
 //
@@ -131,6 +135,11 @@ func (m Model) statusRow(lay Layout) string {
 		tokensDetailCost           // tokensDetail plus the cost
 	)
 
+	// A running hook is named after the state, with the time it has left (m85-d4,
+	// D6). It is empty when no hook runs, which is always so with none configured,
+	// and then the row is exactly what it was.
+	hookText := m.hookStatus()
+
 	build := func(model string, form tokenForm, grants bool) variant {
 		p := model
 		s := m.sty.Muted(model)
@@ -140,6 +149,10 @@ func (m Model) statusRow(lay Layout) string {
 		} else {
 			p += dot + state
 			s += m.sty.Muted(dot + state)
+		}
+		if hookText != "" {
+			p += dot + hookText
+			s += m.sty.Muted(dot + hookText)
 		}
 		var t string
 		switch form {

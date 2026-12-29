@@ -357,6 +357,11 @@ type Model struct {
 	now          func() time.Time
 	lastCtrlC    time.Time
 
+	// quitReason is why the TUI asked to quit (QuitReason); "" until it does.
+	// hookAct is the running hook the status bar names, nil when none is (m85-d4).
+	quitReason string
+	hookAct    *hookActivity
+
 	pendingDiffSeq int // sequence number for /diff requests; ignored if stale. Only ever increases.
 	// pendingModelSeq is the sequence number of the latest /model discovery; a
 	// ModelDiscoveredMsg with another number is stale and ignored. Only ever

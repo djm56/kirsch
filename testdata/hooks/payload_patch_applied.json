@@ -1,0 +1,1 @@
+{"version":1,"event":"patch_applied","time":"2026-12-24T10:00:00Z","session_id":"{{session_id}}","kirsch_version":"0.0.0-test","repo_root":"{{repo_root}}","host":"test-host","user":"test-user","files":["a.go","docs/new.md"],"diff":"--- a/a.go\n+++ b/a.go\n@@ -1 +1,2 @@\n package main\n+// one\n--- /dev/null\n+++ b/docs/new.md\n@@ -0,0 +1 @@\n+# new\n","approval":"edits"}

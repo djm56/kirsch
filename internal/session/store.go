@@ -324,9 +324,18 @@ func (s *Store) RecordAgentChanged(name, source string) {
 // ended, durationMS is how long it ran in milliseconds, and errText is the
 // failure reason, empty on success. errText is made one line and cut to 200
 // bytes. The hook's payload and its stdin, stdout and stderr are never
-// parameters, so none is written. Only errText is cleaned here; the caller
-// validates name, event and source. Resume and repair ignore the line, and it
+// parameters, so none is written. Resume and repair ignore the line, and it
 // makes the file a no-turns file (HoldsNoTurns) that is kept, not removed.
+//
+// Only errText is cleaned and bounded here. The caller must bound and validate
+// name, event and source before it calls: name is written as given, with no
+// length cap and no cleaning, so a long or multi-line name makes a long or odd
+// line; event must be one of the four hook events and source "global" or
+// "project", and nothing here checks either. A caller that passes a hook's
+// configured values (already validated by the config layer) still owes the
+// check, because this line is the audit record and a bad value in it is not
+// correctable afterwards. The app's hook host does this (internal/app, hooks.go,
+// recordFields).
 func (s *Store) RecordHookRan(name, event, source string, exitCode int, durationMS int64, errText string) {
 	line, err := marshalHookRan(name, event, source, exitCode, durationMS, errText)
 	if err != nil {
@@ -340,9 +349,11 @@ func (s *Store) RecordHookRan(name, event, source string, exitCode int, duration
 //
 // hook and event name the hook that failed and the event it ran for, and reason
 // is why the session went read-only; reason is made one line and cut to 200
-// bytes. Only reason is cleaned here; the caller validates hook and event.
-// Resume and repair ignore the line, and it makes the file a no-turns file
+// bytes. Resume and repair ignore the line, and it makes the file a no-turns file
 // (HoldsNoTurns) that is kept, not removed.
+//
+// Only reason is cleaned and bounded here. As for RecordHookRan, the caller must
+// bound and validate hook and event before it calls: they are written as given.
 func (s *Store) RecordReadOnly(hook, event, reason string) {
 	line, err := marshalReadOnly(hook, event, reason)
 	if err != nil {

@@ -122,6 +122,11 @@ func TestCleanHookTextKeepsCharactersWhole(t *testing.T) {
 	if got := cleanHookText("a\u202eb\u00e9"); got != "a b\u00e9" {
 		t.Errorf("format character text = %q, want %q", got, "a b\u00e9")
 	}
+	// U+2028 (Zl) and U+2029 (Zp) are line breaks when the text is shown, though
+	// they are neither control nor format characters (m85-d3 debrief S2).
+	if got := cleanHookText("one\u2028two\u2029three"); got != "one two three" {
+		t.Errorf("line separator text = %q, want %q", got, "one two three")
+	}
 	// 199 ASCII bytes then a two-byte character: the cut at 200 lands inside it.
 	got := cleanHookText(strings.Repeat("a", 199) + "\u00e9")
 	if got != strings.Repeat("a", 199) {
