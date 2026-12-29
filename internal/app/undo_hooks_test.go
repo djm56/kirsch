@@ -87,7 +87,7 @@ func TestUndoRefusesWhileAToolHookRuns(t *testing.T) {
 	if got := e.read("a.txt"); got != "A\n" {
 		t.Fatalf("a.txt = %q before the undo, want the patched content", got)
 	}
-	msg := undoRefused(t, e.a, "a tool hook is still running")
+	msg := undoRefused(t, e.a, "a tool call or its hook is still running")
 	if !strings.HasPrefix(msg, "cannot undo: ") {
 		t.Errorf("refusal %q does not follow the undo refusal style", msg)
 	}
@@ -139,7 +139,7 @@ func TestUndoRefusesWhenAHookStartsAfterThePlan(t *testing.T) {
 	e.waitEntered(t)
 
 	out := e.a.Undo(plan.Seq, plan.Session)
-	checkRefusal(t, out.Refusal, "a tool hook is still running")
+	checkRefusal(t, out.Refusal, "a tool call or its hook is still running")
 	if got := e.read("a.txt"); got != "A\n" {
 		t.Errorf("a.txt = %q after a refused undo, want it unchanged", got)
 	}
@@ -170,11 +170,100 @@ func TestUndoRefusesWhileAHookCallIsRegistered(t *testing.T) {
 	}
 	sess.finish(read)
 
+	// No hook is running here, only a registered call whose event has not fired: the
+	// text must still be true (review 8-f, W3).
 	run, _ := sess.begin("apply_patch")
-	undoRefused(t, e.a, "a tool hook is still running")
+	undoRefused(t, e.a, "a tool call or its hook is still running")
 	sess.finish(run)
 	if plan := e.a.UndoPlan(); plan.Refusal != "" {
 		t.Errorf("UndoPlan refused after the call finished: %s", plan.Refusal)
+	}
+}
+
+// TestUndoMidApplyRefusalWinsOverTheHookCheck (review 8-f, W3): with a hook
+// configured, a patch that holds the checkpointer's slot (mid-apply) and has its call
+// registered is refused with the accurate "a patch is being applied", not the hook
+// text, because the slot check comes first.
+func TestUndoMidApplyRefusalWinsOverTheHookCheck(t *testing.T) {
+	e := newUndoHookEnv(t)
+	sess := e.a.currentHookSession()
+	run, _ := sess.begin("apply_patch")
+	defer sess.finish(run)
+	e.a.checkpoints.slot <- struct{}{} // a patch has taken the slot
+	msg := undoRefused(t, e.a, "a patch is being applied")
+	if strings.Contains(msg, "hook") {
+		t.Errorf("refusal %q names a hook while the patch is mid-apply", msg)
+	}
+	<-e.a.checkpoints.slot
+	undoRefused(t, e.a, "a tool call or its hook is still running")
+	// The refusal must have given the slot back: a patch can take it now.
+	select {
+	case e.a.checkpoints.slot <- struct{}{}:
+		<-e.a.checkpoints.slot
+	default:
+		t.Error("a refused undo left the checkpointer's slot held")
+	}
+}
+
+// TestToolHooksPendingCountsAUnitAlone (review 8-f, S4a): a hook record unit in
+// progress holds /undo on its own, with no tool call registered.
+func TestToolHooksPendingCountsAUnitAlone(t *testing.T) {
+	e := newUndoHookEnv(t)
+	if e.a.toolHooksPending() {
+		t.Fatal("pending with nothing running")
+	}
+	e.a.hooks.unitBegin()
+	if !e.a.toolHooksPending() {
+		t.Error("not pending while a record unit is in progress")
+	}
+	undoRefused(t, e.a, "a tool call or its hook is still running")
+	e.a.hooks.unitDone()
+	if e.a.toolHooksPending() {
+		t.Error("pending after the unit ended")
+	}
+}
+
+// TestUndoRefusedOnceTheQuitHasBegun (review 8-f, W1): an Undo that reaches its
+// restore after Close's wait has read "nothing running" is refused, and touches
+// no file. The race is the one between a launched Undo (past the prologue) and
+// Close: waitUndo seals the undo state in the same step as its read, so the late
+// Undo cannot start a restore the wait did not see. Both ways in are covered:
+// Close's waitUndo (a headless exit) and BeginEnd (the TUI exit tail).
+func TestUndoRefusedOnceTheQuitHasBegun(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		seal func(a *App)
+	}{
+		{"waitUndo", func(a *App) { a.waitUndo() }},
+		{"BeginEnd", func(a *App) { a.BeginEnd() }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newCPEnv(t, false, map[string]string{"a.txt": "a\n"})
+			e.mustApply(modifyDiff("a.txt", "a\n", "A\n"))
+			plan := e.a.UndoPlan()
+			if plan.Refusal != "" {
+				t.Fatalf("UndoPlan refused: %s", plan.Refusal)
+			}
+			// The Undo is "launched" (the plan was confirmed) before the quit; the
+			// quit reads that nothing is running and goes on.
+			tc.seal(e.a)
+			if e.a.UndoRunning() {
+				t.Fatal("UndoRunning after the seal with no restore begun")
+			}
+			out := e.a.Undo(plan.Seq, plan.Session)
+			checkRefusal(t, out.Refusal, "Kirsch is exiting")
+			if got := e.read("a.txt"); got != "A\n" {
+				t.Errorf("a.txt = %q after the refused undo, want it unchanged", got)
+			}
+			if e.a.UndoRunning() {
+				t.Error("a refused undo left the restore mark set")
+			}
+			// The refusal released opMu and the slot.
+			if !e.a.opMu.TryLock() {
+				t.Fatal("a refused undo left opMu held")
+			}
+			e.a.opMu.Unlock()
+		})
 	}
 }
 
@@ -187,9 +276,13 @@ func TestCloseWaitsForARunningUndo(t *testing.T) {
 	if a.UndoRunning() {
 		t.Fatal("UndoRunning before any undo")
 	}
-	a.waitUndo() // returns at once
+	// (waitUndo with none running returns at once; TestUndoRefusedOnceTheQuitHasBegun
+	// covers it, since it also seals the undo state.)
 
-	end := a.beginUndo()
+	end, ok := a.beginUndo()
+	if !ok {
+		t.Fatal("beginUndo refused before the quit began")
+	}
 	if !a.UndoRunning() {
 		t.Fatal("UndoRunning = false during a restore")
 	}

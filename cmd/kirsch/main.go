@@ -478,8 +478,13 @@ func run(args []string, stdout, stderr io.Writer) error {
 }
 
 // undoExitNotice is the line a quit prints, in the `kirsch: <line>` style, when an
-// /undo restore is still running: the exit waits for it rather than cut it off.
-const undoExitNotice = "finishing an undo before exiting (up to 2 minutes)"
+// /undo restore is still running: the exit waits for it rather than cut it off. It
+// states no fixed bound, because the real one is the restore's 2 minutes plus, with
+// hooks configured, the session_end step's own bounds. A signal does not end the
+// wait for the restore; a Ctrl+C after the first (once the exit tail's signal
+// handling is over) kills the process at once, which can leave the undo half done,
+// so the line says so.
+const undoExitNotice = "finishing an undo before exiting (this can take a few minutes); pressing Ctrl+C again stops at once and may leave the undo half done"
 
 // endApp is the part of *app.App the exit tail calls. It is an interface so a test
 // can stand in an App whose EndSession blocks the way a wait for opMu does, or
@@ -575,7 +580,9 @@ func endTUI(a endApp, final tea.Model, runErr error, stderr io.Writer, sigs exit
 	a.BeginEnd()
 	// An /undo restore is let finish, at most two minutes, both by EndSession (which
 	// waits for opMu) and by Close (which waits before it cancels the root context).
-	// The TUI's screen is gone by now, so say why nothing moves.
+	// The TUI's screen is gone by now, so say why nothing moves. BeginEnd has sealed
+	// /undo, so no restore can begin after this read: UndoRunning is final, and the
+	// notice is printed whenever the exit has a restore to wait for.
 	if a.UndoRunning() {
 		_, _ = fmt.Fprintf(stderr, "kirsch: %s\n", undoExitNotice)
 	}

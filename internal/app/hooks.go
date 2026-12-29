@@ -1352,8 +1352,12 @@ func (h *hookHost) fireSessionEnd(ctx context.Context, sess *hookSession, reason
 // blocks and is safe to call twice. From then on a tool that finishes skips its
 // tool-side hooks, recording each skip in its own session's file. EndSession calls
 // it; cmd/kirsch calls it first, on its own goroutine, so what it reads next is
-// final. It does nothing when no hook is configured.
+// final. It also seals /undo (sealUndo), whether or not a hook is configured: an
+// Undo that has not begun its restore is refused from here on, so UndoRunning,
+// read after this call, says for certain whether the exit has a restore to wait
+// for. Apart from that it does nothing when no hook is configured.
 func (a *App) BeginEnd() {
+	a.sealUndo()
 	if h := a.hooks; h != nil {
 		h.beginEnd()
 	}

@@ -684,12 +684,15 @@ type App struct {
 	// turn's Add or runs entirely before the Submit starts, so an Add can
 	// never race a Wait at zero. It is never held by a turn goroutine.
 	opMu sync.Mutex
-	// undoMu guards undoDone: the channel an /undo restore (App.Undo) holds open
-	// while it runs, nil otherwise. Close waits on it before cancelling the root
-	// context, so a quit never cuts a restore partway (UndoRunning, waitUndo). It is
-	// a leaf lock: nothing is taken while it is held.
-	undoMu   sync.Mutex
-	undoDone chan struct{}
+	// undoMu guards undoDone and undoClosing. undoDone is the channel an /undo
+	// restore (App.Undo) holds open while it runs, nil otherwise. Close waits on it
+	// before cancelling the root context, so a quit never cuts a restore partway
+	// (UndoRunning, waitUndo). undoClosing is set once the quit begins (BeginEnd or
+	// Close, sealUndo); after it, beginUndo refuses, so no restore starts that the
+	// wait did not see. It is a leaf lock: nothing is taken while it is held.
+	undoMu      sync.Mutex
+	undoDone    chan struct{}
+	undoClosing bool
 	// sessionGen counts the sessions NewSession has installed (installSession
 	// bumps it). The fenced senders, send and sendAsyncSequenceFenced, deliver a
 	// message only if the generation they were given is still current; both go

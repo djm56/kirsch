@@ -1096,6 +1096,14 @@ func (a *App) undoPrologue() (release func(), refusal string) {
 		}
 		return nil, undoRefusal("this Kirsch does not hold the workspace lock")
 	}
+	// The slot check comes first, so a patch that is mid-apply gets the accurate
+	// "a patch is being applied" even when a hook is configured for it.
+	select {
+	case a.checkpoints.slot <- struct{}{}:
+	default:
+		a.opMu.Unlock()
+		return nil, undoRefusal("a patch is being applied")
+	}
 	// A tool-side hook of a patch (patch_applied) runs in the workspace root after
 	// the checkpoint is sealed and the slot freed, on a goroutine a cancelled turn
 	// does not stop. Restoring beside it could let the hook write the patched
@@ -1104,16 +1112,14 @@ func (a *App) undoPrologue() (release func(), refusal string) {
 	// restrictive-choice rule: refuse, do not wait). The check is under opMu, and a
 	// turn starts only under opMu, so no new tool call can register while the undo
 	// runs; Undo comes through here again, so a hook that began between UndoPlan
-	// and the confirmed Undo is caught too.
+	// and the confirmed Undo is caught too. The text covers every case the check
+	// refuses: a hook that is running, and a registered call whose configured event
+	// has not fired yet (a patch waiting at an approval card, a command in its
+	// group-kill grace), where no hook is running yet.
 	if a.toolHooksPending() {
+		<-a.checkpoints.slot
 		a.opMu.Unlock()
-		return nil, undoRefusal("a tool hook is still running")
-	}
-	select {
-	case a.checkpoints.slot <- struct{}{}:
-	default:
-		a.opMu.Unlock()
-		return nil, undoRefusal("a patch is being applied")
+		return nil, undoRefusal("a tool call or its hook is still running")
 	}
 	return func() {
 		<-a.checkpoints.slot
@@ -1161,8 +1167,14 @@ func (a *App) Undo(seq int, session string) UndoOutcome {
 	defer release()
 
 	// Mark the restore as running for UndoRunning and Close. The deferred end runs
-	// before release, while opMu and the slot are still held.
-	defer a.beginUndo()()
+	// before release, while opMu and the slot are still held. An undo that finds
+	// the app already exiting is refused here, before it has read or written any
+	// file.
+	end, ok := a.beginUndo()
+	if !ok {
+		return UndoOutcome{Refusal: undoRefusal("Kirsch is exiting")}
+	}
+	defer end()
 
 	// A session that is not open has the empty id, and an empty session argument
 	// does not match an open one, so the caller must always pass what UndoPlan gave.
@@ -1184,23 +1196,42 @@ func (a *App) Undo(seq int, session string) UndoOutcome {
 }
 
 // beginUndo marks a restore as running and returns the function that ends the
-// mark. The caller holds opMu, so there is at most one at a time.
-func (a *App) beginUndo() (end func()) {
-	done := make(chan struct{})
+// mark. The caller holds opMu, so there is at most one at a time. It returns
+// ok = false, marking nothing, once sealUndo has run: the app is exiting and the
+// quit has already decided whether a restore is running, so a restore that has
+// not begun must not begin. The check and the mark are one step under undoMu,
+// which is what orders a late Undo against Close's wait.
+func (a *App) beginUndo() (end func(), ok bool) {
 	a.undoMu.Lock()
+	defer a.undoMu.Unlock()
+	if a.undoClosing {
+		return nil, false
+	}
+	done := make(chan struct{})
 	a.undoDone = done
-	a.undoMu.Unlock()
 	return func() {
 		a.undoMu.Lock()
 		a.undoDone = nil
 		a.undoMu.Unlock()
 		close(done)
-	}
+	}, true
+}
+
+// sealUndo makes every restore that has not yet begun (beginUndo) refuse, for
+// the rest of the run, and is safe to call twice. A restore that has begun is not
+// touched: UndoRunning and waitUndo still see it. BeginEnd calls it, so after the
+// exit tail's BeginEnd, UndoRunning is final; waitUndo calls it too, for an exit
+// that did not go through BeginEnd (a headless run).
+func (a *App) sealUndo() {
+	a.undoMu.Lock()
+	a.undoClosing = true
+	a.undoMu.Unlock()
 }
 
 // UndoRunning reports whether an /undo restore is in progress. The exit tail
-// reads it to say why a quit is waiting (the restore is let finish, up to
-// undoTimeout, and is not cancelled by Close).
+// reads it, after BeginEnd, to say why a quit is waiting (the restore is let
+// finish, up to undoTimeout, and is not cancelled by Close). After BeginEnd no
+// restore can begin, so a false answer is final.
 func (a *App) UndoRunning() bool {
 	a.undoMu.Lock()
 	defer a.undoMu.Unlock()
@@ -1209,9 +1240,13 @@ func (a *App) UndoRunning() bool {
 
 // waitUndo blocks until a restore in progress has ended, at most undoTimeout plus
 // closeGrace (the restore's own context ends at undoTimeout). It returns at once
-// when none is running. Close calls it before cancelling the root context.
+// when none is running. Close calls it before cancelling the root context. It
+// seals the undo state in the same step as it reads the restore, so an Undo that
+// has not reached beginUndo by then is refused and a restore can never start
+// after the root context is cancelled.
 func (a *App) waitUndo() {
 	a.undoMu.Lock()
+	a.undoClosing = true
 	done := a.undoDone
 	a.undoMu.Unlock()
 	if done == nil {

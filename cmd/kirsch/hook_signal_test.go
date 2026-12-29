@@ -379,11 +379,23 @@ type fakeEndApp struct {
 	waitHookFn func(bound time.Duration) bool
 	// undoRunning is what UndoRunning reports: an /undo restore in progress.
 	undoRunning bool
+	// undoReadAfterEnd is set when UndoRunning was called after BeginEnd, which is
+	// what makes its answer final (BeginEnd seals /undo).
+	undoReadAfterEnd bool
 }
 
 // UndoRunning reports the fake's undoRunning. It records no call, so the call
-// order the tests pin is unchanged.
-func (f *fakeEndApp) UndoRunning() bool { return f.undoRunning }
+// order the tests pin is unchanged; it notes whether BeginEnd came first.
+func (f *fakeEndApp) UndoRunning() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, c := range f.calls {
+		if c == "BeginEnd" {
+			f.undoReadAfterEnd = true
+		}
+	}
+	return f.undoRunning
+}
 
 func (f *fakeEndApp) rec(s string) {
 	f.mu.Lock()
@@ -581,12 +593,27 @@ func TestEndTUISaysItWaitsForAnUndo(t *testing.T) {
 	if err := endTUI(f, reasonModel{tui.QuitExit}, nil, &stderr, notifyExitSignals); err != nil {
 		t.Fatalf("endTUI returned %v, want nil", err)
 	}
-	want := "kirsch: finishing an undo before exiting (up to 2 minutes)\n"
+	want := "kirsch: " + undoExitNotice + "\n"
+	// The line makes no fixed-bound promise and names the escape hatch and its cost
+	// (review 8-f, W2).
+	for _, part := range []string{"finishing an undo before exiting", "Ctrl+C", "half done"} {
+		if !strings.Contains(want, part) {
+			t.Errorf("the notice %q lacks %q", want, part)
+		}
+	}
+	if strings.Contains(want, "up to 2 minutes") {
+		t.Errorf("the notice %q still states a fixed 2 minute bound", want)
+	}
 	if stderr.String() != want {
 		t.Errorf("stderr = %q, want %q", stderr.String(), want)
 	}
 	if len(atEnd) != 1 || atEnd[0] != want {
 		t.Errorf("stderr when EndSession began = %q, want the line already printed", atEnd)
+	}
+	// BeginEnd seals /undo, so the read must come after it: a restore that began
+	// later would be refused, and one that began earlier is seen (review 8-f, W1/W2).
+	if !f.undoReadAfterEnd {
+		t.Error("UndoRunning was read before BeginEnd, so an undo could still begin after the read")
 	}
 
 	stderr.Reset()
@@ -596,6 +623,39 @@ func TestEndTUISaysItWaitsForAnUndo(t *testing.T) {
 	}
 	if stderr.Len() != 0 {
 		t.Errorf("stderr = %q with no undo running, want nothing", stderr.String())
+	}
+}
+
+// TestEndTUISaysItWaitsForAnUndoOnTheSignalPath (review 8-f, W2): with a restore
+// running and EndSession blocked on opMu, the notice is printed once, before the
+// wait; a signal then ends the wait and the exit tail returns the signal's status.
+func TestEndTUISaysItWaitsForAnUndoOnTheSignalPath(t *testing.T) {
+	release := make(chan struct{})
+	started := make(chan struct{})
+	f := &fakeEndApp{ctx: context.Background(), undoRunning: true}
+	f.end = func(context.Context, string) []string {
+		close(started)
+		<-release
+		return nil
+	}
+	sigs, signalNow, _ := cancelSignals(syscall.SIGINT)
+	var stderr bytes.Buffer
+	result := make(chan error, 1)
+	go func() { result <- endTUI(f, reasonModel{tui.QuitExit}, nil, &stderr, sigs) }()
+	<-started
+	signalNow()
+	var err error
+	select {
+	case err = <-result:
+	case <-time.After(10 * time.Second):
+		t.Fatal("a signal did not end the wait")
+	}
+	close(release)
+	if exitStatus(err) != 130 {
+		t.Errorf("exit status = %d, want 130", exitStatus(err))
+	}
+	if want := "kirsch: " + undoExitNotice + "\n"; stderr.String() != want {
+		t.Errorf("stderr = %q, want the notice once: %q", stderr.String(), want)
 	}
 }
 
