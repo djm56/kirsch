@@ -181,4 +181,5 @@ Before you trust a project that sets `patch_approval` above `ask`, read the secu
 
 - [Command approvals](Command-approvals): allow entries, wildcards, deny, grants.
 - [Patch approval](Patch-approval): the four levels and the paths that always ask.
+- [Hooks](Hooks): commands that Kirsch runs at the four points of a session, and how project hooks need trust.
 - [Every key, with ranges and scope](https://github.com/djm56/kirsch/blob/main/doc/configuration.md#key-reference).

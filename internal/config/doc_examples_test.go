@@ -10,9 +10,9 @@ import (
 
 // This file proves the worked examples in the docs load. It reads every fenced
 // ```toml block from the three wiki pages (doc/wiki/Configuration.md,
-// Command-approvals.md, Patch-approval.md), from doc/hooks.md and from the
-// "Common setups" section of doc/configuration.md, and loads each through Load,
-// the real loader, in the
+// Command-approvals.md, Patch-approval.md), from doc/hooks.md, from the wiki
+// page doc/wiki/Hooks.md and from the "Common setups" section of
+// doc/configuration.md, and loads each through Load, the real loader, in the
 // layer the block's first line names.
 //
 // The conventions a block must follow:
@@ -260,6 +260,7 @@ func TestDocExamples_LoadWithoutWarnings(t *testing.T) {
 		{"doc/wiki/Command-approvals.md", false, 8},
 		{"doc/wiki/Patch-approval.md", false, 6},
 		{"doc/hooks.md", false, 2}, // the project snippet and the one example
+		{"doc/wiki/Hooks.md", false, 1},
 	}
 	for _, pg := range pages {
 		data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(pg.path)))

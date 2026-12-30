@@ -1034,16 +1034,16 @@ func serviceNamesIn(text string) []string { return serviceName.FindAllString(tex
 func localPathsIn(text string) []string { return localPath.FindAllString(text, -1) }
 
 // TestHooksDocNamesNoService: the hooks pages name no particular service and no
-// local path (the milestone's ground rule: hooks are a general feature). The wiki
-// page is optional here only until the step that creates it lands; once it exists
-// it is checked.
+// local path (the milestone's ground rule: hooks are a general feature). Both pages
+// are required: a missing one fails the test. The optional flag stays so that a
+// page that is ever made optional again is a one-word change.
 func TestHooksDocNamesNoService(t *testing.T) {
 	pages := []struct {
 		path     string
 		optional bool // the file may not exist yet
 	}{
 		{docPath, false},
-		{"doc/wiki/Hooks.md", true}, // created by m85-d10 step 4c; make it required there
+		{"doc/wiki/Hooks.md", false}, // created by m85-d10 step 4c; required from then on
 	}
 	for _, pg := range pages {
 		data, err := os.ReadFile(filepath.Join(moduleRoot(t), filepath.FromSlash(pg.path)))

@@ -338,7 +338,8 @@ do not see it, because the spy does not discard (`TestDriveFallbackWhenWaitBound
 last line is `session_ended` against the spy).
 
 Decision: **do not fix in m85-d9; record it.** Why: the loss exists so a stuck turn is
-cut off (root cancel is the cut), the outcome is already the right exit (130 on any signal; where the seam's bound runs
+cut off (root cancel is the cut), the outcome is already the right exit (the signal's own code on any signal, 130 for SIGINT, 143 for SIGTERM and
+129 for SIGHUP; amended 2026-12-30, m85-d10, review 5d-p W-1; where the seam's bound runs
 out with no signal, 4 when a `block` `session_end` hook is configured, by `withEndBlock`
 in `endNormally`, and otherwise 1, because the close error turns a 0 into 1 in `drive`'s
 precedence switch), and a fix needs an App change (a way to queue a line past the cancel
@@ -349,6 +350,30 @@ H35/H41 as a dated amendment, (b) adds the one test
 `App`, fallback path, `session_ended` absent, the close reports `ErrEventsDropped`
 (asserted on the error itself), the exit is 130, the hook's `hook_ran` line is in the
 file. That turns a silent gap into a pinned one. Open question Q5.
+
+Amended 2026-12-30 (m85-d10, review 5d-p W-1; the code is `cmd/kirsch/run_driver.go`).
+The end exit rule, exactly:
+
+> A run that a signal or an output failure (a write error on the event stream) has
+> stopped before the end branch (`run_driver.go:402-406`) takes `endInterrupted`; any
+> other run takes `endNormally`. A signal or output failure that arrives later, while
+> `endNormally` runs, does not change the branch.
+>
+> The exit is fixed by one precedence switch in `drive` (`run_driver.go:419-428`), for
+> both ends: a signal gives its own code (130 for SIGINT, 143 for SIGTERM, 129 for
+> SIGHUP), whatever the hooks did; with no signal, an output failure gives 1; otherwise
+> the run's own result, where a close error turns a 0 into 1.
+>
+> `endInterrupted` calls `CancelRoot` only when `WaitTurns` does not finish: its bound
+> runs out, or a second signal cancels `hurryCtx` (only signals cancel it). So an output
+> failure reaches the fallback only when the bound runs out, and a second signal reaches
+> it at once. `CancelRoot` has one other call, in the end-bound path of the `EndSession`
+> seam (`headlessEndSession`), which runs at a normal end too and needs no signal. When
+> that bound runs out with no signal and no output failure, a configured `block`
+> `session_end` hook turns the run's own 0 or 1 into 4 (the seam cannot tell whether the
+> hook passed, so it fails closed; `withEndBlock`), and with no such hook the lost
+> `session_ended` makes the close report `ErrEventsDropped`, which turns 0 into 1. 2, 3,
+> 5 and a 4 that came from a denial or the read-only state are kept.
 
 Step C, 2026-12-30: the six tests of 4.3 are in `cmd/kirsch/run_hooks_signal_test.go`
 and `internal/app/hooks_end_test.go`, and all pass with no product change. The W-a pin

@@ -87,7 +87,7 @@ so the table has a column for each.
 | `cancel` | You forced a quit with a double Ctrl+C. | A SIGINT, SIGTERM or SIGHUP stopped the run, whichever of the three. |
 | `error` | Kirsch ended with an error after the session started. | The run ended with exit code 1 or 5 (any other failure, or a provider error), or the event stream failed (an output failure) and stopped the run. |
 | `signal` | Kirsch was stopped with SIGTERM while the terminal UI ran. | Never. SIGTERM gives `cancel`. |
-| `interrupt` | Kirsch was stopped with SIGINT sent from outside, such as `kill -INT`. The Ctrl+C key sends no signal in the terminal UI: it is Kirsch's own cancel and quit, and a forced quit gives `cancel`. | Never. SIGINT gives `cancel`. |
+| `interrupt` | Kirsch was stopped with SIGINT sent from outside, such as `kill -INT`. When Kirsch's input is a terminal, which puts it in raw mode, the Ctrl+C key sends no signal in the terminal UI: it is Kirsch's own cancel and quit, and a forced quit gives `cancel`. When the input is not a terminal, Ctrl+C arrives as a real SIGINT and gives `interrupt`. | Never. SIGINT gives `cancel`. |
 
 In `kirsch run` the reason is chosen from how the run ended before the hook starts, and
 it is not changed afterwards. A signal that arrives while a `session_end` hook of a normal
@@ -361,7 +361,7 @@ A hook's output reaches three places, and each can only move toward more restric
 |---|---|---|
 | The command deny list | `deny` in a `session_start` response | Add an entry. Nothing removes one for the life of the process, and a `/new` does not clear them. An entry equal to one already held is added once. |
 | The system prompt | `context` in a `session_start` response | Add text, in a block that says it overrides nothing above it. |
-| The read-only state | A failed hook with `on_error = "block"` on `patch_applied` or `command_finished`, or on the `session_end` that a `/new` runs | Refuse more tools. It lasts until the process ends, and a `/new` does not clear it. A `session_end` at exit restricts nothing: there is nothing left to restrict. |
+| The read-only state | A failed hook with `on_error = "block"` on `patch_applied` or `command_finished`, or on the `session_end` that a `/new` runs | Refuse more tools. It lasts until the process ends, and a `/new` does not clear it. A `session_end` at exit restricts nothing: there is nothing left to restrict, and once a quit has begun no failure sets the state. |
 
 Everything else a hook prints on stdout is dropped. The reader has two fields and skips
 the rest, so a hook cannot allow a command, approve a patch, change a patch level,
@@ -400,13 +400,17 @@ hook "gate" (patch_applied) failed: exit status 3: tests are red
 
 The reason is `exit status N`, `timed out after <timeout>`, `could not start: <error>`,
 `cancelled`, `output over the 64 KiB cap` or `invalid JSON: <error>`, or the text that
-names a refused `deny` entry or limit. After it comes the first line of the hook's
+names a refused `deny` entry or limit. A hook that something outside Kirsch ended with a
+signal shows `signal: killed` (or `ended by a signal` when the system gives no text).
+After it comes the first line of the hook's
 standard error, when there is one. Every control character in the line is shown quoted,
 so no hook text can break the line, and the standard error part is cut after the
 quoting to at most 120 bytes.
 
 A hook that a quit cut off shows no warning and sets no read-only state: the process is
-ending. Its `hook_ran` record, in the session file, says `cancelled`.
+ending. Its `hook_ran` record, in the session file, says `cancelled`. Once a quit has
+begun, no tool-side hook sets the read-only state, not even one that fails on its own (a
+non-zero exit, say); it still shows its warning.
 
 ### What `on_error` changes
 
@@ -414,7 +418,8 @@ ending. Its `hook_ran` record, in the session file, says `cancelled`.
 |---|---|---|
 | `session_start` | The warning line, and the session goes on. A `deny` entry that parsed still applies, and the context of a failed response is never used. | The session does not start and Kirsch makes no model call. The hooks after the failed one do not run, and the context of the hooks before it is not applied. In the terminal UI, Kirsch prints the hook's warning line and then the refusal on standard error, and exits 1. In `kirsch run` the exit is 4. On `/new`, see below. |
 | `patch_applied`, `command_finished` | The warning line, and the session goes on. | The session enters the read-only state, below. The patch is already written or the command has already run: Kirsch cannot take that back. The result the model reads says the session is now read-only and names the hook. |
-| `session_end` | The warning line. | At exit there is nothing left to restrict, so only the exit code changes ([exit codes](#exit-codes-in-the-terminal-ui)). On the `session_end` that `/new` runs, the process goes on, so the session enters the read-only state. |
+| `session_end` | The warning line. | At exit there is nothing left to restrict, so only the exit code changes ([exit codes](#exit-codes-in-the-terminal-ui), and
+[exit codes](#exit-codes) for `kirsch run`). On the `session_end` that `/new` runs, the process goes on, so the session enters the read-only state. |
 
 A `block` `session_start` hook that fails during `/new` makes Kirsch refuse the new
 session and end the process with exit 1. The old session has already ended and is saved.
@@ -431,7 +436,8 @@ refused call comes back to the model as a policy-denied result that names the ho
 event and the reason.
 
 - It lasts until the process ends. `/new` does not clear it, and nothing is written to the
-  config. The first `block` failure sets it; a later failure is only logged.
+  config. The first `block` failure sets it. A later `block` failure still shows its warning and
+  writes its `hook_ran` line, but it neither changes the state nor announces it again.
 - It shows as a `read-only` segment in the status bar and as one notice in each
   transcript, and `/hooks` has a line for it.
 - The session file of the session where it was set holds a `read_only` line that names
@@ -554,9 +560,10 @@ inside the workspace (`trust does not cover that file`). See
 - **`kirsch doctor`.** A `hooks` line with the counts and one `hook` line for each hook,
   and it runs none of them. See [`configuration.md`](configuration.md#hooks).
 - **The session file.** Each hook run adds one `hook_ran` line to the file of its
-  session, and each entry into the read-only state one `read_only` line. They hold the
-  hook's name, event and source, the exit code (-1 when there is none), the duration, and
-  the reason, which is one line cut to 200 bytes. A hook that did not run because its
+  session, and each entry into the read-only state one `read_only` line. A `hook_ran`
+  line holds the hook's name, event and source, the exit code (-1 when there is none),
+  the duration, and the reason, which is one line cut to 200 bytes. A `read_only` line
+  holds the hook's name, its event and the reason. A hook that did not run because its
   session ended first has the reason `cancelled: session ended`. Neither line ever holds
   the payload or a hook's output.
 
@@ -612,7 +619,9 @@ seconds for it to end. If it has not ended by then, or on a second signal, Kirsc
 its root context, and the run goes on to its end. `session_end` runs on this path too,
 with the reason `cancel`, except when the signal cut a `session_start` hook short (see
 [Events](#events)). A second signal of any of the three kills the running `session_end`
-hook's process group, and Kirsch then waits at most 1 second more for it.
+hook's process group, and Kirsch then waits up to about 2 seconds more: at most 1 second
+for the hook to end, and, if it has not, another second for the hook runs to be recorded
+after the root context is cancelled.
 
 On the fallback path the lines that were still queued, such as the hook's `notice`, can
 be lost, and the stream can end without `session_ended`. The hook still runs, and its
@@ -668,9 +677,11 @@ exit 1 for an output failure outrank 4.
    `/quit` and the double Ctrl+C cancel the hook's process group before Kirsch waits for
    anything else, including during a `/new`. The `session_end` hooks do run at exit and
    Kirsch waits for them, at most their timeouts. The screen is gone by then, so a Ctrl+C
-   is a SIGINT: it kills the hook and ends Kirsch with exit 130. The one other thing a
-   quit waits for is a running `/undo` restore, which is not a hook; see
-   [`usage.md`](usage.md).
+   is a SIGINT: it kills the hook and ends Kirsch with exit 130. A quit also waits for
+   other things: turns still in flight (up to 2 seconds), the hooks it has just killed
+   (up to 1 second), and the tools while Kirsch closes. It waits as well for a running
+   `/undo` restore, which is not a hook; with an undo running, the exit 130 after a
+   Ctrl+C comes only once the restore has finished. See [`usage.md`](usage.md).
 5. **A refused `/new` ends the process with exit 1.** When a `block` `session_start` hook
    fails on a `/new`, Kirsch refuses the new session and exits 1, as in
    [When a hook fails](#what-on_error-changes). The refused session's file holds only
