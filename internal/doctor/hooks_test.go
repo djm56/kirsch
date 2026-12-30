@@ -418,8 +418,11 @@ func TestHookNotCheckedRun0IsNeverMissing(t *testing.T) {
 		look func(string) (string, error)
 		want string
 	}{
-		// A name component past the file system's limit fails with ENAMETOOLONG, which
-		// doctor has no rule for, unlike ENOTDIR, EACCES and ELOOP.
+		// A name component past the file system's limit (255 bytes on the common ones,
+		// 300 here) fails with ENAMETOOLONG. Doctor has no rule for it, unlike ENOTDIR,
+		// EACCES and ELOOP: the limit differs by file system, so doctor cannot say that
+		// the host's exec meets the same error, and the line must stay "could not be
+		// checked".
 		{"stat fails", filepath.Join(f.ws, strings.Repeat("x", 300)), lookWithout(), "cannot be checked at"},
 		{"lookup fails", "some-bin", func(string) (string, error) { return "", errors.New("lookup broke") }, "cannot be looked up on PATH"},
 	}
@@ -618,16 +621,92 @@ func TestInsideWorkspace(t *testing.T) {
 	}
 }
 
-// TestHooksGoStartsNoProcess: hooks.go, which holds the hook listing, calls nothing
-// that starts a process. It scans the parsed source, so comments that name those
-// calls do not count, and a control source with a call proves the scan sees one.
-func TestHooksGoStartsNoProcess(t *testing.T) {
-	src, err := os.ReadFile("hooks.go")
+// TestInsideWorkspaceAgreesWithKernelSpelling: the containment test reads a path
+// the way the kernel does, applying each ".." after the links before it, and not as
+// cleaned text, which removes "dir/.." first and so can name another file when dir is
+// a link. The layout:
+//
+//	base/ws/d1/d2   a folder inside the workspace
+//	base/ws/a       a link to base/ws/d1/d2 (a link into the workspace)
+//	base/out/deep   a folder outside the workspace
+//	base/ws/sub     a link to base/out/deep (a link out of the workspace)
+//
+// Each disagreement case also checks that the cleaned text gives the other answer,
+// so the case cannot pass on text alone. The controls have no ".." and no link in
+// the way, where both readings agree and the answer is the one cleaned text gave.
+func TestInsideWorkspaceAgreesWithKernelSpelling(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := processCalls(t, string(src)); len(got) != 0 {
-		t.Errorf("hooks.go starts a process: %v", got)
+	wsRoot := filepath.Join(base, "ws")
+	for _, dir := range []string{filepath.Join(wsRoot, "d1", "d2"), filepath.Join(wsRoot, "tools"), filepath.Join(base, "out", "deep")} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(filepath.Join(wsRoot, "d1", "d2"), filepath.Join(wsRoot, "a")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(base, "out", "deep"), filepath.Join(wsRoot, "sub")); err != nil {
+		t.Fatal(err)
+	}
+	writeExec(t, filepath.Join(base, "out", "present"))
+	writeExec(t, filepath.Join(wsRoot, "present"))
+	ws := &workspace.Workspace{Root: wsRoot, CanonicalRoot: wsRoot}
+
+	cases := []struct {
+		name     string
+		path     string
+		want     bool // the kernel's answer
+		disagree bool // cleaned text gives the other answer
+	}{
+		{"link out, then .., file missing", wsRoot + "/./sub/../x", false, true},
+		{"link out, then .., file present", wsRoot + "/./sub/../present", false, true},
+		{"link in, then two .., file missing", wsRoot + "/./a/../../x", true, true},
+		{"link in, then two .., file present", wsRoot + "/./a/../../present", true, true},
+		{"control: no dots and no link, inside", wsRoot + "/tools/x", true, false},
+		{"control: no dots and no link, outside", filepath.Join(base, "out", "x"), false, false},
+		{"control: a dot segment only", wsRoot + "/./tools/x", true, false},
+		{"control: .. after a plain folder", wsRoot + "/tools/../x", true, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := insideWorkspace(tc.path, ws); got != tc.want {
+				t.Errorf("insideWorkspace(%q) = %v, want %v", tc.path, got, tc.want)
+			}
+			cleaned := insideWorkspaceText(filepath.Clean(tc.path), ws)
+			if (cleaned != tc.want) != tc.disagree {
+				t.Errorf("cleaned text of %q says %v: the case should disagree with the kernel: %v", tc.path, cleaned, tc.disagree)
+			}
+		})
+	}
+
+	// End to end: a relative run[0] with a ".." after a link into the workspace and a
+	// missing file is found nowhere and is inside, so a project hook gets the note.
+	got := resolveRun0("./a/../../x", ws, lookWithout())
+	if got.found || got.unchecked || !got.inside {
+		t.Errorf("resolveRun0 = %+v, want not found, checked, inside", got)
+	}
+	// A relative word whose ".." follows a link out is outside, though cleaned text is not.
+	if got := resolveRun0("./sub/../present", ws, lookWithout()); got.inside {
+		t.Errorf("resolveRun0 = %+v, want outside", got)
+	}
+}
+
+// TestHooksGoStartsNoProcess: the files of this package that hold the hook listing
+// (hooks.go and its two access files) call nothing that starts a process. It scans
+// the parsed source, so comments that name those calls do not count, and a control
+// source with a call proves the scan sees one.
+func TestHooksGoStartsNoProcess(t *testing.T) {
+	for _, name := range []string{"hooks.go", "access_unix.go", "access_other.go"} {
+		src, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := processCalls(t, string(src)); len(got) != 0 {
+			t.Errorf("%s starts a process: %v", name, got)
+		}
 	}
 	control := "package x\nimport (\"os\"\n\"os/exec\")\nfunc f() { exec.Command(\"a\"); os.StartProcess(\"a\", nil, nil) }\n"
 	if got := processCalls(t, control); len(got) != 2 {

@@ -653,6 +653,7 @@ each hook and starts nothing. They come just before the `trust` line. See
 ```text
 ok  hooks: 2 hooks (1 global, 1 project); 2 taken
 ok  hook: record on patch_applied: source global /home/you/.config/kirsch/config.toml; run[0] "some-binary" (+1 arg) found at /usr/local/bin/some-binary
+ok  hook: lint on session_end: source project .kirsch/config.toml, trusted; run[0] "lint-bin" (+0 args) found at /usr/local/bin/lint-bin
 ```
 
 The `hooks` line counts the hooks. A `hook` line gives the hook's name, its
@@ -662,8 +663,10 @@ and how many arguments follow that word: `(+1 arg)`, `(+2 args)`. The arguments
 themselves are never shown; `kirsch trust` lists a project hook's full argv. A
 bare name is looked up on your `PATH`. A word with a `/` in it is checked as a
 file; a relative one is read against the workspace root, because that is where
-Kirsch starts a hook. The program has to be a file you can execute. Names and
-paths with an unprintable character are shown in quotes.
+Kirsch starts a hook. A `..` in the word is read the way the system reads it
+when it starts the hook, after any link before it, not as text with the `..` cut
+out. The program has to be a file you can execute. Names and paths with an
+unprintable character are shown in quotes.
 
 ```text
 fail  hook: gate on session_start: source global /home/you/.config/kirsch/config.toml; run[0] "gate-bin" (+1 arg) not found on PATH; on_error block on session_start: the start would stop
@@ -699,9 +702,10 @@ warn  hook: lint on patch_applied: source project .kirsch/config.toml, trusted; 
 
 A project hook runs a file inside the workspace. This is also said when the path
 points outside but a link leads into the workspace (even a link whose target does
-not exist yet), or the path is inside and a link leads out. Trust covers the whole set, the config, the commands and the agent
-profiles, and not the file the hook runs, so an edit to that file after you
-trusted the project is not noticed. Read the file before you rely on it.
+not exist yet), or the path is inside and a link leads out. Trust covers the
+whole set, the config, the commands and the agent profiles, and not the file the
+hook runs, so an edit to that file after you trusted the project is not noticed.
+Read the file before you rely on it.
 
 ```text
 warn  hook: project hooks list in .kirsch/config.toml was refused whole, no hook of it runs: <problem>
