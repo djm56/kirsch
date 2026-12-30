@@ -23,6 +23,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/BurntSushi/toml"
 
@@ -45,6 +46,7 @@ type Config struct {
 	Agent      AgentConfig      `toml:"agent"`
 	Compaction CompactionConfig `toml:"compaction"`
 	Tools      ToolsConfig      `toml:"tools"`
+	Verify     VerifyConfig     `toml:"verify"`
 
 	// Hooks is the effective [[hooks]] list (hooks.go): the global file's hooks,
 	// and the project file's only after ResolveHooks(true). Load leaves it at the
@@ -506,6 +508,12 @@ const (
 	// warning (tests and a future caller) and is dropped by buildApp.
 	// Key is "hooks". Added after WarnHookIgnored so no earlier value moves.
 	WarnHookNotTrusted
+	// WarnVerifyIgnored: the global file's [verify] test_command did not validate,
+	// so no test command is configured and the start goes on (the rules are in
+	// checkVerifyCommand). Key is "verify.test_command" and Msg says what was
+	// wrong, never repeating the value. Added after WarnHookNotTrusted so no
+	// earlier value moves.
+	WarnVerifyIgnored
 )
 
 // Warning is a non-fatal configuration problem. Unknown keys produce these;
@@ -525,7 +533,7 @@ func (w Warning) String() string {
 			return fmt.Sprintf("%s: %s", w.File, w.Msg)
 		}
 		return fmt.Sprintf("%s: key %q ignored (a project config may set only [context].project_files, policy.allow and tightening [policy] values, and the tunable limits other than [ui])", w.File, w.Key)
-	case WarnModelsMainOverridesDefault, WarnAllowRefused, WarnProjectFileIgnored, WarnLimitIgnored, WarnPatchIgnored, WarnHookIgnored, WarnHookNotTrusted:
+	case WarnModelsMainOverridesDefault, WarnAllowRefused, WarnProjectFileIgnored, WarnLimitIgnored, WarnPatchIgnored, WarnHookIgnored, WarnHookNotTrusted, WarnVerifyIgnored:
 		return fmt.Sprintf("%s: %s", w.File, w.Msg)
 	case WarnEndpointKeyIgnored:
 		// The check runs on the merged config, so there may be no single file to
@@ -839,6 +847,9 @@ func mergeFile(cfg *Config, path string) ([]Warning, error) {
 	// Record the [[hooks]] list the decode above validated; see hooks.go.
 	cfg.noteGlobalHooks(path)
 
+	// Warn if the [verify] test command was ignored; see VerifyCommand.
+	warns = append(warns, noteGlobalVerify(md, path, throwaway)...)
+
 	// Keep only the allow entries policy.ParseAllow accepts; warn for the rest.
 	var allowWarns []Warning
 	cfg.Policy.Allow, allowWarns = checkAllow(cfg.Policy.Allow, path)
@@ -858,6 +869,123 @@ func mergeFile(cfg *Config, path string) ([]Warning, error) {
 	}
 
 	return warns, nil
+}
+
+// Limits on the [verify] test command, checked by checkVerifyCommand.
+const (
+	// maxVerifyArgs is the most elements a test command may hold.
+	maxVerifyArgs = 32
+	// maxVerifyArgBytes is the most bytes one element may hold.
+	maxVerifyArgBytes = 256
+)
+
+// VerifyConfig is the [verify] table. It is read from the global file only:
+// mergeProjectFile does not handle it, so a project file's [verify] is dropped
+// with a WarnProjectIgnored warning for the table and one for each key, and its
+// value is never read (a repository is untrusted input and a test command is a
+// command line).
+type VerifyConfig struct {
+	// TestCommand is verify.test_command: the argv Kirsch offers to the user
+	// after patches were applied and no command has run (m8-d8). Empty means none
+	// is configured. It is only text to show: Kirsch never runs it.
+	//
+	// The value is not used yet; the wiring in the App lands in step 4c of m8-d8.
+	// From then on both frontends read it through the App (the TUI shows it on a
+	// notice card, `kirsch run` carries it in the nudge event).
+	TestCommand VerifyCommand `toml:"test_command"`
+}
+
+// VerifyCommand is the test command as an argv list: nil or empty when none is
+// configured, otherwise 1 to 32 non-empty strings of at most 256 bytes with no
+// control or format character. See checkVerifyCommand.
+type VerifyCommand []string
+
+// UnmarshalTOML decodes the value of verify.test_command. It is called by
+// BurntSushi/toml. It never returns an error: a value that does not validate
+// leaves the command empty and the problem is reported as a warning by
+// noteGlobalVerify, so a bad value can never stop Kirsch from starting (a plain
+// []string field would fail the whole load on a wrong type). Because the decoder
+// marks the key decoded before it calls this, the key is not reported as unknown.
+func (v *VerifyCommand) UnmarshalTOML(data any) error {
+	argv, problem := checkVerifyCommand(data)
+	if problem != "" {
+		*v = nil
+		return nil
+	}
+	*v = argv
+	return nil
+}
+
+// checkVerifyCommand is the one rule for verify.test_command, used by the
+// unmarshaler and by noteGlobalVerify so the value and the warning cannot
+// disagree. data is the decoded TOML value. It returns the argv and an empty
+// problem when the value is an array of 0 to 32 strings, each 1 to 256 bytes
+// with no control or format character (an empty array means none configured).
+// Otherwise argv is nil and problem is a short fixed sentence that names the
+// first fault by position and kind, never the value itself, because the text of
+// a rejected value must not reach a warning.
+func checkVerifyCommand(data any) (argv []string, problem string) {
+	var list []any
+	switch v := data.(type) {
+	case []any:
+		list = v
+	case []string:
+		for _, s := range v {
+			list = append(list, s)
+		}
+	default:
+		return nil, "verify.test_command must be a list of strings, such as [\"go\", \"test\", \"./...\"]"
+	}
+	if len(list) > maxVerifyArgs {
+		return nil, fmt.Sprintf("verify.test_command holds %d elements; at most %d are allowed", len(list), maxVerifyArgs)
+	}
+	out := make([]string, 0, len(list))
+	for i, e := range list {
+		s, ok := e.(string)
+		if !ok {
+			return nil, fmt.Sprintf("verify.test_command element %d is not a string", i)
+		}
+		if s == "" {
+			return nil, fmt.Sprintf("verify.test_command element %d is empty", i)
+		}
+		if len(s) > maxVerifyArgBytes {
+			return nil, fmt.Sprintf("verify.test_command element %d is longer than %d bytes", i, maxVerifyArgBytes)
+		}
+		for _, r := range s {
+			// Control and format characters (escape sequences, bidi marks, newlines)
+			// have no place in a command the card will display.
+			if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+				return nil, fmt.Sprintf("verify.test_command element %d holds a control or format character", i)
+			}
+		}
+		out = append(out, s)
+	}
+	if len(out) == 0 {
+		return nil, ""
+	}
+	return out, ""
+}
+
+// noteGlobalVerify returns a WarnVerifyIgnored warning when the global file set
+// verify.test_command to a value checkVerifyCommand refuses. throwaway is the
+// file's generic decode that mergeFile already holds; the value is read from it
+// and checked again so the warning comes from the same rule that emptied the
+// command. It returns nil when the key is not set or is valid.
+func noteGlobalVerify(md toml.MetaData, path string, throwaway map[string]any) []Warning {
+	if !md.IsDefined("verify", "test_command") {
+		return nil
+	}
+	table, ok := throwaway["verify"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	if _, problem := checkVerifyCommand(table["test_command"]); problem != "" {
+		return []Warning{{
+			File: path, Key: "verify.test_command", Kind: WarnVerifyIgnored,
+			Msg: problem + "; ignored, no test command is configured",
+		}}
+	}
+	return nil
 }
 
 // ProjectIgnoredFolderLink is the Msg of a WarnProjectFileIgnored warning whose

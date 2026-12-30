@@ -1,6 +1,8 @@
 # m8-d8: Verify-before-done nudge, design
 
-Status: design for review. No Go code is written by this document. The build implements it as six coding steps, 4a to 4f (section 9), each followed by its own review.
+Status: approved after review 3 and two revisions; being built. No Go code is written by this document. The build implements it as six coding steps, 4a to 4f (section 9), each followed by its own review.
+
+Build note (step 4a): tests 1 to 5 live in `internal/agent/nudge_test.go`, a new file, not in `agent_test.go` as sections 8 and 9 say. The code wins. The same file holds `TestEventTypeString`, which pins every `EventType` name including `EventNudge`.
 
 Done-when, from `milestone-8.md:40` (m8-d8):
 

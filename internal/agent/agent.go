@@ -721,7 +721,7 @@ func (a *Agent) Turn(ctx context.Context, conv *Conversation, userText string, e
 // message is valid but says nothing to verify). Verify.Take is asked last, so a
 // condition that fails earlier leaves the nudge unspent.
 //
-// Side effects: spends the nudge in Verify and calls emit once.
+// Side effects: when a nudge is due, spends it in Verify and calls emit once.
 func (a *Agent) nudgeIfDue(assistant Message, emit func(Event)) {
 	if a.Verify == nil || emit == nil {
 		return

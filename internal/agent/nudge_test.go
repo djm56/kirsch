@@ -371,6 +371,35 @@ func TestNudgeNotOnCutOffOrThinkingOnly(t *testing.T) {
 	})
 }
 
+// TestEventTypeString pins the name of every EventType, EventNudge included, and
+// the fallback for a value no constant names. A new constant belongs in this
+// table: the last row, EventNudge + 1, fails the day a constant takes that value,
+// which is the reminder to list the new constant above it.
+func TestEventTypeString(t *testing.T) {
+	rows := []struct {
+		e    EventType
+		want string
+	}{
+		{EventTextDelta, "EventTextDelta"},
+		{EventThinkingDelta, "EventThinkingDelta"},
+		{EventThinkingDone, "EventThinkingDone"},
+		{EventToolCallStart, "EventToolCallStart"},
+		{EventToolCallDelta, "EventToolCallDelta"},
+		{EventToolCallEnd, "EventToolCallEnd"},
+		{EventMessageDone, "EventMessageDone"},
+		{EventError, "EventError"},
+		{EventUsage, "EventUsage"},
+		{EventNudge, "EventNudge"},
+		{EventType(-1), "EventUnknown"},
+		{EventNudge + 1, "EventUnknown"},
+	}
+	for _, r := range rows {
+		if got := r.e.String(); got != r.want {
+			t.Errorf("EventType(%d).String() = %q, want %q", int(r.e), got, r.want)
+		}
+	}
+}
+
 // TestVerifyTrackerConcurrent: the tracker is safe under -race and keeps exact
 // state. The sequential rows pin what each method does; the concurrent rows check
 // that no patch is lost, that one stretch yields exactly one nudge however many
