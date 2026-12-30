@@ -914,7 +914,9 @@ works as the `[compaction]` rule above does.
 A hook is an external command that Kirsch runs at one of four points of a
 session. Each `[[hooks]]` table is one hook. The table is written with double
 brackets, once per hook, and the hooks of one file keep the order of the file.
-This section covers how hooks are configured and checked.
+This section covers how hooks are configured and checked. What a hook receives,
+what it may answer, what happens when it fails and how to use it safely are in
+[`hooks.md`](hooks.md).
 
 | Key | Default | Valid values | Scope | What it does |
 |---|---|---|---|---|
@@ -922,7 +924,7 @@ This section covers how hooks are configured and checked.
 | `hooks.event` | none; required | `session_start`, `patch_applied`, `command_finished` or `session_end` | Global and project; a project file's hooks run only once you trust its files | The point of a session at which the hook runs. |
 | `hooks.run` | none; required | A list of strings, one to 64 of them, each at most 4096 bytes and free of the NUL character; the first must not be empty | Global and project; a project file's hooks run only once you trust its files | The command as an argument list: the program, then its arguments. It is started directly. No shell reads it, so `;`, `$(...)` and quotes in it have no special meaning. |
 | `hooks.timeout` | `"5s"` | A duration written with a unit, such as `"5s"` or `"1m"`, above zero and at most `"60s"`. A bare number is refused. | Global and project; a project file's hooks run only once you trust its files | How long the hook may run. |
-| `hooks.on_error` | `"warn"` | `"warn"` or `"block"` | Global and project; a project file's hooks run only once you trust its files | What a failed hook does. `warn` shows one line and goes on. `block` keeps the session from starting, or puts it in a read-only state, depending on the event. A failed `block` hook on `session_end` changes only the exit code: 1 in the terminal UI and 4 in `kirsch run`. |
+| `hooks.on_error` | `"warn"` | `"warn"` or `"block"` | Global and project; a project file's hooks run only once you trust its files | What a failed hook does. `warn` shows one line and goes on. `block` keeps the session from starting, or puts it in a read-only state, depending on the event. A failed `block` hook on `session_end` changes only the exit code. In the terminal UI it gives 1, unless something else has already set the exit code: a refused `/new`, a signal that arrived while the `session_end` hooks ran (its own code, 130, 143 or 129), or an error from the program itself (also 1). In `kirsch run` it turns an exit of 0 or 1 into 4 and every other code, a signal's included, is kept. The exit codes are listed in [`hooks.md`](hooks.md#exit-codes-in-the-terminal-ui) for the terminal UI and in [`hooks.md`](hooks.md#exit-codes) for `kirsch run`. |
 
 Kirsch checks the whole list when it loads the global file, and a hook is never
 dropped silently. An unknown event, an empty or missing `run`, an unknown key,

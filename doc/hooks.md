@@ -6,8 +6,9 @@ ends. A hook receives a JSON description of the event. It can keep a log, run a 
 start a notifier, or, at the start of a session, add text to the model's instructions
 and refuse commands.
 
-This page is the reference: what a hook is, what it receives and what it may answer.
-The keys that configure a hook are in [`configuration.md`](configuration.md#hooks).
+This page is the reference: what a hook is, what it receives and what it may answer,
+what happens when it fails, what you see, and how to use hooks safely. The keys that
+configure a hook are in [`configuration.md`](configuration.md#hooks).
 
 ## What a hook is
 
@@ -52,28 +53,47 @@ Notes on the events:
   cancel them.
 - `session_end` is the last event of its session: no `patch_applied` or `command_finished`
   hook of that session starts after it. A session gets at most one `session_end`.
-- `session_end` does not run when the start was blocked by a `session_start` hook, for a
-  session that a `/new` refused, or for a `/new` session whose blocking `session_start`
-  hook a quit cut short.
+- `session_end` does not run:
+  - when a `session_start` hook with `on_error = "block"` stopped the start;
+  - for a session that a `/new` refused, or for a `/new` session whose blocking
+    `session_start` hook a quit cut short;
+  - when a SIGINT, SIGTERM or SIGHUP arrives while the `session_start` hooks run at start.
+    The signal ends the start and Kirsch exits with the signal's own code. This holds even
+    when the hooks had just finished as the signal arrived. In `kirsch run` it holds when
+    a `session_start` hook is configured, and also when an output failure (Kirsch could
+    not write its event stream) cuts a `session_start` hook short. With no `session_start`
+    hook, a signal at that point takes the ordinary interrupted end of `kirsch run`, and
+    `session_end` runs;
+  - when SIGHUP arrives while the terminal UI runs. Nothing catches it there and the
+    process ends at once. See [Known limits](#known-limits);
+  - in a `kirsch run --shadow` run, which runs no hook at all.
 - `/new` ends the current session and starts another. It runs `session_end` with the
   reason `new` for the old session, then `session_start` for the new one, with `resumed`
   set to `false`. `/new` exists only in the terminal UI.
 - In `kirsch run`, `session_start` and `session_end` run too, and `session_end` uses the
-  reasons `exit`, `error` and `cancel`.
+  reasons `exit`, `error` and `cancel`. What picks each one there is in
+  [the reasons](#the-session_end-reasons).
 
 ### The `session_end` reasons
 
 The `reason` field of a `session_end` payload has one of six values. A hook should ignore
-a value it does not know.
+a value it does not know. The terminal UI and `kirsch run` pick the value differently,
+so the table has a column for each.
 
-| Reason | When |
-|---|---|
-| `exit` | You quit with `/quit` or `/exit`. |
-| `new` | You ran `/new`. The hook gets the old session's id. |
-| `cancel` | You forced a quit with a double Ctrl+C. |
-| `error` | Kirsch ended with an error after the session started. |
-| `signal` | Kirsch was stopped with SIGTERM while the terminal UI ran. |
-| `interrupt` | Kirsch was stopped with SIGINT sent from outside, such as `kill -INT`. The Ctrl+C key sends no signal in the terminal UI: it is Kirsch's own cancel and quit, and a forced quit gives `cancel`. |
+| Reason | In the terminal UI | In `kirsch run` |
+|---|---|---|
+| `exit` | You quit with `/quit` or `/exit`. | The run ended with exit code 0, 2, 3 or 4, or with a start that a `block` hook stopped. (A start that a `block` hook stopped gets no `session_end`; the value is chosen anyway.) |
+| `new` | You ran `/new`. The hook gets the old session's id. | Never: there is no `/new`. |
+| `cancel` | You forced a quit with a double Ctrl+C. | A SIGINT, SIGTERM or SIGHUP stopped the run, whichever of the three. |
+| `error` | Kirsch ended with an error after the session started. | The run ended with exit code 1 or 5 (any other failure, or a provider error), or the event stream failed (an output failure) and stopped the run. |
+| `signal` | Kirsch was stopped with SIGTERM while the terminal UI ran. | Never. SIGTERM gives `cancel`. |
+| `interrupt` | Kirsch was stopped with SIGINT sent from outside, such as `kill -INT`. The Ctrl+C key sends no signal in the terminal UI: it is Kirsch's own cancel and quit, and a forced quit gives `cancel`. | Never. SIGINT gives `cancel`. |
+
+In `kirsch run` the reason is chosen from how the run ended before the hook starts, and
+it is not changed afterwards. A signal that arrives while a `session_end` hook of a normal
+end is running changes the exit code, not the `reason` that hook was given. A hook that
+treats `cancel` as "the user forced a quit" will misread a `kirsch run` that was stopped
+by SIGTERM.
 
 ## What a hook receives
 
@@ -119,7 +139,8 @@ the event (`always`) or may be missing (`sometimes`). A value that is `always` c
 be empty, `0` or `false`; the key is there.
 
 The strings that the model wrote, the diff, the file names and the command line, are
-**untrusted** text. See the security notes before a hook passes any of them on.
+**untrusted** text. See the [security notes](#security-notes) before a hook passes any
+of them on.
 
 Kirsch writes the payload with HTML characters unescaped, so a diff reads as written,
 and it turns invalid UTF-8 into U+FFFD.
@@ -280,7 +301,10 @@ A sample:
 
 How Kirsch reads the output:
 
-- Empty output, or output of only whitespace, is a success with no response.
+- Empty output, or output of only whitespace, is a success with no response. Whitespace
+  here means the four characters JSON calls whitespace: space, tab, carriage return and
+  line feed. Any other character, a no-break space for one, is not trimmed and makes the
+  hook fail.
 - Anything else must be exactly one JSON object. Invalid JSON, a second value after the
   object, a top-level array, string, number or `null`, a `context` that is neither a
   string nor `null`, and a `deny` that is not an array of strings each make the hook
@@ -337,13 +361,131 @@ A hook's output reaches three places, and each can only move toward more restric
 |---|---|---|
 | The command deny list | `deny` in a `session_start` response | Add an entry. Nothing removes one for the life of the process, and a `/new` does not clear them. An entry equal to one already held is added once. |
 | The system prompt | `context` in a `session_start` response | Add text, in a block that says it overrides nothing above it. |
-| The read-only state | A failed hook with `on_error = "block"` on an event other than `session_start` | Refuse more tools. It lasts until the process ends, and a `/new` does not clear it. |
+| The read-only state | A failed hook with `on_error = "block"` on `patch_applied` or `command_finished`, or on the `session_end` that a `/new` runs | Refuse more tools. It lasts until the process ends, and a `/new` does not clear it. A `session_end` at exit restricts nothing: there is nothing left to restrict. |
 
-Everything else a hook prints is dropped. The reader has two fields and skips the rest,
-so a hook cannot allow a command, approve a patch, change a patch level, switch a model
-or an endpoint, or change what a tool is asked to do. A hook runs as you, so a hook that
-is itself unsafe can do harm directly. This section is about what Kirsch lets a hook
-change in Kirsch.
+Everything else a hook prints on stdout is dropped. The reader has two fields and skips
+the rest, so a hook cannot allow a command, approve a patch, change a patch level,
+switch a model or an endpoint, or change what a tool is asked to do. What a hook prints
+on stderr is not dropped, but it only becomes text in a warning line, a session-file
+record and the debug log; see [When a hook fails](#when-a-hook-fails). A hook runs as
+you, so a hook that is itself unsafe can do harm directly. This section is about what
+Kirsch lets a hook change in Kirsch.
+
+## When a hook fails
+
+A hook fails when:
+
+- it exits with a non-zero status, or is ended by a signal that Kirsch did not send;
+- it runs longer than its `timeout`;
+- Kirsch cannot start it: the program is not found, or is refused (a bare name that
+  would come from the current directory), or the working directory is missing;
+- Kirsch cancels it: a quit, a signal or the end of its session cut it off before it
+  finished (a hook cut off by a quit is treated differently, see
+  [What a failure shows](#what-a-failure-shows));
+- for `session_start` only, its output is refused: it is over the 64 KiB cap, it is not
+  one JSON object, or its `deny` list has an entry the policy parser refuses, more than
+  64 entries or an entry over 256 bytes. See [Response fields](#response-fields-session_start).
+
+Cancelling a turn (Esc) is not a failure. A `patch_applied` or `command_finished` hook
+is not cancelled by it and runs to its end, and Kirsch waits for it, at most its
+`timeout`.
+
+### What a failure shows
+
+Every failure shows one warning line, whatever `on_error` says:
+
+```text
+hook "gate" (patch_applied) failed: exit status 3: tests are red
+```
+
+The reason is `exit status N`, `timed out after <timeout>`, `could not start: <error>`,
+`cancelled`, `output over the 64 KiB cap` or `invalid JSON: <error>`, or the text that
+names a refused `deny` entry or limit. After it comes the first line of the hook's
+standard error, when there is one. Every control character in the line is shown quoted,
+so no hook text can break the line, and the standard error part is cut after the
+quoting to at most 120 bytes.
+
+A hook that a quit cut off shows no warning and sets no read-only state: the process is
+ending. Its `hook_ran` record, in the session file, says `cancelled`.
+
+### What `on_error` changes
+
+| Event | `warn` | `block` |
+|---|---|---|
+| `session_start` | The warning line, and the session goes on. A `deny` entry that parsed still applies, and the context of a failed response is never used. | The session does not start and Kirsch makes no model call. The hooks after the failed one do not run, and the context of the hooks before it is not applied. In the terminal UI, Kirsch prints the hook's warning line and then the refusal on standard error, and exits 1. In `kirsch run` the exit is 4. On `/new`, see below. |
+| `patch_applied`, `command_finished` | The warning line, and the session goes on. | The session enters the read-only state, below. The patch is already written or the command has already run: Kirsch cannot take that back. The result the model reads says the session is now read-only and names the hook. |
+| `session_end` | The warning line. | At exit there is nothing left to restrict, so only the exit code changes ([exit codes](#exit-codes-in-the-terminal-ui)). On the `session_end` that `/new` runs, the process goes on, so the session enters the read-only state. |
+
+A `block` `session_start` hook that fails during `/new` makes Kirsch refuse the new
+session and end the process with exit 1. The old session has already ended and is saved.
+After the screen has gone, Kirsch prints `kirsch: new session refused by hook "<name>":
+<reason>` on standard error. A quit that is already under way is never turned into this
+exit: the quit goes on as a quit.
+
+### The read-only state
+
+While the session is read-only, Kirsch refuses every tool the model calls except
+`read_file`, `list_files`, `search_code`, `git_status` and `git_diff`. The list names
+what may run, so a tool added in a later release is refused until it is listed. A
+refused call comes back to the model as a policy-denied result that names the hook, its
+event and the reason.
+
+- It lasts until the process ends. `/new` does not clear it, and nothing is written to the
+  config. The first `block` failure sets it; a later failure is only logged.
+- It shows as a `read-only` segment in the status bar and as one notice in each
+  transcript, and `/hooks` has a line for it.
+- The session file of the session where it was set holds a `read_only` line that names
+  the hook, the event and the reason. So does the file of each new session that a later
+  `/new` starts, so a session explains its own refusals.
+- It covers the model's tools. It does not refuse what you do yourself, such as `/undo`.
+
+### Time and size limits
+
+- **Time.** Each hook has its `timeout`, counted from before the process starts. When it
+  runs out, or when Kirsch cancels the hook, Kirsch kills the hook's whole process group
+  with SIGKILL, with no earlier warning, and waits at most 500 ms for pipes that a
+  leftover child still holds.
+- **Output.** Kirsch keeps the first 64 KiB of stdout and the first 16 KiB of stderr and
+  drops the rest. A hook is never blocked or killed for printing more. Only a
+  `session_start` hook fails for stdout over its cap, because only its stdout is read.
+- **One at a time.** Hooks run one after another, so a slow hook delays the ones behind
+  it, and a `patch_applied` or `command_finished` hook delays the model's next step.
+
+### Where a hook's standard error goes
+
+- The warning line holds the first line, quoted and cut to 120 bytes.
+- The `hook_ran` record in the session file holds the reason and then the first line, and
+  the store cuts the whole text to 200 bytes.
+- The debug log, when you have turned it on, holds up to 16 KiB of the standard error of
+  every hook run, failed or not. See `SECURITY.md`.
+
+A hook's stdout is read only for `session_start`. For the other events it is dropped, and
+for `session_start` everything but the two response fields is dropped (see
+[How a hook can only tighten](#how-a-hook-can-only-tighten)).
+
+### Exit codes in the terminal UI
+
+A hook changes the exit status of the terminal UI in these cases only:
+
+| What happened | Exit |
+|---|---|
+| A `block` `session_start` hook failed at start. | 1 |
+| A `/new` was refused by a `block` `session_start` hook. No `session_end` runs for the refused session. | 1 |
+| A SIGINT, SIGTERM or SIGHUP arrived while the `session_start` hooks ran at start. The hook is killed first. | The signal's own code: 130, 143 or 129. |
+| A SIGINT, SIGTERM or SIGHUP arrived while Kirsch ran its exit steps, which include the `session_end` hooks. The hook is killed first. | The signal's own code: 130, 143 or 129. |
+| The program itself failed. A SIGINT sent from outside is such a failure. If a `block` `session_end` hook also failed, Kirsch prints that failure as its own line. | 1 |
+| A `block` `session_end` hook failed and nothing above applies. Kirsch prints the failure on standard error after the screen has gone. | 1 |
+| SIGTERM ended the program, and no `block` hook failed. | 0 |
+
+When two of these meet at exit, the first of them in this order decides: a refused
+`/new`, a signal during the exit steps, a failure of the program, a failed `block`
+`session_end` hook. At start, a signal that arrives while the `session_start` hooks run
+wins over a failed hook.
+
+A SIGINT or SIGTERM that ends the program while its screen is up gives the `session_end`
+reason `interrupt` or `signal`, but not its own exit code: the exit is 1 for the SIGINT
+and 0 for the SIGTERM. The signal's own code is used only when the signal arrives while
+hooks or the exit steps run. `kirsch run` has its own rules, below.
 
 ## Project hooks and trust
 
@@ -360,9 +502,234 @@ event    = "patch_applied"
 run      = ["record-patch"]
 ```
 
-Until then Kirsch ignores the project's hooks and the start notice says so. Trust covers
-the text of the config, not the files a hook runs; the rules are in
+The hooks of the global config file need no trust. They run in the order described under
+[What a hook is](#what-a-hook-is): the global file's hooks first, then the project's.
+
+Until you trust the project, Kirsch ignores its hooks and says so:
+
+- The start shows one notice that counts what was left out, for example
+  `project files not trusted: run kirsch trust to use 1 hook from .kirsch`. `kirsch run`
+  writes it as a `notice` line and never asks.
+- `/hooks` lists each of them as `not taken: not trusted`, and `kirsch doctor` lists each
+  with a warning, `ignored until kirsch trust`.
+- When the project's `[[hooks]]` list is not valid, Kirsch ignores the whole list, trusted
+  or not, with a warning that names the problem, and starts as usual.
+
+Before it asks, `kirsch trust` lists each project hook on a line of its own: its name,
+event, `on_error`, timeout and argument list, each argument quoted. You read the exact
+command and whether a failure of it stops the session (`block`) or only warns.
+
+Trust holds only while the project's covered files are exactly as you trusted them: the
+config, the commands and the agent profiles. A change of one byte in any of them, or a
+file added or removed, untrusts the project's hooks until you run `kirsch trust` again.
+
+Trust covers the text of the config, not the files a hook runs. A project hook such as
+`["./tools/notify"]` runs a file from the repository, and an edit to that file after you
+trusted the project is not seen. `kirsch doctor` warns when a project hook runs a file
+inside the workspace (`trust does not cover that file`). See
+[Security notes](#security-notes). The other rules are in
 [`configuration.md`](configuration.md#hooks).
+
+## What you see
+
+- **A hook is running.** At start, before the screen is drawn, Kirsch writes one line per
+  `session_start` hook on standard error, `kirsch: running hook gate (limit 5s)`. After
+  that, the status bar shows `hook "gate": 41s left`: the hook's name and the time left
+  of its `timeout`. During a `/new` the segment shows while Kirsch waits.
+- **A hook failed.** One warning line in the transcript, as in
+  [What a failure shows](#what-a-failure-shows). Warnings that come after the screen has
+  gone (the ones from the exit steps) are printed on standard error as `kirsch: <line>`.
+  The warnings and notices of the hooks that a `/new` runs appear in the new session when
+  the `/new` finishes, not while it runs.
+- **Context was added.** A card of one line, `context added`, with the names of the hooks,
+  the size in bytes and a pointer to `/hooks`. It never holds the text itself.
+- **`/hooks`.** A modal that lists every configured hook, global first and then project,
+  each as `name  event  source  taken` or `not taken: <reason>`. It adds a line when the
+  session is read-only, and then the context that the `session_start` hooks added,
+  exactly as the model reads it, with its label and tag. The command exists only when at
+  least one hook is configured, and it runs no hook.
+- **Read-only.** A `read-only` segment in the status bar and one notice per transcript,
+  for example `read-only: hook "gate" (patch_applied) failed: exit status 3. Patches
+  and commands are refused until Kirsch exits; read tools still work.`
+- **`kirsch doctor`.** A `hooks` line with the counts and one `hook` line for each hook,
+  and it runs none of them. See [`configuration.md`](configuration.md#hooks).
+- **The session file.** Each hook run adds one `hook_ran` line to the file of its
+  session, and each entry into the read-only state one `read_only` line. They hold the
+  hook's name, event and source, the exit code (-1 when there is none), the duration, and
+  the reason, which is one line cut to 200 bytes. A hook that did not run because its
+  session ended first has the reason `cancelled: session ended`. Neither line ever holds
+  the payload or a hook's output.
+
+  ```json
+  {"v":1,"type":"hook_ran","name":"gate","event":"patch_applied","source":"global","exit_code":3,"duration_ms":212,"error":"exit status 3: tests are red"}
+  ```
+
+  ```json
+  {"v":1,"type":"read_only","hook":"gate","event":"patch_applied","reason":"exit status 3"}
+  ```
+
+  With hooks configured, a session file that holds hook lines and no turns is kept, for
+  instance after a start that a `block` hook stopped. The debug log is off unless you turn
+  it on, so that file is the audit record of that start. `kirsch resume` still opens the
+  last session that holds turns.
+
+## Hooks in `kirsch run`
+
+`kirsch run` runs the same hooks with the same payloads, with these differences:
+
+- **Which events.** `session_start` and `session_end` run. `patch_applied` and
+  `command_finished` run for each patch applied and each command run. A run has nobody to
+  ask, so a patch or a command that needs approval goes ahead only when `--approve`
+  names a policy file that allows it, and the `approval` field then says `policy-file`
+  or `decider`. The session is always a new one, so `resumed` is `false`. There is no
+  `/new`. A `--shadow` run runs no hook.
+- **Where you see them.** A failure is a `notice` line, a running hook is a pair of
+  `activity` lines, and added context is one `context_added` line with its `source`,
+  `summary` and `bytes` and no text. With `--json` these are on standard output with the
+  other event lines; without it, progress lines go to standard error. What a hook prints
+  on its own standard output is never written to Kirsch's standard output, and the
+  `hook_ran` line goes to the session file only. The read-only state writes a `read_only`
+  line.
+- **Trust.** The same gate as in the terminal UI. `kirsch run` never prompts: an untrusted
+  project's hooks are ignored and a `notice` line says so.
+- **A blocked start.** A `block` `session_start` hook that fails writes an `error` line of
+  kind `hook_blocked`, then `session_ended` with the status `denied`. Kirsch makes no
+  model call and exits 4. Any other failure to start exits 1.
+- **Read-only.** A `block` failure of a `patch_applied` or `command_finished` hook puts
+  the run in the read-only state. The run goes on, with the refused tool calls coming back
+  to the model as policy-denied results, and its exit is 4 unless a more specific code
+  below applies.
+- **A hook's own standard error.** A hook that prints text on standard error and then
+  fails can put the first line of that text, with unprintable characters quoted and cut to
+  120 bytes, into a `notice` line, which with `--json` is on standard output. Kirsch's
+  guarantee that the added context never reaches standard output covers the `context`
+  field only, not what a hook prints on standard error.
+
+### Signals and the end of a run
+
+On the first SIGINT, SIGTERM or SIGHUP, `kirsch run` cancels the turn and waits at most 2
+seconds for it to end. If it has not ended by then, or on a second signal, Kirsch cancels
+its root context, and the run goes on to its end. `session_end` runs on this path too,
+with the reason `cancel`, except when the signal cut a `session_start` hook short (see
+[Events](#events)). A second signal of any of the three kills the running `session_end`
+hook's process group, and Kirsch then waits at most 1 second more for it.
+
+On the fallback path the lines that were still queued, such as the hook's `notice`, can
+be lost, and the stream can end without `session_ended`. The hook still runs, and its
+`hook_ran` line still reaches the session file.
+
+### Exit codes
+
+The exit code of `kirsch run` is the first of these that applies:
+
+1. **A signal.** 130 for SIGINT, 143 for SIGTERM, 129 for SIGHUP, the first that came,
+   whatever the hooks did.
+2. **An output failure**, a write error on the event stream: 1.
+3. **The run's own result.** In the order of precedence, 5 (provider error), 3 (budget),
+   2 (maximum turns), 4 (a request was denied, or the run entered the read-only state), 1
+   (any other failure), 0. A hook then adds:
+
+   | A hook did this | Exit |
+   |---|---|
+   | A `block` `session_start` hook failed. | 4, whatever the run's own result. |
+   | Any other start error. | 1 |
+   | A `block` `session_end` hook failed, at a normal end. | A 0 or 1 becomes 4. 5, 3, 2 and 4 stay. |
+   | The end of the run did not finish in its bound, no signal and no output failure, and a `block` `session_end` hook is configured. | A 0 or 1 becomes 4, even if that hook may have passed: Kirsch cannot tell and fails closed. |
+   | The same, with no such hook. | Cancelling the root context can lose the `session_ended` line. When it is lost, the close reports lost lines, which turns 0 into 1. |
+
+A failed `block` hook never turns a 5, 3 or 2 into 4. A `block` `session_end` failure
+that a signal cut short counts as a failure, and the signal's code wins.
+
+The end of a run has two forms. When a signal or an output failure stopped the run before
+its normal end, Kirsch takes the interrupted end described above, and the `session_end`
+reason is `cancel` for a signal and `error` for an output failure. Otherwise it takes the
+normal end. A signal or output failure that arrives later, while the normal end runs,
+does not change which end it is: the `session_end` hooks run as part of the normal end,
+the reason stays what it was, and only the order above decides the exit code. The
+interrupted end ignores the result of a `session_end` hook, because a signal's code and
+exit 1 for an output failure outrank 4.
+
+## Security notes
+
+1. **The payload text is untrusted.** The `diff`, the `files` and the `argv` were written
+   by the model. They can hold anything, shell syntax and file names that start with `-`
+   or hold a newline included. A hook must never pass them to a shell or `eval`, never
+   put them in a command line without a `--` before them, and never build a path from
+   them without checking it. The example hook only copies its input.
+2. **Read-only covers the model's tools, not your `/undo`.** The read-only state refuses
+   what the model calls. `/undo` and the other things you do yourself run on your
+   decision, and `/undo` fires no hook.
+3. **A SIGHUP while the terminal UI runs can leave a tool-side hook running.** Nothing
+   catches SIGHUP while the screen is up, so the process ends at once, no `session_end`
+   runs, and a running `patch_applied` or `command_finished` hook, which has a process
+   group of its own, is not killed. SIGINT and SIGTERM do not leave one behind: Kirsch
+   kills it first. Keep tool-side hooks short, and safe to run twice.
+4. **A quit kills a running tool-side hook, and a force quit never waits for one.**
+   `/quit` and the double Ctrl+C cancel the hook's process group before Kirsch waits for
+   anything else, including during a `/new`. The `session_end` hooks do run at exit and
+   Kirsch waits for them, at most their timeouts. The screen is gone by then, so a Ctrl+C
+   is a SIGINT: it kills the hook and ends Kirsch with exit 130. The one other thing a
+   quit waits for is a running `/undo` restore, which is not a hook; see
+   [`usage.md`](usage.md).
+5. **A refused `/new` ends the process with exit 1.** When a `block` `session_start` hook
+   fails on a `/new`, Kirsch refuses the new session and exits 1, as in
+   [When a hook fails](#what-on_error-changes). The refused session's file holds only
+   hook lines. It is kept as the record, and `kirsch resume` still opens your last
+   conversation.
+6. **`/new` while a command runs waits for that command's hooks.** The old session's
+   `patch_applied` and `command_finished` hooks get at most 66 seconds in all: at most 65
+   seconds, counted from when the turn has stopped, for the command's kill and the hooks
+   to finish, and 1 second more to kill the hooks that have not. A `block` hook of them
+   that fails or is cut off makes the new session read-only, and the new session shows
+   that from its first screen.
+7. **`/new` also runs the session hooks to their own timeouts.** It runs the old
+   session's `session_end` hooks and then the new session's `session_start` hooks, one
+   after another, each up to its own `timeout`. With many slow hooks, a `/new` can take
+   minutes.
+8. **The warnings of a `/new` come when it finishes.** The warnings and notices of the
+   hooks that `/new` runs appear in the new session when `/new` finishes, not while it
+   runs. The status bar names the running hook meanwhile.
+9. **A quit during `/new` exits as a quit.** It is not turned into the refusal exit 1,
+   and the hooks that `/new` was running are cancelled.
+10. **In `kirsch run`, `session_end` runs on SIGINT.** The reason is `cancel`, also when
+    the turn does not stop in time, and a second SIGINT kills the hook. See
+    [Signals and the end of a run](#signals-and-the-end-of-a-run).
+11. **Hooks run with your privileges and see your diffs and commands.** A hook is an
+    ordinary process of your account with no sandbox. It can write anywhere you can, and
+    can send what it receives anywhere. `patch_applied` hooks receive the whole diff, up
+    to 1 MiB, and `command_finished` hooks receive the command line. Every hook receives
+    your user name, your host name and the repository path.
+12. **The environment filter works on names.** Kirsch removes the variables named under
+    [What a hook receives](#what-a-hook-receives) and passes the rest. A secret in a
+    variable with any other name still reaches every hook. Read a hook's credentials from
+    a file.
+13. **Trust covers a project hook's text, not the file it runs.** See
+    [Project hooks and trust](#project-hooks-and-trust).
+
+## Known limits
+
+- **SIGHUP in the terminal UI.** Kirsch does not catch SIGHUP while the screen is up. The
+  process ends at once, no `session_end` hook runs, and a running tool-side hook can be
+  left running (note 3).
+- **A warning can be lost at a quit.** A warning line that Kirsch had queued before it
+  read the quit message, and that the screen had not drawn yet, can be lost. The window
+  is not short: it covers the whole backlog of lines waiting to be drawn at the moment of
+  the quit. The hook's `hook_ran` line in the session file is still the record.
+- **A background process outlives a clean hook.** A hook that exits 0 and leaves a child
+  process behind is a clean run. Kirsch waits at most 500 ms for the pipes the child
+  holds and does not kill it.
+- **Kirsch's own lines on standard error in `kirsch run` have no time limit.** Kirsch
+  writes its error and progress lines to standard error with an ordinary write. In a
+  plain `kirsch run` (no `--json`), if a start error is still waiting when the short
+  flush of the progress lines has run out of time, Kirsch writes it to standard error
+  directly. If the reader of standard error has stopped reading, such as a pipe that
+  nobody drains, the write blocks and the run does not end. The same holds with `--json`
+  for the lines Kirsch writes itself. Keep standard error drained.
+- **The terminal UI's start writes to standard error with no time limit.** Before the
+  screen is drawn, Kirsch writes `kirsch: running hook ...` for each `session_start` hook
+  and, when the start fails, the warning lines, to standard error. A standard error that
+  nobody reads can hold the start. This is a limit of its own and not the one above.
+- **Trust does not cover the files a hook runs** (note 13).
 
 ## Example
 

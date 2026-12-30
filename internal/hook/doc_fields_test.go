@@ -114,6 +114,42 @@ func jsonField(f reflect.StructField) (name string, omitEmpty, skip bool, err er
 	return parts[0], omitEmpty, false, nil
 }
 
+// checkEmbedded compares the embedded (anonymous) fields of t with want, by Go field
+// name, and returns one message for each difference. jsonField skips an untagged
+// embedded struct, on the belief that it is Common, whose fields have a table of their
+// own. A second embedded struct, or an event type that stopped embedding Common, would
+// then drop fields from the Go side and from the doc side alike, and the comparison
+// would still agree. This check closes that gap: an event type embeds Common and
+// nothing else, and Common embeds nothing.
+func checkEmbedded(t reflect.Type, want []string) []string {
+	var got []string
+	for i := 0; i < t.NumField(); i++ {
+		if f := t.Field(i); f.Anonymous {
+			got = append(got, f.Name)
+		}
+	}
+	has := func(list []string, name string) bool {
+		for _, n := range list {
+			if n == name {
+				return true
+			}
+		}
+		return false
+	}
+	var out []string
+	for _, name := range got {
+		if !has(want, name) {
+			out = append(out, fmt.Sprintf("%s embeds %s, which the checker would flatten away unseen; only %v may be embedded", t.Name(), name, want))
+		}
+	}
+	for _, name := range want {
+		if !has(got, name) {
+			out = append(out, fmt.Sprintf("%s does not embed %s; the checker reads the common fields from that embedded struct", t.Name(), name))
+		}
+	}
+	return out
+}
+
 // payloadKind is the type word of a payload field. A kind it does not know is an
 // error ("unmapped kind"), so a new kind cannot slip through unlabelled.
 func payloadKind(t reflect.Type) (string, error) {
@@ -441,6 +477,23 @@ func jsonBlocks(s docSection) []fencedBlock {
 	return out
 }
 
+// invalidJSONBlocks returns a message for each fenced json block of the page that is
+// not valid JSON, wherever the block sits. The field tests read only the samples under
+// their own headings, so a json block under any other heading (a line of the session
+// file, say) would otherwise go unchecked. It also returns how many json blocks it read,
+// so a caller can require a floor.
+func invalidJSONBlocks(secs []docSection) (problems []string, read int) {
+	for _, s := range secs {
+		for _, b := range jsonBlocks(s) {
+			read++
+			if !json.Valid([]byte(b.Body)) {
+				problems = append(problems, fmt.Sprintf("the json block at line %d (under %q) is not valid JSON", b.Line, s.Heading))
+			}
+		}
+	}
+	return problems, read
+}
+
 // ---- The tests -------------------------------------------------------------------
 
 // TestPayloadFieldsAreDocumented checks the five payload tables of doc/hooks.md
@@ -460,6 +513,9 @@ func TestPayloadFieldsAreDocumented(t *testing.T) {
 			t.Error(p)
 		}
 		commonDoc = rows
+		for _, m := range checkEmbedded(reflect.TypeOf(Common{}), nil) {
+			t.Error(m)
+		}
 		goRows, err := payloadRows(reflect.TypeOf(Common{}), "")
 		if err != nil {
 			t.Fatal(err)
@@ -478,6 +534,9 @@ func TestPayloadFieldsAreDocumented(t *testing.T) {
 			rows, problems := sec.rows()
 			for _, p := range problems {
 				t.Error(p)
+			}
+			for _, m := range checkEmbedded(eventPayloads[ev], []string{"Common"}) {
+				t.Error(m)
 			}
 			goRows, err := payloadRows(eventPayloads[ev], "")
 			if err != nil {
@@ -746,6 +805,38 @@ func TestDocFieldChecker(t *testing.T) {
 		}
 	})
 
+	t.Run("embedded structs", func(t *testing.T) {
+		for _, ev := range sortedEvents() {
+			if got := checkEmbedded(eventPayloads[ev], []string{"Common"}); len(got) != 0 {
+				t.Errorf("%s: the real type gave %v, want none", ev, got)
+			}
+		}
+		if got := checkEmbedded(reflect.TypeOf(Common{}), nil); len(got) != 0 {
+			t.Errorf("Common: the real type gave %v, want none", got)
+		}
+		got := checkEmbedded(reflect.TypeOf(withTwoEmbedded{}), []string{"Common"})
+		if len(got) != 1 || !strings.Contains(got[0], "embeds SecondEmbed") {
+			t.Errorf("a second embedded struct gave %v, want one message naming SecondEmbed", got)
+		}
+		got = checkEmbedded(reflect.TypeOf(withoutCommon{}), []string{"Common"})
+		if len(got) != 1 || !strings.Contains(got[0], "does not embed Common") {
+			t.Errorf("a type with no embedded Common gave %v, want one message", got)
+		}
+	})
+
+	t.Run("json blocks anywhere", func(t *testing.T) {
+		page := "# T\n\n### Payload fields: `x`\n\n```json\n{\"a\": 1}\n```\n\n" +
+			"### Somewhere else\n\n```json\n{\"b\": }\n```\n\n```sh\n{ not json\n```\n"
+		problems, read := invalidJSONBlocks(scanDoc(page))
+		if read != 2 || len(problems) != 1 || !strings.Contains(problems[0], "Somewhere else") {
+			t.Errorf("read %d json blocks and gave %v, want 2 read and one message naming the heading", read, problems)
+		}
+		good := "### H\n\n```json\n{\"a\": [1, 2]}\n```\n"
+		if problems, read := invalidJSONBlocks(scanDoc(good)); read != 1 || len(problems) != 0 {
+			t.Errorf("a valid block read %d and gave %v, want 1 read and none", read, problems)
+		}
+	})
+
 	t.Run("service names and paths", func(t *testing.T) {
 		for _, bad := range []string{"post to Slack", "GITHUB actions", "a Discord bot", "Jira", "PagerDuty page", "Microsoft Teams", "microsoft  teams"} {
 			if len(serviceNamesIn(bad)) == 0 {
@@ -764,6 +855,22 @@ func TestDocFieldChecker(t *testing.T) {
 			t.Errorf("local paths = %v, want none", got)
 		}
 	})
+}
+
+// SecondEmbed and the two types below stand in for a payload type that gained a
+// second embedded struct, and one that lost Common. Only the control in
+// TestDocFieldChecker reads them.
+type SecondEmbed struct {
+	Extra string `json:"extra"`
+}
+
+type withTwoEmbedded struct {
+	Common
+	SecondEmbed
+}
+
+type withoutCommon struct {
+	Reason string `json:"reason"`
 }
 
 // containsRow reports whether rows holds r.
@@ -893,6 +1000,21 @@ func TestHooksDocHasOneExample(t *testing.T) {
 	}
 	if sh != 1 || toml != 1 {
 		t.Errorf("the example holds %d sh and %d toml blocks, want one of each", sh, toml)
+	}
+}
+
+// TestHooksDocJSONBlocksAreValid: every fenced json block of the page is valid JSON,
+// wherever it sits. The samples under the field headings are also decoded into the Go
+// types by the field tests; this one covers the rest, such as the lines of the session
+// file. The floor is the five samples under the field headings, so a scan that read
+// nothing cannot pass.
+func TestHooksDocJSONBlocksAreValid(t *testing.T) {
+	problems, read := invalidJSONBlocks(scanDoc(readDoc(t)))
+	for _, p := range problems {
+		t.Error(p)
+	}
+	if want := len(eventPayloads) + 1; read < want {
+		t.Errorf("read %d json blocks, want at least %d (one under each field heading)", read, want)
 	}
 }
 

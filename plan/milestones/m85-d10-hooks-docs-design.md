@@ -81,7 +81,7 @@ files. Section names below are the headings `doc/hooks.md` will carry.
 | S10 | a quit during `/new` exits as a quit | "Security notes" note 9 | review |
 | S11 | in `kirsch run`, `session_end` runs on SIGINT with reason `cancel`, also when the turn does not stop in time, and a second SIGINT kills it | "Hooks in `kirsch run`" and "Security notes" note 10 | review against D13 and H41 as amended by 2.3 |
 | C1 | `doc/configuration.md`: `[[hooks]]` keys and the project-file rules | already present (m85-d1, d7, d8); m85-d10 adds one sentence linking `doc/hooks.md` | `key_coverage_test.go`; `TestHooksDocExampleLoads`; both unchanged and run |
-| C1b | `doc/configuration.md` line 925 (the `hooks.on_error` row) says a failed `block` `session_end` hook gives "1 in the terminal UI and 4 in `kirsch run`". In `kirsch run` the code is narrower: 4 replaces only an exit of 0 or 1 (`withEndBlock`, `run_driver.go:508-513`), and a signal's own code wins (`run_driver.go:419-428`). Review 3 W7 | the sentence is corrected in step 4b: a failed `block` `session_end` hook changes only the exit code; in `kirsch run` it turns a 0 or 1 into 4 and a signal's code is kept. The terminal UI half is stated from the code (review 3-f, S2), `endTUI` (`cmd/kirsch/main.go:706-718`) and `exitStatus` (`main.go:131-140`): a refused `/new` gives 1; a signal gives its own code (130, 143 or 129); otherwise a failed `block` `session_end` hook gives 1; and when `p.Run` itself failed, the hook failure is printed as its own line and the exit is still 1 (the error `p.Run` returned) | review; grep at build: the old phrase "1 in the terminal UI and 4 in" is gone |
+| C1b | `doc/configuration.md` line 925 (the `hooks.on_error` row) names one exit code for the terminal UI and another for `kirsch run` for a failed `block` `session_end` hook. In `kirsch run` the code is narrower: 4 replaces only an exit of 0 or 1 (`withEndBlock`, `run_driver.go:508-513`), and a signal's own code wins (`run_driver.go:419-428`). Review 3 W7 | the sentence is corrected in step 4b: a failed `block` `session_end` hook changes only the exit code; in `kirsch run` it turns a 0 or 1 into 4 and a signal's code is kept. **The terminal UI half, corrected 2026-12-30 (review 5a, W-4; the first reading of review 3-f S2 said a signal always gives its own code) and read from the code:** `endTUI` (`cmd/kirsch/main.go:647-719`), `endOnExit` (`main.go:759-777`), `startSessionHooks` (`main.go:1089-1112`) and `exitStatus` (`main.go:131-140`). A `*signalError`, which `exitStatus` maps to 130, 143 or 129, comes from only two places: a SIGINT, SIGTERM or SIGHUP that arrives while the `session_start` hooks run at start, and one that arrives while the exit tail's `session_end` hooks run (`endOnExit`). A SIGINT that ends the program itself reaches `p.Run` as `tea.ErrInterrupted`, which `endTUI` returns as `runErr`, and `exitStatus` maps it to 1. A SIGTERM ends `p.Run` with a nil error (reason `signal`), so the exit is 0, or 1 with a failed `block` `session_end` hook. The order in `endTUI`: a refused `/new` gives 1 (and no `session_end` runs); then a signal during the exit tail's hooks gives its own code; then, when `p.Run` itself failed, the hook failure is printed as its own line and the exit is 1 (the error `p.Run` returned); then a failed `block` `session_end` hook gives 1; otherwise 0. A failed `block` `session_start` hook at start gives 1 | review; grep at build: the old terminal UI wording of the row is gone from `doc/` and `plan/` (the sentence that named one code for the terminal UI and another for `kirsch run`), and `doc/configuration.md:925` is written from this row |
 | SEC1 | `SECURITY.md`: hooks run with the user's privileges and receive diffs and command lines | Known limits, new bullet "Hooks run with your privileges and see your diffs and commands" | R3 |
 | SEC2 | the scrub is a name filter; other environment secrets still reach hooks | Known limits, new bullet "The hook environment is filtered by name" (D11 in plain words) | R3 |
 | SEC3 | the limit on the files a trusted project hook runs | Known limits, new bullet "Trust covers a project hook's text, not the file it runs" | R3 |
@@ -408,7 +408,8 @@ requires the first to pass and the second to fail.
   teams`, each matched on word boundaries and without regard to case, so that an
   ordinary word that merely contains one (a "steams", say) does not fail and a service
   name in any case does (review 3, S5). The list is that of `TestHooksNoServiceNames`
-  (`internal/config/hooks_test.go:689`) with one change (review 3-f, S4): `teams` is an
+  (`internal/config/hooks_test.go:798`; it was at 689 when this note was first written
+  and moved with later commits) with one change (review 3-f, S4): `teams` is an
   ordinary English word ("teams that share a repository"), so the bare word is not
   matched and the service is matched by its two-word name. That test checks Go source,
   where the bare word is safe; this one checks prose. The page also carries no string
@@ -745,11 +746,14 @@ proofs of 3.7 pasted, then `npm run check`.
 
 **Step 4b: the failure, security and known-limits half of `doc/hooks.md`, SECURITY.md
 and the cross-links.**
-Files: `doc/hooks.md` (When a hook fails, Project hooks and trust, What you see, Hooks
-in `kirsch run` with the K1 exit table and X2, Security notes S1 to S11, Known limits
-with K9), `SECURITY.md` (section 5), `doc/configuration.md` (one sentence, and line 925 per C1b),
-`doc/usage.md` (the `/hooks` row). Gate: the field tests still pass (the page grows
-around the tables), greps for R3 and the S-clauses, `npm run check`.
+Files: `doc/hooks.md` (When a hook fails, the rest of Project hooks and trust, What you
+see, Hooks in `kirsch run` with the K1 exit table and X2, Security notes S1 to S11, Known
+limits with K9), `SECURITY.md` (section 5), `doc/configuration.md` (one sentence, and
+line 925 per C1b), `doc/usage.md` (the `/hooks` row). Step 4a already wrote the first
+part of "Project hooks and trust" (the trust rule and the project snippet that
+`TestHooksPageProjectBlockNeedsTrust` loads), so step 4b only extends that section.
+Gate: the field tests still pass (the page grows around the tables), greps for R3 and
+the S-clauses, `npm run check`.
 
 **Step 4c: CHANGELOG, wiki, plan text.**
 Files: `CHANGELOG.md` (section 6), `doc/wiki/Hooks.md`, `doc/wiki/Home.md`,

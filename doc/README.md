@@ -11,7 +11,7 @@
 | [`providers.md`](providers.md) | Endpoints and both wire formats (Messages and Chat Completions), recipes for LM Studio, Ollama (not yet checked against a live server) and a Chat-format gateway, offline mode, the model catalog, the `main`, `compact` and `quick` roles, `/model` switching, and the data-flow notice | Written |
 | [`usage.md`](usage.md) | Key bindings, slash commands, the approval model, sessions and resume | Written |
 | [`how-it-works.md`](how-it-works.md) | A short architecture overview: the parts, providers, tools and the workspace boundary, patch-only editing, approvals, untrusted tool output and the session log | Written |
-| [`hooks.md`](hooks.md) | Hooks: the commands Kirsch runs at the start of a session, after a patch, after a command and at the end; the payload each receives, the response a `session_start` hook may give, how a hook can only tighten, and a worked example | Written |
+| [`hooks.md`](hooks.md) | Hooks: the commands Kirsch runs at the start of a session, after a patch, after a command and at the end; the payload each receives, the response a `session_start` hook may give, how a hook can only tighten, what happens when a hook fails (warn, block, the read-only state, exit codes), project hooks and trust, what you see, hooks in `kirsch run`, security notes, known limits, and a worked example | Written |
 | [`troubleshooting.md`](troubleshooting.md) | `kirsch doctor` output explained, common failures and what they mean | Written |
 
 **Everything about building Kirsch lives in [`plan/`](../plan/) instead.**
