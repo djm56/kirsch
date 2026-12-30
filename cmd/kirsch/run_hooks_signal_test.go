@@ -255,14 +255,15 @@ func TestHeadlessSigintRunsSessionEnd(t *testing.T) {
 // kill of TestHeadlessSecondSigintKillsEndHook has seconds, not milliseconds, between
 // the hook's start and the marker: the test polls for the file (20 ms), reads the pid,
 // forks ps for groupAlive and sends the signal inside that window, and each of those
-// can be slow under load. It must equal the sleep in lateMarkerHook.
+// can be slow under load. lateMarkerHook builds its sleep from this value, so the two
+// cannot drift apart. It must be a whole number of seconds.
 const endHookMarkerDelay = 4 * time.Second
 
 // lateMarkerHook is sleeperHook with a marker delay of endHookMarkerDelay.
-const lateMarkerHook = `#!/bin/sh
+var lateMarkerHook = `#!/bin/sh
 cat > "$1/payload.json"
 echo $$ > "$1/pid"
-( sleep 4; : > "$1/marker" ) &
+( sleep ` + strconv.Itoa(int(endHookMarkerDelay/time.Second)) + `; : > "$1/marker" ) &
 echo started > "$1/started"
 sleep 30
 `
@@ -281,8 +282,8 @@ sleep 30
 // hook's 30 s sleep does not exceed it, and EndBound does not decide this test. The
 // mechanism is the second signal: the driver then waits at most HookKillGrace (1 s)
 // for the killed hook's run to return, and the runner kills the group and waits its
-// WaitDelay (500 ms) for the pipes. So the binary exits about 1.5 s after the second
-// signal. The 10 s bound is stricter than the spec's EndBound plus HookKillGrace on
+// WaitDelay (500 ms) for the pipes. So the binary exits at most about 1.5 s after the
+// second signal. The 10 s bound is stricter than the spec's EndBound plus HookKillGrace on
 // purpose: a second signal that did nothing would leave the hook's 30 s sleep to run
 // out first and fail the bound, and the spec's bound would hide that.
 func TestHeadlessSecondSigintKillsEndHook(t *testing.T) {
@@ -305,7 +306,7 @@ func TestHeadlessSecondSigintKillsEndHook(t *testing.T) {
 				t.Fatal(err)
 			}
 			r.waitFile(t, filepath.Join(dir, "started"))
-			startedAt := time.Now() // after the hook's own start, so the marker is due no earlier than this plus the delay
+			startedAt := time.Now() // after the hook's own start, the child started its sleep no later than this, so the marker is due no later than this plus the delay
 			pgid := readPgid(t, dir)
 			if !groupAlive(t, pgid) {
 				t.Fatal("control: the hook's process group is not running before the second signal")

@@ -329,17 +329,19 @@ The title ("session_ended discarded after CancelRoot") is the one the
 design step's brief gave; I could not trace it further. The repository holds no carry
 file that names this W-a (the "W-a" entries in `plan/PROGRESS.md` are other missions'
 findings), so the original review text was not available. This is my reading of the gap, from the code. `drainOutbox`
-(app.go:3593) discards every item once the root is cancelled, `session_ended` among
-them (app.go:3622-3626, counted in `out.lost`). `endInterrupted` calls `CancelRoot`
-before it sends `session_ended` on the fallback (run_driver.go:435 then :447), and the
+(in app.go) discards every item once the root is cancelled, `session_ended` among
+them (counted in `out.lost`). `endInterrupted` calls `CancelRoot`
+before it sends `session_ended` on the fallback, and the
 seam does the same when the end bound runs out. In both cases the real stream ends
 without `session_ended` and `CloseFrontend` reports `ErrEventsDropped`. The spy tests
-do not see it, because the spy does not discard (run_driver_test.go:636 asserts the
+do not see it, because the spy does not discard (`TestDriveFallbackWhenWaitBoundRunsOut` asserts the
 last line is `session_ended` against the spy).
 
 Decision: **do not fix in m85-d9; record it.** Why: the loss exists so a stuck turn is
-cut off (root cancel is the cut), the outcome is already the right exit (130, or 1 on
-the seam path), and a fix needs an App change (a way to queue a line past the cancel
+cut off (root cancel is the cut), the outcome is already the right exit (130 on any signal; where the seam's bound runs
+out with no signal, 4 when a `block` `session_end` hook is configured, by `withEndBlock`
+in `endNormally`, and otherwise 1, because the close error turns a 0 into 1 in `drive`'s
+precedence switch), and a fix needs an App change (a way to queue a line past the cancel
 or to send it directly), which is a public-contract change to Lane A's outbox that
 this deliverable must not make. What m85-d9 does: (a) writes the gap into
 H35/H41 as a dated amendment, (b) adds the one test

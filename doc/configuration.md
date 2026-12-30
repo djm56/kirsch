@@ -975,9 +975,9 @@ The status is:
   `PATH` only as a relative entry.
 - `warn`: the program is not found, or could not be started, in any other case;
   or a project hook is not taken because the project is not trusted (`ignored
-  until kirsch trust`); or a
-  project hook is not taken because doctor could not check trust (`not taken:
-  trust was not checked`); or a project hook runs a file inside the workspace,
+  until kirsch trust`); or a project hook is not taken because doctor could not
+  check trust (`not taken: trust was not checked`); or a project hook runs a file
+  inside the workspace,
   whether the path says so or a link leads there (`trust does not cover that
   file`); or a project's `[[hooks]]` list was refused whole, which is one line
   naming the file and the problem, and the `hooks` line adds `a project hooks list

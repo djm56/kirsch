@@ -394,9 +394,10 @@ func kernelSpelling(path string) string {
 
 // resolveExisting resolves the links in the longest leading part of path that
 // exists, with filepath.EvalSymlinks, and adds the rest as text. path must hold no
-// ".." (see kernelSpelling), since the rest is joined and cleaned as text; the part
-// that does not exist cannot be a link, and the kernel would fail on it anyway.
-// When nothing can be resolved, it returns path.
+// ".." (see kernelSpelling), since the rest is joined and cleaned as text. The part
+// that does not exist cannot be a link, and the kernel would fail on it anyway. A
+// dangling link does exist (it can be lstat-ed), but EvalSymlinks fails on it, so it
+// and everything below it join as text and its target is not followed. When nothing can be resolved, it returns path.
 func resolveExisting(path string) string {
 	dir, rest := path, ""
 	for {
