@@ -27,5 +27,14 @@ func linkCount(fi os.FileInfo) (n uint64, known bool) {
 	if !ok {
 		return 0, false
 	}
-	return uint64(st.Nlink), true // #nosec G115 -- a link count is never negative; the field is unsigned or a small unsigned type on every Unix
+	return widenUnsigned(st.Nlink), true
+}
+
+// widenUnsigned returns v as a uint64. Stat_t.Nlink is a uint64 on linux/amd64 and
+// a uint16 on darwin, so a plain uint64(st.Nlink) is a needless conversion for the
+// linter on one and required on the other. A conversion of a type parameter is
+// neither: the one source line is accepted on every Unix. The set is unsigned, so
+// the widening never changes the value.
+func widenUnsigned[T ~uint16 | ~uint32 | ~uint64](v T) uint64 {
+	return uint64(v)
 }
