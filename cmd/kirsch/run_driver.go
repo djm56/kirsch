@@ -90,8 +90,12 @@ type headlessApp interface {
 // A first signal that arrives during the normal end (the drain of the last
 // lines) shortens that drain to CloseBound counted from the signal, so the same
 // two figures hold counted from the signal. A second signal cancels every
-// context the driver made, so only jsonfe's own close limit and App.Close's 2s
-// remain. Both figures assume stderr accepts the progress lines: a plain run
+// context the driver made. If it comes during CloseFrontend, the drain is cut
+// short, so only jsonfe's own close limit and App.Close's 2s remain. If it comes
+// before CloseFrontend (during the session_end hook, say), the close still gets
+// its own CloseBound (see closeBase), so that 2s is added: the figures of the
+// first signal hold, counted from the end of the hook's own bounded wait. Both
+// figures assume stderr accepts the progress lines: a plain run
 // waits at most progressFlushBound more for them (see observer.stopProgress)
 // before it gives up on a stderr that nobody reads.
 const (

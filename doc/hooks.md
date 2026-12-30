@@ -623,9 +623,14 @@ seconds for it to end. If it has not ended by then, or on a second signal, Kirsc
 its root context, and the run goes on to its end. `session_end` runs on this path too,
 with the reason `cancel`, except when the signal cut a `session_start` hook short (see
 [Events](#events)). A second signal of any of the three kills the running `session_end`
-hook's process group, and Kirsch then waits up to about 2 seconds more: at most 1 second
-for the hook to end, and, if it has not, another second for the hook runs to be recorded
-after the root context is cancelled.
+hook's process group, and Kirsch then waits up to about 2 seconds more for the hook: at
+most 1 second for it to end, and, if it has not, another second for the hook runs to be
+recorded after the root context is cancelled. That is not the whole extra wait. Once the
+hook is done, the output stream is closed, and that can take up to 2 seconds more for the
+remaining lines to be written (a second signal that comes during this step ends that
+wait at once), then up to 15 seconds (5 seconds if the reader of standard output has
+stopped reading) for the output to finish closing, and up to 2 seconds more for work still
+in flight.
 
 On the fallback path the lines that were still queued, such as the hook's `notice`, can
 be lost, and the stream can end without `session_ended`. The hook still runs, and its
