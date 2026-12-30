@@ -466,8 +466,10 @@ func (l TurnLimits) effective() TurnLimits {
 // caller's: this package knows neither tool names nor results of that kind. The
 // methods are safe for concurrent use, because tool execution runs on the turn's
 // goroutine while a reset can come from another. The zero value is ready to use
-// and holds no pending patches. A nil *VerifyTracker is not usable; leave
-// Agent.Verify nil to switch the feature off.
+// and holds no pending patches. Every method is a no-op on a nil *VerifyTracker
+// (Take returns 0, false), as a nil hook host is elsewhere in the module, so a
+// caller built without one (a test App, say) cannot panic; leave Agent.Verify nil
+// to switch the feature off.
 type VerifyTracker struct {
 	mu sync.Mutex
 	// patches is the number of applied patches since the last command that ran.
@@ -478,8 +480,12 @@ type VerifyTracker struct {
 }
 
 // PatchApplied records one applied patch: it adds to the count and re-arms the
-// nudge, so a new stretch can nudge again after an earlier one was taken.
+// nudge, so a new stretch can nudge again after an earlier one was taken. It does
+// nothing on a nil receiver.
 func (v *VerifyTracker) PatchApplied() {
+	if v == nil {
+		return
+	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.patches++
@@ -488,8 +494,12 @@ func (v *VerifyTracker) PatchApplied() {
 
 // CommandRan records a command that ran to an exit: no patch is pending any more.
 // The caller decides which commands qualify; a command that was refused, never
-// started, was cancelled or timed out must not be reported here.
+// started, was cancelled or timed out must not be reported here. It does nothing
+// on a nil receiver.
 func (v *VerifyTracker) CommandRan() {
+	if v == nil {
+		return
+	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.patches = 0
@@ -497,7 +507,8 @@ func (v *VerifyTracker) CommandRan() {
 }
 
 // Reset clears the pending state, as CommandRan does. It is for the points where
-// nothing can be pending any more: a successful undo, a new session, a resume.
+// nothing can be pending any more: a successful undo, a new session, a resume. It
+// does nothing on a nil receiver.
 func (v *VerifyTracker) Reset() {
 	v.CommandRan()
 }
@@ -506,8 +517,11 @@ func (v *VerifyTracker) Reset() {
 // of applied patches and true when at least one patch is pending and the nudge for
 // this stretch has not been taken, and then marks it taken, so a second call
 // returns false until PatchApplied, CommandRan or Reset is called. Otherwise it
-// returns 0 and false and changes nothing.
+// returns 0 and false and changes nothing. On a nil receiver it returns 0, false.
 func (v *VerifyTracker) Take() (patches int, ok bool) {
+	if v == nil {
+		return 0, false
+	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if v.patches == 0 || v.nudged {

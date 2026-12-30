@@ -400,6 +400,26 @@ func TestEventTypeString(t *testing.T) {
 	}
 }
 
+// TestVerifyTrackerNilReceiver: every method is a no-op on a nil *VerifyTracker and
+// Take returns 0, false, so an App built without a tracker cannot panic in the
+// executor. Control: a real tracker given the same calls does report a nudge, so
+// the test can tell a no-op from a tracker that is simply never due.
+func TestVerifyTrackerNilReceiver(t *testing.T) {
+	var v *VerifyTracker
+	v.PatchApplied()
+	v.CommandRan()
+	v.Reset()
+	if n, ok := v.Take(); n != 0 || ok {
+		t.Errorf("nil Take = %d, %v, want 0, false", n, ok)
+	}
+
+	var real VerifyTracker
+	real.PatchApplied()
+	if n, ok := real.Take(); n != 1 || !ok {
+		t.Errorf("control: a real tracker Take = %d, %v, want 1, true", n, ok)
+	}
+}
+
 // TestVerifyTrackerConcurrent: the tracker is safe under -race and keeps exact
 // state. The sequential rows pin what each method does; the concurrent rows check
 // that no patch is lost, that one stretch yields exactly one nudge however many

@@ -82,7 +82,7 @@ func TestVerifyTestCommandGlobal(t *testing.T) {
 				if !strings.Contains(vw[0].String(), "verify.test_command") {
 					t.Errorf("String() does not carry the message: %q", vw[0].String())
 				}
-				if strings.Contains(vw[0].Msg, "\x1b") || strings.Contains(vw[0].Msg, "\n") {
+				if strings.Contains(vw[0].String(), "\x1b") || strings.Contains(vw[0].String(), "\n") {
 					t.Errorf("warning repeats raw value text: %q", vw[0].Msg)
 				}
 				if r.msg != "" && !strings.Contains(vw[0].Msg, r.msg) {
@@ -98,7 +98,11 @@ func TestVerifyTestCommandGlobal(t *testing.T) {
 			}
 			// No stretch of the rejected value reaches the warning (review 5b S4).
 			for _, w := range vw {
-				if leaksValue(w.Msg, generic["test_command"]) || leaksValue(w.String(), generic["test_command"]) {
+				// Only Msg is checked: String() adds the file path, and t.TempDir puts the
+				// subtest name in it, which can match a six-byte stretch of the value
+				// by chance (review 5c S3). The ESC and newline check above is on
+				// String().
+				if leaksValue(w.Msg, generic["test_command"]) {
 					t.Errorf("warning repeats part of the rejected value: %q", w.Msg)
 				}
 			}
