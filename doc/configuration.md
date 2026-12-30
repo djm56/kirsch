@@ -922,7 +922,7 @@ This section covers how hooks are configured and checked.
 | `hooks.event` | none; required | `session_start`, `patch_applied`, `command_finished` or `session_end` | Global and project; a project file's hooks run only once you trust its files | The point of a session at which the hook runs. |
 | `hooks.run` | none; required | A list of strings, one to 64 of them, each at most 4096 bytes and free of the NUL character; the first must not be empty | Global and project; a project file's hooks run only once you trust its files | The command as an argument list: the program, then its arguments. It is started directly. No shell reads it, so `;`, `$(...)` and quotes in it have no special meaning. |
 | `hooks.timeout` | `"5s"` | A duration written with a unit, such as `"5s"` or `"1m"`, above zero and at most `"60s"`. A bare number is refused. | Global and project; a project file's hooks run only once you trust its files | How long the hook may run. |
-| `hooks.on_error` | `"warn"` | `"warn"` or `"block"` | Global and project; a project file's hooks run only once you trust its files | What a failed hook does. `warn` shows one line and goes on. `block` keeps the session from starting, or puts it in a read-only state, depending on the event. |
+| `hooks.on_error` | `"warn"` | `"warn"` or `"block"` | Global and project; a project file's hooks run only once you trust its files | What a failed hook does. `warn` shows one line and goes on. `block` keeps the session from starting, or puts it in a read-only state, depending on the event. A failed `block` hook on `session_end` changes only the exit code: 1 in the terminal UI and 4 in `kirsch run`. |
 
 Kirsch checks the whole list when it loads the global file, and a hook is never
 dropped silently. An unknown event, an empty or missing `run`, an unknown key,
@@ -962,8 +962,10 @@ file it came from, for a project hook whether it is trusted, how many arguments
 follow the first word of `run` (never the arguments themselves), and whether that
 first word is found: a bare name is looked up on `PATH`, and a word with a `/` is
 checked as a file the current user can execute, a relative one against the
-workspace root, where Kirsch starts the hook. A project hook that is not trusted
-is listed too. The status is:
+workspace root, where Kirsch starts the hook. A `..` in the word is read the way
+the system reads it when it starts the hook, after any link before it, not as
+text with the `..` cut out. A project hook that is not trusted is listed too.
+The status is:
 
 - `ok`: the program is found and the hook is taken.
 - `fail`: the program is not found, or Kirsch could not start it, and the hook is
@@ -971,10 +973,11 @@ is listed too. The status is:
   not start. Kirsch could not start it when a folder on the way to it is a file,
   cannot be searched or loops through links, or when a bare name is found on
   `PATH` only as a relative entry.
-- `warn`: the program is not found, or could not be started, in any other case; or a project hook is not
-  taken because the project is not trusted (`ignored until kirsch trust`); or a
-  project hook is not taken because doctor could not check trust (`not taken:
-  trust was not checked`); or a project hook runs a file inside the workspace,
+- `warn`: the program is not found, or could not be started, in any other case;
+  or a project hook is not taken because the project is not trusted (`ignored
+  until kirsch trust`); or a project hook is not taken because doctor could not
+  check trust (`not taken: trust was not checked`); or a project hook runs a file
+  inside the workspace,
   whether the path says so or a link leads there (`trust does not cover that
   file`); or a project's `[[hooks]]` list was refused whole, which is one line
   naming the file and the problem, and the `hooks` line adds `a project hooks list

@@ -301,12 +301,16 @@ func hasDotDot(path string) bool {
 }
 
 // insideWorkspace reports whether the file path names is one the repository
-// controls: true when the path as written, or the place its links lead to
-// (filepath.EvalSymlinks, which only reads), lies inside the workspace. So a link in
-// the repository that points elsewhere, and a path outside that is a link into the
-// repository, both count. A link that dangles cannot be resolved by EvalSymlinks, so
-// its target is read as written (linkTargetInside) and counts too: the repository
-// can make that file appear. It is false with no workspace or a relative path.
+// controls: true when the path as written, or the place its links lead to, lies
+// inside the workspace. Both are tested on the kernel's spelling (kernelSpelling),
+// never on cleaned text, so a ".." is applied after the links before it, as exec
+// does. So a link in the repository that points elsewhere, and a path outside that
+// is a link into the repository, both count. The second test resolves the longest
+// part of the path that exists with filepath.EvalSymlinks (which only reads) and
+// adds the rest as text, so a file that is missing is still placed. A link that
+// dangles cannot be resolved, so its target is read as written (linkTargetInside)
+// and counts too: the repository can make that file appear. It is false with no
+// workspace or a relative path.
 func insideWorkspace(path string, ws *workspace.Workspace) bool {
 	if ws == nil || !filepath.IsAbs(path) {
 		return false
@@ -314,7 +318,7 @@ func insideWorkspace(path string, ws *workspace.Workspace) bool {
 	if insideWorkspaceAs(path, ws) {
 		return true
 	}
-	if resolved, err := filepath.EvalSymlinks(path); err == nil && insideWorkspaceAs(resolved, ws) {
+	if insideWorkspaceAs(resolveExisting(kernelSpelling(path)), ws) {
 		return true
 	}
 	return linkTargetInside(path, ws)
@@ -324,11 +328,17 @@ func insideWorkspace(path string, ws *workspace.Workspace) bool {
 const maxLinkHops = 40
 
 // linkTargetInside follows path as a chain of links, one hop at a time with
-// os.Lstat and os.Readlink (no resolution of folders on the way), and reports
-// whether any target, taken lexically, lies inside the workspace. A relative target
-// is added, with no cleaning, to the folder text that holds its link. It is for a dangling link, which
-// filepath.EvalSymlinks refuses: a link outside the workspace to a file inside it
-// that does not exist yet. It reads only, and is false when path is not a link.
+// os.Lstat and os.Readlink, and reports whether any target lies inside the
+// workspace. It is for a dangling link, which filepath.EvalSymlinks refuses: a link
+// outside the workspace to a file inside it that does not exist yet. It reads only,
+// and is false when path is not a link.
+//
+// A relative target is added, with no cleaning, to the folder text that holds its
+// link, and every hop is tested on the kernel's spelling (insideWorkspaceAs), so a
+// ".." in the joined text is applied after the links before it. The limits: only
+// the last word of each hop is read as a link (the kernel resolves the folders on
+// the way inside Lstat), and the walk ends at maxLinkHops, at a path that is not a
+// link, and at any error.
 func linkTargetInside(path string, ws *workspace.Workspace) bool {
 	for range maxLinkHops {
 		fi, err := os.Lstat(path)
@@ -357,17 +367,64 @@ func linkTargetInside(path string, ws *workspace.Workspace) bool {
 	return false
 }
 
+// kernelSpelling returns path as the kernel reads it: each ".." is applied to the
+// folder the path has reached by then, after the links on the way, and "." and doubled
+// separators drop out. Links that no ".." follows are left as written, so a link in
+// the workspace that leads out still shows its place inside. filepath.Clean cannot
+// do this, because it removes "dir/.." as text and reaches a different file when dir
+// is a link. A path that is not absolute is only cleaned. The folder a ".." leaves
+// is placed by resolveExisting, so a part that does not exist is taken as text.
+func kernelSpelling(path string) string {
+	if !filepath.IsAbs(path) {
+		return filepath.Clean(path)
+	}
+	vol := filepath.VolumeName(path)
+	cur := vol + string(os.PathSeparator)
+	for _, seg := range strings.FieldsFunc(path[len(vol):], func(r rune) bool { return r == '/' || r == os.PathSeparator }) {
+		switch seg {
+		case ".":
+		case "..":
+			cur = filepath.Dir(resolveExisting(cur))
+		default:
+			cur = filepath.Join(cur, seg)
+		}
+	}
+	return cur
+}
+
+// resolveExisting resolves the links in the longest leading part of path that
+// exists, with filepath.EvalSymlinks, and adds the rest as text. path must hold no
+// ".." (see kernelSpelling), since the rest is joined and cleaned as text. The part
+// that does not exist cannot be a link, and the kernel would fail on it anyway. A
+// dangling link does exist (it can be lstat-ed), but EvalSymlinks fails on it, so it
+// and everything below it join as text and its target is not followed. When nothing can be resolved, it returns path.
+func resolveExisting(path string) string {
+	dir, rest := path, ""
+	for {
+		if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+			return filepath.Join(resolved, rest)
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return path
+		}
+		rest = filepath.Join(filepath.Base(dir), rest)
+		dir = parent
+	}
+}
+
 // insideWorkspaceAs is the containment test on one spelling of a path. It is true
-// when the text of the path (cleaned) is below the workspace's root or canonical
-// root, or when the path as written, or a folder above it, is the workspace by file
-// identity (os.SameFile). The second test walks up the written path one folder at a
-// time, stat-ing each (which follows links) and skipping any that does not exist;
-// any other stat error ends the walk with false. It is the identity test
-// dataRootInsideWorkspace in cmd/kirsch/trust.go makes, which is how the trust code
-// catches a spelling the file system treats as the workspace (a different letter
-// case on a case-insensitive volume, say) where comparing text would miss it.
+// when the kernel's spelling of the path (kernelSpelling, not cleaned text) is below
+// the workspace's root or canonical root, or when the path as written, or a folder
+// above it, is the workspace by file identity (os.SameFile). The second test walks
+// up the written path one folder at a time, stat-ing each (which follows links) and
+// skipping any that does not exist; any other stat error ends the walk with false.
+// It is the identity test dataRootInsideWorkspace in cmd/kirsch/trust.go makes,
+// which is how the trust code catches a spelling the file system treats as the
+// workspace (a different letter case on a case-insensitive volume, say) where
+// comparing text would miss it.
 func insideWorkspaceAs(path string, ws *workspace.Workspace) bool {
-	path = filepath.Clean(path)
+	path = kernelSpelling(path)
 	if insideWorkspaceText(path, ws) {
 		return true
 	}

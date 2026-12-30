@@ -465,6 +465,48 @@ func TestBlockSessionEndSetsNoReadOnly(t *testing.T) {
 	}
 }
 
+// TestHasBlockSessionEndHook (m85-d9 step B): the accessor `kirsch run`'s EndSession
+// seam reads when its bound ran out. It is true only for a session_end hook with
+// on_error = "block"; each case below differs from the true one by one swap, so a
+// check that ignored the event or the on_error value would fail one of them. A
+// shadow App holds no hook, so the answer is false there too, and its control is a
+// normal headless App with the same config.
+func TestHasBlockSessionEndHook(t *testing.T) {
+	cases := []struct {
+		name  string
+		hooks []config.HookConfig
+		want  bool
+	}{
+		{"session_end block", []config.HookConfig{hkBlock("gate", hook.EventSessionEnd)}, true},
+		{"session_end warn", []config.HookConfig{hkHook("gate", hook.EventSessionEnd)}, false},
+		{"block on another event", []config.HookConfig{hkBlock("gate", hook.EventSessionStart)}, false},
+		{"warn end and block start", []config.HookConfig{hkHook("end", hook.EventSessionEnd), hkBlock("gate", hook.EventSessionStart)}, false},
+		{"warn end beside block end", []config.HookConfig{hkHook("end", hook.EventSessionEnd), hkBlock("gate", hook.EventSessionEnd)}, true},
+		{"no hooks", nil, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newHKEnv(t, "ask", tc.hooks...)
+			if got := e.HasBlockSessionEndHook(); got != tc.want {
+				t.Errorf("HasBlockSessionEndHook() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+
+	t.Run("shadow App", func(t *testing.T) {
+		hooks := config.HookList{hkBlock("gate", hook.EventSessionEnd)}
+		mutate := func(c *config.Config) { c.Hooks = hooks }
+		normal := newShadowEnv(t, shadowOpts{Normal: true, Mutate: mutate})
+		if !normal.HasBlockSessionEndHook() {
+			t.Fatal("control: a normal headless App with a block session_end hook reports none")
+		}
+		shadow := newShadowEnv(t, shadowOpts{Mutate: mutate})
+		if shadow.HasBlockSessionEndHook() {
+			t.Error("a shadow App reports a block session_end hook")
+		}
+	})
+}
+
 // TestBlockSessionStartStopsTheStart: a failing `block` session_start returns an
 // error that names the hook and the reason and leaves the session unadmitted, so no
 // session_end runs for it and no turn line is in its file; the same failure with
@@ -537,6 +579,39 @@ func TestBlockSessionStartStopsTheStart(t *testing.T) {
 			t.Errorf("RunSessionStart = %v, want the invalid-JSON stop", err)
 		}
 	})
+}
+
+// TestSessionStartBlockedErrorType (m85-d9): the error of a failed `block`
+// session_start is a *SessionStartBlockedError that names the hook, and its text is
+// the text RunSessionStart returned before the type existed, so the TUI message does
+// not change. "No session is open" is a different error: `kirsch run` ends with exit
+// 4 for the first only.
+func TestSessionStartBlockedErrorType(t *testing.T) {
+	e := newHKEnv(t, "ask", hkBlock("gate", hook.EventSessionStart))
+	e.behave = hkFail
+	err := e.RunSessionStart(context.Background(), nil)
+	var blocked *SessionStartBlockedError
+	if !errors.As(err, &blocked) {
+		t.Fatalf("error %v (%T) is not a *SessionStartBlockedError", err, err)
+	}
+	if blocked.Hook != "gate" {
+		t.Errorf("Hook = %q, want gate", blocked.Hook)
+	}
+	// The exact text of today: the hook, the block rule, and the quoted reason.
+	want := `session_start hook "gate" failed and its on_error is "block", so the session did not start: exit status 3`
+	if err.Error() != want {
+		t.Errorf("Error() = %q\nwant %q", err.Error(), want)
+	}
+
+	// Control: with no session open the call fails with another error.
+	cfg := e.cfg
+	cfg.Hooks = config.HookList{hkBlock("gate", hook.EventSessionStart)}
+	bare := New(e.ws, cfg, telemetry.Disabled())
+	t.Cleanup(bare.Close)
+	err = bare.RunSessionStart(context.Background(), nil)
+	if err == nil || errors.As(err, &blocked) {
+		t.Errorf("no session open: error = %v (%T), want a plain error", err, err)
+	}
 }
 
 // TestResumeAfterBlockedStartOpensLastRealSession (carried in from m85-d5): after a

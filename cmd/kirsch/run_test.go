@@ -67,6 +67,38 @@ func TestExitCodeMapping(t *testing.T) {
 	}
 }
 
+// TestExitCodeForReadOnly (m85-d9 step B, H4): a run that entered read-only state is
+// 4 over 0 and over 1, as a denial is, while 5, 3 and 2 still win. The control column
+// is the same outcome with ReadOnly false. It fails if the ReadOnly case leaves
+// exitCodeFor, or sits above the 5, 3 and 2 cases.
+func TestExitCodeForReadOnly(t *testing.T) {
+	cases := []struct {
+		name string
+		o    runOutcome
+		cap  float64
+		want int // with ReadOnly set
+		ctl  int // with ReadOnly cleared
+	}{
+		{"complete turn", runOutcome{Completed: true}, 0, exitDenied, exitDone},
+		{"turn that did not complete", runOutcome{}, 0, exitDenied, exitFailure},
+		{"infrastructure error", runOutcome{Completed: true, Errored: true}, 0, exitDenied, exitFailure},
+		{"provider error", runOutcome{TurnErrKind: "turn_error"}, 0, exitProvider, exitProvider},
+		{"budget", runOutcome{Completed: true, BudgetRefused: true}, 5, exitBudget, exitBudget},
+		{"max turns", runOutcome{TurnErrKind: "max_turns_exceeded"}, 0, exitMaxTurns, exitMaxTurns},
+		{"denial", runOutcome{Completed: true, Denied: 1}, 0, exitDenied, exitDenied},
+	}
+	for _, tc := range cases {
+		ro := tc.o
+		ro.ReadOnly = true
+		if got := exitCodeFor(ro, tc.cap); got != tc.want {
+			t.Errorf("%s, read-only: exitCodeFor = %d, want %d", tc.name, got, tc.want)
+		}
+		if got := exitCodeFor(tc.o, tc.cap); got != tc.ctl {
+			t.Errorf("%s, not read-only (control): exitCodeFor = %d, want %d", tc.name, got, tc.ctl)
+		}
+	}
+}
+
 // TestStatusMatchesCode: every exit code has a session_ended status.
 func TestStatusMatchesCode(t *testing.T) {
 	for code, want := range map[int]string{
@@ -249,6 +281,18 @@ func TestRunUsageNamesEveryExitCode(t *testing.T) {
 	for _, code := range []string{"0 ", "1 ", "2 ", "3 ", "4 ", "5 ", "129", "130", "143"} {
 		if !strings.Contains(runUsageText, "\n  "+code) {
 			t.Errorf("runUsageText lacks exit code %q", code)
+		}
+	}
+	// Exit 4 has two kinds of cause since m85-d9: a policy denial and a `block`
+	// hook. The line says both, and names the three hook cases.
+	i := strings.Index(runUsageText, "\n  4 ")
+	j := strings.Index(runUsageText, "\n  5 ")
+	if i < 0 || j < i {
+		t.Fatal("runUsageText: the exit 4 and exit 5 lines are not in order")
+	}
+	for _, want := range []string{"denied by policy", "block", "session_start", "read-only", "session_end"} {
+		if !strings.Contains(runUsageText[i:j], want) {
+			t.Errorf("the exit 4 text lacks %q:\n%s", want, runUsageText[i:j])
 		}
 	}
 	for _, flag := range []string{"--json", "--max-turns", "--budget-usd", "--agent", "--model", "--task-file", "--approve", "--shadow"} {

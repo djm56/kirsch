@@ -41,7 +41,7 @@ func TestDriveSetsTheApprovalFileInOrder(t *testing.T) {
 	res := h.run(t)
 	want := []string{
 		"SetHeadless", "SetApprovalFile", "SetSessionID", "SetVersion", "SendEvent:session_started",
-		"AcquireLock", "StartNewSession", "StartSession",
+		"AcquireLock", "StartNewSession", "RunSessionStart", "StartSession",
 		"Submit", "WaitTurns", "SendEvent:barrier",
 		"SendEvent:session_ended", "CloseFrontend", "Close",
 	}

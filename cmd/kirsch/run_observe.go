@@ -70,6 +70,10 @@ type runOutcome struct {
 	// Errored is set by an error event: an infrastructure failure such as a
 	// session log that would not flush.
 	Errored bool
+	// ReadOnly is set by a read_only event with Active true: a `block` hook of
+	// patch_applied or command_finished failed and the App refuses every change from
+	// then on (m85-d9). The run ends with exit 4 for it (H4), as for a denial.
+	ReadOnly bool
 	// CostUSD and PerToken come from the last session_usage line. PerToken is
 	// true only when the cost state is "per_token", the one state where CostUSD
 	// means money.
@@ -302,6 +306,18 @@ func (o *observer) observe(msg any) {
 		o.say("tool " + m.Name + " " + m.Target)
 	case event.SessionUsage:
 		o.update(func(r *runOutcome) { r.CostUSD, r.PerToken = m.CostUSD, m.CostState == "per_token" })
+	case event.ContextAdded:
+		// Hook context. The line names the source and the hooks and counts bytes; the
+		// text itself is never printed, here or in the event stream.
+		o.say("context added: " + m.Summary + " (" + strconv.Itoa(m.Bytes) + " bytes)")
+	case event.ReadOnly:
+		// Only entering the state counts: the line the App sends on leaving one (none
+		// in a run today) must not turn a run's code into 4. The progress line names
+		// the hook and the event, and the reason the hook gave.
+		if m.Active {
+			o.update(func(r *runOutcome) { r.ReadOnly = true })
+			o.say("read-only: " + m.Source + " (" + m.Event + "): " + m.Reason)
+		}
 	case event.PatchProposed:
 		// The App sends it after the session file holds the line. The diff is the exact
 		// text here; the frontend scrubs its own copy and the report scrubs again.
@@ -357,7 +373,9 @@ func providerKind(kind string) bool {
 // failure are not in it: the driver puts them ahead (130 first, then an output
 // failure, then this). The order here is the one D13 of the hooks design fixes
 // for the codes the two designs share: 5, 3 and 2 win over 4, and 4 wins over 0.
-// Any turn that did not end in turn_complete, and any other failure, is 1.
+// 4 is a denial or a read-only state a `block` hook caused (H4); it also wins over
+// 1, as a denial always did. Any turn that did not end in turn_complete, and any
+// other failure, is 1.
 func exitCodeFor(o runOutcome, capUSD float64) int {
 	switch {
 	case providerKind(o.TurnErrKind):
@@ -366,7 +384,7 @@ func exitCodeFor(o runOutcome, capUSD float64) int {
 		return exitBudget
 	case o.TurnErrKind == "max_turns_exceeded":
 		return exitMaxTurns
-	case o.Denied > 0:
+	case o.Denied > 0 || o.ReadOnly:
 		return exitDenied
 	case o.TurnErrKind != "" || o.Errored || o.Cancelled || !o.Completed:
 		return exitFailure
