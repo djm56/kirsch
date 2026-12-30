@@ -632,3 +632,89 @@ func TestHeadlessSigintKillsSessionStartHook(t *testing.T) {
 		t.Errorf("the model received %d requests, want none", n)
 	}
 }
+
+// TestRunWorktreeSignalDuringSessionStart (m8-d5 review 7, W3; startRun with the
+// test's own signal channel, the real App and hook runner): a signal that arrives
+// after a successful --worktree create still reaches drive. startRun wraps the
+// channel (newStartSignals) and hands drive the wrapper's output, and the wrapper
+// only works until stopSigs runs, which is deferred to the end of startRun. If
+// stopSigs ran right after the create, nothing would read the channel and the run
+// would ignore SIGINT, SIGTERM and SIGHUP. Here a session_start hook sleeps 30 s in
+// the new worktree; SIGTERM goes on the test's channel (no process signal is sent)
+// once the hook has started. The run ends with 143, the hook's group is gone, the
+// model saw no request, and the session_end hook wrote no marker (Q9: a start hook
+// is configured, so a signal during the start runs no session_end). The worktree
+// exists, so the signal came after a create that succeeded and not during it.
+//
+// Timing: the hook sleeps 30 s and startRun must return within 10 s of the signal,
+// so a signal nobody reads fails the bound and cannot pass by luck.
+func TestRunWorktreeSignalDuringSessionStart(t *testing.T) {
+	// As newWorktreeE2E, with the hooks added to the user config: git reads no global
+	// or system config, and the repository ignores the worktree folder.
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	dir, storage := hookDir(t), t.TempDir()
+	start := writeHookScript(t, dir, "start.sh", sleeperStart)
+	end := writeHookScript(t, dir, "end.sh", markerScript("end-marker"))
+	s := newShadowE2E(t, "repo", storageConfig(storage)+
+		hookCfg("starter", "session_start", start, dir, "warn")+
+		hookCfg("closer", "session_end", end, dir, "warn"))
+	writeIn(t, s.repo, ".gitignore", "/.kirsch/worktrees/\n")
+	gitIn(t, s.repo, "add", ".gitignore")
+	gitIn(t, s.repo, "commit", "-q", "-m", "ignore worktrees")
+
+	var stdout, stderr syncBuf
+	f, done, err := parseRunFlags([]string{"--json", "--workspace", s.repo, "--worktree", "sig1"}, &stdout, &stderr)
+	if err != nil || done {
+		t.Fatalf("parseRunFlags: done %v, err %v", done, err)
+	}
+	sigs := make(chan os.Signal, 4)
+	result := make(chan int, 1)
+	returned := make(chan struct{}) // closed when startRun has returned, however it was reached
+	go func() {
+		result <- startRun(f, "do the task", sigs, &stdout, &stderr)
+		close(returned)
+	}()
+	// A failed check must not leave the hook's group or the run behind: kill the group
+	// of the hook this test started (its own pid file) and wait for startRun.
+	t.Cleanup(func() {
+		if b, err := os.ReadFile(filepath.Join(dir, "pid")); err == nil { // #nosec G304 -- the test's own temp file
+			if pgid, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && pgid > 1 {
+				_ = syscall.Kill(-pgid, syscall.SIGKILL)
+			}
+		}
+		select {
+		case <-returned:
+		case <-time.After(30 * time.Second):
+		}
+	})
+
+	waitForFile(t, filepath.Join(dir, "started"))
+	if !pathExists(worktreePath(s.repo, "sig1")) {
+		t.Fatal("control: the worktree is not there when the start hook runs")
+	}
+	pgid := readPgid(t, dir)
+	if !groupAlive(t, pgid) {
+		t.Fatal("control: the hook's process group is not running before the signal")
+	}
+	sigs <- syscall.SIGTERM
+
+	var code int
+	select {
+	case code = <-result:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("startRun still running 10 s after the signal: it ignored it\nstdout:\n%s\nstderr:\n%s", stdout.String(), stderr.String())
+	}
+	if code != 143 {
+		t.Errorf("exit code = %d, want 143\nstdout:\n%s\nstderr:\n%s", code, stdout.String(), stderr.String())
+	}
+	if exists(filepath.Join(dir, "end-marker")) {
+		t.Error("session_end ran after a signal during session_start")
+	}
+	if !groupDeadSoon(t, pgid) {
+		t.Errorf("the hook's process group %d is alive after startRun returned", pgid)
+	}
+	if n := s.model.requests.Load(); n != 0 {
+		t.Errorf("the model received %d requests, want none", n)
+	}
+}
