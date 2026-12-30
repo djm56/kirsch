@@ -84,11 +84,27 @@ const (
 	// read and write it; Resume and repair ignore it, and HoldsNoTurns and
 	// HoldsOnlyChoices count it as a turn, as for a checkpoint.
 	eventTypePatchProposed = "patch_proposed"
+	// eventTypeNudge is the JSONL type recording that a turn ended with text only
+	// while applied patches had no command run after them (m8-d8). It is written
+	// once per nudge, after the turn's last assistant line and before its
+	// turn.completed line. Resume and repair ignore it. It can follow only a turn,
+	// so the default branch of HoldsNoTurns and HoldsOnlyChoices counts it as a
+	// turn, as for any type they do not list.
+	eventTypeNudge = "nudge"
 )
 
 // maxHookTextBytes is the longest error or reason text a hook line carries,
 // in bytes (plan D9).
 const maxHookTextBytes = 200
+
+// maxNudgeElements and maxNudgeElementBytes bound the configured test command a
+// nudge line carries: at most 32 elements, each cut to 256 bytes. They are the
+// config layer's own limits for a test command, so a valid configured command is
+// written whole.
+const (
+	maxNudgeElements     = 32
+	maxNudgeElementBytes = 256
+)
 
 // baseEvent carries fields present on every JSONL line.
 type baseEvent struct {
@@ -203,6 +219,17 @@ type readOnlyEvent struct {
 	Hook   string `json:"hook"`
 	Event  string `json:"event"`
 	Reason string `json:"reason"`
+}
+
+// nudgeEvent records one verify-before-done nudge: the turn it ended, how many
+// applied patches had no command run after them, and the operator's configured
+// test command. It has no field for model text, a path, a diff or a time, so none
+// can be written. Command is omitted when none is configured.
+type nudgeEvent struct {
+	baseEvent
+	Turn    int      `json:"turn"`
+	Patches int      `json:"patches"`
+	Command []string `json:"command,omitempty"`
 }
 
 // toolCompletedEvent records the result of a tool call.
@@ -539,6 +566,25 @@ func marshalReadOnly(hook, event, reason string) ([]byte, error) {
 	})
 }
 
+// marshalNudge returns a JSONL line for a nudge event. Each element of command
+// is made one line and cut to maxNudgeElementBytes bytes, and only the first
+// maxNudgeElements elements are kept; an empty command is left out of the line.
+func marshalNudge(turn, patches int, command []string) ([]byte, error) {
+	var cleaned []string
+	for i, el := range command {
+		if i >= maxNudgeElements {
+			break
+		}
+		cleaned = append(cleaned, cleanText(el, maxNudgeElementBytes))
+	}
+	return marshalLine(nudgeEvent{
+		baseEvent: baseEvent{Version: eventVersion, Type: eventTypeNudge},
+		Turn:      turn,
+		Patches:   patches,
+		Command:   cleaned,
+	})
+}
+
 // cleanHookText makes text safe to keep in a hook line: every control character
 // (a newline, a tab, an escape), every format character (unicode.Cf, such as a
 // zero-width joiner or a bidirectional override) and the two Unicode line
@@ -550,16 +596,24 @@ func marshalReadOnly(hook, event, reason string) ([]byte, error) {
 // shape, so a hook's output cannot put a long or multi-line string into the
 // session file.
 func cleanHookText(text string) string {
+	return cleanText(text, maxHookTextBytes)
+}
+
+// cleanText is cleanHookText with the cut length as a parameter: it replaces
+// every control, format and line-separator character with a space and cuts the
+// result to max bytes without splitting a UTF-8 character. A nudge line's command
+// elements use it with their own, longer cap.
+func cleanText(text string, max int) string {
 	out := strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) {
 			return ' '
 		}
 		return r
 	}, text)
-	if len(out) <= maxHookTextBytes {
+	if len(out) <= max {
 		return out
 	}
-	cut := maxHookTextBytes
+	cut := max
 	for cut > 0 && !utf8.RuneStart(out[cut]) {
 		cut--
 	}

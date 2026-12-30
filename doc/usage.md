@@ -621,6 +621,62 @@ session file keeps each failed result, so `kirsch resume` shows the card again.
 
 ---
 
+## Verify before done
+
+When a reply ends with text only, and patches were applied earlier with no command
+run since, Kirsch adds a dim note under the reply:
+
+| The note says | What it means |
+|---|---|
+| `N patches applied; no command has run since the last patch. Test command: go test ./...` | You set `[verify] test_command`; the note names it. `1 patch applied` when the count is one |
+| `N patches applied; no command has run since the last patch. No test command is set ([verify] test_command).` | No test command is set |
+
+The note only tells you what happened and names the command. It runs nothing, puts
+nothing in the composer and has no key. To run the command, ask for it; the model's
+`run_command` call then goes through the usual approval. The model is not told the
+note was shown, so its next reply is the same with or without it.
+
+**What triggers it.**
+
+- A patch counts when it was applied. A patch you rejected, one that failed, and a
+  patch proposed by a `--shadow` run do not count.
+- A command counts when its process ran to an exit, zero or not. A command that you
+  or the turn cancelled, that timed out, that a signal ended, or that was refused
+  or never started does not count, so the note stays due.
+- The note is shown once for each stretch of patches. A second reply with no new
+  patch in between does not show it again; the next applied patch starts a new
+  stretch.
+- No note follows a reply that was cut off at the output limit, a reply made only
+  of thinking, or a turn that ended in an error or a cancel.
+- `/undo` (when it succeeds), `/new` and resuming a session clear the count. No
+  note shows until a patch is applied in the running Kirsch.
+- A hook is neither a patch nor a command and changes nothing here.
+
+**The test command.** Set it in your global config file:
+
+```toml
+[verify]
+test_command = ["go", "test", "./..."]
+```
+
+A project file cannot set it. See [`[verify]`](configuration.md#verify) for the
+rules and for what a value that does not validate does. An element with a space,
+a tab, a quote or a backslash, or an empty element, is shown in double quotes, so
+`["go", "test", "-run", "A B"]` reads `go test -run "A B"`. The note is a
+description and not a line to paste into a shell.
+
+**With `kirsch run --json`.** The note is a `nudge` line, `{"type":"nudge","data":{...}}`
+whose `data` has `reason` (always `"unverified_patches"` today), `patches` (the
+applied patches since the last command that ran, 1 or more) and `command` (the
+configured test command as a list of strings, `[]` when none is set). It comes
+after the reply's last `text` line and its `usage` and `session_usage` lines, and
+before `turn_complete`. It changes no exit code, no `session_ended` field and no
+number of turns, and it starts no turn. Without `--json`, `kirsch run` prints
+nothing for it. The session file keeps a `nudge` line with the turn, the patch
+count and the command.
+
+---
+
 ## How replies look
 
 A finished reply is drawn as markdown. Headings keep their `#`, inline code keeps

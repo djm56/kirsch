@@ -375,8 +375,10 @@ func projectIgnoredNotices(warnings []config.Warning) []string {
 // take, because it was outside its range or not a whole number, in the global or
 // the project file. Operator decision 2026-12-16 (amendment 117): these are shown
 // as transcript notices at start, so an operator who sets a limit out of range
-// sees that it was not used. Other warnings give none; they are shown on their
-// own route.
+// sees that it was not used. The same route carries the warnings of kinds
+// config.WarnPatchIgnored, config.WarnEndpointKeyIgnored and
+// config.WarnVerifyIgnored (see the comments in the loop). Other warnings give
+// none; they are shown on their own route.
 func limitIgnoredNotices(warnings []config.Warning) []string {
 	var notices []string
 	for _, w := range warnings {
@@ -387,7 +389,11 @@ func limitIgnoredNotices(warnings []config.Warning) []string {
 		// An endpoint's thinking or prompt_caching on an openai-chat endpoint
 		// (config.WarnEndpointKeyIgnored) is the same: the operator believes a
 		// setting is in force and it is not.
-		if w.Kind == config.WarnLimitIgnored || w.Kind == config.WarnPatchIgnored || w.Kind == config.WarnEndpointKeyIgnored {
+		// A [verify] test_command that did not validate (config.WarnVerifyIgnored)
+		// is the same: the operator believes a test command is set and none is, so
+		// the verify nudge would not name it (m8-d8, review 5b W1). Both frontends
+		// start through buildApp, so this one list covers the TUI and kirsch run.
+		if w.Kind == config.WarnLimitIgnored || w.Kind == config.WarnPatchIgnored || w.Kind == config.WarnEndpointKeyIgnored || w.Kind == config.WarnVerifyIgnored {
 			notices = append(notices, visible(w.String()))
 		}
 	}

@@ -84,6 +84,63 @@ prompt_caching = true
 	}
 }
 
+// TestStartupShowsRejectedVerifyCommand (m8-d8, review 5b W1): a global
+// [verify] test_command that did not validate is shown as a transcript notice at
+// start, as a rejected limit or patch key is, because the operator believes a test
+// command is set and none is. The notice names the key and does not repeat the
+// value. A valid value gives no notice, and the App is given the valid command.
+// startup runs the buildApp that the TUI start and `kirsch run` share (a test of
+// the run path names it, TestRunWiresStartThroughSharedFunctions), so one start
+// covers both.
+func TestStartupShowsRejectedVerifyCommand(t *testing.T) {
+	write := func(t *testing.T, e trustEnv, verify string) {
+		t.Helper()
+		global := filepath.Join(e.cfgHome, "kirsch", "config.toml")
+		body := fmt.Sprintf("[session]\nstorage_dir = %q\n", filepath.Join(e.dataRoot, "sessions")) + verify
+		if err := os.WriteFile(global, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	e := newTrustEnv(t, "")
+	write(t, e, "[verify]\ntest_command = \"xyzzy-secret-command\"\n")
+	_, notices, cfg := startup(t, e)
+	if !anyContains(notices, "verify.test_command", "must be a list of strings") {
+		t.Errorf("no start-up notice for the rejected test command: %q", notices)
+	}
+	if anyContains(notices, "xyzzy-secret") {
+		t.Errorf("the notice repeats the rejected value: %q", notices)
+	}
+	if len(cfg.Verify.TestCommand) != 0 {
+		t.Errorf("a rejected command is in force: %q", cfg.Verify.TestCommand)
+	}
+
+	// Control: a valid command gives no notice about it and is in force.
+	e = newTrustEnv(t, "")
+	write(t, e, "[verify]\ntest_command = [\"go\", \"test\", \"./...\"]\n")
+	_, notices, cfg = startup(t, e)
+	if anyContains(notices, "verify.test_command") {
+		t.Errorf("a valid test command gave a notice: %q", notices)
+	}
+	if got := strings.Join(cfg.Verify.TestCommand, " "); got != "go test ./..." {
+		t.Errorf("command in force = %q, want %q", got, "go test ./...")
+	}
+}
+
+// TestLimitIgnoredNoticesTakeVerifyWarnings: a WarnVerifyIgnored warning becomes a
+// notice through limitIgnoredNotices, naming the file's message, and the project
+// file's ignored-key kind for the same key does not (it keeps its own route).
+func TestLimitIgnoredNoticesTakeVerifyWarnings(t *testing.T) {
+	warnings := []config.Warning{
+		{Key: "verify.test_command", Kind: config.WarnVerifyIgnored, Msg: "verify.test_command element 2 is empty; ignored, no test command is configured"},
+		{Key: "verify.test_command", Kind: config.WarnProjectIgnored, Msg: "project key ignored"},
+	}
+	got := limitIgnoredNotices(warnings)
+	if len(got) != 1 || !strings.Contains(got[0], "element 2 is empty") {
+		t.Fatalf("notices = %q, want exactly the verify warning", got)
+	}
+}
+
 // TestStartupGivesAppTheResolvedLimits: ResolveLimits runs before app.New copies
 // the config, so the App's tools see the resolved value. A project file lowers
 // tools.max_command_timeout_seconds, which applies untrusted; the run_command

@@ -66,6 +66,12 @@ type ErrorMsg = event.Error
 // before that card; otherwise it is appended.
 type NoticeMsg = event.Notice
 
+// NudgeMsg says a turn ended with text only while applied patches had no command
+// run after them (m8-d8). The TUI draws it as a one-line notice card whose words it
+// owns (nudgeText); the message carries facts only. The card runs nothing, puts
+// nothing in the composer and has no key.
+type NudgeMsg = event.Nudge
+
 // ApprovalKindLoop is the Kind of an ApprovalRequestedMsg that asks whether a
 // repeated tool call may run again. It is never offered a session grant.
 const ApprovalKindLoop = event.ApprovalKindLoop

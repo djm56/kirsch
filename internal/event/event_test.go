@@ -46,6 +46,7 @@ var all = []any{
 	ContextAdded{},
 	ReadOnly{},
 	PatchProposed{},
+	Nudge{},
 }
 
 // snake matches a snake_case json tag name.
@@ -126,8 +127,8 @@ func TestAllIsComplete(t *testing.T) {
 			t.Errorf("the test's list names %s, which the package does not declare", n)
 		}
 	}
-	if len(declared) != 30 {
-		t.Errorf("package declares %d exported struct types, want 30 (20 moved, 9 new, PatchProposed of m8-d4, WorktreeInfo of m8-d5 the latest)", len(declared))
+	if len(declared) != 31 {
+		t.Errorf("package declares %d exported struct types, want 31 (20 moved, 9 new, PatchProposed of m8-d4, WorktreeInfo of m8-d5, Nudge of m8-d8 the latest)", len(declared))
 	}
 }
 
@@ -250,6 +251,11 @@ func TestJSONShape(t *testing.T) {
 			"patch proposed",
 			PatchProposed{N: 2, Paths: []string{"a.go"}, Ops: []string{"modify"}, OldPaths: []string{""}, AfterSHA256: []string{"h"}, Added: 1, Overlaps: []string{"1"}, Diff: "d", DiffBytes: 1, DiffSHA256: "x"},
 			`{"n":2,"call":"","description":"","paths":["a.go"],"ops":["modify"],"old_paths":[""],"after_sha256":["h"],"added":1,"removed":0,"moves":null,"overlaps":["1"],"diff":"d","diff_bytes":1,"diff_sha256":"x"}`,
+		},
+		{
+			"nudge",
+			Nudge{Reason: "unverified_patches", Patches: 2, Command: []string{"go", "test"}},
+			`{"reason":"unverified_patches","patches":2,"command":["go","test"]}`,
 		},
 	}
 	for _, c := range cases {

@@ -425,6 +425,13 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.relayout(m.layout())
 		return m, nil
 
+	case NudgeMsg:
+		// A note on the reply just shown: text only, through the same helper as every
+		// other notice. No state is kept, no key is bound, nothing is run.
+		m.notice(nudgeText(msg))
+		m.relayout(m.layout())
+		return m, nil
+
 	case DiffResultMsg:
 		// Ignore stale diff results from earlier /diff invocations (W-B).
 		if msg.Seq == m.pendingDiffSeq {
@@ -2570,4 +2577,47 @@ const unknownModelNotice = "cost display unavailable, conservative budget in use
 // no escapes or control characters (view.go), so the text is cleaned here.
 func (m *Model) notice(text string) {
 	m.appendBlock(Item{Kind: KindNotice, Notice: &NoticeCard{Text: SanitizeSingleLine(text)}})
+}
+
+// lineSeparators turns the Unicode line and paragraph separators into a bullet, as
+// IsControl does for the other characters that can break a terminal line.
+// SanitizeSingleLine leaves U+2028 and U+2029 alone, and the nudge card shows text
+// from the operator's config, so it cleans them itself.
+var lineSeparators = strings.NewReplacer("\u2028", "·", "\u2029", "·")
+
+// nudgeArg writes one argv element for the card: as it is, or in double quotes
+// (strconv.Quote) when it is empty or holds a space, tab, double quote or
+// backslash, so an empty argument is not lost. The result is for reading, not for
+// pasting into a shell.
+func nudgeArg(arg string) string {
+	if arg == "" || strings.ContainsAny(arg, " \t\"\\") {
+		return strconv.Quote(arg)
+	}
+	return arg
+}
+
+// nudgeText builds the words of the verify nudge card from the message's facts: how
+// many patches were applied with no command run since, and the configured test
+// command, if any. It states facts and names the command; it gives no instruction
+// and does not speak as the model. The result is cleaned as a single line (escape
+// sequences, newlines, other control characters, and U+2028 and U+2029 removed or
+// replaced), so a hostile command string cannot reach the screen raw. m.notice
+// cleans the text again; this first pass is kept so the text is already clean
+// when nudgeText is tested directly.
+func nudgeText(n NudgeMsg) string {
+	patches := strconv.Itoa(n.Patches) + " patches applied"
+	if n.Patches == 1 {
+		patches = "1 patch applied"
+	}
+	text := patches + "; no command has run since the last patch. "
+	if len(n.Command) == 0 {
+		text += "No test command is set ([verify] test_command)."
+	} else {
+		parts := make([]string, len(n.Command))
+		for i, a := range n.Command {
+			parts[i] = nudgeArg(a)
+		}
+		text += "Test command: " + strings.Join(parts, " ")
+	}
+	return SanitizeSingleLine(lineSeparators.Replace(text))
 }

@@ -1192,7 +1192,14 @@ func (a *App) Undo(seq int, session string) UndoOutcome {
 	if plan.cp.Seq != seq {
 		return UndoOutcome{Refusal: undoRefusal("the last patch changed since the list was shown; run /undo again")}
 	}
-	return c.restorePlan(ctx, plan)
+	out := c.restorePlan(ctx, plan)
+	// A restore that succeeded leaves no patch pending for the verify nudge. An
+	// outcome with a Refusal is not a success, whether it refused before touching a
+	// file or failed part way (m8-d8 section 1.6), so the state stays as it was.
+	if out.Refusal == "" {
+		a.verify.Reset()
+	}
+	return out
 }
 
 // beginUndo marks a restore as running and returns the function that ends the

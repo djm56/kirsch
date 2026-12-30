@@ -485,10 +485,13 @@ func (te *toolExecutor) Invoke(ctx context.Context, c agent.ToolCall) agent.Tool
 	// call's total below. The result is never negative.
 	wait := &approvalWait{}
 	ctx = context.WithValue(ctx, approvalWaitKey{}, wait)
-	// With hooks configured, run_command reports its exit code, duration and
-	// approval here for command_finished (D3). No holder, no cost, otherwise.
+	// run_command reports its exit code, duration and approval here: command_finished
+	// (D3) reads it when hooks are configured, and the verify nudge reads it always,
+	// to tell a command that ran to an exit from one that never started or was
+	// cancelled or timed out (m8-d8 section 1.3). The holder is a small struct per
+	// command; the hook code below still runs only when hs is set.
 	var outcome *tool.CommandOutcome
-	if hs != nil && c.Name == "run_command" {
+	if c.Name == "run_command" {
 		outcome = &tool.CommandOutcome{}
 		ctx = tool.WithCommandOutcome(ctx, outcome)
 	}
@@ -521,6 +524,18 @@ func (te *toolExecutor) Invoke(ctx context.Context, c agent.ToolCall) agent.Tool
 	// records a proposal and changes nothing, so it touches no file (m8-d4).
 	if res.OK && c.Name == "apply_patch" && !te.app.shadow.on.Load() {
 		te.app.recordTouchedFilesFromDiff(c.Input)
+		// The same condition counts the patch for the verify nudge: an applied patch
+		// is apply_patch OK outside a shadow run, by whichever route it was approved
+		// (m8-d8 section 1.2). A hook neither counts nor clears it.
+		te.app.verify.PatchApplied()
+	}
+	// A command counts only when its process ran to an exit: the outcome is filled
+	// after the process was waited for, and its exit code is -1 for a timeout, a
+	// cancel or a signal. A command that was refused or never started leaves the
+	// outcome empty. The outcome alone decides, not the result's error kind
+	// (m8-d8 section 1.3).
+	if outcome != nil && len(outcome.Argv) > 0 && outcome.ExitCode >= 0 {
+		te.app.verify.CommandRan()
 	}
 	// The tool-side hooks run here, on this goroutine, under the hook session the
 	// turn started in and never under the turn's own context, so the result goes
@@ -1061,6 +1076,15 @@ type App struct {
 	// and backs /undo (m8-d6). It is set once, by New, and the registered
 	// apply_patch tool holds the same value.
 	checkpoints *checkpointer
+
+	// verify holds the state behind the verify-before-done nudge (m8-d8): how many
+	// patches were applied with no command run after them, and whether the nudge
+	// for that stretch was already given. It lives here, not on the Agent, because
+	// an Agent is built for each prompt and this must outlive one. It is set once,
+	// by New. Submit gives it to each Agent, toolExecutor.Invoke writes it, and
+	// installSession, ResumeLastSession and a successful Undo reset it. It has its
+	// own lock.
+	verify *agent.VerifyTracker
 }
 
 // providerBuilder constructs a provider.Provider from an endpoint configuration.
@@ -1086,6 +1110,7 @@ func New(ws *workspace.Workspace, cfg config.Config, log *telemetry.Logger) *App
 		loadProjectCtxFn: prompt.LoadProjectContext,
 		conv:             &agent.Conversation{},
 		touchedFilesSeen: make(map[string]bool),
+		verify:           &agent.VerifyTracker{},
 	}
 	a.providerBuilder = a.defaultProviderBuilder
 	a.patchLevel.Store(a.configuredPatchLevel())
@@ -2089,6 +2114,8 @@ func (a *App) installSession(store *session.Store, layout *session.Layout, sessi
 	a.recordAgentChoice(store)
 	a.recordWorktree(store)
 	a.conv = &agent.Conversation{}
+	// A new session has no patch pending for the verify nudge (m8-d8).
+	a.verify.Reset()
 	a.sessionTokensIn = 0
 	a.sessionTokensOut = 0
 	a.sessionTokensRead = 0
@@ -2211,6 +2238,10 @@ func (a *App) ResumeLastSession() error {
 	restored, choiceNotice := a.restoreMainChoice(path, store)
 
 	a.conv = conv
+	// A resumed session starts with no patch pending for the verify nudge: the log
+	// cannot say whether a command ran after the last patch, so the state is reset,
+	// not rebuilt (m8-d8 section 1.6).
+	a.verify.Reset()
 	a.store = store
 	a.layout = layout
 	a.currentSessionID = id
@@ -3301,6 +3332,7 @@ func (a *App) Submit(userText string, getenv func(string) string) {
 		SystemDynamic: sysDynamic,
 		Recorder:      store,
 		Limits:        a.turnLimits(),
+		Verify:        a.verify,
 	}
 
 	// The tool specs are part of the request size, so attach the executor before
@@ -3993,6 +4025,13 @@ func (a *App) RunTurn(ag *agent.Agent, conv *agent.Conversation, userText string
 		var cutOff cutOffTracker
 		mainName := a.mainEndpoint()
 		emit := func(ev agent.Event) {
+			// The nudge's session line is queued first, then its message, so the
+			// line comes before the turn.completed line that RecordTurnCompleted
+			// queues after Turn returns. It is queued, not flushed, and returns no
+			// error (m8-d8 section 4).
+			if ev.Type == agent.EventNudge && store != nil {
+				store.RecordNudge(turn, ev.Patches, a.verifyCommand())
+			}
 			// One call per event: the event's messages enter the outbox
 			// together and in order, behind everything sent before them.
 			a.sendAsyncSequenceFenced(gen, a.turnEventMsgs(ev, &textBlock, &thinkingBlock, callIDs, answeredModel(ag.Model, compParams.modelID), &cutOff, ag.MaxTokens))
@@ -4356,9 +4395,33 @@ func (a *App) adaptTurnEvent(ev agent.Event, textBlock, thinkingBlock *int64, ca
 		// Turn returns the same error after the stream ends, so we surface it as
 		// TurnErrorMsg from the final return path rather than duplicating it here.
 		return nil
+
+	case agent.EventNudge:
+		// The verify-before-done nudge (m8-d8). The message is event.Nudge itself,
+		// which both frontends receive: the headless frontend writes it as a nudge
+		// line, and the TUI draws it as a notice card (NudgeMsg, nudgeText). The
+		// command is a copy of the operator's global
+		// [verify] test_command, never nil, so the stream line holds [] when none is
+		// set. Nothing the model wrote reaches the message.
+		return []tea.Msg{event.Nudge{
+			Reason:  nudgeReasonUnverifiedPatches,
+			Patches: ev.Patches,
+			Command: a.verifyCommand(),
+		}}
 	}
 
 	return nil
+}
+
+// nudgeReasonUnverifiedPatches is the Reason of an event.Nudge: patches were
+// applied and no command ran to an exit after them. It is the only reason today.
+const nudgeReasonUnverifiedPatches = "unverified_patches"
+
+// verifyCommand returns a copy of the configured verify test command (the global
+// [verify] test_command), as a non-nil slice: empty when none is configured. The
+// copy keeps a message or a session line from sharing the config's backing array.
+func (a *App) verifyCommand() []string {
+	return append([]string{}, a.cfg.Verify.TestCommand...)
 }
 
 // turnEventMsgs returns the TUI messages for one agent event of a turn, in the
@@ -4414,7 +4477,8 @@ func (c *cutOffTracker) observe(ev agent.Event, callIDs map[string]int64, maxTok
 			return []tea.Msg{tui.NoticeMsg{Text: cutOffNoticeText(maxTokens), BeforeTool: first}}
 		}
 	case agent.EventTextDelta, agent.EventThinkingDelta, agent.EventThinkingDone,
-		agent.EventToolCallDelta, agent.EventToolCallEnd, agent.EventUsage, agent.EventError:
+		agent.EventToolCallDelta, agent.EventToolCallEnd, agent.EventUsage, agent.EventError,
+		agent.EventNudge:
 		// Nothing to track: only the start of a tool call and the end of the
 		// message matter to the notice.
 	}
