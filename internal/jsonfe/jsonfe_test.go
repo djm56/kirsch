@@ -261,6 +261,59 @@ func TestContextAddedWritesNoLines(t *testing.T) {
 	}
 }
 
+// TestSessionStartedWithoutWorktreeIsUnchanged (m8-d5, test 16): the
+// session_started line of a run with no worktree is byte-for-byte the golden line
+// of before the field existed, with no "worktree" key. With a worktree the data
+// holds a worktree object of name, relative path, branch, short base and created,
+// and no absolute path. Control: a Shadow change shows the golden comparison can
+// fail.
+func TestSessionStartedWithoutWorktreeIsUnchanged(t *testing.T) {
+	send := func(ev event.SessionStarted) string {
+		t.Helper()
+		w := &testWriter{}
+		f := New(w)
+		f.Send(ev)
+		if err := f.Close(); err != nil {
+			t.Fatalf("Close = %v", err)
+		}
+		return strings.TrimSuffix(w.out.String(), "\n")
+	}
+	const golden = `{"type":"session_started","seq":1,"data":{"session_id":"s1","endpoint":"e","model":"m","version":"v","shadow":false}}`
+
+	base := event.SessionStarted{SessionID: "s1", Endpoint: "e", Model: "m", Version: "v"}
+	if got := send(base); got != golden {
+		t.Errorf("no worktree:\n got %s\nwant %s", got, golden)
+	}
+
+	// Control: the comparison above can fail.
+	shadow := base
+	shadow.Shadow = true
+	if got := send(shadow); got == golden {
+		t.Error("control: a Shadow change left the line equal to the golden bytes")
+	}
+
+	withWT := base
+	withWT.Worktree = &event.WorktreeInfo{Name: "t1", Path: ".kirsch/worktrees/t1", Branch: "kirsch/t1", Base: "0123456789ab", Created: true}
+	got := send(withWT)
+	const want = `{"type":"session_started","seq":1,"data":{"session_id":"s1","endpoint":"e","model":"m","version":"v","shadow":false,"worktree":{"name":"t1","path":".kirsch/worktrees/t1","branch":"kirsch/t1","base":"0123456789ab","created":true}}}`
+	if got != want {
+		t.Errorf("with worktree:\n got %s\nwant %s", got, want)
+	}
+	var line struct {
+		Data struct {
+			Worktree map[string]any `json:"worktree"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(got), &line); err != nil {
+		t.Fatal(err)
+	}
+	for k, v := range line.Data.Worktree {
+		if s, ok := v.(string); ok && strings.HasPrefix(s, "/") {
+			t.Errorf("worktree.%s = %q looks like an absolute path", k, s)
+		}
+	}
+}
+
 // TestPatchProposedIsAListedLine(design note 11.2; named TestPatchProposedLineShape
 // before step C): patch_proposed is a listed line type, and it, session_started
 // and session_ended write every field of the m8-d4 shape, `shadow` and `proposed`
@@ -597,6 +650,16 @@ func hostileValue(t *testing.T, ev any) any {
 	t.Helper()
 	rt := reflect.TypeOf(ev)
 	v := reflect.New(rt).Elem()
+	fillHostile(t, v)
+	return v.Interface()
+}
+
+// fillHostile sets every field of the struct v as hostileValue describes. A
+// pointer to a struct (SessionStarted.Worktree) is set to a new struct filled the
+// same way, so the nested strings are tested too.
+func fillHostile(t *testing.T, v reflect.Value) {
+	t.Helper()
+	rt := v.Type()
 	for i := 0; i < rt.NumField(); i++ {
 		f := v.Field(i)
 		switch f.Kind() {
@@ -607,12 +670,18 @@ func hostileValue(t *testing.T, ev any) any {
 				t.Fatalf("%s.%s: slice of %s is not handled", rt.Name(), rt.Field(i).Name, rt.Field(i).Type.Elem())
 			}
 			f.Set(reflect.ValueOf([]string{hostile}))
+		case reflect.Pointer:
+			if rt.Field(i).Type.Elem().Kind() != reflect.Struct {
+				t.Fatalf("%s.%s: pointer to %s is not handled", rt.Name(), rt.Field(i).Name, rt.Field(i).Type.Elem())
+			}
+			p := reflect.New(rt.Field(i).Type.Elem())
+			fillHostile(t, p.Elem())
+			f.Set(p)
 		case reflect.Int, reflect.Int64, reflect.Bool, reflect.Float64:
 		default:
 			t.Fatalf("%s.%s has kind %s, which the scrub does not handle", rt.Name(), rt.Field(i).Name, f.Kind())
 		}
 	}
-	return v.Interface()
 }
 
 // TestEveryStringFieldIsScrubbed fills every string of every event with hostile
@@ -702,9 +771,10 @@ func TestEncodeEventScrubsHostileApprovalDenied(t *testing.T) {
 	}
 }
 
-// seamTypes are the exported struct types of internal/event that belong to the
-// Frontend seam, not to the stream.
-var seamTypes = map[string]bool{"ApprovalDecision": true}
+// seamTypes are the exported struct types of internal/event that are not events
+// of their own: ApprovalDecision belongs to the Frontend seam, not to the stream,
+// and WorktreeInfo is the object nested in session_started's worktree key.
+var seamTypes = map[string]bool{"ApprovalDecision": true, "WorktreeInfo": true}
 
 // eventStructNames lists the exported struct types internal/event declares as
 // events, by parsing its non-test files.

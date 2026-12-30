@@ -55,6 +55,12 @@ const (
 	// session is using, or "none". LoadAgentChoice in agent_choice.go reads it;
 	// Resume ignores it.
 	eventTypeAgentChanged = "agent_changed"
+	// eventTypeWorktree is the JSONL type recording the linked worktree a session
+	// runs in (m8-d5). It is written once per new session file, and only when the
+	// session runs in a worktree. LoadWorktree in worktree.go reads it; Resume and
+	// repair ignore it, and HoldsNoTurns and HoldsOnlyChoices count it as a line
+	// that is not a turn, as for model_changed.
+	eventTypeWorktree = "worktree"
 	// eventTypeHookRan is the JSONL type recording one run of a lifecycle hook.
 	// It carries no payload and no output of the hook. Resume and repair
 	// ignore it; HoldsNoTurns counts it as a line that is not a turn.

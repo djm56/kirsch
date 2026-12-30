@@ -302,6 +302,23 @@ type SessionStarted struct {
 	// PatchProposed events and never applied. It is always written, false
 	// included.
 	Shadow bool `json:"shadow"`
+	// Worktree names the linked worktree the run uses (m8-d5). It is nil, and the
+	// key is omitted, for a run with no worktree, so the line of such a run is
+	// what it was before the field existed.
+	Worktree *WorktreeInfo `json:"worktree,omitempty"`
+}
+
+// WorktreeInfo is the linked worktree a run uses, as SessionStarted carries it.
+// Path is relative to the main checkout's root and slash-separated: the absolute
+// path is never part of the stream (it goes to standard error only). Base is the
+// first 12 hex digits of the base commit id, and Created is true when this run
+// made the worktree.
+type WorktreeInfo struct {
+	Name    string `json:"name"`
+	Path    string `json:"path"`
+	Branch  string `json:"branch"`
+	Base    string `json:"base"`
+	Created bool   `json:"created"`
 }
 
 // SessionEnded closes a headless run's stream. Status says how the run ended
