@@ -346,6 +346,13 @@ H35/H41 as a dated amendment, (b) adds the one test
 (asserted on the error itself), the exit is 130, the hook's `hook_ran` line is in the
 file. That turns a silent gap into a pinned one. Open question Q5.
 
+Step C, 2026-12-30: the six tests of 4.3 are in `cmd/kirsch/run_hooks_signal_test.go`
+and `internal/app/hooks_end_test.go`, and all pass with no product change. The W-a pin
+holds as read above: on the fallback the hook still runs with `cancel`, the stream has
+no `session_ended` and the close error is `app.ErrEventsDropped`. The real App cannot be
+made to outlast `WaitBound` with a held model request (a cancelled request ends at
+once), so that test replaces only `WaitTurns` with a wait that ends on its context.
+
 ## 3. Carried items (step D, each with its file)
 
 From review 5-p of m85-d8 (graded WARNING, no polish step was left), and its
