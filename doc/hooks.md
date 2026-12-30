@@ -418,8 +418,7 @@ non-zero exit, say); it still shows its warning.
 |---|---|---|
 | `session_start` | The warning line, and the session goes on. A `deny` entry that parsed still applies, and the context of a failed response is never used. | The session does not start and Kirsch makes no model call. The hooks after the failed one do not run, and the context of the hooks before it is not applied. In the terminal UI, Kirsch prints the hook's warning line and then the refusal on standard error, and exits 1. In `kirsch run` the exit is 4. On `/new`, see below. |
 | `patch_applied`, `command_finished` | The warning line, and the session goes on. | The session enters the read-only state, below. The patch is already written or the command has already run: Kirsch cannot take that back. The result the model reads says the session is now read-only and names the hook. |
-| `session_end` | The warning line. | At exit there is nothing left to restrict, so only the exit code changes ([exit codes](#exit-codes-in-the-terminal-ui), and
-[exit codes](#exit-codes) for `kirsch run`). On the `session_end` that `/new` runs, the process goes on, so the session enters the read-only state. |
+| `session_end` | The warning line. | At exit there is nothing left to restrict, so only the exit code changes ([exit codes](#exit-codes-in-the-terminal-ui), and [exit codes](#exit-codes) for `kirsch run`). On the `session_end` that `/new` runs, the process goes on, so the session enters the read-only state. |
 
 A `block` `session_start` hook that fails during `/new` makes Kirsch refuse the new
 session and end the process with exit 1. The old session has already ended and is saved.

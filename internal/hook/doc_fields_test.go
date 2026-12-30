@@ -837,6 +837,28 @@ func TestDocFieldChecker(t *testing.T) {
 		}
 	})
 
+	t.Run("table lines", func(t *testing.T) {
+		good := "| A | B |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n\nprose\n"
+		if p, n := tableLineProblems(good); len(p) != 0 || n != 1 {
+			t.Errorf("a whole table gave %v and %d tables, want none and 1", p, n)
+		}
+		// The row that shipped broken: one row wrapped over two lines.
+		wrapped := "| A | B |\n|---|---|\n| 1 | two (see x, and\ny) |\n| 3 | 4 |\n"
+		if p, _ := tableLineProblems(wrapped); len(p) != 2 {
+			t.Errorf("a wrapped row gave %v, want two messages (both halves)", p)
+		}
+		if p, _ := tableLineProblems("| A | B |\n|---|---|\n| 1 | 2 |\nnot a row\n"); len(p) != 1 {
+			t.Errorf("a line after the rows gave %v, want one message", p)
+		}
+		if p, _ := tableLineProblems("A | B\n|---|---|\n| 1 | 2 |\n"); len(p) != 1 {
+			t.Errorf("a broken header gave %v, want one message", p)
+		}
+		fenced := "```md\n| A | B |\n|---|---|\n| 1 | 2\n```\n\ntext\n"
+		if p, n := tableLineProblems(fenced); len(p) != 0 || n != 0 {
+			t.Errorf("a fenced table gave %v and %d tables, want none and 0", p, n)
+		}
+	})
+
 	t.Run("service names and paths", func(t *testing.T) {
 		for _, bad := range []string{"post to Slack", "GITHUB actions", "a Discord bot", "Jira", "PagerDuty page", "Microsoft Teams", "microsoft  teams"} {
 			if len(serviceNamesIn(bad)) == 0 {
@@ -846,6 +868,22 @@ func TestDocFieldChecker(t *testing.T) {
 		for _, ok := range []string{"teams that share a repository", "steams", "a slackened rope", "teammates"} {
 			if got := serviceNamesIn(ok); len(got) != 0 {
 				t.Errorf("%q was flagged as %v", ok, got)
+			}
+		}
+		// The project's own repository URL is not a service name; any other URL is.
+		own := "see [ref](" + ownRepoURL + "blob/main/doc/hooks.md)"
+		if got := serviceNamesIn(own); len(got) != 0 {
+			t.Errorf("the project's own URL was flagged as %v", got)
+		}
+		for _, bad := range []string{
+			"see https://github.com/other/kirsch/blob/main/x.md",
+			"see https://github.com/djm56/kirsch-fork/blob/main/x.md",
+			"see https://github.com/djm56/other/x.md and " + ownRepoURL + "x",
+			"see https://slack.com/x",
+			"see github",
+		} {
+			if len(serviceNamesIn(bad)) == 0 {
+				t.Errorf("%q was not flagged", bad)
 			}
 		}
 		if got := localPathsIn("see /Users/x and /home/y and /Volumes/z"); len(got) != 3 {
@@ -1027,8 +1065,75 @@ var serviceName = regexp.MustCompile(`(?i)\b(?:slack|github|discord|jira|pagerdu
 // localPath matches a path that would be a person's own machine.
 var localPath = regexp.MustCompile(`/Users/|/Volumes/|/home/`)
 
-// serviceNamesIn returns each service name found in text.
-func serviceNamesIn(text string) []string { return serviceName.FindAllString(text, -1) }
+// ownRepoURL is the project's own repository URL prefix, exactly as the sibling wiki
+// pages write it (doc/wiki/Configuration.md links "<prefix>blob/main/doc/..."). The
+// trailing slash is part of it, so a different repository whose name only begins
+// with "kirsch" is not covered. It is the only text the service check ignores.
+const ownRepoURL = "https://github.com/djm56/kirsch/"
+
+// serviceNamesIn returns each service name found in text, after the project's own
+// repository URL prefix is removed. A service name in any other URL is still found.
+func serviceNamesIn(text string) []string {
+	return serviceName.FindAllString(strings.ReplaceAll(text, ownRepoURL, ""), -1)
+}
+
+// tableSeparator matches a Markdown table's header separator row, "|---|:--:|".
+var tableSeparator = regexp.MustCompile(`^\|(?:\s*:?-+:?\s*\|)+$`)
+
+// tableLineProblems checks the table blocks of a page, reading code fences so that
+// a fenced "|" line is not a table. A block runs from the header row (the line before
+// the separator row) to the first blank line. In GitHub Markdown a line that follows
+// table rows without a blank line becomes a row of its own, so a row wrapped over two
+// lines silently breaks the table: every line of the block must start and end with
+// "|". It returns one message per bad line, and the number of tables it read.
+func tableLineProblems(page string) (problems []string, tables int) {
+	lines := strings.Split(page, "\n")
+	inFence, inTable := false, false
+	bad := func(i int) {
+		trimmed := strings.TrimSpace(lines[i])
+		if !strings.HasPrefix(trimmed, "|") || !strings.HasSuffix(trimmed, "|") {
+			problems = append(problems, fmt.Sprintf("line %d: a table line must start and end with \"|\": %q", i+1, trimmed))
+		}
+	}
+	for i, l := range lines {
+		trimmed := strings.TrimSpace(l)
+		switch {
+		case strings.HasPrefix(trimmed, "```"):
+			inFence, inTable = !inFence, false
+		case inFence:
+		case trimmed == "":
+			inTable = false
+		case inTable:
+			bad(i)
+		case tableSeparator.MatchString(trimmed):
+			inTable = true
+			tables++
+			if i > 0 && strings.TrimSpace(lines[i-1]) != "" {
+				bad(i - 1)
+			}
+		}
+	}
+	return problems, tables
+}
+
+// TestHooksDocTablesAreWellFormed: every table of both hooks pages has only whole
+// rows. The field tests read only the payload and response tables, so a row of
+// another table, such as the one in "What on_error changes", was unchecked.
+func TestHooksDocTablesAreWellFormed(t *testing.T) {
+	for _, path := range []string{docPath, "doc/wiki/Hooks.md"} {
+		data, err := os.ReadFile(filepath.Join(moduleRoot(t), filepath.FromSlash(path)))
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		problems, tables := tableLineProblems(string(data))
+		for _, p := range problems {
+			t.Errorf("%s: %s", path, p)
+		}
+		if path == docPath && tables < 6 {
+			t.Errorf("%s: read %d tables, want at least the six field tables", path, tables)
+		}
+	}
+}
 
 // localPathsIn returns each local path prefix found in text.
 func localPathsIn(text string) []string { return localPath.FindAllString(text, -1) }

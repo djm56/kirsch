@@ -1,6 +1,6 @@
 # Hooks
 
-A hook is a command you configure that Kirsch runs at four points of a session: when a session starts, after a patch is applied, after a command finishes, and when a session ends. The hook receives a JSON description of the event. It can keep a log, run a check, start a notifier, or, at the start of a session, add text to the model's instructions and refuse commands. This page is a short guide. The full reference is `doc/hooks.md` in the repository, and the keys are in `doc/configuration.md`.
+A hook is a command you configure that Kirsch runs at four points of a session: when a session starts, after a patch is applied, after a command finishes, and when a session ends. The hook receives a JSON description of the event. It can keep a log, run a check, start a notifier, or, at the start of a session, add text to the model's instructions and refuse commands. This page is a short guide. The full reference is [`doc/hooks.md`](https://github.com/djm56/kirsch/blob/main/doc/hooks.md) in the repository, and the keys are in [`doc/configuration.md`](https://github.com/djm56/kirsch/blob/main/doc/configuration.md#key-reference).
 
 > **Version note.** Hooks are new in the 0.4 line and are not in a released build yet. A v0.3.0 build has no hooks. The old single `[hooks]` table is refused: write one `[[hooks]]` table per hook.
 
@@ -44,7 +44,7 @@ on_error = "warn"
 ## Three safety rules
 
 1. **Project hooks need trust.** A hook in a project's `.kirsch/config.toml` is ignored until you run `kirsch trust`. `kirsch trust` lists each hook's exact command first. Trust covers the text of the config, not the file a hook runs: if a project hook runs a script from the repository, a later edit to that script is not seen.
-2. **A hook can only tighten.** What a hook prints is read only for `session_start`, and only two fields count: `context` (text added to the model's instructions, in a labelled block that overrides nothing) and `deny` (commands to refuse). Nothing a hook prints can allow a command, approve a patch or change a setting.
+2. **A hook can only tighten.** What a hook prints is read only for `session_start`, and only two fields count: `context` (text added to the model's instructions, in a labelled block that tells the model it overrides nothing) and `deny` (commands to refuse). Nothing a hook prints can allow a command, approve a patch or change a setting.
 3. **Treat the payload as untrusted.** The diff, the file names and the command line were written by the model. Never pass them to a shell or `eval`, and never build a path from them without checking it.
 
 A hook also receives your environment, minus the variables whose names look like secrets. That is a filter on names only. A secret in a variable with any other name still reaches every hook, so read a hook's credentials from a file.
@@ -56,4 +56,4 @@ A hook also receives your environment, minus the variables whose names look like
 ## Where to go next
 
 - [Configuration](Configuration): where the config files live, and project trust.
-- The reference, `doc/hooks.md`: the events, every payload and response field, failure behaviour, the exit codes in `kirsch run`, and the known limits.
+- [The reference, `doc/hooks.md`](https://github.com/djm56/kirsch/blob/main/doc/hooks.md): the events, every payload and response field, failure behaviour, the exit codes in `kirsch run`, and the known limits.

@@ -338,8 +338,7 @@ do not see it, because the spy does not discard (`TestDriveFallbackWhenWaitBound
 last line is `session_ended` against the spy).
 
 Decision: **do not fix in m85-d9; record it.** Why: the loss exists so a stuck turn is
-cut off (root cancel is the cut), the outcome is already the right exit (the signal's own code on any signal, 130 for SIGINT, 143 for SIGTERM and
-129 for SIGHUP; amended 2026-12-30, m85-d10, review 5d-p W-1; where the seam's bound runs
+cut off (root cancel is the cut), the outcome is already the right exit (130 on any signal; where the seam's bound runs
 out with no signal, 4 when a `block` `session_end` hook is configured, by `withEndBlock`
 in `endNormally`, and otherwise 1, because the close error turns a 0 into 1 in `drive`'s
 precedence switch), and a fix needs an App change (a way to queue a line past the cancel
@@ -352,7 +351,9 @@ H35/H41 as a dated amendment, (b) adds the one test
 file. That turns a silent gap into a pinned one. Open question Q5.
 
 Amended 2026-12-30 (m85-d10, review 5d-p W-1; the code is `cmd/kirsch/run_driver.go`).
-The end exit rule, exactly:
+This block corrects "130 on any signal" in the Decision paragraph above: the exit on a
+signal is the signal's own code, as the first paragraph below says. The end exit rule,
+exactly:
 
 > A run that a signal or an output failure (a write error on the event stream) has
 > stopped before the end branch (`run_driver.go:402-406`) takes `endInterrupted`; any
