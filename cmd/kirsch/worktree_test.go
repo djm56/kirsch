@@ -1180,12 +1180,15 @@ func TestRunWorktreeSignalEndsCreate(t *testing.T) {
 	bin := worktreeTestBinary(t)
 
 	// start runs the binary on a fresh environment with the stand-in first on PATH.
-	start := func(t *testing.T) *kirschProc {
+	// flags are extra `kirsch run` flags (the --json subtest passes "--json").
+	start := func(t *testing.T, flags ...string) *kirschProc {
 		t.Helper()
 		s := newWorktreeE2E(t)
 		binDir, pidFile, releaseFile := holdingGit(t)
 		p := &kirschProc{s: s, out: &lockedBuffer{}, errOut: &lockedBuffer{}, pidFile: pidFile, releaseFile: releaseFile, done: make(chan struct{})}
-		p.cmd = exec.Command(bin, "run", "--workspace", s.repo, "--worktree", "t1", "do the task") // #nosec G204 -- the binary this test built
+		args := append([]string{"run"}, flags...)
+		args = append(args, "--workspace", s.repo, "--worktree", "t1", "do the task")
+		p.cmd = exec.Command(bin, args...) // #nosec G204 -- the binary this test built
 		p.cmd.Env = append(os.Environ(), "PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 		p.cmd.Stdout, p.cmd.Stderr = p.out, p.errOut
 		if err := p.cmd.Start(); err != nil {
@@ -1270,6 +1273,39 @@ func TestRunWorktreeSignalEndsCreate(t *testing.T) {
 			}
 		})
 	}
+
+	// With --json a stopped create writes no stream (review 5c-p, W1): no session has
+	// started, so there is no session_ended to carry the status, and the exit code is
+	// the whole result, as for every other failure before the session starts. One
+	// signal is enough; the plain-mode subtests above cover each signal's code.
+	t.Run("SIGINT with --json writes no stream", func(t *testing.T) {
+		p := start(t, "--json")
+		pid := readPidFile(t, p.pidFile)
+		if !pidRunning(t, pid) {
+			t.Fatal("control: the git stand-in is not running before the signal")
+		}
+		if err := p.cmd.Process.Signal(syscall.SIGINT); err != nil {
+			t.Fatalf("signal: %v", err)
+		}
+		if got := p.wait(t, 10*time.Second); got != 130 {
+			t.Errorf("exit status = %d, want 130\nstderr:\n%s", got, p.errOut.String())
+		}
+		gone := false
+		for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+			if gone = !pidRunning(t, pid); gone {
+				break
+			}
+		}
+		if !gone {
+			t.Error("the git child was still running when the program had exited")
+		}
+		if p.out.Len() != 0 {
+			t.Errorf("stdout = %q, want nothing: a stopped create writes no stream", p.out.String())
+		}
+		if !strings.Contains(p.errOut.String(), "was stopped") {
+			t.Errorf("stderr has no refusal that says the git call was stopped: %q", p.errOut.String())
+		}
+	})
 
 	t.Run("control: with no signal the create completes", func(t *testing.T) {
 		p := start(t)

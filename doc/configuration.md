@@ -1165,6 +1165,54 @@ before these checks.
 An unknown key is a warning, not an error, unless its name looks like a
 credential. A config file written for a newer Kirsch still starts an older one.
 
+## Worktrees
+
+`--worktree <name>` has no key in either config file; it is a flag of `kirsch`,
+`kirsch resume` and `kirsch run`. [Working in a worktree](usage.md#working-in-a-worktree)
+says what it does. The settings around it that you control are these.
+
+**The ignore line.** Creating a worktree is refused until git ignores
+`.kirsch/worktrees`. Add this line to the repository's `.gitignore`, or to its
+`info/exclude`:
+
+```text
+/.kirsch/worktrees/
+```
+
+Kirsch writes neither file. Do not ignore `.kirsch` as a whole: the project's
+`config.toml`, `commands` and `agents` live there and are committed.
+
+**Project trust.** A worktree is a new workspace root, and trust is recorded for
+one root. A worktree does not inherit the main checkout's trust, even when its
+files are the same. Its project `policy.allow` entries, commands and agent
+profiles are left out, and the not-trusted notice appears at start, until you
+trust that root:
+
+```bash
+kirsch trust --workspace .kirsch/worktrees/t1
+```
+
+Trust is by the bytes of the files, so a worktree made again under the same name
+with the same files is trusted again, and one whose files differ is not. A
+project file that only tightens the policy needs no trust, here as elsewhere (see
+[Allow entries and project trust](#allow-entries-and-project-trust)).
+
+**Git settings that refuse a create.** Kirsch makes the worktree with git and
+refuses to do it when git is set up to run a program during the checkout:
+
+- a `filter.<name>.smudge` or `filter.<name>.process` entry, in any git config
+  that applies. `git lfs install` writes both to your global git config, so with
+  git-lfs installed the create is refused, whether or not the repository uses LFS;
+- a `hook.<name>.command` entry;
+- a partial clone (`extensions.partialclone`, or a `remote.<name>.promisor`
+  entry), since filling the tree would fetch from the remote.
+
+The refusal names the key. To use `--worktree` anyway, make the worktree by hand
+with `git worktree add -b kirsch/<name> .kirsch/worktrees/<name>`, and then start
+with `--worktree <name>`: reusing a worktree runs no checkout, so it does not
+make these checks. Kirsch also runs every git call of the create with hooks
+switched off, so a hook in the repository does not run.
+
 ## Common setups
 
 Copy-ready examples, one group of keys at a time. Each block names the file it

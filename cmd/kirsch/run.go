@@ -101,7 +101,7 @@ Flags (before the task):
   -h, --help          show this help and exit
 
 --worktree takes a name, so a one-word task after --worktree is read as the name and creates a branch and a worktree.
-Kirsch removes neither; remove them by hand with git worktree remove and git branch -d.
+Kirsch removes neither; remove them by hand with git worktree remove and git branch -D.
 
 Without --json, standard output is the final report and standard error has progress lines.
 Every approval request is denied unless --approve names a policy file that allows it.
@@ -349,8 +349,10 @@ func runCommand(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return failRun(stderr, err)
 	}
 
-	// Installed before the start so a signal during it is held, not fatal; drive
-	// reads it from the first moment it can act on one.
+	// Installed before the start so a signal during it is held, not fatal. Without
+	// --worktree drive reads it from the first moment it can act on one; with
+	// --worktree startRun reads it first (newStartSignals) to end the create's git
+	// call, and forwards it to drive.
 	sigs := make(chan os.Signal, 4)
 	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer signal.Stop(sigs)
