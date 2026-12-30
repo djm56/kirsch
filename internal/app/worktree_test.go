@@ -34,7 +34,8 @@ func worktreeLines(lines []map[string]any) []map[string]any {
 // StartNewSession), installSession (through NewSession), App.ResumeLastSession and
 // App.WorktreeInfo. With SetWorktree, a new session file holds one worktree line
 // with created as given; a file made by NewSession holds one with created false,
-// every time; a resumed file gets none. Controls: without SetWorktree no line is
+// every time; a resumed file gets none, and a /new file after a resume gets
+// created false. Controls: without SetWorktree no line is
 // written anywhere, and a file that holds only the worktree line is abandoned on
 // Close, as a file with only a model_changed line is.
 func TestAppRecordsWorktreeOnce(t *testing.T) {
@@ -91,6 +92,30 @@ func TestAppRecordsWorktreeOnce(t *testing.T) {
 		}
 	})
 
+	t.Run("a /new session after a resume gets created false", func(t *testing.T) {
+		s := newSwitchApp(t, -1)
+		if err := s.SetWorktree(worktreeRec); err != nil {
+			t.Fatal(err)
+		}
+		writeModelLog(t, s.App, [2]string{"dflt", "m"})
+		if err := s.ResumeLastSession(); err != nil {
+			t.Fatal(err)
+		}
+		// The resume spent the flag: created belongs to the first new file of a
+		// start, and the resumed file already holds its own line.
+		if err := s.NewSession(switchKeys); err != nil {
+			t.Fatal(err)
+		}
+		got := worktreeLines(liveLog(t, s.App))
+		if len(got) != 1 || got[0]["created"] != false || got[0]["name"] != "t1" {
+			t.Fatalf("/new after a resume: worktree lines = %v, want one with created false", got)
+		}
+		// The stream's view still carries the flag the start was given.
+		if info, ok := s.WorktreeInfo(); !ok || !info.Created {
+			t.Errorf("WorktreeInfo = %+v, %v; want created kept", info, ok)
+		}
+	})
+
 	t.Run("no SetWorktree writes nothing", func(t *testing.T) {
 		s := newSwitchApp(t, -1)
 		if err := s.StartNewSession(); err != nil {
@@ -133,11 +158,15 @@ func TestAppRecordsWorktreeOnce(t *testing.T) {
 
 	t.Run("SetWorktree refuses a late or a bad record", func(t *testing.T) {
 		s := newSwitchApp(t, -1)
+		base := worktreeRec.Base
 		for _, bad := range []session.WorktreeRecord{
 			{},
-			{Name: "t1", Branch: "kirsch/t1", Base: "abc", Path: "/srv/repo/.kirsch/worktrees/t1"},
-			{Name: "t1", Branch: "kirsch/t1", Base: "abc", Path: `.kirsch\worktrees\t1`},
-			{Name: "t1", Branch: "kirsch/t1", Base: "abc", Path: ""},
+			{Name: "t1", Branch: "kirsch/t1", Base: base, Path: "/srv/repo/.kirsch/worktrees/t1"},
+			{Name: "t1", Branch: "kirsch/t1", Base: base, Path: `.kirsch\worktrees\t1`},
+			{Name: "t1", Branch: "kirsch/t1", Base: base, Path: ""},
+			{Name: "t1", Branch: "kirsch/t1", Base: base, Path: "C:/repo/wt"},
+			{Name: "t1", Branch: "kirsch/t1", Base: base, Path: ".kirsch/worktrees/../../x"},
+			{Name: "t1", Branch: "kirsch/t1", Base: "abc", Path: ".kirsch/worktrees/t1"},
 		} {
 			if err := s.SetWorktree(bad); err == nil {
 				t.Errorf("SetWorktree accepted %+v", bad)

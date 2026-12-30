@@ -2067,7 +2067,7 @@ func (a *App) NewSession(getenv func(string) string) error {
 // It returns errAppClosing, installing nothing, if Close has already run;
 // Close has then dealt with the pending store itself. The old session is
 // abandoned (see abandonEmpty) if it was created by this process and holds no
-// content (zero bytes, or only model_changed and agent_changed lines), or kept
+// content (zero bytes, or only model_changed, agent_changed and worktree lines), or kept
 // with index.json put back if it holds hook lines and no turn; a resumed
 // session has no origin and is left alone.
 func (a *App) installSession(store *session.Store, layout *session.Layout, sessionID string, origin *sessionOrigin) error {
@@ -2215,6 +2215,11 @@ func (a *App) ResumeLastSession() error {
 	a.layout = layout
 	a.currentSessionID = id
 	a.resumed = true // the session_start payload says so (hooks.go, RunSessionStart)
+	// The resumed file already holds its own worktree line, so no file of this
+	// start is its first new one: a /new later writes created false.
+	if a.worktree != nil {
+		a.worktree.createdSpent = true
+	}
 	// Seed the totals from this session's own log. usage.json holds the totals of
 	// every session that uses the same data root, so it is not read here. A load
 	// error leaves the totals at zero.

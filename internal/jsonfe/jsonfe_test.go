@@ -725,6 +725,14 @@ func TestEveryStringFieldIsScrubbed(t *testing.T) {
 				if req, ok := ev.(event.ApprovalRequested); ok {
 					f.Decide(req, event.ApprovalDecision{}) // decided, so Close has no lost request to count
 				}
+				// Scrubbing must work on a copy: the caller's event, including a
+				// nested struct reached through a pointer (SessionStarted.Worktree),
+				// still holds its original hostile text once the line is written.
+				defer func() {
+					if want := hostileValue(t, e.Event); !reflect.DeepEqual(ev, want) {
+						t.Errorf("%s: the caller's event was changed by scrubbing:\n got  %+v\n want %+v", e.Type, ev, want)
+					}
+				}()
 			}
 			if err := f.Close(); err != nil {
 				t.Fatalf("Close = %v", err)

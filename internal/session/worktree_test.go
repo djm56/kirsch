@@ -101,6 +101,54 @@ func TestWorktreeLineRoundTrip(t *testing.T) {
 	}
 }
 
+// TestValidateWorktree: entry point ValidateWorktree, the one check behind
+// Store.RecordWorktree and App.SetWorktree. It is textual, so every row gives the
+// same answer on every OS. Accepted: the one shape section 6 allows with a
+// SHA-1 or SHA-256 lower-case hex base. Refused: each way a path can be absolute,
+// carry a volume, climb out, be unclean, or be the wrong shape, and each bad base.
+func TestValidateWorktree(t *testing.T) {
+	sha1 := strings.Repeat("a1", 20)
+	sha256 := strings.Repeat("0f", 32)
+	for _, tc := range []struct {
+		name, path, base string
+		ok               bool
+	}{
+		{"sha-1 base", ".kirsch/worktrees/t1", sha1, true},
+		{"sha-256 base", ".kirsch/worktrees/feature-x_1.2", sha256, true},
+		{"empty path", "", sha1, false},
+		{"leading slash", "/.kirsch/worktrees/t1", sha1, false},
+		{"absolute", "/srv/repo/.kirsch/worktrees/t1", sha1, false},
+		{"backslash", `.kirsch\worktrees\t1`, sha1, false},
+		{"windows volume", "C:/repo/wt", sha1, false},
+		{"colon in the name", ".kirsch/worktrees/a:b", sha1, false},
+		{"dot-dot segment", ".kirsch/worktrees/../../x", sha1, false},
+		{"dot-dot name", ".kirsch/worktrees/..", sha1, false},
+		{"dot name", ".kirsch/worktrees/.", sha1, false},
+		{"dot segment", ".kirsch/./worktrees/t1", sha1, false},
+		{"empty segment", ".kirsch/worktrees//t1", sha1, false},
+		{"trailing slash", ".kirsch/worktrees/t1/", sha1, false},
+		{"no name", ".kirsch/worktrees/", sha1, false},
+		{"two segments", ".kirsch/worktrees/a/b", sha1, false},
+		{"other folder", "wt/t1", sha1, false},
+		{"parent first", "../.kirsch/worktrees/t1", sha1, false},
+		{"base empty", ".kirsch/worktrees/t1", "", false},
+		{"base too short", ".kirsch/worktrees/t1", "abc", false},
+		{"base 12 digits", ".kirsch/worktrees/t1", sha1[:12], false},
+		{"base upper case", ".kirsch/worktrees/t1", strings.ToUpper(sha1), false},
+		{"base not hex", ".kirsch/worktrees/t1", strings.Repeat("g", 40), false},
+		{"base 41 digits", ".kirsch/worktrees/t1", sha1 + "a", false},
+	} {
+		err := ValidateWorktree(WorktreeRecord{Name: "t1", Branch: "kirsch/t1", Path: tc.path, Base: tc.base})
+		if (err == nil) != tc.ok {
+			t.Errorf("%s: ValidateWorktree(%q, %q) = %v, want ok %v", tc.name, tc.path, tc.base, err, tc.ok)
+		}
+		// The store refuses what the validator refuses, and writes nothing.
+		if _, mErr := marshalWorktree(WorktreeRecord{Name: "t1", Branch: "kirsch/t1", Path: tc.path, Base: tc.base}); (mErr == nil) != tc.ok {
+			t.Errorf("%s: marshalWorktree error = %v, want ok %v", tc.name, mErr, tc.ok)
+		}
+	}
+}
+
 // TestWorktreeLineIsAChoiceLine: entry points HoldsNoTurns, HoldsOnlyChoices,
 // Resume and New (repair). A file with only worktree and model_changed lines
 // holds no turns and holds only choices, so a caller abandons it; one that also

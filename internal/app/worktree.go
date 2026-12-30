@@ -2,8 +2,6 @@ package app
 
 import (
 	"errors"
-	"fmt"
-	"strings"
 
 	"github.com/djm56/kirsch/internal/event"
 	"github.com/djm56/kirsch/internal/session"
@@ -24,9 +22,10 @@ type worktreeState struct {
 	// rec is the record as SetWorktree was given it. It is never changed, so the
 	// stream still reports the created flag the start was given.
 	rec session.WorktreeRecord
-	// createdSpent is true once a session file has been given the record. Every
-	// file after the first writes created as false: only the start that made the
-	// worktree made it, and a /new session in the same process did not.
+	// createdSpent is true once a session file has been given the record, or a
+	// session has been resumed. Every file after that writes created as false:
+	// only the start that made the worktree made it, and neither a /new session in
+	// the same process nor one after a resume did.
 	createdSpent bool
 }
 
@@ -36,9 +35,9 @@ type worktreeState struct {
 // start; with no worktree it is never called, and nothing is written and nothing
 // changes.
 //
-// rec.Path must be relative to the main checkout's root and slash-separated, and
-// rec.Name, rec.Branch and rec.Base must be set; the absolute path is never
-// stored. rec.Created is true when this start made the worktree: it is written
+// rec.Path and rec.Base must pass session.ValidateWorktree (a relative path of
+// the form ".kirsch/worktrees/<name>" and a full lower-case hex commit id), and
+// rec.Name and rec.Branch must be set; the absolute path is never stored. rec.Created is true when this start made the worktree: it is written
 // into the first session file only (see recordWorktree).
 //
 // It returns an error, changing nothing, for an invalid record or ErrWorktreeLate
@@ -48,8 +47,8 @@ func (a *App) SetWorktree(rec session.WorktreeRecord) error {
 	if rec.Name == "" || rec.Branch == "" || rec.Base == "" {
 		return errors.New("worktree record needs a name, a branch and a base commit")
 	}
-	if rec.Path == "" || strings.HasPrefix(rec.Path, "/") || strings.Contains(rec.Path, `\`) || strings.Contains(rec.Path, ":") {
-		return fmt.Errorf("worktree path %q must be relative and slash-separated", rec.Path)
+	if err := session.ValidateWorktree(rec); err != nil {
+		return err
 	}
 	a.storeMu.Lock()
 	defer a.storeMu.Unlock()
@@ -85,7 +84,9 @@ func (a *App) WorktreeInfo() (event.WorktreeInfo, bool) {
 // call it, because the resumed file already holds the line from its first start.
 //
 // The first file gets created as SetWorktree was given it; every later file in
-// this process gets false. The caller must hold storeMu.
+// this process gets false. A resumed session spends the flag too (see
+// ResumeLastSession): created belongs to the first new file of a start, so a /new
+// after a resume writes false. The caller must hold storeMu.
 func (a *App) recordWorktree(store *session.Store) {
 	if a.worktree == nil {
 		return

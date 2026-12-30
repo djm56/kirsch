@@ -68,11 +68,10 @@ func LoadModelChoice(path string) (choice ModelChoice, ok bool, err error) {
 // HoldsNoTurns reports whether the JSONL session log at path holds no turn:
 // true for a file with no lines or with only model_changed, agent_changed,
 // worktree, hook_ran and read_only lines, false as soon as a line has any other
-// type. A
-// line that is not valid JSON counts as another type, so a torn or damaged file
-// is reported as holding turns and is never skipped. It is wider than
-// HoldsOnlyChoices, which a file with a hook_ran or read_only line fails: the
-// caller removes a choices-only file, but keeps a file that holds hook lines
+// type. A line that is not valid JSON counts as another type, so a torn or
+// damaged file is reported as holding turns and is never skipped. It is wider
+// than HoldsOnlyChoices, which a file with a hook_ran or read_only line fails:
+// the caller removes a choices-only file, but keeps a file that holds hook lines
 // and points resume away from it (plan D9).
 func HoldsNoTurns(path string) (bool, error) {
 	// #nosec G304 -- path is caller-supplied; containment is the caller's

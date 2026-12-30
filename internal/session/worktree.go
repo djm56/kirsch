@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
+	"path"
 	"strings"
 )
 
@@ -42,17 +42,56 @@ type worktreeEvent struct {
 	Created bool   `json:"created"`
 }
 
-// errWorktreePath is returned by marshalWorktree for a path that is not a
-// relative, slash-separated one.
-var errWorktreePath = errors.New("session: worktree path must be relative and slash-separated")
+// worktreePathPrefix is the folder every linked worktree lives under, relative
+// to the main checkout's root.
+const worktreePathPrefix = ".kirsch/worktrees/"
 
-// marshalWorktree returns a JSONL line for a worktree event. It refuses a path
-// that is absolute, holds a backslash or names a volume, so no absolute path can
-// reach the session file whatever the caller passes.
+// ValidateWorktree reports whether rec's Path and Base are fit to be written to a
+// session file. It is the one check behind Store.RecordWorktree and
+// App.SetWorktree, so the two cannot drift apart. It does not look at Name or
+// Branch.
+//
+// Path must be ".kirsch/worktrees/" followed by exactly one segment: relative,
+// slash-separated, clean, and free of backslashes, colons, "." and ".." segments
+// and empty segments. The test is textual, so it gives the same answer on every
+// OS; in particular a Windows volume such as "C:/x" is refused on unix too. Base
+// must be a full commit id: 40 (SHA-1) or 64 (SHA-256) lower-case hex digits,
+// which also keeps the stream's 12-digit cut of it in range.
+//
+// It returns nil when both are valid, and an error naming the first problem
+// otherwise.
+func ValidateWorktree(rec WorktreeRecord) error {
+	p := rec.Path
+	switch {
+	case !strings.HasPrefix(p, worktreePathPrefix):
+		return fmt.Errorf("session: worktree path %q must start with %q", p, worktreePathPrefix)
+	case strings.ContainsAny(p, `\:`):
+		return fmt.Errorf("session: worktree path %q must not hold a backslash or a colon", p)
+	case path.Clean(p) != p:
+		return fmt.Errorf("session: worktree path %q is not clean", p)
+	}
+	// The path is clean and starts with the prefix, so the rest is a single
+	// non-empty segment unless it holds a further slash.
+	if rest := p[len(worktreePathPrefix):]; rest == "" || rest == "." || rest == ".." || strings.Contains(rest, "/") {
+		return fmt.Errorf("session: worktree path %q must name one folder under %q", p, worktreePathPrefix)
+	}
+	if n := len(rec.Base); n != 40 && n != 64 {
+		return fmt.Errorf("session: worktree base must be 40 or 64 hex digits, got %d characters", n)
+	}
+	for _, c := range rec.Base {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return errors.New("session: worktree base must be lower-case hex digits")
+		}
+	}
+	return nil
+}
+
+// marshalWorktree returns a JSONL line for a worktree event. It refuses a record
+// ValidateWorktree refuses, so no absolute path can reach the session file
+// whatever the caller passes.
 func marshalWorktree(rec WorktreeRecord) ([]byte, error) {
-	if rec.Path == "" || strings.HasPrefix(rec.Path, "/") || strings.Contains(rec.Path, `\`) ||
-		filepath.IsAbs(rec.Path) || filepath.VolumeName(rec.Path) != "" {
-		return nil, errWorktreePath
+	if err := ValidateWorktree(rec); err != nil {
+		return nil, err
 	}
 	return marshalLine(worktreeEvent{
 		baseEvent: baseEvent{Version: eventVersion, Type: eventTypeWorktree},
@@ -66,9 +105,9 @@ func marshalWorktree(rec WorktreeRecord) ([]byte, error) {
 
 // RecordWorktree writes a worktree event.
 //
-// rec names the linked worktree the session runs in. A record whose Path is not
-// relative and slash-separated is not written; the error goes to the store's
-// error report, as for the other Record methods. This package decides nothing
+// rec names the linked worktree the session runs in. A record ValidateWorktree
+// refuses is not written; the error goes to the store's error report, as for the
+// other Record methods. This package decides nothing
 // about when it is written: the caller writes it once per new session file, and
 // LoadWorktree returns the last one in the file. Resume and repair ignore the
 // line, and it makes a file that holds nothing else a no-turns, choices-only file.
