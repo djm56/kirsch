@@ -4356,6 +4356,12 @@ func (a *App) adaptTurnEvent(ev agent.Event, textBlock, thinkingBlock *int64, ca
 		// Turn returns the same error after the stream ends, so we surface it as
 		// TurnErrorMsg from the final return path rather than duplicating it here.
 		return nil
+
+	case agent.EventNudge:
+		// The verify-before-done nudge. Nothing is sent yet: adapting it to a
+		// message for the frontends is a later step of m8-d8. The agent emits it
+		// only when its Verify tracker is set, and the App does not set one yet.
+		return nil
 	}
 
 	return nil
@@ -4414,7 +4420,8 @@ func (c *cutOffTracker) observe(ev agent.Event, callIDs map[string]int64, maxTok
 			return []tea.Msg{tui.NoticeMsg{Text: cutOffNoticeText(maxTokens), BeforeTool: first}}
 		}
 	case agent.EventTextDelta, agent.EventThinkingDelta, agent.EventThinkingDone,
-		agent.EventToolCallDelta, agent.EventToolCallEnd, agent.EventUsage, agent.EventError:
+		agent.EventToolCallDelta, agent.EventToolCallEnd, agent.EventUsage, agent.EventError,
+		agent.EventNudge:
 		// Nothing to track: only the start of a tool call and the end of the
 		// message matter to the notice.
 	}

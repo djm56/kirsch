@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 )
 
 // ErrStreamProtocol indicates a violation of the model stream protocol.
@@ -250,6 +251,14 @@ const (
 	// EventUsage reports token consumption for the turn. It is emitted by the
 	// agent after EventMessageDone when the model supplied usage data.
 	EventUsage
+	// EventNudge says the turn is ending with text only while applied patches have
+	// had no command run after them. The agent emits it from Turn itself, never
+	// from the model's stream, once per stretch of patches, after the final
+	// message's events and before Turn returns. Event.Patches carries the count.
+	// It is a message to the user: it is not added to the conversation, the
+	// request or any tool result, so the model is not told it was sent. See
+	// VerifyTracker.
+	EventNudge
 )
 
 // String returns the string representation of an EventType.
@@ -273,6 +282,8 @@ func (e EventType) String() string {
 		return "EventError"
 	case EventUsage:
 		return "EventUsage"
+	case EventNudge:
+		return "EventNudge"
 	default:
 		return "EventUnknown"
 	}
@@ -313,6 +324,9 @@ type Event struct {
 	StopReason string
 	// Err is the error for EventError.
 	Err error
+	// Patches is the number of applied patches with no command run after them, for
+	// EventNudge: 1 or more. It is zero on every other event.
+	Patches int
 }
 
 // ModelInfo holds model capability information.
@@ -441,6 +455,68 @@ func (l TurnLimits) effective() TurnLimits {
 	return l
 }
 
+// VerifyTracker holds the state behind the verify-before-done nudge: how many
+// patches have been applied since the last command that ran to an exit, and
+// whether the nudge for that stretch has been taken. It exists because that state
+// must outlive a prompt, and an Agent is built anew for each prompt; the caller
+// (the App) holds one tracker and hands it to every Agent as Agent.Verify.
+//
+// The caller writes it (PatchApplied, CommandRan, Reset) and the Agent reads it
+// (Take). Deciding what counts as an applied patch or as a command that ran is the
+// caller's: this package knows neither tool names nor results of that kind. The
+// methods are safe for concurrent use, because tool execution runs on the turn's
+// goroutine while a reset can come from another. The zero value is ready to use
+// and holds no pending patches. A nil *VerifyTracker is not usable; leave
+// Agent.Verify nil to switch the feature off.
+type VerifyTracker struct {
+	mu sync.Mutex
+	// patches is the number of applied patches since the last command that ran.
+	patches int
+	// nudged is true once Take has returned ok for the current stretch. A new
+	// applied patch clears it.
+	nudged bool
+}
+
+// PatchApplied records one applied patch: it adds to the count and re-arms the
+// nudge, so a new stretch can nudge again after an earlier one was taken.
+func (v *VerifyTracker) PatchApplied() {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.patches++
+	v.nudged = false
+}
+
+// CommandRan records a command that ran to an exit: no patch is pending any more.
+// The caller decides which commands qualify; a command that was refused, never
+// started, was cancelled or timed out must not be reported here.
+func (v *VerifyTracker) CommandRan() {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.patches = 0
+	v.nudged = false
+}
+
+// Reset clears the pending state, as CommandRan does. It is for the points where
+// nothing can be pending any more: a successful undo, a new session, a resume.
+func (v *VerifyTracker) Reset() {
+	v.CommandRan()
+}
+
+// Take reports whether a nudge is due, and if so spends it. It returns the number
+// of applied patches and true when at least one patch is pending and the nudge for
+// this stretch has not been taken, and then marks it taken, so a second call
+// returns false until PatchApplied, CommandRan or Reset is called. Otherwise it
+// returns 0 and false and changes nothing.
+func (v *VerifyTracker) Take() (patches int, ok bool) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.patches == 0 || v.nudged {
+		return 0, false
+	}
+	v.nudged = true
+	return v.patches, true
+}
+
 // Agent implements the turn state machine for multi-turn conversations.
 type Agent struct {
 	// Model is the provider interface.
@@ -463,6 +539,10 @@ type Agent struct {
 	// Limits are the turn limits. Nil means the built-in defaults; a non-nil value
 	// is used as given, with TurnLimits' rules for unset fields.
 	Limits *TurnLimits
+	// Verify is the tracker behind the verify-before-done nudge. Nil switches the
+	// feature off: Turn then behaves exactly as it does without the field. A
+	// non-nil tracker is shared by the Agents of one App and is never copied.
+	Verify *VerifyTracker
 }
 
 // Turn runs one user turn: it adds userText to conv, calls the model, invokes the
@@ -494,9 +574,10 @@ type Agent struct {
 //     so it is appended, and with no tool calls it ends the Turn. Payloads are
 //     copied; the model's own structs are never modified or stored.
 //   - The assistant message is appended and recorded.
-//   - Without tool calls, Turn returns nil. With tool calls, they are invoked
-//     sequentially, in order, each with a copy of its ToolCall, and every result
-//     goes into one user message that is appended and recorded.
+//   - Without tool calls, Turn returns nil, after the nudge check below. With
+//     tool calls, they are invoked sequentially, in order, each with a copy of
+//     its ToolCall, and every result goes into one user message that is appended
+//     and recorded.
 //   - Each known tool call that is to be invoked is put to a loop guard first;
 //     the guard lives for this Turn only. See loopGuard, LoopApprover and
 //     ErrLoopRejected. The guard notes the call it is given before it decides,
@@ -513,7 +594,8 @@ type Agent struct {
 // Forwarding. emit gets each event the agent accepts, in arrival order, after the
 // agent has taken its own copy of the payload. An event that violates the protocol
 // is not forwarded, and neither is any event after the first error; an EventError
-// is forwarded when it is the first error. emit may be nil. On each error path the
+// is forwarded when it is the first error. emit may be nil. One event is not the
+// model's: EventNudge, which Turn itself emits, see below. On each error path the
 // events that reach emit are:
 //   - EventError (with or without Err): the events before it, and the EventError.
 //   - Protocol violation by an event, including an event after EventMessageDone:
@@ -521,6 +603,15 @@ type Agent struct {
 //   - Model.Stream returning an error: every event the agent accepted before it.
 //   - Stream ending without EventMessageDone, or with an empty message: every
 //     event of the stream.
+//
+// Nudge. When Verify is non-nil and emit is not, a model message that ends the
+// Turn (no tool calls) can be followed by one EventNudge, emitted after the
+// message's own events, usage included, and before Turn returns. It is emitted
+// only when all of these hold: the message's StopReason is not StopMaxTokens, it
+// holds at least one text block that is not blank, and Verify.Take reports a
+// nudge due. Take is called last, so a check that fails earlier does not spend the
+// nudge. No error return, no cancel and no tool-round limit emits one, and it is
+// never added to the conversation or the Recorder.
 //
 // Errors. The first error of a round wins. Errors found in events are kept in
 // preference to the error Model.Stream returns afterwards: an earlier
@@ -573,6 +664,7 @@ func (a *Agent) Turn(ctx context.Context, conv *Conversation, userText string, e
 		a.appendMessage(conv, assistant)
 
 		if len(calls) == 0 {
+			a.nudgeIfDue(assistant, emit)
 			return nil
 		}
 
@@ -616,6 +708,41 @@ func (a *Agent) Turn(ctx context.Context, conv *Conversation, userText string, e
 			}
 		}
 	}
+}
+
+// nudgeIfDue emits EventNudge through emit when the verify-before-done check
+// says so, and does nothing otherwise. It is called at the one clean end of a
+// Turn, with the assistant message that has no tool calls.
+//
+// It does nothing when Verify is nil, when emit is nil (the nudge would have
+// nowhere to go, and taking it would silence the next one; the App always passes
+// an emit), when the message stopped at the output limit (it did not claim to be
+// done), or when it holds no text block with a non-blank text (a thinking-only
+// message is valid but says nothing to verify). Verify.Take is asked last, so a
+// condition that fails earlier leaves the nudge unspent.
+//
+// Side effects: spends the nudge in Verify and calls emit once.
+func (a *Agent) nudgeIfDue(assistant Message, emit func(Event)) {
+	if a.Verify == nil || emit == nil {
+		return
+	}
+	if assistant.StopReason == StopMaxTokens || !hasNonBlankText(assistant) {
+		return
+	}
+	if patches, ok := a.Verify.Take(); ok {
+		emit(Event{Type: EventNudge, Patches: patches})
+	}
+}
+
+// hasNonBlankText reports whether m has a text block that holds something other
+// than white space.
+func hasNonBlankText(m Message) bool {
+	for _, b := range m.Content {
+		if b.Kind == BlockText && strings.TrimSpace(b.Text) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // addUserText adds userText to conv: as a further text block of the last message
@@ -1025,6 +1152,10 @@ func (s *assembly) accept(ev Event) bool {
 		// Usage events are emitted after MessageDone, not inside the stream.
 		// If one arrives here it is ignored; the adapter receives it from
 		// streamAssistant after the stream finishes.
+
+	case EventNudge:
+		// Turn emits this itself at the end of a turn (nudgeIfDue); a model stream
+		// never carries it, so it adds nothing to the message.
 
 	case EventError:
 		if ev.Err != nil {
