@@ -234,7 +234,8 @@ func worktreeEnv(env []string) []string { return GitCallEnv(env) }
 // GIT_TERMINAL_PROMPT=0 (git never waits on a prompt) and GIT_NO_LAZY_FETCH=1 (no
 // call fetches a missing object from a promisor remote, on a git that honours it)
 // set. It is the shared environment policy of every git call that must run no
-// hook and read no inherited configuration (m8-d5 and m8-d9). Removing by prefix
+// hook and take no configuration passed in through the environment (m8-d5 and
+// m8-d9). Removing by prefix
 // is the restrictive reading: a variable git adds later is gone too. The names
 // are compared in upper case so a platform that folds case cannot slip a spelling
 // through. env is not changed.

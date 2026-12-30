@@ -419,8 +419,10 @@ func TestRunGitWithEnv(t *testing.T) {
 	// one of them to a fixed literal in the parent, so a value that shows up is
 	// never one the developer's environment holds. Failure messages name
 	// variables and print no output. The closing true keeps the stub's exit status
-	// 0 when grep finds nothing, as it does for an empty Env.
-	stubGit(t, "env | grep -e '^GIT_DIR=' -e '^GIT_CONFIG_COUNT=' -e '^GIT_INDEX_FILE=' -e '^KIRSCH_PARENT_ONLY='\ntrue\n")
+	// 0 when grep finds nothing, as it does for an empty Env. The first line is a
+	// fixed marker, so a test that expects "no variable leaked" can first check that
+	// the stub ran at all: an empty output must not pass for a stub that never ran.
+	stubGit(t, "echo STUB_RAN\nenv | grep -e '^GIT_DIR=' -e '^GIT_CONFIG_COUNT=' -e '^GIT_INDEX_FILE=' -e '^KIRSCH_PARENT_ONLY='\ntrue\n")
 	t.Setenv("GIT_DIR", "/nonexistent/dir")
 	t.Setenv("GIT_CONFIG_COUNT", "7")
 	t.Setenv("GIT_INDEX_FILE", "/nonexistent/parent-index")
@@ -478,6 +480,9 @@ func TestRunGitWithEnv(t *testing.T) {
 		t.Fatalf("RunGitWith with an empty Env: %v", err)
 	}
 	got = lines(out)
+	if !got["STUB_RAN"] {
+		t.Fatalf("empty Env: the stub did not run (no STUB_RAN marker), so the absence of leaked variables proves nothing")
+	}
 	for _, leaked := range []string{"KIRSCH_PARENT_ONLY=1", "GIT_CONFIG_COUNT=7", "GIT_DIR=/nonexistent/dir", "GIT_INDEX_FILE=/nonexistent/parent-index"} {
 		if got[leaked] {
 			t.Errorf("empty Env: %s of the parent process leaked in", strings.SplitN(leaked, "=", 2)[0])

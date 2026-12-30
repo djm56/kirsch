@@ -30,6 +30,12 @@ type ApplyPatch struct {
 	// taken: the tool's own tests build the tool without one. The app always
 	// sets it.
 	Checkpoints Checkpointer
+	// Touches, when set, records the files this tool writes, for git_commit (m8-d9).
+	// Begin runs after the approval and the context check and before the
+	// checkpoint; Applied runs right after Commit succeeded. Nil means nothing is
+	// recorded, as with Checkpoints; production leaves it nil until the commit tool
+	// is wired in.
+	Touches *TouchSet
 }
 
 // Checkpointer saves the state of the files a patch will change, so the patch
@@ -256,6 +262,21 @@ func (t *ApplyPatch) Invoke(ctx context.Context, raw json.RawMessage) Result {
 		return Fail(KindCancelled, "patch not applied: the turn was cancelled before it was written")
 	}
 
+	// Step 5b: read what the touched files hold, for git_commit's touched set
+	// (m8-d9 design 2.2). After the approval and the context check, so an edit made
+	// while the card was open is seen; before the checkpoint, so its git calls (under
+	// their own 20 second budget) are not spent holding the checkpoint's lock. Begin
+	// refuses nothing; a context done by the time it returns stops the patch with
+	// nothing written, since Begin may have spent seconds on git.
+	var pending *PendingTouch
+	if t.Touches != nil {
+		pending = t.Touches.Begin(ctx, t.WS, changes)
+		if ctx.Err() != nil {
+			_ = handle.Discard()
+			return Fail(KindCancelled, "patch not applied: the turn was cancelled before it was written")
+		}
+	}
+
 	// Step 6: save the checkpoint. It comes after approval, because approval can
 	// wait minutes and the checkpoint must hold what Commit is about to replace,
 	// and after the ctx check, so a cancelled patch never takes one.
@@ -290,6 +311,11 @@ func (t *ApplyPatch) Invoke(ctx context.Context, raw json.RawMessage) Result {
 		}
 		return res
 	}
+
+	// Record the paths right after the write, before the checkpoint seals and long
+	// before any tool-side hook can run, so each fingerprint is as close to the
+	// write as it can be. A failed Commit returned above and never gets here.
+	pending.Applied(ctx)
 
 	note := ""
 	if cp != nil {

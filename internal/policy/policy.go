@@ -276,9 +276,10 @@ func (p *Policy) matchesGrant(seg []string) bool {
 
 // CanApproveForSession returns whether an operation type may be approved for the
 // current session. Commands may be approved for session if session grants are enabled.
-// Patches and unspecified operations can never be approved for session, enforcing
-// the ground rule that apply_patch never offers session approval (principle #1),
-// and that unset Operation defaults to denial, not permission. Callers must check
+// Patches, commits and unspecified operations can never be approved for session,
+// enforcing the ground rule that apply_patch never offers session approval
+// (principle #1), that every git_commit asks, and that unset Operation defaults
+// to denial, not permission. Callers must check
 // this before offering a session approval option in the UI.
 func (p *Policy) CanApproveForSession(op Operation) bool {
 	switch op {

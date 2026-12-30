@@ -497,7 +497,10 @@ const DefaultGitWaitDelay = 5 * time.Second
 type GitOptions struct {
 	// IndexFile, when set, is an absolute path put in GIT_INDEX_FILE, so git
 	// reads and writes that file as the index instead of the repository's own.
-	// RunGit always removes GIT_INDEX_FILE; this is the one way to set it.
+	// RunGit always removes GIT_INDEX_FILE, and gitEnv does the same for the nil-Env
+	// path; this is the way to set it there. With Env set a caller may also put
+	// GIT_INDEX_FILE in Env, and then IndexFile wins: it is appended last, and of
+	// two duplicate variables the child reads the later one.
 	IndexFile string
 	// Stdout, when set, receives git's standard output as it is produced, and the
 	// returned string is empty. Use it to stream a large blob to a file without
@@ -507,10 +510,16 @@ type GitOptions struct {
 	// killed. Zero means DefaultGitWaitDelay. Tests shorten it.
 	WaitDelay time.Duration
 	// Env, when non-nil, is the child's whole environment and gitEnv is not
-	// applied (IndexFile, when also set, is still appended). git_commit passes
+	// applied (IndexFile, when also set, is still appended after it, so a
+	// GIT_INDEX_FILE in Env loses to IndexFile). git_commit passes
 	// workspace.GitCallEnv here. Nil keeps the gitEnv behaviour of git_status and
 	// git_diff.
 	Env []string
+	// Stderr, when set, receives git's standard error as it is produced, so a
+	// caller can cap it. The returned error then carries no stderr text: the caller
+	// owns it. Nil keeps the default, an unbounded buffer whose trimmed text is
+	// appended to the error.
+	Stderr io.Writer
 }
 
 // RunGitWith runs git like RunGit (same literal binary, same gitEnv unless
@@ -522,7 +531,8 @@ type GitOptions struct {
 // reaches only the parent git, not a child it started, so the graceful cancel is
 // a courtesy and not what keeps a repository safe: a caller that must not leave
 // files behind gives git a private folder it removes whole (internal/app,
-// checkpoint.go). An error carries git's stderr, as RunGit's does.
+// checkpoint.go). An error carries git's stderr, as RunGit's does, unless
+// opts.Stderr took it.
 //
 // It returns an error for an IndexFile that is not an absolute path, without
 // running git. gosec G204.
@@ -559,7 +569,11 @@ func RunGitWith(ctx context.Context, dir string, opts GitOptions, args ...string
 	} else {
 		cmd.Stdout = &stdout
 	}
-	cmd.Stderr = &stderr
+	if opts.Stderr != nil {
+		cmd.Stderr = opts.Stderr
+	} else {
+		cmd.Stderr = &stderr
+	}
 	err := cmd.Run()
 	if err != nil && stderr.Len() > 0 {
 		return stdout.String(), fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
