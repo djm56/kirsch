@@ -732,6 +732,48 @@ func TestDriveSecondSignalHurries(t *testing.T) {
 	}
 }
 
+// TestCloseContextAfterSecondSignal pins the drain's context without timing: when the
+// second signal came before CloseFrontend (it killed a session_end hook), the context
+// CloseFrontend gets is not already done, or the drain would be abandoned before the
+// lines queued behind the hook (session_ended) were delivered. It is still ended by
+// the driver's own bound, and a second signal that has not come yet still cuts it.
+func TestCloseContextAfterSecondSignal(t *testing.T) {
+	cfg := driveConfig{NormalCloseBound: time.Minute, CloseBound: 50 * time.Millisecond}
+
+	t.Run("second signal already came", func(t *testing.T) {
+		stopCtx, stop := context.WithCancel(context.Background())
+		stop()
+		hurryCtx, hurry := context.WithCancel(context.Background())
+		hurry()
+		ctx, cancel := cfg.normalCloseContext(stopCtx, hurryCtx)
+		defer cancel()
+		if ctx.Err() != nil {
+			t.Fatalf("the normal close context is done at once: %v", ctx.Err())
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(5 * time.Second):
+			t.Fatal("the normal close context was never bounded")
+		}
+		if base := closeBase(hurryCtx); base.Err() != nil {
+			t.Errorf("closeBase is done: %v", base.Err())
+		}
+	})
+
+	t.Run("second signal still to come", func(t *testing.T) {
+		hurryCtx, hurry := context.WithCancel(context.Background())
+		defer hurry()
+		base := closeBase(hurryCtx)
+		if base.Err() != nil {
+			t.Fatalf("closeBase is done before any second signal: %v", base.Err())
+		}
+		hurry()
+		if base.Err() == nil {
+			t.Error("a second signal during the drain does not end its context")
+		}
+	})
+}
+
 // TestDriveEndSessionSeam: the hooks lane's insertion point is called with
 // reason "exit" at a normal end, after the barrier and before session_ended, and
 // is skipped when nil (every other test).

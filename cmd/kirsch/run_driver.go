@@ -558,11 +558,26 @@ func (c driveConfig) endInterrupted(hurryCtx context.Context, closeApp func(), c
 	c.sendEvent(event.SessionEnded{Status: status, Turns: turns, Proposed: c.proposed()})
 
 	// A context of its own for CloseFrontend (see drive).
-	closeCtx, cancelClose := context.WithTimeout(hurryCtx, c.CloseBound)
+	closeCtx, cancelClose := context.WithTimeout(closeBase(hurryCtx), c.CloseBound)
 	*closeErr = c.App.CloseFrontend(closeCtx)
 	cancelClose()
 	closeApp()
 	return driveResult{Code: code, Status: status}
+}
+
+// closeBase is the parent of the context CloseFrontend gets. It is hurryCtx, so a
+// second signal that arrives during the drain still cuts it short. When the second
+// signal came before the drain began (it killed a session_end hook, say), hurryCtx
+// is already done and a child of it would abandon the drain on its first check,
+// before the drain goroutine had delivered the lines queued behind the hook
+// (its closing activity line and session_ended); which lines made it out then
+// depended on scheduling. The caller's own bound (CloseBound, or the shortened
+// normal-close bound) still ends the drain, so the exit stays bounded.
+func closeBase(hurryCtx context.Context) context.Context {
+	if hurryCtx.Err() != nil {
+		return context.Background()
+	}
+	return hurryCtx
 }
 
 // normalCloseContext returns the context for CloseFrontend at a normal end: it
@@ -570,7 +585,7 @@ func (c driveConfig) endInterrupted(hurryCtx context.Context, closeApp func(), c
 // the first signal (stopCtx), whichever comes first. The returned cancel
 // releases the timer and the stopCtx hook and must be called.
 func (c driveConfig) normalCloseContext(stopCtx, hurryCtx context.Context) (context.Context, context.CancelFunc) {
-	ctx, cancel := context.WithCancel(hurryCtx)
+	ctx, cancel := context.WithCancel(closeBase(hurryCtx))
 	start := time.Now()
 	timer := time.AfterFunc(c.NormalCloseBound, cancel)
 	unhook := context.AfterFunc(stopCtx, func() {
