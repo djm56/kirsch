@@ -65,6 +65,7 @@ type spyApp struct {
 	startStatus       io.Writer                       // the writer RunSessionStart was given
 	startCtxNil       bool                            // RunSessionStart was given a nil context
 	onStartNewSession func()                          // when set, StartNewSession calls it
+	worktree          *event.WorktreeInfo             // what WorktreeInfo reports; nil is a run with none
 
 	// closing is set by Close and by CloseFrontend, as the real App's outbox is
 	// when Close runs before CloseFrontend: SendEvent then refuses, as it does with
@@ -124,6 +125,15 @@ func (s *spyApp) SetShadow() error {
 
 // ProposedCount reports the count the test set.
 func (s *spyApp) ProposedCount() int { return s.proposed }
+
+// WorktreeInfo reports the worktree the test set, if any. It is a read, so it is
+// not in the call log the ordering tests compare.
+func (s *spyApp) WorktreeInfo() (event.WorktreeInfo, bool) {
+	if s.worktree == nil {
+		return event.WorktreeInfo{}, false
+	}
+	return *s.worktree, true
+}
 
 func (s *spyApp) SetSessionID(string) { s.rec("SetSessionID") }
 func (s *spyApp) SetVersion(string)   { s.rec("SetVersion") }

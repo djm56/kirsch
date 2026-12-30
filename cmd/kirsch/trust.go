@@ -131,6 +131,12 @@ func existingAncestor(path string) (string, error) {
 // An error statting the workspace, finding the ancestor, or statting a folder
 // on the way is returned with false; both callers then trust nothing.
 func dataRootInsideWorkspace(dataRoot, canonicalRoot string) (bool, error) {
+	// #nosec G703 -- a read-only Stat for an identity comparison; nothing is opened or
+	// written. The taint gosec follows is the --worktree name from the command line:
+	// since m8-d5 the root is <canonical main root>/.kirsch/worktrees/<name>, joined by
+	// the worktree code, and the name has passed workspace.ValidateWorktreeName, an
+	// allowlist of [a-z0-9_-] (no dot, no separator), so it cannot climb out of that
+	// folder. The root is not a path git printed.
 	ws, err := os.Stat(canonicalRoot)
 	if err != nil {
 		return false, err
@@ -140,6 +146,14 @@ func dataRootInsideWorkspace(dataRoot, canonicalRoot string) (bool, error) {
 		return false, err
 	}
 	for {
+		// #nosec G703 -- a read-only Stat for an identity comparison (os.SameFile against
+		// the root); nothing is opened or written. dir starts at the data root's nearest
+		// existing ancestor and only climbs by filepath.Dir. gosec reports this call only
+		// while the --worktree name is in the program (with the worktree start removed it
+		// reports nothing), so that name is the taint it follows, by a path its output does
+		// not show; dir itself comes from the data root, not from the name. The name is
+		// limited by workspace.ValidateWorktreeName's allowlist before any path is built
+		// from it.
 		fi, err := os.Stat(dir)
 		if err != nil {
 			return false, err

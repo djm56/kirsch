@@ -4,7 +4,7 @@ package main
 //
 //	kirsch run [--json] [--max-turns N] [--budget-usd X] [--agent P] [--model E/M]
 //	           [--task-file F] [--workspace W] [--offline] [--approve F] [--shadow]
-//	           ["task"]
+//	           [--worktree NAME] ["task"]
 //
 // The task is the one argument, or the contents of --task-file (- is stdin), or,
 // with neither, standard input. Exactly one of the three.
@@ -42,6 +42,13 @@ package main
 // (shadowStartCheck). The report lists the proposals (run_shadow.go). Only `run`
 // knows the flag; the TUI never enters shadow mode. Without --approve every patch
 // is denied, so none is proposed and the run exits 4.
+//
+// Worktree. `--worktree <name>` (m8-d5, plan/milestones/m8-d5-worktree-design.md)
+// runs the task in the linked git worktree .kirsch/worktrees/<name> of the
+// repository, made on branch kirsch/<name> when it does not exist ("auto" makes a
+// generated name). The worktree becomes the workspace root, so the config, trust,
+// lock and session are the worktree's. Only the logic of the flag is in worktree.go;
+// it cannot be combined with --shadow. Every refusal is exit 1.
 
 import (
 	"errors"
@@ -92,7 +99,12 @@ Flags (before the task):
                       and the report lists the proposed patches. Without --approve every patch is
                       denied, so none is proposed and the run exits 4; pass --approve with a
                       file that answers patches.
+  --worktree <name>   run in the git worktree .kirsch/worktrees/<name> (branch kirsch/<name>), made
+                      when it does not exist; "auto" makes one with a generated name. Not with --shadow.
   -h, --help          show this help and exit
+
+--worktree takes a name, so a one-word task after --worktree is read as the name and creates a branch and a worktree.
+Kirsch removes neither; remove them by hand with git worktree remove and git branch -D.
 
 Without --json, standard output is the final report and standard error has progress lines.
 Every approval request is denied unless --approve names a policy file that allows it.
@@ -180,6 +192,9 @@ type runFlags struct {
 	// shadow is --shadow: propose patches and apply none. shadow.on is true only
 	// when the flag was given as true.
 	shadow shadowFlag
+	// worktree is --worktree: the name of the worktree to run in. worktree.calls is
+	// 0 when the flag was not given.
+	worktree worktreeFlag
 
 	// maxTurnsSet, budgetSet, agentSet and modelSet say the flag was given, so an
 	// empty or zero value is an error and not "unset", as in the TUI's flags.
@@ -207,6 +222,7 @@ func parseRunFlags(args []string, stdout, stderr io.Writer) (f runFlags, done bo
 	fs.BoolVar(&f.offline, "offline", false, "")
 	fs.Var(&f.approve, "approve", "")
 	fs.Var(&f.shadow, "shadow", "")
+	fs.Var(&f.worktree, "worktree", "")
 
 	var buf strings.Builder
 	fs.SetOutput(&buf)
@@ -242,6 +258,9 @@ func parseRunFlags(args []string, stdout, stderr io.Writer) (f runFlags, done bo
 	}
 	if f.shadow.calls > 1 {
 		return f, false, errors.New("--shadow: given more than once")
+	}
+	if err := checkRunWorktreeFlags(f.worktree, f.shadow.on); err != nil {
+		return f, false, err
 	}
 	f.args = fs.Args()
 	return f, false, nil
@@ -334,8 +353,10 @@ func runCommand(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return failRun(stderr, err)
 	}
 
-	// Installed before the start so a signal during it is held, not fatal; drive
-	// reads it from the first moment it can act on one.
+	// Installed before the start so a signal during it is held, not fatal. Without
+	// --worktree drive reads it from the first moment it can act on one; with
+	// --worktree startRun reads it first (newStartSignals) to end the create's git
+	// call, and forwards it to drive.
 	sigs := make(chan os.Signal, 4)
 	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer signal.Stop(sigs)
@@ -353,15 +374,32 @@ func startRun(f runFlags, task string, sigs <-chan os.Signal, stdout, stderr io.
 	if err != nil {
 		return failRun(stderr, err)
 	}
+	// --worktree: make or reuse the worktree and make it the root from here on
+	// (m8-d5, worktree.go). The order is built: the worktree exists before the
+	// approval loader below runs, because the loader checks the file's place against
+	// the root the run will use.
+	// With --worktree the first signal ends the create's git call and still reaches
+	// drive (startSignals, worktree.go).
+	ss, stopSigs := newStartSignals(sigs, f.worktree.given())
+	defer stopSigs()
+	sigs = ss.Out
+	wt, err := startRunWorktree(ss.Ctx, f, ws, stderr)
+	if err != nil {
+		if code := ss.Code(); code != 0 {
+			return interruptedStart(f.json, err, code, stdout, stderr)
+		}
+		return failRun(stderr, err)
+	}
+	ws = wt.rootOr(ws)
 	// The approval file is read here, once: after the workspace exists, because the
 	// location rule stats the workspace root first and refuses the file when it
-	// cannot (m8-d5 must create a worktree before this point), and before the App is
+	// cannot (the worktree above is made before this point), and before the App is
 	// built, so a bad file costs nothing and no model is contacted. startRun is the
 	// loader's only caller (TestLoaderHasOneCaller).
 	var approval *approvalFile
 	if f.approve.calls > 0 {
 		if approval, err = loadApprovalFile(f.approve.path, ws); err != nil {
-			return failRun(stderr, fmt.Errorf("approval file: %w", err))
+			return failRun(stderr, wt.approvalError(err))
 		}
 		// The path goes to standard error only; the notice in the event stream
 		// carries the digest and never the path.
@@ -416,6 +454,10 @@ func startRun(f runFlags, task string, sigs <-chan os.Signal, stdout, stderr io.
 		a.Close()
 		return failRun(stderr, err)
 	}
+	// The worktree record goes in before the lock and every session start (drive).
+	if err := wt.attach(a); err != nil {
+		return failApp(err)
+	}
 	if f.modelSet {
 		if err := a.SetStartupMainEndpoint(modelEndpoint); err != nil {
 			return failApp(err)
@@ -461,6 +503,7 @@ func startRun(f runFlags, task string, sigs <-chan os.Signal, stdout, stderr io.
 		ApprovalFile: file,
 		Shadow:       f.shadow.on,
 		Announce: func() {
+			wt.announce(a)
 			if f.shadow.on {
 				for _, n := range shadowStartNotices(approval != nil) {
 					a.SendNotice(n)

@@ -40,6 +40,7 @@ var all = []any{
 	ApprovalDenied{},
 	ApprovalGranted{},
 	SessionStarted{},
+	WorktreeInfo{},
 	SessionEnded{},
 	Activity{},
 	ContextAdded{},
@@ -125,17 +126,27 @@ func TestAllIsComplete(t *testing.T) {
 			t.Errorf("the test's list names %s, which the package does not declare", n)
 		}
 	}
-	if len(declared) != 29 {
-		t.Errorf("package declares %d exported struct types, want 29 (20 moved, 9 new, PatchProposed of m8-d4 the latest)", len(declared))
+	if len(declared) != 30 {
+		t.Errorf("package declares %d exported struct types, want 30 (20 moved, 9 new, PatchProposed of m8-d4, WorktreeInfo of m8-d5 the latest)", len(declared))
 	}
+}
+
+// optionalNested lists the only fields allowed to be a pointer to a plain
+// struct that is left out of the line when nil (m8-d5): the decision on record
+// that a run with no worktree writes the line it always wrote. The tag must be
+// the field's snake_case name followed by ",omitempty", and the pointed-to type
+// is in the all list, so its own fields are checked as plain too.
+var optionalNested = map[string]reflect.Type{
+	"SessionStarted.Worktree": reflect.TypeOf(&WorktreeInfo{}),
 }
 
 // TestEventsArePlain fails on a field that is not one of the kinds a JSON
 // frontend and the schema generator can handle: strings, ints, floats, bools,
 // []string and time.Duration. A field of any other kind (a map, a pointer, an
-// interface, a nested struct) needs a decision, not a silent addition. It also
-// requires every field to be exported and tagged with a snake_case name, with no
-// option such as omitempty, and the names within a type to be distinct.
+// interface, a nested struct) needs a decision, not a silent addition; the one
+// decision so far is in optionalNested. It also requires every field to be
+// exported and tagged with a snake_case name, with no option such as omitempty
+// (again except optionalNested), and the names within a type to be distinct.
 func TestEventsArePlain(t *testing.T) {
 	durationType := reflect.TypeOf(time.Duration(0))
 	for _, v := range all {
@@ -149,6 +160,17 @@ func TestEventsArePlain(t *testing.T) {
 			tag, ok := f.Tag.Lookup("json")
 			if !ok {
 				t.Errorf("%s.%s has no json tag", rt.Name(), f.Name)
+				continue
+			}
+			if want, nested := optionalNested[rt.Name()+"."+f.Name]; nested {
+				name, opt, _ := strings.Cut(tag, ",")
+				if f.Type != want || opt != "omitempty" || !snake.MatchString(name) {
+					t.Errorf("%s.%s must be %s with a snake_case name and ,omitempty; got %s, tag %q", rt.Name(), f.Name, want, f.Type, tag)
+				}
+				if seen[name] {
+					t.Errorf("%s: json name %q used twice", rt.Name(), name)
+				}
+				seen[name] = true
 				continue
 			}
 			if !snake.MatchString(tag) {
@@ -218,6 +240,11 @@ func TestJSONShape(t *testing.T) {
 		{"notice", Notice{Text: "x", BeforeTool: 2}, `{"text":"x","before_tool":2}`},
 		{"context added", ContextAdded{Source: "hook:a", Lines: []string{"l"}}, `{"source":"hook:a","summary":"","bytes":0,"lines":["l"]}`},
 		{"session started", SessionStarted{SessionID: "s", Shadow: true}, `{"session_id":"s","endpoint":"","model":"","version":"","shadow":true}`},
+		{
+			"session started with a worktree",
+			SessionStarted{SessionID: "s", Worktree: &WorktreeInfo{Name: "t1", Path: ".kirsch/worktrees/t1", Branch: "kirsch/t1", Base: "0123456789ab", Created: true}},
+			`{"session_id":"s","endpoint":"","model":"","version":"","shadow":false,"worktree":{"name":"t1","path":".kirsch/worktrees/t1","branch":"kirsch/t1","base":"0123456789ab","created":true}}`,
+		},
 		{"session ended", SessionEnded{Status: "done", Turns: 2, Proposed: 1}, `{"status":"done","turns":2,"proposed":1}`},
 		{
 			"patch proposed",

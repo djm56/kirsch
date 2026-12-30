@@ -31,6 +31,9 @@ kirsch --budget-usd 5        # cap this run's session cost at $5; 0 means no cap
 kirsch --model anthropic     # use one endpoint as main, recorded in the session (or anthropic/<its model>)
 kirsch --agent review        # use one agent profile for this run; "none" means no profile
 kirsch --offline             # call only endpoints on this machine (loopback); refuse the rest
+kirsch --worktree t1         # work in the git worktree .kirsch/worktrees/t1, made if it is not there
+kirsch --worktree auto       # the same, in a new worktree with a generated name
+kirsch resume --worktree t1  # resume the last session of worktree t1; it never makes one
 kirsch doctor --offline      # check the install as `--offline` would run it
 kirsch trust                 # list this project's config, commands and agent profiles, ask, and record trust
 kirsch trust --yes           # the same, without asking
@@ -85,6 +88,118 @@ The debug log goes to `$XDG_STATE_HOME/kirsch/debug.log`, or
 `~/.local/state/kirsch/debug.log` when that variable is unset. It never writes
 to stdout or stderr, so it cannot corrupt the display. `KIRSCH_DEBUG=1` turns it
 on without the flag.
+
+---
+
+## Working in a worktree
+
+`--worktree <name>` runs Kirsch in a separate git worktree of your repository, on
+its own branch, so the work does not touch your main checkout. It works with
+`kirsch`, `kirsch resume` and `kirsch run`, and it always takes a value: a name,
+or `auto`.
+
+```bash
+kirsch --worktree t1
+kirsch run --worktree t1 "add a test for X"
+```
+
+**What it makes.** The worktree is the folder `.kirsch/worktrees/<name>` in the
+main checkout, on a new branch `kirsch/<name>`, started from the commit `HEAD`
+has at that moment. From then on the worktree is the workspace: the project
+config, the tools, `/diff`, the hooks and the session all use it. Uncommitted
+changes, staged changes and untracked files in the main checkout are not carried;
+when the main checkout has any, a notice says so. A name has 1 to 40 characters
+from `a-z`, `0-9`, `-` and `_`, and starts with a letter or a digit. These names
+are reserved: `auto`, `head`, `main`, `master`, `develop`, `development`,
+`staging`, `true` and `false`. `auto` makes the name `wt-<date>-<time>-<4 hex>`
+(UTC) and always creates; it never reuses a worktree.
+
+**Create or reuse.** A start (`kirsch` or `kirsch run`) creates the worktree when
+nothing is at the path, and reuses it when one is. A reused worktree is not reset
+or cleaned, so it still holds the earlier session's changes. Kirsch reuses only a
+worktree it can check: git lists it, it is on the branch `kirsch/<name>`, it is
+not locked, detached or prunable, it belongs to this repository, and its files
+were filled in. Otherwise it stops and says which check failed. `kirsch resume
+--worktree <name>` only reuses: a name with no worktree is refused, so a typo
+makes no branch and no folder. `kirsch resume --worktree auto` is refused, since a
+generated name never has a session to resume. A one-word task after `--worktree`
+is read as the name, so `kirsch run --worktree fix` makes a worktree called `fix`
+and reads the task from standard input.
+
+**Where it is refused.** The flag is refused, with exit 1, together with `--shadow`
+(a shadow run promises to write nothing, and a create writes the repository;
+`--shadow=false` is allowed), and with `kirsch doctor`, `models`, `usage` and
+`trust`. For `kirsch trust` use `--workspace`, as below. A create is refused too
+when:
+
+- you are not at the top of the main checkout (`--workspace repo/sub`, or a folder
+  inside a linked worktree);
+- the repository has no commit;
+- `.kirsch/worktrees` is not ignored by git yet; the message gives the line to add,
+  `/.kirsch/worktrees/`, for `.gitignore` or `info/exclude`. Kirsch writes neither
+  file;
+- the branch `kirsch/<name>` already exists;
+- git is set to run a program during a checkout, or the repository is a partial
+  clone. [Worktrees](configuration.md#worktrees) lists them. The message names the
+  setting, and you can make the worktree by hand and start with its name.
+
+**Git version.** Kirsch needs git 2.36 or later, which is the first with
+`git worktree list -z`. Kirsch does not read the version. On an older git the
+call fails and the start stops with git's own error as the reason, in the form
+`kirsch run: worktree: git worktree failed: <git's first line>`; for the missing
+`-z` that line is git's "unknown switch" error. The message is documented from
+git's option parser and was not run against an old git here.
+
+**Trust.** A worktree is a new root with its own trust, so it does not inherit the
+main checkout's. Until you run `kirsch trust --workspace .kirsch/worktrees/<name>`,
+its project allow entries, commands and agent profiles are left out and the start
+notice says how many. See
+[Allow entries and project trust](configuration.md#allow-entries-and-project-trust).
+
+**Lock, sessions and the record.** Each worktree has its own instance lock and its
+own sessions, so two runs in different worktrees do not contend, and `kirsch resume`
+in one never finds a session of the other. The session file holds one `worktree`
+line (name, relative path, branch, base commit, and whether this start created it).
+With `kirsch run --json`, `session_started` carries a `worktree` object with the
+same keys and no absolute path; its `base` is the first 12 hex digits of the base
+commit, where the session line holds the full commit id. Without the flag the line
+has no `worktree` key.
+The absolute path goes to standard error only. A removed worktree made again under
+the same name has the same session key, so `kirsch resume --worktree <name>` finds
+the earlier session; use a new name, or `kirsch --new`, to start clean.
+
+**Exit codes and `--json`.** A refusal exits 1 before any model call, with
+`kirsch run: worktree: <reason>` on standard error (`kirsch: worktree: <reason>`
+for the interface), and no new exit code is added. With `kirsch run`, a signal
+during the create ends git's call and exits with the signal's code (130 for Ctrl+C,
+143 for SIGTERM, 129 for SIGHUP). The interface installs no handler before the
+start: a signal sent to the kirsch process alone ends kirsch and leaves git to
+finish its own call, while Ctrl+C in the terminal reaches git too. With `--json`, a stopped or failed create writes **no stream** to
+standard output: no session has started, so there is no `session_ended` event, and
+the exit code is the whole result. A consumer that waits for `session_ended` must
+treat an exit with nothing on standard output as a start failure, as it already does
+for every other failure before the session starts.
+
+**A sparse checkout stays sparse.** When the main checkout uses `core.sparseCheckout`,
+git gives the worktree the same patterns, so the worktree holds only the paths they
+keep. The model sees only those paths, and a task that needs a file outside them
+cannot find it. Kirsch does not turn sparse checkout off.
+
+**Cleaning up.** Kirsch never removes a worktree, a branch or a registration, and
+never prunes or unlocks one. When you are done:
+
+```bash
+git worktree remove .kirsch/worktrees/t1   # the folder and its registration
+git branch -D kirsch/t1                    # the branch, merged or not
+```
+
+`git branch -D` deletes the branch even when its commits are merged nowhere, so
+check first with `git log kirsch/t1` that nothing there is wanted. A create that
+fails part way leaves what it made: a worktree that git registered but did not
+fill is refused on the next start as incomplete, and a failed `git worktree add`
+can leave empty `.kirsch` and `.kirsch/worktrees` folders. Remove an empty one with
+`rmdir`; there is nothing in it. After an interrupted create, `git worktree list`
+and `git branch --list 'kirsch/*'` show what is left.
 
 ---
 

@@ -180,9 +180,24 @@ func init() {
 
 // scrubValue returns v with every string cleaned by textsafe.Scrub: a string
 // field, and each element of a []string. A nil []string comes back as an empty,
-// non-nil one, so it encodes as [] and never null. Any other kind is returned as
-// it is; the event types hold nothing else (a test fails on a new kind).
+// non-nil one, so it encodes as [] and never null. A non-nil pointer to a struct
+// (event.SessionStarted.Worktree) comes back as a pointer to a copy whose fields
+// are scrubbed the same way; a nil one is returned as it is, so an omitempty key
+// stays omitted. Any other kind is returned as it is; the event types hold
+// nothing else (a test fails on a new kind).
 func scrubValue(v reflect.Value) reflect.Value {
+	if v.Kind() == reflect.Pointer && v.Type().Elem().Kind() == reflect.Struct {
+		if v.IsNil() {
+			return v
+		}
+		out := reflect.New(v.Type().Elem())
+		out.Elem().Set(v.Elem())
+		for i := 0; i < out.Elem().NumField(); i++ {
+			f := out.Elem().Field(i)
+			f.Set(scrubValue(f))
+		}
+		return out
+	}
 	if v.Kind() == reflect.String {
 		return reflect.ValueOf(textsafe.Scrub(v.String())).Convert(v.Type())
 	}

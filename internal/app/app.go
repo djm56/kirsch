@@ -921,6 +921,9 @@ type App struct {
 	// abandonEmpty), so a session file is never created while Close is between
 	// those steps and the lock release.
 	storeMu sync.Mutex
+	// worktree is the linked worktree SetWorktree stored, or nil for a run with
+	// none. Protected by storeMu.
+	worktree *worktreeState
 
 	// lock guards against concurrent instances in the same workspace. Acquired
 	// at startup before session initialization. If ErrLockHeld is returned, the
@@ -1653,6 +1656,7 @@ func (a *App) ensureStore() (*session.Store, *session.Layout, error) {
 	a.currentSessionID = sessionID
 	a.recordMainChoice(store)
 	a.recordAgentChoice(store)
+	a.recordWorktree(store)
 	// Reset token totals for the new session
 	a.sessionTokensIn = 0
 	a.sessionTokensOut = 0
@@ -1714,11 +1718,11 @@ func randomSessionID() string {
 // index.json still points at it, puts the workspace's index entry back to what
 // it was before the session was created (see restorePoint). When the workspace
 // had no entry before, the entry is deleted. A file holds no content when it is
-// zero bytes or when every line in it is a model_changed or an agent_changed
-// event (session.HoldsOnlyChoices): a session opened under a main-endpoint
-// override or an agent profile writes those lines first, and with nothing after
-// them there is nothing to resume. A file that holds hook_ran or read_only
-// lines and no turn (session.HoldsNoTurns) is kept, as the audit record of what
+// zero bytes or when every line in it is a model_changed, an agent_changed or a
+// worktree event (session.HoldsOnlyChoices): a session opened under a
+// main-endpoint override, an agent profile or a worktree writes those lines
+// first, and with nothing after them there is nothing to resume. A file that
+// holds hook_ran or read_only lines and no turn (session.HoldsNoTurns) is kept, as the audit record of what
 // a hook did, but index.json is still put back as for a removed file, so resume
 // opens the last session that holds turns. The store must already be closed so
 // its buffer is flushed. A nil origin (a resumed session), a missing file, an
@@ -2063,7 +2067,7 @@ func (a *App) NewSession(getenv func(string) string) error {
 // It returns errAppClosing, installing nothing, if Close has already run;
 // Close has then dealt with the pending store itself. The old session is
 // abandoned (see abandonEmpty) if it was created by this process and holds no
-// content (zero bytes, or only model_changed and agent_changed lines), or kept
+// content (zero bytes, or only model_changed, agent_changed and worktree lines), or kept
 // with index.json put back if it holds hook lines and no turn; a resumed
 // session has no origin and is left alone.
 func (a *App) installSession(store *session.Store, layout *session.Layout, sessionID string, origin *sessionOrigin) error {
@@ -2083,6 +2087,7 @@ func (a *App) installSession(store *session.Store, layout *session.Layout, sessi
 	a.currentSessionID = sessionID
 	a.recordMainChoice(store)
 	a.recordAgentChoice(store)
+	a.recordWorktree(store)
 	a.conv = &agent.Conversation{}
 	a.sessionTokensIn = 0
 	a.sessionTokensOut = 0
@@ -2210,6 +2215,11 @@ func (a *App) ResumeLastSession() error {
 	a.layout = layout
 	a.currentSessionID = id
 	a.resumed = true // the session_start payload says so (hooks.go, RunSessionStart)
+	// The resumed file already holds its own worktree line, so no file of this
+	// start is its first new one: a /new later writes created false.
+	if a.worktree != nil {
+		a.worktree.createdSpent = true
+	}
 	// Seed the totals from this session's own log. usage.json holds the totals of
 	// every session that uses the same data root, so it is not read here. A load
 	// error leaves the totals at zero.

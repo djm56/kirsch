@@ -67,11 +67,11 @@ func LoadModelChoice(path string) (choice ModelChoice, ok bool, err error) {
 
 // HoldsNoTurns reports whether the JSONL session log at path holds no turn:
 // true for a file with no lines or with only model_changed, agent_changed,
-// hook_ran and read_only lines, false as soon as a line has any other type. A
-// line that is not valid JSON counts as another type, so a torn or damaged file
-// is reported as holding turns and is never skipped. It is wider than
-// HoldsOnlyChoices, which a file with a hook_ran or read_only line fails: the
-// caller removes a choices-only file, but keeps a file that holds hook lines
+// worktree, hook_ran and read_only lines, false as soon as a line has any other
+// type. A line that is not valid JSON counts as another type, so a torn or
+// damaged file is reported as holding turns and is never skipped. It is wider
+// than HoldsOnlyChoices, which a file with a hook_ran or read_only line fails:
+// the caller removes a choices-only file, but keeps a file that holds hook lines
 // and points resume away from it (plan D9).
 func HoldsNoTurns(path string) (bool, error) {
 	// #nosec G304 -- path is caller-supplied; containment is the caller's
@@ -104,7 +104,7 @@ func HoldsNoTurns(path string) (bool, error) {
 			return false, nil
 		}
 		switch base.Type {
-		case eventTypeModelChanged, eventTypeAgentChanged, eventTypeHookRan, eventTypeReadOnly:
+		case eventTypeModelChanged, eventTypeAgentChanged, eventTypeWorktree, eventTypeHookRan, eventTypeReadOnly:
 		default:
 			return false, nil
 		}
@@ -113,10 +113,10 @@ func HoldsNoTurns(path string) (bool, error) {
 }
 
 // HoldsOnlyChoices reports whether the JSONL session log at path holds no
-// event other than model_changed and agent_changed, the two lines a session
-// writes to say which endpoint and which agent profile it opened under: true for
-// a file with no lines or with only those lines, false as soon as a line has any
-// other type. A line that is not valid JSON counts as another event, so a torn or
+// event other than model_changed, agent_changed and worktree, the lines a session
+// writes to say which endpoint, which agent profile and which worktree it opened
+// under: true for a file with no lines or with only those lines, false as soon as
+// a line has any other type. A line that is not valid JSON counts as another event, so a torn or
 // damaged file is reported as holding content and is kept by the caller. It reads
 // each line's type the way LoadModelChoice does.
 func HoldsOnlyChoices(path string) (bool, error) {
@@ -146,7 +146,9 @@ func HoldsOnlyChoices(path string) (bool, error) {
 		if err := json.Unmarshal(line, &base); err != nil {
 			return false, nil
 		}
-		if base.Type != eventTypeModelChanged && base.Type != eventTypeAgentChanged {
+		switch base.Type {
+		case eventTypeModelChanged, eventTypeAgentChanged, eventTypeWorktree:
+		default:
 			return false, nil
 		}
 	}

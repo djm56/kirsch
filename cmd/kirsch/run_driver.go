@@ -65,6 +65,9 @@ type headlessApp interface {
 	WaitHookRuns(bound time.Duration) bool
 	// RootContext is the App's root context, the parent of the start hook context.
 	RootContext() context.Context
+	// WorktreeInfo is the linked worktree SetWorktree stored (m8-d5), with false
+	// when the run has none. The driver reads it for session_started.
+	WorktreeInfo() (event.WorktreeInfo, bool)
 }
 
 // The defaults of driveConfig's bounds. interruptWaitBound is Lane A's suggested
@@ -332,7 +335,7 @@ func drive(c driveConfig) driveResult {
 	// them so it opens the stream.
 	c.App.SetSessionID(c.SessionID)
 	c.App.SetVersion(c.Version)
-	c.sendEvent(event.SessionStarted{SessionID: c.SessionID, Endpoint: c.Endpoint, Model: c.Model, Version: c.Version, Shadow: c.Shadow})
+	c.sendEvent(event.SessionStarted{SessionID: c.SessionID, Endpoint: c.Endpoint, Model: c.Model, Version: c.Version, Shadow: c.Shadow, Worktree: sessionWorktree(c.App)})
 	start := c.startSession(stopCtx)
 	startErr := start.Err
 	// blocked is true for a block failure of a session_start hook: the run ends with
