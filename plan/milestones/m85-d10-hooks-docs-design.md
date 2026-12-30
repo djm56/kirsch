@@ -52,8 +52,8 @@ its output is pasted in the step report; a test is a Go test that fails.
 | R2 | One generic example | `doc/hooks.md` section "Example" (section 7 of this note); wiki page repeats it | `TestHooksDocHasOneExample` (exactly one `## Example` heading, no service name, no local path); the TOML block loads via `TestDocExamples_LoadWithoutWarnings` (section 4) |
 | R3 | The threat model says hooks run with the user's privileges, receive diffs and command lines, and still receive environment secrets that the scrub does not name | `SECURITY.md`, "Threat model" (a hooks control bullet) and "Known limits" (three bullets, section 5); `doc/hooks.md` "Security notes" | grep at build for the three phrases; code-reviewer reads them against D11 and `internal/hook/env.go` |
 | R4 | The payload text is model-written and a hook must treat it as untrusted | `doc/hooks.md` "Security notes" (first note) and the Meaning column of the `diff`, `files` and `argv` rows; `SECURITY.md` known limit | `TestPayloadFieldsAreDocumented` requires the word "untrusted" in the Meaning cell of `patch_applied.files`, `patch_applied.diff` and `command_finished.argv` |
-| R5 | The README out-of-scope list no longer names hooks | `README.md` line 76: already true, no edit (Q2) | grep at build: `hook` does not occur in the README's out-of-scope list; result pasted |
-| R6 | The CHANGELOG carries a breaking-change line for the old `[hooks]` table | `CHANGELOG.md`, `### Changed` of the `## [0.4.0] — unreleased` section (section 6) | grep at build; the wording is checked against `TestHooksOldTableRefusedInProject` and v0.3.0's behaviour (section 6.3) |
+| R5 | The README out-of-scope list no longer names hooks | `README.md` line 76 does not name hooks, so that clause holds. The *Documentation* section also says "hooks are in scope", and the README never mentions hooks (its section is titled "for v0.1"): that half is **not met**, and no edit is made by default. Recorded as an operator item (Q2) | grep at build: `hook` does not occur in the README's out-of-scope list; result pasted. The operator item is listed in the DEBRIEF |
+| R6 | The CHANGELOG carries a breaking-change line for the old `[hooks]` table | `CHANGELOG.md`, `### Changed` under `## [Unreleased]` (section 6) | grep at build; the wording is checked against `TestHooksOldTableRefusedInProject` and v0.3.0's behaviour (section 6.3) |
 
 ### 2.2 The *Documentation* section, line 690, one row per clause
 
@@ -81,11 +81,12 @@ files. Section names below are the headings `doc/hooks.md` will carry.
 | S10 | a quit during `/new` exits as a quit | "Security notes" note 9 | review |
 | S11 | in `kirsch run`, `session_end` runs on SIGINT with reason `cancel`, also when the turn does not stop in time, and a second SIGINT kills it | "Hooks in `kirsch run`" and "Security notes" note 10 | review against D13 and H41 as amended by 2.3 |
 | C1 | `doc/configuration.md`: `[[hooks]]` keys and the project-file rules | already present (m85-d1, d7, d8); m85-d10 adds one sentence linking `doc/hooks.md` | `key_coverage_test.go`; `TestHooksDocExampleLoads`; both unchanged and run |
+| C1b | `doc/configuration.md` line 925 (the `hooks.on_error` row) says a failed `block` `session_end` hook gives "1 in the terminal UI and 4 in `kirsch run`". In `kirsch run` the code is narrower: 4 replaces only an exit of 0 or 1 (`withEndBlock`, `run_driver.go:508-513`), and a signal's own code wins (`run_driver.go:419-428`). Review 3 W7 | the sentence is corrected in step 4b: a failed `block` `session_end` hook changes only the exit code; in `kirsch run` it turns a 0 or 1 into 4 and a signal's code is kept. The builder reads the terminal UI's exit path in `cmd/kirsch/main.go` first and states that half from it, not from the old sentence | review; grep at build: the old phrase "1 in the terminal UI and 4 in" is gone |
 | SEC1 | `SECURITY.md`: hooks run with the user's privileges and receive diffs and command lines | Known limits, new bullet "Hooks run with your privileges and see your diffs and commands" | R3 |
 | SEC2 | the scrub is a name filter; other environment secrets still reach hooks | Known limits, new bullet "The hook environment is filtered by name" (D11 in plain words) | R3 |
 | SEC3 | the limit on the files a trusted project hook runs | Known limits, new bullet "Trust covers a project hook's text, not the file it runs" | R3 |
 | CL1 | `CHANGELOG.md`: the breaking-change line | R6 | R6 |
-| RM1 | `README.md`: hooks are in scope; MCP, LSP, subagents and a plugin loader remain out | already true (Q2) | R5 |
+| RM1 | `README.md`: hooks are in scope; MCP, LSP, subagents and a plugin loader remain out | out-of-scope list: already true. "Hooks are in scope": the README says nothing about hooks, so this is not met and is an operator item (Q2); the restrictive default is no edit | R5 |
 | G1 | Guard: fields checked against the Go types by a test | R1 | R1 |
 | G2 | Guard: `key_coverage_test.go` for the keys | 4.3 | `TestKeyCoverage_PageDocumentsEveryKey`, unchanged, run |
 | G3 | Guard: every TOML example loads through the real loader | 4.1 and 4.2 | `TestDocExamples_LoadWithoutWarnings` with `doc/hooks.md` and the new wiki page added to its list |
@@ -98,7 +99,7 @@ Other clauses that live in the milestone page and are placed here so none is dro
 | X2 | Q8, line 532: a hook's own stderr text is outside the canary guarantee; the hooks document says so; not tested | `doc/hooks.md` "Hooks in `kirsch run`" (one sentence: a hook that prints context on stderr and then fails can put that text, with unprintable characters quoted, into a `notice` line; the canary guarantee covers the `context` field only) | review; the milestone text says "Not tested" |
 | X3 | Line 601: CHANGELOG carries a breaking-change line | R6 | R6 |
 | X4 | The `/hooks` modal, the status segments, `kirsch doctor` lines | `doc/hooks.md` "What you see"; `doc/usage.md` slash-command row (Q1) | review |
-| X5 | H16: stderr in the warning (120 bytes), the log's error text (200 bytes), the debug log (the capped text) | `doc/hooks.md` "When a hook fails"; `SECURITY.md` debug-log bullet gets one clause (SEC4, section 5) | review against H16 |
+| X5 | H16: stderr in the warning (120 bytes), the log's error text (200 bytes), the debug log (the capped text, logged for every hook run at debug level, not only a failed one) | `doc/hooks.md` "When a hook fails"; `SECURITY.md` debug-log bullet gets one clause (SEC4, section 5) | review against H16 |
 | X6 | Spec line 544 "no mention of any specific service" | all new files | `TestHooksDocNamesNoService` (3.6) |
 | X7 | Hook deny entries last for the process (U-m85d5-1) | `doc/hooks.md` "How a hook can only tighten" | review against D5 *Lifetime* |
 
@@ -109,13 +110,14 @@ Other clauses that live in the milestone page and are placed here so none is dro
 | K1 | m85-d9 review 5d-p W-1: the end exit rule, exactly | Five places (2.3.1): `milestone-8.5-hooks.md` lines 496, 509, 529 and 679 get dated amendments; `m85-d9-headless-design.md` section 2.8; `doc/hooks.md` "Hooks in `kirsch run`" (exit table) | grep at build for the old phrases; code-reviewer reads the rule against `endInterrupted`, `endNormally`, `withEndBlock` in `cmd/kirsch/run_driver.go` |
 | K2 | 5d-p S-1 (`hooks.go:400`, long line) | Placed as deferred (2.3.2) | DEBRIEF "Deferred Review Items" |
 | K3 | 5d-p S-2 (the 1.5 s reasoning) | Placed as deferred (2.3.2) | same |
-| K4 | 5d-p S-3 (the whole-seconds guard) | Placed as deferred; not located (2.3.2) | same |
+| K4 | 5d-p S-3 (the whole-seconds guard) | Placed as deferred; located at `cmd/kirsch/run_hooks_signal_test.go:258-260` (2.3.2) | same |
 | K5 | m85-d9 review 7-p W-1: `plan/PROGRESS.md` line 45 says the bound path "exits 4" unconditionally | `plan/PROGRESS.md` line 45, rewritten in step 4c (2.3.3) | grep at build: the old clause is gone, the new one is present |
 | K6 | 7-p S-1 (a `session_start` hook's deny entries) | the same line (2.3.3) | grep at build |
 | K7 | 7-p S-2 (an output failure during `session_start` cuts the start, exit 1) | the same line (2.3.3) | grep at build |
 | K8 | 7-p S-3 (a missed barrier gives 1) | the same line (2.3.3) | grep at build |
-| K9 | m85-d9 review 5b-p W-A: the write of a hook's stderr line can block with no time limit if the reader stops reading | `doc/hooks.md` "Known limits" (2.3.4); also one clause in `SECURITY.md` Known limits (SEC5) | review; grep at build |
-| K10 | CHANGELOG [0.4.0] vs m8-d5; the missing M8.5 lines | section 6 | grep at build |
+| K9 | m85-d9 review 5b-p W-A: the write of the start error to standard error, in a plain `kirsch run`, has no time limit if the reader stops reading (`cmd/kirsch/run_driver.go:409-416`) | `doc/hooks.md` "Known limits" (2.3.4, K9 proper); also one clause in `SECURITY.md` Known limits (SEC5) | review; grep at build |
+| K9b | A separate limit, not W-A: the TUI start writes hook status lines and warnings to standard error with no time limit (`cmd/kirsch/main.go:1042`, `1089-1112`; `internal/app/hooks.go:1226-1237`) | listed apart from K9 in `doc/hooks.md` "Known limits" (2.3.4) | review; grep at build |
+| K10 | CHANGELOG `[Unreleased]` shared with m8-d5; the missing M8.5 lines | section 6 | grep at build |
 
 I could not read the text of reviews 5d-p, 7-p and 5b-p: they are not on this branch,
 and the brief quotes only some of their content. Where I name a line or a fix below, it
@@ -128,16 +130,23 @@ confirm them against the review text before step 4c.
 The rule, as the code has it (`cmd/kirsch/run_driver.go`, `endInterrupted` at line 530,
 `withEndBlock` at line 508, and the precedence switch in `drive`):
 
-> The `CancelRoot` fallback (`CancelRoot`, then `EndSession` under `endCtx`, then
-> `session_ended`) is reached in two ways: on a signal, when `WaitTurns` runs out of its
-> bound or a second signal comes; and on an output failure (a write error on the event
-> stream). On a signal the exit is the signal's own code: 130 for SIGINT, 143 for
-> SIGTERM, 129 for SIGHUP, whatever the hooks did. On an output failure the exit is 1.
-> With no signal and no output failure, the end bound can still run out: then a
+> A signal, or an output failure (a write error on the event stream), sends the run
+> down `endInterrupted`. There the turn is cancelled and `WaitTurns` waits for it under
+> `WaitBound`. Only when that wait does not finish (the bound runs out, or a second
+> signal cancels `hurryCtx`; only signals cancel it, `run_driver.go:316-318`) does the
+> `CancelRoot` fallback run (`run_driver.go:533-542`); so an output failure reaches the
+> fallback only when the `WaitTurns` bound runs out, and a second signal reaches it at
+> once. After either, `EndSession` and `session_ended` follow. The exit is then fixed by
+> the precedence switch in `drive` (`run_driver.go:419-428`): a signal gives its own
+> code (130 for SIGINT, 143 for SIGTERM, 129 for SIGHUP), whatever the hooks did; with
+> no signal, an output failure gives 1. `CancelRoot` has one other call in this file, in
+> the end-bound path of the `EndSession` seam (`run_driver.go:799-802`), which runs in
+> the normal end too. When that bound runs out with no signal and no output failure, a
 > configured `block` `session_end` hook turns the run's own 0 or 1 into 4 (the seam
-> cannot tell whether it passed, so it fails closed), and with no such hook the lost
-> `session_ended` makes the close report `ErrEventsDropped`, which turns 0 into 1. In
-> every case 2, 3, 5 and a 4 that came from a denial or the read-only state are kept.
+> cannot tell whether it passed, so it fails closed; `withEndBlock`, lines 508-513),
+> and with no such hook the lost `session_ended` makes the close report
+> `ErrEventsDropped`, which turns 0 into 1 (lines 425-428). 2, 3, 5 and a 4 that came
+> from a denial or the read-only state are kept.
 
 Edits, each a dated amendment by addition (the file's own convention; the original
 text stays):
@@ -148,8 +157,10 @@ text stays):
   not a mapping of the close error. The close error maps to 1, when the code is still
   0, and to nothing on a signal.
 - `:529` (Q5) ends "the exit is 130 whenever a signal came (the fallback is only ever
-  reached on one)". The second half is wrong: an output failure also reaches it, with
-  exit 1. Amend with the rule above, in place of that parenthesis.
+  reached on one)". The second half is wrong: an output failure whose `WaitTurns`
+  bound runs out also reaches it, with exit 1, and the end-bound path of the seam
+  calls `CancelRoot` with no signal at all. Amend with the rule above, in place of
+  that parenthesis.
 - `:679` (H41) "exit is 130 on a signal and otherwise follows the precedence of D13
   with Q2 applied" stays true; add "and 1 on an output failure".
 - `:673` (H35) says "On the fallback ... the exit is 130". That sentence is about the
@@ -167,12 +178,15 @@ text stays):
 - **S-2, the 1.5 s reasoning.** The nearest match is the comment at
   `cmd/kirsch/run_hooks_signal_test.go:280-288`, which argues "at most about 1.5 s after
   the second signal" (1 s `HookKillGrace` plus the 500 ms runner `WaitDelay`) and then
-  sets a 10 s bound. I read it as correct but could not confirm that it is the one the
-  review meant.
-- **S-3, the whole-seconds guard.** Not located. A search for a whole-second check in
-  `cmd/kirsch`, `internal/app/hooks.go` and `internal/config/hooks.go` finds none; the
-  only matches are in `internal/tui/hookstatus.go:309` (the status clock rounds up to
-  whole seconds, m85-d4) and in two provider files, none of them m85-d9's.
+  sets a 10 s bound. Review 3 (S1) reads the two as overlapping, not adding, so "1.5 s"
+  is a loose upper bound rather than "correct". I could not confirm that this is the
+  comment the 5d-p review meant.
+- **S-3, the whole-seconds guard.** Located (review 3, W2):
+  `cmd/kirsch/run_hooks_signal_test.go:258-260`. The comment on `endHookMarkerDelay`
+  says it "must be a whole number of seconds", and nothing enforces that: line 266
+  builds the shell `sleep` with `int(endHookMarkerDelay/time.Second)`, which truncates.
+  (The first draft of this note searched production code and missed it; the matches it
+  did find, `internal/tui/hookstatus.go:309` and two provider files, are not it.)
 
 Proposal: **take none of the three in m85-d10.** All three are comments or test
 wording in Go files this deliverable does not own (the Owns column names docs only),
@@ -206,21 +220,37 @@ against the review text.
 
 #### 2.3.4 K9, the stderr write that can block
 
-The known limit, as `doc/hooks.md` will state it:
+Review 3 (C1) found that the first draft put this limit in the wrong place and said it
+did not apply to `kirsch run`. Corrected after reading `run_driver.go:357-416`.
 
-> Kirsch writes its own messages about a hook (the running line before the screen is
-> drawn, the failed hook's warning line, the lines printed after the screen closes) to
-> its standard error. Such a write has no time limit. If the reader of standard error
-> stops reading (a pipe nobody drains), the write blocks, and so does the start or the
-> exit that made it. Kirsch does not time the write out. If you run Kirsch with
-> standard error on a pipe, keep the pipe drained.
+**K9 proper (W-A): `kirsch run`, plain mode.** The write W-A describes is in
+`drive`, at `cmd/kirsch/run_driver.go:409-416`. In plain mode the progress writer
+prints the error event to standard error (`kirsch: error (<kind>): <message>`;
+`run_driver.go:357-368`, and `TestDriveEndsWithStderrNobodyReads`,
+`run_driver_test.go:834-839`). The driver bounds the progress flush with
+`stopProgress(progressFlushBound)`; when the flush did not finish (`!flushed`), it
+writes the pending start error to `c.Stderr` with `fmt.Fprintf` and no time limit
+(line 416). That is the case "plain run, start block failure, root alive". The text
+`doc/hooks.md` will carry:
 
-I am assuming "the write of a hook's stderr line" means those writes, because that is
-where Kirsch writes hook text to stderr (`startSessionHooks(a, os.Stderr, ...)`,
-`cmd/kirsch/main.go:1042`, and the exit tail). In `kirsch run` the stream goes to
-standard output and a stalled consumer ends the run (m8-d1 design 3.3), so this limit
-is the TUI's. The orchestrator should confirm this reading; if the review meant another
-write, only the sentence changes.
+> In a plain `kirsch run` (no `--json`), Kirsch writes its progress and error lines to
+> standard error. If a start error is still waiting when the short flush of those lines
+> has run out of time, Kirsch writes it to standard error directly, and that write has
+> no time limit. If the reader of standard error has stopped reading (a pipe nobody
+> drains), the write blocks and the run does not end. Keep standard error drained.
+
+Not claimed: that `--json` avoids it. With `--json` there is no progress writer, and the
+driver's own line is written at once to `c.Stderr` (`run_driver.go:364-365`), also with
+no time limit. The page says "keep standard error drained" for both modes.
+
+**K9b, a separate limit: the TUI start.** The TUI start passes `os.Stderr` to
+`startSessionHooks` (`cmd/kirsch/main.go:1042`). It prints `kirsch: running hook <label>`
+for each `session_start` hook (`internal/app/hooks.go:1226-1237`) and, when the start
+fails, each warning (`main.go:1106-1110`), all with `fmt.Fprintf` and no deadline. This
+is not what review 5b-p W-A described; it is a limit of its own, with the same effect
+(a stalled standard error holds the start) and its own evidence above. Default: list it
+as its own bullet in "Known limits" under the K9 bullet. The first draft's "lines
+printed after the screen closes" is not claimed: I read no such write.
 
 ## 3. The field test
 
@@ -264,8 +294,9 @@ mention of a name in backticks is not a row (the same rule as
 
 For each of the five tables (common, and the four events) the test builds two sets:
 
-- **Go side.** `reflect` over the Go struct, reading each `json` tag: the name, and
-  `omitempty` (present `sometimes`; otherwise `always`). An embedded struct with no tag
+- **Go side (the payload tables).** `reflect` over the Go struct, reading each `json`
+  tag: the name, and `omitempty` (present `sometimes`; otherwise `always`). The
+  response table does not use this rule; it has its own, below. An embedded struct with no tag
   (`Common`) is flattened into the common set, not the event's own set. A tag of `-` is
   skipped. A struct-typed field (`Models`) gives its own row plus dotted rows for its
   members, recursively. The type word comes from the Go kind: string, bool,
@@ -274,7 +305,8 @@ For each of the five tables (common, and the four events) the test builds two se
   kind", so a new kind cannot slip through unlabelled.
 - **Doc side.** The rows of the table.
 
-The test then fails, naming the event and the field, for each of:
+The test then fails, naming the event and the field, for each of (the response table
+under its own rule, below):
 
 1. a row in the doc with no Go field ("`patch_applied`: `bogus` is documented but the
    Go type has no such field");
@@ -285,13 +317,36 @@ The test then fails, naming the event and the field, for each of:
 5. a missing heading for any of the six tables;
 6. a duplicate row.
 
-The response test does the same for `rawSessionStart` (fields `context` and `deny`,
-heading "Response fields: `session_start`") with `context` documented as `string`,
-`sometimes`, and `deny` as `array of strings`, `sometimes`. Because the exported
-`SessionStartResponse` has no tags, the test reads `rawSessionStart` and says so in a
-comment: a field added to the wire type must be documented, and the existing
-`TestParseSessionStartCannotLoosen` (response_test.go:319) already pins the exported
+**The response side has its own presence and type rule** (review 3, C2). The payload
+rule above (presence from `omitempty`) cannot be used for the response: `rawSessionStart`
+(`internal/hook/response.go:62-65`) is `Context *string` and `Deny []string`, with
+tags `json:"context"` and `json:"deny"` and no `omitempty`, and `*string` is not in
+the payload kind map. Run through the payload rule both fields would come out `always`,
+and `context` would fail as an unmapped kind. The code says otherwise: a hook may print
+nothing, which is a success with no response (`response.go:95-99`), and an absent or
+null `context` is allowed (the pointer exists to tell absent from empty, line 61). So
+the response table is the read side, and its rule is:
+
+- every field of `rawSessionStart` is documented `sometimes` (a hook is never required
+  to send any of them), whatever its tag;
+- the type word comes from a response kind map of its own: `*string` is `string`,
+  `[]string` is `array of strings`; any other kind fails with "unmapped response kind";
+- the names still come from the `json` tags, compared in both directions as above, so a
+  field added to the wire type must be documented. Documented: `context` as `string`,
+  `sometimes`; `deny` as `array of strings`, `sometimes`.
+
+The code is a second function, `responseRows(reflect.Type) []goRow`, beside
+`payloadRows`; `compareTable` is shared. The test reads `rawSessionStart`, not the
+exported `SessionStartResponse` (no tags, not the wire shape), and says so in a comment.
+`TestParseSessionStartCannotLoosen` (`response_test.go:319`) already pins the exported
 type at two fields.
+
+Controls that fail if the rule is broken (in `TestDocFieldChecker`, section 3.7):
+`responseRows(rawSessionStart)` must equal exactly `{context, string, sometimes}` and
+`{deny, array of strings, sometimes}`, so a change that applied the payload rule to it
+(`always`, or an unmapped kind) fails here; a doc response table that marks `context`
+`always` must give a presence mismatch; and `ParseSessionStart` on empty stdout and on
+`{}` must return a nil error, which is the behaviour that makes `sometimes` true.
 
 ### 3.4 Events covered
 
@@ -311,13 +366,26 @@ event's Go type and must set every field marked `always`; a block under the resp
 heading decodes into `rawSessionStart`. That keeps the samples, which readers copy, from
 drifting from the types. (Q5.)
 
+Presence is checked on the raw keys, not on the decoded struct (review 3, W4): after
+decoding into a struct, a key that is missing and a key set to a zero value look the
+same, so a check on the struct cannot fail for a zero value. Each payload sample is
+therefore also decoded into `map[string]json.RawMessage`, and every field the table
+marks `always` must be a key of that map (dotted names, such as `models.main`, are
+looked up in the nested map). A response sample is not held to presence: every
+response field is `sometimes`. A control in `TestDocFieldChecker` feeds a sample with
+a zero-valued `always` field (`"exit_code": 0`) and one with the key missing, and
+requires the first to pass and the second to fail.
+
 ### 3.6 The other two checks in the file
 
 - `TestHooksDocHasOneExample`: exactly one heading `## Example`, and one fenced `sh`
   block and one fenced `toml` block under it.
 - `TestHooksDocNamesNoService`: `doc/hooks.md` and `doc/wiki/Hooks.md` contain none of
   the words `slack`, `github`, `discord`, `jira`, `pagerduty`, `teams` (the list of
-  `TestHooksNoServiceNames`, `internal/config/hooks_test.go:689`) and no string
+  `TestHooksNoServiceNames`, `internal/config/hooks_test.go:689`), each matched on word
+  boundaries and without regard to case, so that an ordinary word that merely contains
+  one (a "steams", say) does not fail and a service name in any case does (review 3,
+  S5), and no string
   `/Users/`, `/Volumes/` or `/home/`. The repository URL form that other
   docs use is not needed by the hooks page; where the wiki page must link the repository
   it uses a relative link or no link.
@@ -361,11 +429,27 @@ a fixed list of pages. `doc/hooks.md` is not on it. It is added as
 `{"doc/hooks.md", false, 2}`: the whole page, at least two blocks (the global example
 and a project example). Every `toml` block in the page then needs a first line
 `# ~/.config/kirsch/config.toml` or `# <workspace>/.kirsch/config.toml`, is loaded
-through `Load` in that layer, and must load with no warning and no error in both trust
-states. The project block carries `# needs trust` as its second line, so the test also
-requires that untrusted it gives only warnings that name `kirsch trust`. A block that
+through `Load` in that layer, and must load with no warning and no error. A block that
 shows a wrong config on purpose carries `# invalid example` and holds one bad value.
 Non-TOML blocks use `sh`, `json` or `text` fences, which the extractor ignores.
+
+The project block sits in "Project hooks and trust" and is introduced as a
+configuration snippet ("a project file holds the same table"), not as a second example
+(review 3, S4); `TestHooksDocHasOneExample` counts only the `## Example` section, and
+the page's prose never calls the snippet an example.
+
+**The `# needs trust` check (review 3, W5).** The first draft said the loaded block,
+untrusted, "gives only warnings that name `kirsch trust`". That check would pass on
+nothing: `Load` drops `WarnHookNotTrusted` (`internal/config/config.go:736-740`),
+`loadDocBlock` never calls `ResolveHooks` (`doc_examples_test.go:114-143`), and
+`HookEntries(true)` lists untrusted hooks as well (`hooks.go:399-404`). The project
+block carries `# needs trust` as its second line, and the new test
+`TestHooksPageProjectBlockNeedsTrust` (in `internal/config/hooks_test.go`) does this for
+every such block: load it in the project layer, then assert that `ResolveHooks(false)`
+returns a `WarnHookNotTrusted` warning whose text names `kirsch trust` and leaves no
+applied hook, and that `ResolveHooks(true)` returns no such warning and applies the
+hook (`HookEntries` shows it as applied). The second half is the control: a block that
+is not subject to trust would fail the first half.
 
 ### 4.2 The wiki page
 
@@ -385,7 +469,8 @@ is why 4.1 adds `doc/hooks.md` explicitly.
 One extra check, in `internal/config/hooks_test.go`:
 `TestHooksPageExamplesYieldHooks` loads every `toml` block of `doc/hooks.md` and asserts
 `HookEntries(true)` holds at least one hook for each, so a block that loads clean
-because it is empty cannot pass.
+because it is empty cannot pass. `TestHooksPageProjectBlockNeedsTrust` (4.1) sits beside
+it.
 
 ## 5. SECURITY.md
 
@@ -416,37 +501,44 @@ Four additions, no existing sentence removed:
    warns (`trust does not cover that file`). The standing limit of amendment 116 (7)
    and 122 part 5.
 
-Two clauses in existing text: SEC4, the debug-log bullet gains "When a hook fails, the
-log also holds the hook's standard error, up to 16 KiB" (H16); SEC5, the stderr-write
+Two clauses in existing text: SEC4, the debug-log bullet gains "At debug level the log
+holds the standard error of every hook run, failed or not, up to 16 KiB"
+(`internal/app/hooks.go:1553-1554` logs `"stderr", string(res.Stderr)` after every run;
+the first draft wrongly said only a failing hook is logged); SEC5, the stderr-write
 limit of K9 gets one bullet or a clause of bullet 2 (the orchestrator's choice; the
-default is one short bullet, "Kirsch's own stderr write can block").
+default is one short bullet, "Kirsch's own stderr write can block"). It names the plain
+`kirsch run` start-error write (K9, `run_driver.go:409-416`) and, as its own clause,
+the TUI start's status writes (K9b); it never says the limit does not apply to
+`kirsch run`.
+
+SEC6 (review 3, W8): the "Threat model" section must itself carry, or cross-refer by
+name to the Known-limits bullets that carry, row 40's three statements: hooks run with
+the user's privileges; they receive diffs and command lines; and they still get secrets
+the scrub does not name. The controls bullet (1 above) says so in one sentence of its
+own and points at bullets 2 and 3, so that a reader of the Threat model alone meets
+all three. R3's grep at build covers the Threat model section as well as Known limits.
 
 ## 6. CHANGELOG
 
 ### 6.1 Where the entries go
 
 On `e470d0d` the top is `## [Unreleased]` (one `### Changed` bullet, the `0.3.1-dev`
-version) and then `## [0.3.0] — 2026-12-24`. There is no `0.4.0` section. The m8-d5
-branch (`405fbc3`) adds, between those two,
+version) and then `## [0.3.0] — 2026-12-24`. There is no `0.4.0` section, and the file
+follows Keep a Changelog, which has one `## [Unreleased]` section. The first draft of
+this note planned a second unreleased section, `## [0.4.0] — unreleased`, on the
+strength of an earlier m8-d5 commit; review 3 (W1) reports that the m8-d5 branch now
+puts its entry under `[Unreleased]` → `### Added`. I did not re-read that branch; the
+default follows the review.
 
-```text
-## [0.4.0] — unreleased
-
-### Added
-
-- **`--worktree <name>` ...
-```
-
-so the merge will conflict wherever this branch edits the same lines. Whichever
-placement I pick conflicts with that hunk (an edit under `[Unreleased]` touches its
-context lines too), so the choice is about making the reconcile mechanical:
-
-**Default (Q3): add the same heading, `## [0.4.0] — unreleased`, in the same place
-(directly under the `[Unreleased]` bullet and above `[0.3.0]`), with the subsections in
-Keep a Changelog order, `### Added`, `### Changed`, `### Security`.** At merge the
-reconcile is: keep one `## [0.4.0] — unreleased` heading, and concatenate the bullets
-of each `###` subsection, m8 bullets first. `[Unreleased]` and its bullet are not
-touched, and **`[0.3.0]` and everything below it is not touched.**
+**Default (Q3): the M8.5 entries go under the existing `## [Unreleased]`, in `### Added`,
+`### Changed` and `### Security`, in Keep a Changelog order.** `[Unreleased]` already
+holds a `### Changed` bullet (the `0.3.1-dev` version); the new `### Changed` bullets
+are added to that subsection, after it, and `### Added` and `### Security` are added
+as new subsections in that order (`Added`, `Changed`, `Security`, so `### Added` goes
+above the existing `### Changed`). At merge the m8-d5 `### Added` entry and these
+bullets share one subsection: the reconcile is to keep one heading and put both sets
+of bullets under it. **`[0.3.0]` and everything below it is not touched.** No
+`## [0.4.0]` heading is written; the release step (m85-d11) renames `[Unreleased]`.
 
 ### 6.2 The M8.5 lines that are missing
 
@@ -474,16 +566,24 @@ missions; m8-d5's is the only one on any branch I could read.
 For `### Changed`. Wording that matches the code and v0.3.0:
 
 > **Breaking: the old `[hooks]` table is refused; hooks are `[[hooks]]` tables.** No
-> release ever ran the old table's keys (`post_patch`, `stop`): v0.3.0 reported
-> `[hooks]` as an unknown key and ignored it. A global config that still has a
+> release ever ran the old table's keys (`post_patch`, `stop`): v0.3.0 ignored the
+> `[hooks]` table with a warning. A global config that still has a
 > `[hooks]` table now stops Kirsch at start with `hooks: want an array of tables
 > ([[hooks]]), not a single table`; in a project file the same mistake ignores that
 > file's hooks with a warning and the start goes on. Write one `[[hooks]]` table per
 > hook; see [`doc/hooks.md`](doc/hooks.md). Milestone 8.5, m85-d1.
 
+The first draft said v0.3.0 "reported `[hooks]` as an unknown key and ignored it" for
+every file. Review 3 (W9) and `git show v0.3.0:internal/config/config.go` give two
+cases: a global file's unknown key got `WarnUnknownKey` (line 796-797), and a project
+file's unknown table got `WarnProjectIgnored` (lines 1038-1043). The sentence is
+reworded to "v0.3.0 ignored it with a warning", which is true of both, and the
+builder may name the two warnings if the line stays short.
+
 Checked against: `internal/config/hooks.go:117` (the error text),
 `TestHooksOldTableRefusedInProject` (the project case), and v0.3.0's
-`internal/config/config.go` (the `WarnUnknownKey` branch, line 797). The pre-release
+`internal/config/config.go` (global: `WarnUnknownKey`, lines 796-797; project:
+`WarnProjectIgnored`, lines 1038-1043). The pre-release
 build plan named a `[hooks]` table, so some operator may have written one; that is why
 the line is a breaking change although the table never did anything.
 
@@ -529,6 +629,11 @@ on_error = "warn"
 ```
 ````
 
+The page also says (review 3, S3) that the log holds whole diffs, which the model wrote
+and which may contain secrets, and that the log file's permissions follow the user's
+umask: the example does not set them, and a reader who needs a private log runs
+`umask 077` first or creates the file with the mode they want.
+
 The page explains that `run` is an argument list and not a shell line, that
 `record-patch` must be an executable on `PATH` (or a path with a `/`), and what the
 `warn` default does. The response shape of `session_start` (`context`, `deny`) is shown
@@ -544,7 +649,9 @@ once, under "Response fields", as a schema sample and not as a second example; Q
   fails (`warn`, `block`, read-only, timeouts, caps, stderr text, exit codes); Project
   hooks and trust; What you see (`/hooks`, status segments, doctor, the session file);
   Hooks in `kirsch run` (exit table of 2.3.1, X2); Security notes (S1 to S11); Known
-  limits (SIGHUP, the lost notice at quit, the blocking stderr write, K9); Example.
+  limits (SIGHUP, the lost notice at quit, the untimed start-error write in a plain
+  `kirsch run`, K9, and the untimed stderr writes of the TUI start, K9b, as a separate
+  bullet); Example.
 - `doc/README.md`: one row for `hooks.md` (Q1).
 - `doc/configuration.md`: one sentence in the `[[hooks]]` section linking
   `hooks.md`.
@@ -568,16 +675,16 @@ operator's.
 
 | ID | Question | Default taken |
 | --- | --- | --- |
-| Q1 | The Owns column of row 40 does not list `doc/README.md` or `doc/usage.md`, but `doc/hooks.md` would be unlisted in the doc index and `/hooks` undocumented in the slash-command table | Add one row to each, docs only. A doc nobody can find, and a command with no entry, are the failure "nothing ships undocumented" names. The orchestrator may strike either row. |
-| Q2 | The README out-of-scope list does not name hooks (it never did). Edit it anyway? | No edit. The Done-when clause is already true; a grep result in the report is the evidence. Not touched: the stale "Multiple wire formats" entry in that list (out of scope for hooks). |
-| Q3 | Which CHANGELOG heading? | `## [0.4.0] — unreleased`, as m8-d5 uses (6.1); `[Unreleased]` and `[0.3.0]` untouched. |
+| Q1 | (A scope extension already recorded in `plan/PROGRESS.md` as an accepted scope deviation; review 3 S2.) The Owns column of row 40 does not list `doc/README.md` or `doc/usage.md`, but `doc/hooks.md` would be unlisted in the doc index and `/hooks` undocumented in the slash-command table | Add one row to each, docs only. A doc nobody can find, and a command with no entry, are the failure "nothing ships undocumented" names. The orchestrator may strike either row. |
+| Q2 | The README out-of-scope list does not name hooks (it never did), but the *Documentation* clause says "hooks are in scope" and the README never mentions hooks. Edit it? | No edit (the restrictive default). The row 40 Done-when clause holds as written; the "hooks are in scope" clause is not met and is an **operator item**, listed in the DEBRIEF, with a one-line README addition as the option. Not touched: the stale "Multiple wire formats" entry in that list (out of scope for hooks). |
+| Q3 | Which CHANGELOG heading? | The existing `## [Unreleased]`, under `### Added` / `### Changed` / `### Security` (6.1, after review 3 W1); no `## [0.4.0]` heading; `[0.3.0]` untouched. |
 | Q4 | Does the field test check types and presence as well as names? | Yes. A retyped field is version 2 (D4); a test that ignores it lets a retype through. |
 | Q5 | Are the JSON samples in `doc/hooks.md` checked? | Yes (3.5). Readers copy them. |
 | Q6 | One example, or one per event? | Exactly one (the row says so). The response shape is a schema sample under "Response fields". |
 | Q7 | Does `doc/hooks.md` link a `kirsch run` page? | No link. `doc/usage.md` has no `kirsch run` section on this branch; the page describes the hook behaviour itself. A link is added at merge if a page lands. |
-| Q8 | Take the 5d-p suggestions (K2 to K4)? | No; defer all three to the DEBRIEF (2.3.2). Taking S-1 would be a one-line comment wrap in `internal/doctor/hooks.go`, a product file this docs deliverable does not own; I could not locate S-3 at all. If the operator wants S-1, it is a two-minute polish step, with its review. |
+| Q8 | Take the 5d-p suggestions (K2 to K4)? | No; defer all three to the DEBRIEF (2.3.2). Taking S-1 would be a one-line comment wrap in `internal/doctor/hooks.go`, a product file this docs deliverable does not own; S-3 is a test-file comment (2.3.2). If the operator wants S-1, it is a two-minute polish step, with its review. |
 | Q9 | The `PROGRESS.md` line 45 wording for K5 to K8 | As in 2.3.3, from the code and design; to be confirmed against the review text. |
-| Q10 | What write does K9 mean? | The stderr writes of the TUI start and exit (2.3.4). To be confirmed. |
+| Q10 | What write does K9 mean? | The start-error write in a plain `kirsch run`, `run_driver.go:409-416` (2.3.4, after review 3 C1). The TUI start's stderr writes are a separate limit, K9b, listed on their own. |
 | Q11 | Add `doc/wiki/Hooks.md` and wire it into the doc-example test? | Yes. It is under `doc/wiki/`, which the Owns column names. |
 | Q12 | Does the field test read `rawSessionStart` (unexported)? | Yes, in-package. The alternative, exporting a tagged type for the test, would change a public surface. |
 | Q13 | `kirsch-plan.md` amendment 122 part 7 lists the places m85-d1 to d9 amend but does not name docs, and its part 8 says "H1 to H45" where H46 exists. Edit? | No. The file is not in the Owns column and neither point affects the docs. Recorded for the DEBRIEF. |
@@ -599,7 +706,7 @@ proofs of 3.7 pasted, then `npm run check`.
 and the cross-links.**
 Files: `doc/hooks.md` (When a hook fails, Project hooks and trust, What you see, Hooks
 in `kirsch run` with the K1 exit table and X2, Security notes S1 to S11, Known limits
-with K9), `SECURITY.md` (section 5), `doc/configuration.md` (one sentence),
+with K9), `SECURITY.md` (section 5), `doc/configuration.md` (one sentence, and line 925 per C1b),
 `doc/usage.md` (the `/hooks` row). Gate: the field tests still pass (the page grows
 around the tables), greps for R3 and the S-clauses, `npm run check`.
 
@@ -620,13 +727,40 @@ carry K2 to K4, Q13, and any warning the three reviews leave.
 
 - The brief quotes the review items (5d-p, 7-p, 5b-p) but the reviews are not on this
   branch. K2 to K4 and K6 to K10 rest on my reading of the code at the places named;
-  S-3 is not located (2.3.2).
+  S-3 is located in a test file (2.3.2).
 - A new `toml` block anywhere in `doc/hooks.md` or the wiki page without a layer
   comment fails `TestDocExamples_LoadWithoutWarnings` by design; the builder uses
   `sh`, `json` and `text` fences for everything else.
-- The merge with m8-d5 conflicts in `CHANGELOG.md` whichever heading is used (6.1). The
-  reconcile is mechanical but is the operator's or the integration branch's to do.
+- The merge with m8-d5 can conflict in `CHANGELOG.md`, as both add bullets under
+  `[Unreleased]` → `### Added` (6.1). The reconcile is mechanical (one heading, both
+  sets of bullets) but is the operator's or the integration branch's to do.
 - `doc/hooks.md` states exit codes and bounds (66 s, 2 s, 1 s, 16 KiB, 1 MiB, 64
   entries) that live in Go constants; only the field names are test-checked. Each such
   number is checked by the reviewer against its constant, and the builder lists the
   constant next to the number in the step report.
+
+## 12. Revision 2026-12-30 (review 3)
+
+Fix round 1 of 2, answering the `code-reviewer` review of commit 78969b8. Line numbers
+are those of this file after the revision.
+
+- C1 (K9 on the wrong path): 2.3.4 (lines 221-255) rewritten with the `kirsch run`
+  write at `run_driver.go:409-416` as K9 and the TUI start as a separate K9b; table rows
+  K9 and K9b (117-118); SEC5 clause (507-511); section 8 Known limits (about 646-649);
+  Q10 (687).
+- C2 (response field rule): the response table's own presence and type rule, its
+  function and its controls, at 320-345; the payload rule is limited to payload tables
+  in 3.3 (about 296-301).
+- W1 (second unreleased section): 6.1 (523-540), R6 row (56), Q3 (680), risks.
+- W2 (K4 location): 2.3.2 (184-188) and the K4 row (112).
+- W3 (K1 exactly): 2.3.1 (128-145) and the `:529` amendment text.
+- W4 (key presence): 3.5 (369-377).
+- W5 (`# needs trust`): 4.1 (436-453) and the test in 4.3.
+- W6 (debug log): section 5 SEC4 (504-508) and the X5 row.
+- W7 (`doc/configuration.md:925`): row C1b (84) and step 4b.
+- W8 (Threat model section): SEC6 (514-520).
+- W9 (v0.3.0 behaviour): 6.3 (576-582) and the quoted line.
+- W10 (README): R5 (55), RM1, Q2 (679).
+- S1 (K3): 2.3.2, the S-2 bullet (178-182). S2 (Q1): Q1 row (678). S3 (log holds
+  diffs): section 7 (632-635). S4 (project block is a snippet): 4.1 (436-440). S5 (word
+  boundaries): 3.6.
