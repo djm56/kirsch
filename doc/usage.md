@@ -152,7 +152,7 @@ git's option parser and was not run against an old git here.
 
 **Trust.** A worktree is a new root with its own trust, so it does not inherit the
 main checkout's. Until you run `kirsch trust --workspace .kirsch/worktrees/<name>`,
-its project allow entries, commands and agent profiles are left out and the start
+its project allow entries, hooks, commands and agent profiles are left out and the start
 notice says how many. See
 [Allow entries and project trust](configuration.md#allow-entries-and-project-trust).
 

@@ -220,6 +220,33 @@ func groupAlive(t *testing.T, pgid int) bool {
 	return false
 }
 
+// groupRows returns the process table rows (pid, pgid, stat, command) of every
+// process in process group pgid, one per line, for a failure message: it tells a
+// survivor that is still running (a sleep in state S), one that is exiting, and a
+// reused pid of another command apart. It reads only; no signal is sent. Zombies
+// are included, since the reader wants the whole picture. When ps fails or the
+// group has no rows, it says so instead.
+func groupRows(pgid int) string {
+	out, err := exec.Command("ps", "-A", "-o", "pid=,pgid=,stat=,command=").Output() // #nosec G204 -- fixed arguments
+	if err != nil {
+		return fmt.Sprintf("(ps failed: %v)", err)
+	}
+	var rows []string
+	for _, line := range strings.Split(string(out), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 3 {
+			continue
+		}
+		if n, err := strconv.Atoi(f[1]); err == nil && n == pgid {
+			rows = append(rows, strings.TrimSpace(line))
+		}
+	}
+	if len(rows) == 0 {
+		return "(no ps rows for the group)"
+	}
+	return strings.Join(rows, "\n")
+}
+
 // sleeperHook is the hook script of the signal tests: it saves its payload, records
 // its pid (the pid of its process group's leader, since the runner starts it in a
 // group of its own), starts a background child that would create `marker` 1 s later,
@@ -278,7 +305,7 @@ func TestSessionEndSignalKillsHookGroup(t *testing.T) {
 				t.Errorf("exit status = %d, want %d\nstderr:\n%s", got, tc.code, r.err.String())
 			}
 			if groupAlive(t, pgid) {
-				t.Error("the hook's process group was still running when the program had exited")
+				t.Errorf("the hook's process group was still running when the program had exited; ps rows (pid pgid stat command):\n%s", groupRows(pgid))
 			}
 			time.Sleep(1500 * time.Millisecond)
 			if _, err := os.Stat(filepath.Join(r.dir, "marker")); err == nil {
@@ -349,7 +376,7 @@ func TestSessionStartSignalKillsHookGroup(t *testing.T) {
 				t.Errorf("exit status = %d, want %d\nstderr:\n%s", got, tc.code, r.err.String())
 			}
 			if groupAlive(t, pgid) {
-				t.Error("the hook's process group was still running when the program had exited")
+				t.Errorf("the hook's process group was still running when the program had exited; ps rows (pid pgid stat command):\n%s", groupRows(pgid))
 			}
 			time.Sleep(1500 * time.Millisecond)
 			if _, err := os.Stat(filepath.Join(r.dir, "marker")); err == nil {

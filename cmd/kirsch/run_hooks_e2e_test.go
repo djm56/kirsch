@@ -1251,7 +1251,7 @@ func TestRunRootCancelDuringSessionStartIsAPlainErrorRealApp(t *testing.T) {
 						}
 					}
 					if !dead {
-						t.Errorf("the hook's process group %d is alive after the run", pgid)
+						t.Errorf("the hook's process group %d is alive after the run; ps rows (pid pgid stat command):\n%s", pgid, groupRows(pgid))
 					}
 				}
 			})

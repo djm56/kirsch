@@ -1189,7 +1189,7 @@ Kirsch writes neither file. Do not ignore `.kirsch` as a whole: the project's
 
 **Project trust.** A worktree is a new workspace root, and trust is recorded for
 one root. A worktree does not inherit the main checkout's trust, even when its
-files are the same. Its project `policy.allow` entries, commands and agent
+files are the same. Its project `policy.allow` entries, hooks, commands and agent
 profiles are left out, and the not-trusted notice appears at start, until you
 trust that root:
 

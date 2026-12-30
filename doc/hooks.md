@@ -524,6 +524,11 @@ Before it asks, `kirsch trust` lists each project hook on a line of its own: its
 event, `on_error`, timeout and argument list, each argument quoted. You read the exact
 command and whether a failure of it stops the session (`block`) or only warns.
 
+A worktree made with `--worktree` is a separate root with its own trust, so running
+`kirsch trust` in the main checkout does not cover it. Trust it with
+`kirsch trust --workspace .kirsch/worktrees/<name>` (`kirsch trust --worktree` is
+refused). Until then its project hooks are ignored, and the start notice counts them.
+
 Trust holds only while the project's covered files are exactly as you trusted them: the
 config, the commands and the agent profiles. A change of one byte in any of them, or a
 file added or removed, untrusts the project's hooks until you run `kirsch trust` again.
