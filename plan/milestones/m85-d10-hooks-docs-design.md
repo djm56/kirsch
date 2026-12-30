@@ -81,7 +81,7 @@ files. Section names below are the headings `doc/hooks.md` will carry.
 | S10 | a quit during `/new` exits as a quit | "Security notes" note 9 | review |
 | S11 | in `kirsch run`, `session_end` runs on SIGINT with reason `cancel`, also when the turn does not stop in time, and a second SIGINT kills it | "Hooks in `kirsch run`" and "Security notes" note 10 | review against D13 and H41 as amended by 2.3 |
 | C1 | `doc/configuration.md`: `[[hooks]]` keys and the project-file rules | already present (m85-d1, d7, d8); m85-d10 adds one sentence linking `doc/hooks.md` | `key_coverage_test.go`; `TestHooksDocExampleLoads`; both unchanged and run |
-| C1b | `doc/configuration.md` line 925 (the `hooks.on_error` row) says a failed `block` `session_end` hook gives "1 in the terminal UI and 4 in `kirsch run`". In `kirsch run` the code is narrower: 4 replaces only an exit of 0 or 1 (`withEndBlock`, `run_driver.go:508-513`), and a signal's own code wins (`run_driver.go:419-428`). Review 3 W7 | the sentence is corrected in step 4b: a failed `block` `session_end` hook changes only the exit code; in `kirsch run` it turns a 0 or 1 into 4 and a signal's code is kept. The builder reads the terminal UI's exit path in `cmd/kirsch/main.go` first and states that half from it, not from the old sentence | review; grep at build: the old phrase "1 in the terminal UI and 4 in" is gone |
+| C1b | `doc/configuration.md` line 925 (the `hooks.on_error` row) says a failed `block` `session_end` hook gives "1 in the terminal UI and 4 in `kirsch run`". In `kirsch run` the code is narrower: 4 replaces only an exit of 0 or 1 (`withEndBlock`, `run_driver.go:508-513`), and a signal's own code wins (`run_driver.go:419-428`). Review 3 W7 | the sentence is corrected in step 4b: a failed `block` `session_end` hook changes only the exit code; in `kirsch run` it turns a 0 or 1 into 4 and a signal's code is kept. The terminal UI half is stated from the code (review 3-f, S2), `endTUI` (`cmd/kirsch/main.go:706-718`) and `exitStatus` (`main.go:131-140`): a refused `/new` gives 1; a signal gives its own code (130, 143 or 129); otherwise a failed `block` `session_end` hook gives 1; and when `p.Run` itself failed, the hook failure is printed as its own line and the exit is still 1 (the error `p.Run` returned) | review; grep at build: the old phrase "1 in the terminal UI and 4 in" is gone |
 | SEC1 | `SECURITY.md`: hooks run with the user's privileges and receive diffs and command lines | Known limits, new bullet "Hooks run with your privileges and see your diffs and commands" | R3 |
 | SEC2 | the scrub is a name filter; other environment secrets still reach hooks | Known limits, new bullet "The hook environment is filtered by name" (D11 in plain words) | R3 |
 | SEC3 | the limit on the files a trusted project hook runs | Known limits, new bullet "Trust covers a project hook's text, not the file it runs" | R3 |
@@ -130,23 +130,33 @@ confirm them against the review text before step 4c.
 The rule, as the code has it (`cmd/kirsch/run_driver.go`, `endInterrupted` at line 530,
 `withEndBlock` at line 508, and the precedence switch in `drive`):
 
-> A signal, or an output failure (a write error on the event stream), sends the run
-> down `endInterrupted`. There the turn is cancelled and `WaitTurns` waits for it under
-> `WaitBound`. Only when that wait does not finish (the bound runs out, or a second
-> signal cancels `hurryCtx`; only signals cancel it, `run_driver.go:316-318`) does the
-> `CancelRoot` fallback run (`run_driver.go:533-542`); so an output failure reaches the
-> fallback only when the `WaitTurns` bound runs out, and a second signal reaches it at
-> once. After either, `EndSession` and `session_ended` follow. The exit is then fixed by
-> the precedence switch in `drive` (`run_driver.go:419-428`): a signal gives its own
-> code (130 for SIGINT, 143 for SIGTERM, 129 for SIGHUP), whatever the hooks did; with
-> no signal, an output failure gives 1. `CancelRoot` has one other call in this file, in
-> the end-bound path of the `EndSession` seam (`run_driver.go:799-802`), which runs in
-> the normal end too. When that bound runs out with no signal and no output failure, a
-> configured `block` `session_end` hook turns the run's own 0 or 1 into 4 (the seam
-> cannot tell whether it passed, so it fails closed; `withEndBlock`, lines 508-513),
-> and with no such hook the lost `session_ended` makes the close report
-> `ErrEventsDropped`, which turns 0 into 1 (lines 425-428). 2, 3, 5 and a 4 that came
-> from a denial or the read-only state are kept.
+> Two ends exist, chosen at `run_driver.go:402-406`. If a signal or an output failure
+> (a write error on the event stream) has stopped the run before that branch, it takes
+> `endInterrupted`; otherwise it takes `endNormally`. A signal or output failure that
+> arrives later, while `endNormally` runs, does not change the branch: it stays on
+> `endNormally` (its `EndSession` runs under `hurryCtx`, line 477), and only the
+> precedence switch below applies to it.
+>
+> `endInterrupted` (`run_driver.go:530-563`): the turn is cancelled and `WaitTurns`
+> waits for it under `WaitBound`. Only when that wait does not finish (the bound runs
+> out, or a second signal cancels `hurryCtx`; only signals cancel it,
+> `run_driver.go:316-318`) does the `CancelRoot` fallback run (lines 536-542); so an
+> output failure reaches the fallback only when the `WaitTurns` bound runs out, and a
+> second signal reaches it at once. `EndSession` then runs, except when the signal or
+> output failure cut a `session_start` hook short (`startCut`, lines 548-550): that
+> start has no `EndSession`, and `session_ended` still follows either way.
+>
+> The exit is fixed by the precedence switch in `drive` (`run_driver.go:419-428`) for
+> both ends: a signal gives its own code (130 for SIGINT, 143 for SIGTERM, 129 for
+> SIGHUP), whatever the hooks did; with no signal, an output failure gives 1.
+> `CancelRoot` has one other call in this file, in the end-bound path of the
+> `EndSession` seam (`run_driver.go:799-802`), which runs in the normal end too. When
+> that bound runs out with no signal and no output failure, a configured `block`
+> `session_end` hook turns the run's own 0 or 1 into 4 (the seam cannot tell whether
+> it passed, so it fails closed; `withEndBlock`, lines 508-513), and with no such hook
+> the lost `session_ended` makes the close report `ErrEventsDropped`, which turns 0
+> into 1 (lines 425-428). 2, 3, 5 and a 4 that came from a denial or the read-only
+> state are kept.
 
 Edits, each a dated amendment by addition (the file's own convention; the original
 text stays):
@@ -238,6 +248,15 @@ writes the pending start error to `c.Stderr` with `fmt.Fprintf` and no time limi
 > has run out of time, Kirsch writes it to standard error directly, and that write has
 > no time limit. If the reader of standard error has stopped reading (a pipe nobody
 > drains), the write blocks and the run does not end. Keep standard error drained.
+
+**The limit is wider than the flush-timeout case (review 3-f, S5).** Every line Kirsch
+writes to its own standard error in `kirsch run` is an untimed `fmt.Fprintf`:
+`run_driver.go:365` (the start error, when no progress line covers it), 394 (the
+barrier-timeout message), 416 (the pending start error), 431 (the close-error line) and
+699 (the "event not sent" line). `doc/hooks.md` therefore says the general thing, that
+Kirsch's own standard-error lines in `kirsch run` have no time limit and a reader that
+stops reading can hold the run, and names the flush-timeout write as one case of it,
+not as the only one.
 
 Not claimed: that `--json` avoids it. With `--json` there is no progress writer, and the
 driver's own line is written at once to `c.Stderr` (`run_driver.go:364-365`), also with
@@ -334,6 +353,10 @@ the response table is the read side, and its rule is:
 - the names still come from the `json` tags, compared in both directions as above, so a
   field added to the wire type must be documented. Documented: `context` as `string`,
   `sometimes`; `deny` as `array of strings`, `sometimes`.
+- The page's prose about the read side says (review 3-f, S3) that `context` may be
+  `null` or absent (the pointer tells them apart, `response.go:61`, and either reads as
+  no context), and that field names match without regard to case (`Context` and `DENY`
+  are read as the two fields; `response.go:84-87`), the last of a repeated name winning.
 
 The code is a second function, `responseRows(reflect.Type) []goRow`, beside
 `payloadRows`; `compareTable` is shared. The test reads `rawSessionStart`, not the
@@ -381,11 +404,14 @@ requires the first to pass and the second to fail.
 - `TestHooksDocHasOneExample`: exactly one heading `## Example`, and one fenced `sh`
   block and one fenced `toml` block under it.
 - `TestHooksDocNamesNoService`: `doc/hooks.md` and `doc/wiki/Hooks.md` contain none of
-  the words `slack`, `github`, `discord`, `jira`, `pagerduty`, `teams` (the list of
-  `TestHooksNoServiceNames`, `internal/config/hooks_test.go:689`), each matched on word
-  boundaries and without regard to case, so that an ordinary word that merely contains
-  one (a "steams", say) does not fail and a service name in any case does (review 3,
-  S5), and no string
+  the words `slack`, `github`, `discord`, `jira`, `pagerduty` and the phrase `microsoft
+  teams`, each matched on word boundaries and without regard to case, so that an
+  ordinary word that merely contains one (a "steams", say) does not fail and a service
+  name in any case does (review 3, S5). The list is that of `TestHooksNoServiceNames`
+  (`internal/config/hooks_test.go:689`) with one change (review 3-f, S4): `teams` is an
+  ordinary English word ("teams that share a repository"), so the bare word is not
+  matched and the service is matched by its two-word name. That test checks Go source,
+  where the bare word is safe; this one checks prose. The page also carries no string
   `/Users/`, `/Volumes/` or `/home/`. The repository URL form that other
   docs use is not needed by the hooks page; where the wiki page must link the repository
   it uses a relative link or no link.
@@ -448,8 +474,15 @@ block carries `# needs trust` as its second line, and the new test
 every such block: load it in the project layer, then assert that `ResolveHooks(false)`
 returns a `WarnHookNotTrusted` warning whose text names `kirsch trust` and leaves no
 applied hook, and that `ResolveHooks(true)` returns no such warning and applies the
-hook (`HookEntries` shows it as applied). The second half is the control: a block that
-is not subject to trust would fail the first half.
+hook. The second half is the control: a block that is not subject to trust would fail
+the first half.
+
+**What "applies the hook" is read from (review 3-f, W3).** `HookEntries(true)` sets
+`Taken` from its own `trusted` argument whatever `ResolveHooks` did
+(`internal/config/hooks.go:432-438`), so an assertion on `HookEntries` cannot fail when
+the gate breaks. The assertions are on `cfg.Hooks`, the list `ResolveHooks` sets
+(`hooks.go:380-381`): after `ResolveHooks(false)` it holds none of the project block's
+hooks, after `ResolveHooks(true)` it holds each of them.
 
 ### 4.2 The wiki page
 
@@ -538,7 +571,15 @@ as new subsections in that order (`Added`, `Changed`, `Security`, so `### Added`
 above the existing `### Changed`). At merge the m8-d5 `### Added` entry and these
 bullets share one subsection: the reconcile is to keep one heading and put both sets
 of bullets under it. **`[0.3.0]` and everything below it is not touched.** No
-`## [0.4.0]` heading is written; the release step (m85-d11) renames `[Unreleased]`.
+`## [0.4.0]` heading is written.
+
+**Open item: who renames `[Unreleased]` (review 3-f, W1).** An earlier line of this note
+gave the rename to m85-d11. The plan gives it to no one: the m85-d11 row
+(`plan/milestones/milestone-8.5-hooks.md:41`, "Acceptance and joint tag") and the m8-d12
+row (`plan/milestones/milestone-8.md:44`, "Acceptance and tag") say nothing about the
+CHANGELOG. The rename of `## [Unreleased]` to `## [0.4.0] — <date>` is therefore an
+open item for whichever step makes the joint `v0.4.0` tag. This deliverable does not do
+it, and the DEBRIEF lists it.
 
 ### 6.2 The M8.5 lines that are missing
 
@@ -742,25 +783,47 @@ carry K2 to K4, Q13, and any warning the three reviews leave.
 ## 12. Revision 2026-12-30 (review 3)
 
 Fix round 1 of 2, answering the `code-reviewer` review of commit 78969b8. Line numbers
-are those of this file after the revision.
+are those of this file after Revision 2 below (review 3-f, S1: the first list gave the
+numbers of an earlier state of the file, and they had drifted).
 
-- C1 (K9 on the wrong path): 2.3.4 (lines 221-255) rewritten with the `kirsch run`
+- C1 (K9 on the wrong path): 2.3.4 (lines 231-272) rewritten with the `kirsch run`
   write at `run_driver.go:409-416` as K9 and the TUI start as a separate K9b; table rows
-  K9 and K9b (117-118); SEC5 clause (507-511); section 8 Known limits (about 646-649);
-  Q10 (687).
+  K9 and K9b (118-119); SEC5 clause (540-545); section 8 Known limits (691-695);
+  Q10 (728).
 - C2 (response field rule): the response table's own presence and type rule, its
-  function and its controls, at 320-345; the payload rule is limited to payload tables
-  in 3.3 (about 296-301).
-- W1 (second unreleased section): 6.1 (523-540), R6 row (56), Q3 (680), risks.
-- W2 (K4 location): 2.3.2 (184-188) and the K4 row (112).
-- W3 (K1 exactly): 2.3.1 (128-145) and the `:529` amendment text.
-- W4 (key presence): 3.5 (369-377).
-- W5 (`# needs trust`): 4.1 (436-453) and the test in 4.3.
-- W6 (debug log): section 5 SEC4 (504-508) and the X5 row.
+  function and its controls, at 339-372; the payload rule is limited to payload tables
+  in 3.3 (312-337).
+- W1 (second unreleased section): 6.1 (556-583), R6 row (56), Q3 (721), risks.
+- W2 (K4 location): 2.3.2 (194-200) and the K4 row (113).
+- W3 (K1 exactly): 2.3.1 (128-181) and the `:529` amendment text.
+- W4 (key presence): 3.5 (384-401).
+- W5 (`# needs trust`): 4.1 (451-485) and the test in 4.3.
+- W6 (debug log): section 5 SEC4 (537-540) and the X5 row (102).
 - W7 (`doc/configuration.md:925`): row C1b (84) and step 4b.
-- W8 (Threat model section): SEC6 (514-520).
-- W9 (v0.3.0 behaviour): 6.3 (576-582) and the quoted line.
-- W10 (README): R5 (55), RM1, Q2 (679).
-- S1 (K3): 2.3.2, the S-2 bullet (178-182). S2 (Q1): Q1 row (678). S3 (log holds
-  diffs): section 7 (632-635). S4 (project block is a snippet): 4.1 (436-440). S5 (word
-  boundaries): 3.6.
+- W8 (Threat model section): SEC6 (547-552).
+- W9 (v0.3.0 behaviour): 6.3 (605-630) and the quoted line.
+- W10 (README): R5 (55), RM1 (89), Q2 (720).
+- S1 (K3): 2.3.2, the S-2 bullet (188-193). S2 (Q1): Q1 row (719). S3 (log holds
+  diffs): section 7 (673-677). S4 (project block is a snippet): 4.1 (461-466). S5 (word
+  boundaries): 3.6 (402-418).
+
+## Revision 2 (review 3-f)
+
+The review of the revision above, APPROVED with three warnings and five suggestions.
+Not a fix round. Line numbers are those of this file as committed with this revision.
+
+- W1 (who renames `[Unreleased]`): 6.1, "Open item" paragraph (576-583). The note no
+  longer gives the rename to m85-d11; it is an open item for whichever step makes the
+  joint `v0.4.0` tag, and says that neither plan row names it.
+- W2 (K1, two missed branches): 2.3.1 (128-160). `startCut` leaves out `EndSession`
+  (`run_driver.go:548-550`); a signal or output failure reaches `endInterrupted` only
+  when it comes before the branch at `run_driver.go:402-406`, and one that arrives
+  during `endNormally` stays on that path, where only the precedence switch applies.
+  The exit codes are unchanged.
+- W3 (`TestHooksPageProjectBlockNeedsTrust`, second half cannot fail): 4.1 (480-486).
+  The assertions are on `cfg.Hooks`, not on `HookEntries`.
+- S1 (section 12 line numbers): section 12 above, renumbered.
+- S2 (TUI exit for row C1b): the C1b row (84).
+- S3 (`context` null or absent; names match without case): 3.3 (356-359).
+- S4 (`teams` is an English word): 3.6 (407-418). The match is on `microsoft teams`.
+- S5 (K9 is wider than the flush timeout): 2.3.4 (252-260).
