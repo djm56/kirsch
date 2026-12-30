@@ -51,6 +51,9 @@ type headlessApp interface {
 	// approval while a file was loaded (design 8.4); zero with no file. The driver
 	// adds it to the run's denials.
 	RefusedApprovals() int
+	// WorktreeInfo is the linked worktree SetWorktree stored (m8-d5), with false
+	// when the run has none. The driver reads it for session_started.
+	WorktreeInfo() (event.WorktreeInfo, bool)
 }
 
 // The defaults of driveConfig's bounds. interruptWaitBound is Lane A's suggested
@@ -303,7 +306,7 @@ func drive(c driveConfig) driveResult {
 	// them so it opens the stream.
 	c.App.SetSessionID(c.SessionID)
 	c.App.SetVersion(c.Version)
-	c.sendEvent(event.SessionStarted{SessionID: c.SessionID, Endpoint: c.Endpoint, Model: c.Model, Version: c.Version, Shadow: c.Shadow})
+	c.sendEvent(event.SessionStarted{SessionID: c.SessionID, Endpoint: c.Endpoint, Model: c.Model, Version: c.Version, Shadow: c.Shadow, Worktree: sessionWorktree(c.App)})
 	startErr := c.startSession()
 	if startErr != nil {
 		_, _ = fmt.Fprintf(c.Stderr, "kirsch run: %v\n", startErr)

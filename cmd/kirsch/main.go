@@ -165,6 +165,9 @@ Flags:
   --model <name>      use this endpoint (or endpoint/model) as main for this run
   --agent <name>      use this agent profile for this run; "none" means no profile
   --offline           call only endpoints on this machine (loopback); refuse the rest
+  --worktree <name>   work in the git worktree .kirsch/worktrees/<name>, made when it does not exist
+                      ("auto" makes one with a generated name); with resume, it must exist
+                      (kirsch and kirsch resume only)
   --json              print the models list as JSON (kirsch models only)
   --yes               trust without asking (kirsch trust only)
   --version           print the version and exit
@@ -225,6 +228,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 	flagJSON := fs.Bool("json", false, "print the models list as JSON (kirsch models only)")
 	flagYes := fs.Bool("yes", false, "trust without asking (kirsch trust only)")
 	flagOffline := fs.Bool("offline", false, "call only endpoints on this machine (loopback); refuse the rest")
+	var flagWorktree worktreeFlag
+	fs.Var(&flagWorktree, "worktree", "work in .kirsch/worktrees/<name> (kirsch and kirsch resume only)")
 
 	// The flag set writes into buf; where buf goes depends on the outcome below.
 	var buf strings.Builder
@@ -245,6 +250,9 @@ func run(args []string, stdout, stderr io.Writer) error {
 	}
 	if *flagYes && subcommand != "trust" {
 		return errors.New("--yes is only valid with `kirsch trust`")
+	}
+	if err := checkTUIWorktreeFlag(subcommand, flagWorktree); err != nil {
+		return err
 	}
 	if *flagVersion {
 		_, err := fmt.Fprintf(stdout, "kirsch %s\n", ver)
@@ -298,6 +306,13 @@ func run(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	// --worktree (m8-d5, worktree.go): a start makes or reuses the worktree, a resume
+	// only reuses it, and the worktree is the root from here on.
+	wt, err := startTUIWorktree(ws, flagWorktree, subcommand)
+	if err != nil {
+		return err
+	}
+	ws = wt.rootOr(ws)
 
 	// Every environment read happens here, in main, and is passed inward. The
 	// config and telemetry packages never consult the environment themselves,
@@ -387,6 +402,11 @@ func run(args []string, stdout, stderr io.Writer) error {
 	a.SetCatalog(catalog)
 	a.SetGetenv(os.Getenv)
 	defer a.Close()
+	// The worktree record goes in before the lock and the session start
+	// (startupPostAttach).
+	if err := wt.attach(a); err != nil {
+		return err
+	}
 	if modelSet {
 		// Before tui.New reads ActiveModelInfo, so the status bar starts on it.
 		if err := a.SetStartupMainEndpoint(modelEndpoint); err != nil {
@@ -467,6 +487,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 	if err := startupPostAttach(a, p, ver, initSession); err != nil {
 		return err
 	}
+	wt.announce(a)
 	announcePolicyNotices(a, log, policyNotices)
 	announceCommandWarnings(a, log, commandWarnings)
 	announceAgentWarnings(a, log, agentWarnings)

@@ -131,6 +131,8 @@ func existingAncestor(path string) (string, error) {
 // An error statting the workspace, finding the ancestor, or statting a folder
 // on the way is returned with false; both callers then trust nothing.
 func dataRootInsideWorkspace(dataRoot, canonicalRoot string) (bool, error) {
+	// #nosec G703 -- a read-only Stat that decides a refusal; since m8-d5 the root can
+	// be a linked worktree whose path git printed, and nothing is opened or written.
 	ws, err := os.Stat(canonicalRoot)
 	if err != nil {
 		return false, err
@@ -140,6 +142,8 @@ func dataRootInsideWorkspace(dataRoot, canonicalRoot string) (bool, error) {
 		return false, err
 	}
 	for {
+		// #nosec G703 -- a read-only Stat of a folder on the way up from the data root,
+		// compared by identity; nothing is opened or written.
 		fi, err := os.Stat(dir)
 		if err != nil {
 			return false, err
