@@ -256,7 +256,7 @@ code and the proof.
 
 The notice already exists (the host's warning line for the failed hook, sent as a
 `notice` while `EndSession` runs, before `session_ended`). Adding a second line would
-repeat it (the seam comment at run_driver.go:564-566 says so). So the design adds no
+repeat it (the comment in `headlessEndSession` in run_driver.go says so). So the design adds no
 new line. It adds the exit.
 
 The rule is H4's (spec line 629: exit 4 applies "also for read-only denials and a
@@ -269,8 +269,8 @@ no special case for `session_end`.
   `func(ctx, reason) (blocked bool)`. `endSessionApp` gains
   `EndBlockFailure() *app.EndBlockError` and `HasBlockSessionEndHook() bool`.
 - **What `blocked` means, and when it is read.** The host keeps a `block` failure of
-  `session_end` even when a signal cut the hook: hooks.go:2476-2482 sets `endBlock`
-  from `firstBlock` of every failure, and the comment at :2477-2479 says "A failure cut
+  `session_end` even when a signal cut the hook: `App.EndSession` in hooks.go sets
+  `endBlock` from `firstBlock` of every failure, and its comment says "A failure cut
   short by a signal is kept too: the caller gives the signal's status precedence."
   So a cut `block` hook already counts, where `EndSession` returned, and the driver
   does the same: fail closed, as D3a does for `/new`. 130 still wins on a signal.
@@ -287,26 +287,28 @@ no special case for `session_end`.
     signal is not expected (`EndBound` covers every step); 4 is the fail-closed answer
     for a run that could not show its `block` hook passed.
 - `endNormally` and `endInterrupted` read the result. The reason was already chosen
-  before the call (run_driver.go:393-397, :438-442), so a block failure cannot change
-  it.
+  before the call (in `endNormally` and `endInterrupted`), so a block failure cannot
+  change it.
 - The code after the call: a pure helper `withEndBlock(code int, blocked bool) int`
   returns 4 when `blocked` and `code` is `exitDone` or `exitFailure`; every other code
   is unchanged (2, 3, 5, 130, 129 and 143 win over 4). It runs before `session_ended`
-  is built, so `status` is `denied`, and again where `endNormally` recomputes `final`
-  (run_driver.go:412). `drive`'s own switch (run_driver.go:353-361) is not touched, so
-  a signal and an output failure still come after it, as they do for a denial today.
-- On SIGINT, `drive`'s switch (run_driver.go:353-355) makes the code 130 whatever the
-  hook did, and `session_ended.status` is `interrupted` with it: when the signal came
-  before the end began (the interrupted path), and, since polish 4b-p (review 5b W2),
-  when it came during a normal-path `session_end` hook, because `endNormally` reads the
-  first signal's code just before it builds the line and gives `interrupted` for a
-  nonzero one. The line never says `denied` or `done` over an exit of 130. The host
-  sends no warning for a hook a signal cut (`EndSession`: "a hook a quit cut off warns
-  nothing"), so such a run has the hook's `activity` pair and no `notice`. That departs
-  from D13 and step D amends it (section 3).
+  is built, so `status` is `denied`, and again where `endNormally` recomputes `final`.
+  The precedence switch in `drive` is not touched, so a signal and an output failure
+  still come after it, as they do for a denial today.
+- On SIGINT, `drive`'s precedence switch makes the code 130 whatever the hook did.
+  `session_ended.status` is `interrupted` when the signal came before the line was
+  queued: before the end began (the interrupted path), and, since polish 4b-p (review
+  5b W2), during a normal-path `session_end` hook, because `endNormally` reads the first
+  signal's code just before it builds the line and gives `interrupted` for a nonzero
+  one. A signal that arrives during the drain after `session_ended` is queued still
+  leaves the status the run chose, `done` or `denied`, with exit 130 (review 5b-p
+  W-B). The exit code is the authoritative result. The host sends no warning for a
+  hook a signal cut (`EndSession`: "a hook a quit cut off warns nothing"), so such a
+  run has the hook's `activity` pair and no `notice`. That departs from D13 and step D
+  amends it (section 3).
 - An output failure still gives 1 over a `session_end` block (S-a), through the same
-  switch (run_driver.go:356-357): the output failure case comes before the run's own
-  result, and 4 is only ever part of the run's own result.
+  switch: the output failure case comes before the run's own result, and 4 is only
+  ever part of the run's own result.
 - No `read_only` line for `session_end` (D13, H31): the host does not send one
   (`TestBlockSessionEndSetsNoReadOnly`); a test asserts there is none in run.
 
@@ -352,6 +354,14 @@ holds as read above: on the fallback the hook still runs with `cancel`, the stre
 no `session_ended` and the close error is `app.ErrEventsDropped`. The real App cannot be
 made to outlast `WaitBound` with a held model request (a cancelled request ends at
 once), so that test replaces only `WaitTurns` with a wait that ends on its context.
+Two departures from the wording of 4.3. In `TestHeadlessSecondSigintKillsEndHook` the
+control is not "no second signal": it waits for the marker to appear and then sends the
+second SIGINT, which ends the run, and checks the marker is there (4.3 says "wait past
+the marker delay with no second signal"). The child's marker is also due 4 s after the
+hook starts, not the 1 s of the TUI twin, so a slow poll in the early-kill case cannot
+let the child win the race. And `TestHeadlessDriverWaitsForEndSession` uses "Close not
+yet called" as its stand-in for `session.ErrClosed`, since the spy App has no store to
+refuse a late record.
 
 ## 3. Carried items (step D, each with its file)
 
@@ -384,7 +394,7 @@ amends (review 5b W2 and W3; none is a code change in the host):
 - **A `block` `session_end` hook a signal cut writes no `notice` line.** D13 line 511
   (the SIGINT case) and line 520 (a failed `block` `session_end` hook "writes one
   `notice` line naming the hook and the reason") both promise one. The host warns
-  nothing for a hook a quit cut off (hooks.go:2476, `EndSession`), so the stream has
+  nothing for a hook a quit cut off (`App.EndSession` in hooks.go), so the stream has
   the hook's `activity` pair, `session_ended`, and exit 130, and no line naming the
   hook. The spec is what changes, not the host: a hook the user's own signal killed is
   not news to the user.
@@ -393,10 +403,16 @@ amends (review 5b W2 and W3; none is a code change in the host):
   failure, so the run exits 4 (over 0 and 1) and no line names the hook, since none
   was sent. D13 line 520 says the notice names the hook and the reason; on this path
   there is no reason to name. Not expected in practice (`EndBound` covers every step).
-- **`session_ended.status` is `interrupted` on a signal during the normal end.** D13
-  lines 511 and 514 give 130 and are silent on the line's status; the amendment says it
-  is `interrupted`, so the line and the exit agree (the fix of review 5b W2). Accepted ADR bodies
-and the CHANGELOG `[0.3.0]` section stay unchanged. No master-checklist tick.
+- **`session_ended.status` is `interrupted` when a signal comes before the line is
+  queued.** D13 lines 511 and 514 give 130 and are silent on the line's status; the
+  amendment says it is `interrupted` when the signal arrives before `session_ended` is
+  queued, which includes a signal during a normal-path `session_end` hook (the fix of
+  review 5b W2). A signal during the drain after the line is queued still leaves
+  `done` or `denied` with exit 130, and the exit code is the authoritative result
+  (review 5b-p W-B).
+
+Accepted ADR bodies and the CHANGELOG `[0.3.0]` section stay unchanged. No
+master-checklist tick.
 
 ## 4. Tests
 
@@ -476,7 +492,11 @@ now has two causes; it is edited only if it pins the wording of the 4 line.
 
 ### 4.3 Step C (SIGINT, binary and App level)
 
-These are the spec's own names (row 603). The binary is `builtKirsch(t)`
+The first five are the spec's own names (row 603; its sixth name,
+`TestHeadlessSigintSequenceOnSubmitGoroutine`, is mapped by 1.2 to
+`TestDriveInterruptRunsOnSubmitGoroutineAfterSubmit`). The last,
+`TestHeadlessSigintKillsSessionStartHook`, is this note's own and is not in row 603.
+The binary is `builtKirsch(t)`
 (hook_signal_test.go:57); `kirsch run` runs with `--json`, its own session
 (`Setsid`), against a fake model that keeps its first answer open until the test
 releases it.

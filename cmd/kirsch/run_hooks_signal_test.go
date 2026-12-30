@@ -206,6 +206,9 @@ func TestHeadlessSigintRunsSessionEnd(t *testing.T) {
 			}
 
 			ls := parseLines(t, r.out.String())
+			if len(ls) == 0 {
+				t.Fatalf("stdout holds no event line\nstderr:\n%s", r.err.String())
+			}
 			last := len(ls) - 1
 			if ls[last].Type != "session_ended" || ls[last].Data["status"] != tc.stat {
 				t.Errorf("last line = %+v, want session_ended %s", ls[last], tc.stat)
@@ -213,13 +216,26 @@ func TestHeadlessSigintRunsSessionEnd(t *testing.T) {
 			if n := countLines(ls, "session_ended"); n != 1 {
 				t.Errorf("%d session_ended lines, want 1", n)
 			}
-			if a, n := countLines(ls, "activity"), countLines(ls, "notice"); a != 2 || n != 1 {
-				t.Errorf("activity lines %d, notice lines %d; want the pair and the one notice\n%s", a, n, r.out.String())
+			if notices, acts := countLines(ls, "notice"), countLines(ls, "activity"); notices != 1 || acts != 2 {
+				t.Errorf("notice lines %d, activity lines %d; want the one notice and the pair\n%s", notices, acts, r.out.String())
 			}
+			// The hook's lines come before session_ended, wherever it sits in the stream.
+			ended := slices.IndexFunc(ls, func(l runLine) bool { return l.Type == "session_ended" })
+			var active, inactive int
 			for i, l := range ls {
-				if (l.Type == "activity" || l.Type == "notice") && i > last {
+				if (l.Type == "activity" || l.Type == "notice") && ended >= 0 && i > ended {
 					t.Errorf("a %s line comes after session_ended", l.Type)
 				}
+				if l.Type == "activity" {
+					if l.Data["active"] == true {
+						active++
+					} else {
+						inactive++
+					}
+				}
+			}
+			if active != 1 || inactive != 1 {
+				t.Errorf("activity lines: %d active and %d inactive, want one of each\n%s", active, inactive, r.out.String())
 			}
 			ran := false
 			for _, l := range sessionLines(t, storage, "hook_ran") {
@@ -234,15 +250,41 @@ func TestHeadlessSigintRunsSessionEnd(t *testing.T) {
 	}
 }
 
+// endHookMarkerDelay is how long the child of lateMarkerHook waits before it writes
+// its marker. It is far longer than the 1 s of the TUI's sleeperHook, so the early
+// kill of TestHeadlessSecondSigintKillsEndHook has seconds, not milliseconds, between
+// the hook's start and the marker: the test polls for the file (20 ms), reads the pid,
+// forks ps for groupAlive and sends the signal inside that window, and each of those
+// can be slow under load. It must equal the sleep in lateMarkerHook.
+const endHookMarkerDelay = 4 * time.Second
+
+// lateMarkerHook is sleeperHook with a marker delay of endHookMarkerDelay.
+const lateMarkerHook = `#!/bin/sh
+cat > "$1/payload.json"
+echo $$ > "$1/pid"
+( sleep 4; : > "$1/marker" ) &
+echo started > "$1/started"
+sleep 30
+`
+
 // TestHeadlessSecondSigintKillsEndHook (design 4.3; the binary, the real App): the
 // session_end hook sleeps 30 s and starts a background child that would create a
-// marker 1 s after the hook started. A first SIGINT ends the turn and starts the
-// hook; a second SIGINT, sent as soon as the hook has started, kills the hook's
-// process group. The binary exits 130 within 10 s (EndBound plus HookKillGrace is
-// the mechanism's own limit, which the hook's 30 s would exceed), the group is gone
+// marker endHookMarkerDelay (4 s) after the hook started. A first SIGINT ends the
+// turn and starts the hook; a second SIGINT, sent as soon as the hook has started,
+// kills the hook's process group. The binary exits 130 within 10 s, the group is gone
 // when it has exited, and the marker never appears. The control is the same run
 // where the second signal waits until the marker has appeared (the child is alive
 // and writes it), then ends the run: the marker is there.
+//
+// What the bound shows. App.EndBound() is endGrace + cutGrace (1 s) + endHookBound,
+// and the hook's timeout (hookCfg gives 60 s) makes that well over 60 s, so the
+// hook's 30 s sleep does not exceed it, and EndBound does not decide this test. The
+// mechanism is the second signal: the driver then waits at most HookKillGrace (1 s)
+// for the killed hook's run to return, and the runner kills the group and waits its
+// WaitDelay (500 ms) for the pipes. So the binary exits about 1.5 s after the second
+// signal. The 10 s bound is stricter than the spec's EndBound plus HookKillGrace on
+// purpose: a second signal that did nothing would leave the hook's 30 s sleep to run
+// out first and fail the bound, and the spec's bound would hide that.
 func TestHeadlessSecondSigintKillsEndHook(t *testing.T) {
 	bin := builtKirsch(t)
 	for _, tc := range []struct {
@@ -255,7 +297,7 @@ func TestHeadlessSecondSigintKillsEndHook(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir, storage := hookDir(t), t.TempDir()
-			end := writeHookScript(t, dir, "end.sh", sleeperHook)
+			end := writeHookScript(t, dir, "end.sh", lateMarkerHook)
 			e, g := newGatedE2E(t, storageConfig(storage)+hookCfg("closer", "session_end", end, dir, "warn"))
 			r := startKirschRun(t, bin, e)
 			g.waitRequest(t)
@@ -263,6 +305,7 @@ func TestHeadlessSecondSigintKillsEndHook(t *testing.T) {
 				t.Fatal(err)
 			}
 			r.waitFile(t, filepath.Join(dir, "started"))
+			startedAt := time.Now() // after the hook's own start, so the marker is due no earlier than this plus the delay
 			pgid := readPgid(t, dir)
 			if !groupAlive(t, pgid) {
 				t.Fatal("control: the hook's process group is not running before the second signal")
@@ -282,7 +325,10 @@ func TestHeadlessSecondSigintKillsEndHook(t *testing.T) {
 			if !groupDeadSoon(t, pgid) {
 				t.Errorf("the hook's process group %d is alive after the binary exited", pgid)
 			}
-			time.Sleep(1500 * time.Millisecond) // the child would have written it 1 s after the hook started
+			// Let the child's due time pass, so a missing marker means it was killed.
+			if rest := endHookMarkerDelay + 500*time.Millisecond - time.Since(startedAt); rest > 0 {
+				time.Sleep(rest)
+			}
 			if got := exists(filepath.Join(dir, "marker")); got != tc.wantMarker {
 				t.Errorf("marker present = %v, want %v", got, tc.wantMarker)
 			}
@@ -420,7 +466,15 @@ func TestHeadlessSigintFallbackStillRunsSessionEnd(t *testing.T) {
 				if !errors.Is(closeErr, app.ErrEventsDropped) {
 					t.Errorf("close error = %v, want one that is app.ErrEventsDropped", closeErr)
 				}
+				// The driver queued the line (the root cancel discarded it afterwards), so
+				// the loss is the outbox's and not a refusal the driver reports.
+				if strings.Contains(stderr.String(), "event.SessionEnded not sent") {
+					t.Errorf("the driver reports that session_ended was not sent, so the loss is not the outbox's:\n%s", stderr.String())
+				}
 			} else {
+				if len(ls) == 0 {
+					t.Fatalf("stdout holds no event line\nstderr:\n%s", stderr.String())
+				}
 				if last := ls[len(ls)-1]; last.Type != "session_ended" || last.Data["status"] != "interrupted" {
 					t.Errorf("last line = %+v, want session_ended interrupted\n%s", last, out.String())
 				}
@@ -462,9 +516,14 @@ func TestHeadlessDriverWaitsForEndSession(t *testing.T) {
 				}
 				return nil // CancelTurn ended it in the bound
 			}
+			// The gate is closed once whoever gets there first, and at the latest by the
+			// cleanup, so a failed check cannot leave the runner goroutine blocked.
 			gate := make(chan struct{})
+			var gateOnce sync.Once
+			openGate := func() { gateOnce.Do(func() { close(gate) }) }
+			t.Cleanup(openGate)
 			if !tc.hold {
-				close(gate)
+				openGate()
 			}
 			entered, ctxDone := make(chan struct{}), make(chan struct{})
 			closedAtReturn := make(chan bool, 1)
@@ -506,7 +565,7 @@ func TestHeadlessDriverWaitsForEndSession(t *testing.T) {
 						t.Fatalf("%s was called while the EndSession runner still held its return; calls %v", c, h.spy.Calls())
 					}
 				}
-				close(gate)
+				openGate()
 			}
 			var res driveResult
 			select {
@@ -528,6 +587,14 @@ func TestHeadlessDriverWaitsForEndSession(t *testing.T) {
 			}
 			if n := countOf(calls, "Close"); n != 1 {
 				t.Errorf("Close called %d times, want 1", n)
+			}
+			// The gate opened inside the seam's grace, so the seam returned on the
+			// runner's return and never went on to cancel the root or wait for the runs.
+			f.mu.Lock()
+			fakeCalls := slices.Clone(f.calls)
+			f.mu.Unlock()
+			if !slices.Equal(fakeCalls, []string{"EndSession:cancel"}) {
+				t.Errorf("the EndSession fake's calls = %v, want only EndSession:cancel", fakeCalls)
 			}
 		})
 	}
