@@ -405,6 +405,67 @@ func TestRunGitWithStreamsAndScrubsEnv(t *testing.T) {
 	}
 }
 
+// TestRunGitWithEnv (m8-d9 test 27): entry point RunGitWith. With GitOptions.Env
+// set, the child sees exactly that environment: a GIT_ variable gitEnv would
+// keep or drop is there because the caller put it there, and no variable of the
+// parent process leaks in. IndexFile is still appended, and the caller's slice is
+// not changed. With Env nil, gitEnv() applies as before (the control): it keeps
+// the parent's other variables and a GIT_ variable like GIT_CONFIG_COUNT, and
+// removes GIT_DIR.
+func TestRunGitWithEnv(t *testing.T) {
+	// The stub prints only the variables the test looks at, so a failure message
+	// never holds the rest of the developer's environment.
+	stubGit(t, "env | grep -e '^GIT_' -e '^KIRSCH_PARENT_ONLY='\n")
+	t.Setenv("GIT_DIR", "/nonexistent/dir")
+	t.Setenv("GIT_CONFIG_COUNT", "7")
+	t.Setenv("KIRSCH_PARENT_ONLY", "1")
+
+	lines := func(out string) map[string]bool {
+		set := make(map[string]bool)
+		for _, l := range strings.Split(out, "\n") {
+			set[l] = true
+		}
+		return set
+	}
+
+	// Control: Env nil keeps today's behaviour.
+	out, err := RunGitWith(context.Background(), "/work", GitOptions{}, "status")
+	if err != nil {
+		t.Fatalf("RunGitWith with nil Env: %v", err)
+	}
+	got := lines(out)
+	if !got["KIRSCH_PARENT_ONLY=1"] || !got["GIT_CONFIG_COUNT=7"] {
+		t.Errorf("nil Env: gitEnv dropped a variable it keeps: %q", out)
+	}
+	if got["GIT_DIR=/nonexistent/dir"] {
+		t.Errorf("nil Env: GIT_DIR reached git: %q", out)
+	}
+
+	// Env set: exactly that environment.
+	env := []string{
+		"PATH=" + os.Getenv("PATH"),
+		"GIT_CONFIG_COUNT=1",
+		"GIT_DIR=/caller/dir",
+	}
+	idx := filepath.Join(t.TempDir(), "index")
+	out, err = RunGitWith(context.Background(), "/work", GitOptions{Env: env, IndexFile: idx}, "status")
+	if err != nil {
+		t.Fatalf("RunGitWith with Env: %v", err)
+	}
+	got = lines(out)
+	for _, want := range []string{"GIT_CONFIG_COUNT=1", "GIT_DIR=/caller/dir", "GIT_INDEX_FILE=" + idx} {
+		if !got[want] {
+			t.Errorf("Env set: %q missing from the child's environment: %q", want, out)
+		}
+	}
+	if got["KIRSCH_PARENT_ONLY=1"] || got["GIT_CONFIG_COUNT=7"] {
+		t.Errorf("Env set: a variable of the parent process leaked in: %q", out)
+	}
+	if len(env) != 3 {
+		t.Errorf("RunGitWith changed the caller's Env slice: %q", env)
+	}
+}
+
 // TestRunGitWithCancelsGracefully: entry point RunGitWith. When the context is
 // done git gets SIGINT, not SIGKILL: a stub that traps SIGINT, records it and
 // exits 0 is not killed. A stub that ignores SIGINT is killed, but only after

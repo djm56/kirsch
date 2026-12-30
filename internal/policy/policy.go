@@ -20,6 +20,7 @@ var (
 	ErrBareWildcard         = errors.New("bare wildcard '*' cannot be granted")
 	ErrShellGrantForbidden  = errors.New("shells cannot be granted")
 	ErrPatchGrantForbidden  = errors.New("patches can never be approved for session")
+	ErrCommitGrantForbidden = errors.New("commits can never be approved for session")
 	ErrOperationUnspecified = errors.New("operation type cannot be unspecified")
 	ErrCompoundGrant        = errors.New("commands with several segments or unmatchable parts cannot be granted")
 )
@@ -31,6 +32,9 @@ const (
 	OperationUnspecified Operation = iota // zero value, used as default — must refuse
 	OperationCommand
 	OperationPatch
+	// OperationCommit is a git commit made by the git_commit tool. It is never
+	// auto-approved and never granted for a session.
+	OperationCommit
 )
 
 // Decision is a policy outcome: allow once, allow for this session, ask the user, or deny.
@@ -282,6 +286,8 @@ func (p *Policy) CanApproveForSession(op Operation) bool {
 		return p.allowSessionScopedGrants
 	case OperationPatch:
 		return false // patches can never be approved for session
+	case OperationCommit:
+		return false // every commit asks
 	case OperationUnspecified:
 		return false // zero value must refuse
 	default:
@@ -302,6 +308,11 @@ func (p *Policy) validateGrant(op Operation, argv []string) error {
 	// Refuse patches at the enforcement point (ground rule 3)
 	if op == OperationPatch {
 		return ErrPatchGrantForbidden
+	}
+
+	// Refuse commits by name, as patches are refused: never by falling through.
+	if op == OperationCommit {
+		return ErrCommitGrantForbidden
 	}
 
 	// Only commands may be granted

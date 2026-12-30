@@ -323,7 +323,9 @@ func TestLoopUnderAFileIsRecordedAsPolicyFile(t *testing.T) {
 
 // TestEveryOperationHasAnAnswer (10.2): every Operation value from 0 to 255 other
 // than command and patch is denied by the file, with the policy-file source,
-// including OperationUnspecified, whose kind string reads "patch".
+// including OperationUnspecified, whose kind string reads "patch", and
+// OperationCommit, which the approval file cannot approve until m8-d9 step 4b
+// adds its answer.
 func TestEveryOperationHasAnAnswer(t *testing.T) {
 	e := newFileEnv(t, nil)
 	setAllowFile(t, e.App, allowAll)

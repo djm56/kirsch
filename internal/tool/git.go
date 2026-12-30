@@ -506,11 +506,16 @@ type GitOptions struct {
 	// WaitDelay is how long git may run on after the interrupt before it is
 	// killed. Zero means DefaultGitWaitDelay. Tests shorten it.
 	WaitDelay time.Duration
+	// Env, when non-nil, is the child's whole environment and gitEnv is not
+	// applied (IndexFile, when also set, is still appended). git_commit passes
+	// workspace.GitCallEnv here. Nil keeps the gitEnv behaviour of git_status and
+	// git_diff.
+	Env []string
 }
 
-// RunGitWith runs git like RunGit (same literal binary, same gitEnv, `git -C
-// dir` first) with the extras of opts, and returns its output, or "" when
-// opts.Stdout took it. It differs from RunGit in how it is cancelled: when ctx
+// RunGitWith runs git like RunGit (same literal binary, same gitEnv unless
+// opts.Env replaces it, `git -C dir` first) with the extras of opts, and
+// returns its output, or "" when opts.Stdout took it. It differs from RunGit in how it is cancelled: when ctx
 // is done git gets SIGINT (on Windows, where that cannot be sent, a kill), and
 // is killed only after opts.WaitDelay. Git's lock-file handlers remove their
 // locks and temporary files on SIGINT; a kill removes nothing. Process.Signal
@@ -526,7 +531,11 @@ func RunGitWith(ctx context.Context, dir string, opts GitOptions, args ...string
 		return "", fmt.Errorf("git index file %q is not an absolute path", opts.IndexFile)
 	}
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...) // #nosec G204 -- literal binary, resolved args
-	cmd.Env = gitEnv()
+	if opts.Env != nil {
+		cmd.Env = append([]string(nil), opts.Env...)
+	} else {
+		cmd.Env = gitEnv()
+	}
 	if opts.IndexFile != "" {
 		cmd.Env = append(cmd.Env, "GIT_INDEX_FILE="+opts.IndexFile)
 	}

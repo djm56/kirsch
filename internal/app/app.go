@@ -4573,6 +4573,8 @@ func (a *App) Request(ctx context.Context, req ApprovalRequest) (ApprovalOutcome
 	case policy.OperationCommand:
 		subject, grantScope = formatCommandDisplay(req.Argv)
 		detail = formatCommandDetail(req.Description, req.Argv)
+	case policy.OperationCommit:
+		// The commit card is built in m8-d9 step 4b; no registered tool asks for one yet.
 	case policy.OperationUnspecified:
 		// Unspecified operation should not occur in practice.
 	}

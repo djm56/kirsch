@@ -195,14 +195,26 @@ func GenerateWorktreeName(now time.Time) (string, error) {
 // per-event switch of the three events a create can fire, which also stops a
 // hook configured with hook.<name>.command on a git that has the switch.
 func worktreeFlags() []string {
-	return []string{
+	return GitCallFlags("post-checkout", "reference-transaction", "post-index-change")
+}
+
+// GitCallFlags is the shared flag list of every git call that must run no hook
+// (m8-d5 and m8-d9): no optional index refresh and no fsmonitor; the null device as
+// core.hooksPath, which stops the traditional hook files and a hooksPath that
+// points at a tracked folder; and one hook.<event>.enabled=false switch for each
+// event given, which also stops a hook configured with hook.<name>.command on a
+// git that has the switch. The list is built fresh on each call, so a caller may
+// append to it.
+func GitCallFlags(events ...string) []string {
+	flags := []string{
 		"--no-optional-locks",
 		"-c", "core.fsmonitor=false",
 		"-c", "core.hooksPath=" + os.DevNull,
-		"-c", "hook.post-checkout.enabled=false",
-		"-c", "hook.reference-transaction.enabled=false",
-		"-c", "hook.post-index-change.enabled=false",
 	}
+	for _, event := range events {
+		flags = append(flags, "-c", "hook."+event+".enabled=false")
+	}
+	return flags
 }
 
 // worktreeKeptEnv are the only GIT_ variables worktreeEnv keeps (5.2): they choose
@@ -213,14 +225,20 @@ var worktreeKeptEnv = map[string]bool{
 	"GIT_CONFIG_NOSYSTEM": true,
 }
 
-// worktreeEnv returns env with every variable whose name starts with GIT_ removed,
+// worktreeEnv is the environment of every m8-d5 git call: GitCallEnv, kept under
+// its m8-d5 name because the m8-d5 tests call it.
+func worktreeEnv(env []string) []string { return GitCallEnv(env) }
+
+// GitCallEnv returns env with every variable whose name starts with GIT_ removed,
 // except GIT_CONFIG_GLOBAL, GIT_CONFIG_SYSTEM and GIT_CONFIG_NOSYSTEM, and then
 // GIT_TERMINAL_PROMPT=0 (git never waits on a prompt) and GIT_NO_LAZY_FETCH=1 (no
 // call fetches a missing object from a promisor remote, on a git that honours it)
-// set. Removing by prefix is the restrictive reading: a variable git adds later
-// is gone too. The names are compared in upper case so a platform that folds
-// case cannot slip a spelling through. env is not changed.
-func worktreeEnv(env []string) []string {
+// set. It is the shared environment policy of every git call that must run no
+// hook and read no inherited configuration (m8-d5 and m8-d9). Removing by prefix
+// is the restrictive reading: a variable git adds later is gone too. The names
+// are compared in upper case so a platform that folds case cannot slip a spelling
+// through. env is not changed.
+func GitCallEnv(env []string) []string {
 	out := make([]string, 0, len(env)+2)
 	for _, kv := range env {
 		name, _, _ := strings.Cut(kv, "=")
