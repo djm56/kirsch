@@ -418,6 +418,56 @@ func TestReadOnlyLineCarriesSourceAndEvent(t *testing.T) {
 	}
 }
 
+// TestNudgeIsAListedLine (m8-d8, test 22): nudge is a listed line type for
+// event.Nudge, it writes every field, a nil command is [] and never null, and it
+// is written after the reply's text and usage lines and before turn_complete.
+// Control: a command with a terminal escape comes out scrubbed.
+func TestNudgeIsAListedLine(t *testing.T) {
+	listed := false
+	for _, e := range Types {
+		if e.Type == "nudge" && reflect.TypeOf(e.Event) == reflect.TypeOf(event.Nudge{}) {
+			listed = true
+		}
+	}
+	if !listed {
+		t.Fatal(`Types has no "nudge" entry for event.Nudge`)
+	}
+
+	w := &testWriter{}
+	f := New(w)
+	f.Send(event.AssistantTextDelta{BlockID: 1, Delta: "done"})
+	f.Send(event.Usage{InputTokens: 1})
+	f.Send(event.SessionUsage{})
+	f.Send(event.Nudge{Reason: "unverified_patches", Patches: 2, Command: []string{"go", "test", "./..."}})
+	f.Send(event.Nudge{Reason: "unverified_patches", Patches: 1})
+	f.Send(event.Nudge{Reason: "unverified_patches", Patches: 1, Command: []string{"x\x1b[31my"}})
+	f.Send(event.TurnComplete{})
+	if err := f.Close(); err != nil {
+		t.Fatalf("Close = %v", err)
+	}
+	lines := parseLines(t, w.out.String())
+	requireSeqRun(t, lines)
+	want := []string{"text", "usage", "session_usage", "nudge", "nudge", "nudge", "turn_complete"}
+	if got := types(lines); !reflect.DeepEqual(got, want) {
+		t.Fatalf("types = %v, want %v", got, want)
+	}
+	if got, want := lines[3].raw, `{"type":"nudge","seq":4,"data":{"reason":"unverified_patches","patches":2,"command":["go","test","./..."]}}`; got != want {
+		t.Errorf("nudge line:\n got %s\nwant %s", got, want)
+	}
+	if got, want := lines[4].raw, `{"type":"nudge","seq":5,"data":{"reason":"unverified_patches","patches":1,"command":[]}}`; got != want {
+		t.Errorf("nudge line with no command:\n got %s\nwant %s", got, want)
+	}
+	cmd, _ := lines[5].Data["command"].([]any)
+	if len(cmd) != 1 {
+		t.Fatalf("command = %v, want one element", lines[5].Data["command"])
+	}
+	s, _ := cmd[0].(string)
+	requireClean(t, "command[0]", s)
+	if s == "x\x1b[31my" {
+		t.Error("the escape sequence in the command reached the stream unscrubbed")
+	}
+}
+
 // ---- text ------------------------------------------------------------------
 
 // TestTextCoalescing: deltas of two blocks and then Close give two text lines,

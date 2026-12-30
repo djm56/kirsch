@@ -365,3 +365,20 @@ type PatchProposed struct {
 	DiffBytes   int      `json:"diff_bytes"`
 	DiffSHA256  string   `json:"diff_sha256"`
 }
+
+// Nudge says a turn ended with text only while applied patches had no command
+// run after them (m8-d8). Reason names the case and is always
+// "unverified_patches" today. Patches is how many patches were applied since the
+// last command that ran to an exit, 1 or more. Command is the argv of the
+// operator's configured test command (the global [verify] test_command), or an
+// empty list when none is set. Every field is always written. It is a note for
+// the person or the consumer of a run: nothing runs, no model turn starts and no
+// exit code changes because of it, and the model is not told it was sent. It
+// arrives after the reply's final text and usage and before TurnComplete. The
+// text a frontend shows for it is the frontend's own; the event carries facts
+// only.
+type Nudge struct {
+	Reason  string   `json:"reason"`
+	Patches int      `json:"patches"`
+	Command []string `json:"command"`
+}

@@ -889,15 +889,15 @@ type VerifyConfig struct {
 	// after patches were applied and no command has run (m8-d8). Empty means none
 	// is configured. It is only text to show: Kirsch never runs it.
 	//
-	// The value is not used yet; the wiring in the App lands in step 4c of m8-d8.
-	// From then on both frontends read it through the App (the TUI shows it on a
-	// notice card, `kirsch run` carries it in the nudge event).
+	// The App reads it: it is copied into the nudge event and the nudge session
+	// line, and the TUI shows it on a notice card (step 4d of m8-d8) and
+	// `kirsch run` carries it in the nudge event.
 	TestCommand VerifyCommand `toml:"test_command"`
 }
 
 // VerifyCommand is the test command as an argv list: nil or empty when none is
 // configured, otherwise 1 to 32 non-empty strings of at most 256 bytes with no
-// control or format character. See checkVerifyCommand.
+// control, format or line-separator character. See checkVerifyCommand.
 type VerifyCommand []string
 
 // UnmarshalTOML decodes the value of verify.test_command. It is called by
@@ -920,10 +920,11 @@ func (v *VerifyCommand) UnmarshalTOML(data any) error {
 // unmarshaler and by noteGlobalVerify so the value and the warning cannot
 // disagree. data is the decoded TOML value. It returns the argv and an empty
 // problem when the value is an array of 0 to 32 strings, each 1 to 256 bytes
-// with no control or format character (an empty array means none configured).
-// Otherwise argv is nil and problem is a short fixed sentence that names the
-// first fault by position and kind, never the value itself, because the text of
-// a rejected value must not reach a warning.
+// with no control, format or line-separator character (an empty array means
+// none configured). Otherwise argv is nil and problem is a short fixed sentence
+// that names the first fault by position and kind, never the value itself,
+// because the text of a rejected value must not reach a warning. A position is
+// counted from 1 ("element 2" is the second string), as a person counts.
 func checkVerifyCommand(data any) (argv []string, problem string) {
 	var list []any
 	switch v := data.(type) {
@@ -941,21 +942,24 @@ func checkVerifyCommand(data any) (argv []string, problem string) {
 	}
 	out := make([]string, 0, len(list))
 	for i, e := range list {
+		pos := i + 1 // positions in messages count from 1
 		s, ok := e.(string)
 		if !ok {
-			return nil, fmt.Sprintf("verify.test_command element %d is not a string", i)
+			return nil, fmt.Sprintf("verify.test_command element %d is not a string", pos)
 		}
 		if s == "" {
-			return nil, fmt.Sprintf("verify.test_command element %d is empty", i)
+			return nil, fmt.Sprintf("verify.test_command element %d is empty", pos)
 		}
 		if len(s) > maxVerifyArgBytes {
-			return nil, fmt.Sprintf("verify.test_command element %d is longer than %d bytes", i, maxVerifyArgBytes)
+			return nil, fmt.Sprintf("verify.test_command element %d is longer than %d bytes", pos, maxVerifyArgBytes)
 		}
 		for _, r := range s {
 			// Control and format characters (escape sequences, bidi marks, newlines)
-			// have no place in a command the card will display.
-			if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
-				return nil, fmt.Sprintf("verify.test_command element %d holds a control or format character", i)
+			// have no place in a command the card will display. U+2028 and U+2029
+			// (categories Zl and Zp) are neither, but some renderers break the line at
+			// them, so they go too.
+			if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) {
+				return nil, fmt.Sprintf("verify.test_command element %d holds a control, format or line-separator character", pos)
 			}
 		}
 		out = append(out, s)

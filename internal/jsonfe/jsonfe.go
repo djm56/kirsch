@@ -115,6 +115,10 @@ var Types = []TypeEntry{
 	{Type: "context_added", Event: event.ContextAdded{}, Omit: []string{"Lines"}},
 	{Type: "read_only", Event: event.ReadOnly{}},
 	{Type: "patch_proposed", Event: event.PatchProposed{}},
+	// A turn ended with text after patches with no command since (m8-d8). It takes
+	// the default branch of planLocked: buffered text is flushed first, then the
+	// line is written, so it follows the final text and the usage lines.
+	{Type: "nudge", Event: event.Nudge{}},
 }
 
 // NotEmitted lists zero values of the internal/event types the frontend

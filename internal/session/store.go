@@ -374,6 +374,30 @@ func (s *Store) RecordReadOnly(hook, event, reason string) {
 	s.postLine(line)
 }
 
+// RecordNudge writes a nudge event (m8-d8): the verify-before-done reminder that
+// a turn ended with text only while applied patches had no command run after
+// them.
+//
+// turn is the turn number, patches the count of applied patches since the last
+// command that ran, and command the operator's configured test command, empty
+// when none is set. Each element of command is made one line and cut to 256
+// bytes, and at most 32 are kept; the line has no model text, path, diff or time.
+//
+// Like RecordHookRan the line is queued for the writer goroutine, not flushed,
+// and nothing is returned: a marshal or queue failure goes to the report
+// channel. It is written in call order with the other queued lines, so a caller
+// that records it before the turn's turn.completed line gets it before that line
+// in the file. A crash between the two can lose the line and nothing else.
+// Resume and repair ignore the line.
+func (s *Store) RecordNudge(turn, patches int, command []string) {
+	line, err := marshalNudge(turn, patches, command)
+	if err != nil {
+		s.report(err)
+		return
+	}
+	s.postLine(line)
+}
+
 // postLine enqueues a single JSONL line for the writer goroutine.
 func (s *Store) postLine(line []byte) {
 	if len(line) == 0 {
