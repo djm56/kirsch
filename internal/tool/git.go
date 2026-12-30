@@ -532,7 +532,11 @@ func RunGitWith(ctx context.Context, dir string, opts GitOptions, args ...string
 	}
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...) // #nosec G204 -- literal binary, resolved args
 	if opts.Env != nil {
-		cmd.Env = append([]string(nil), opts.Env...)
+		// make+copy, not append([]string(nil), ...): append of an empty slice
+		// returns nil, and a nil cmd.Env makes os/exec pass the parent's whole
+		// environment, which an empty non-nil Env must never do.
+		cmd.Env = make([]string, len(opts.Env))
+		copy(cmd.Env, opts.Env)
 	} else {
 		cmd.Env = gitEnv()
 	}
