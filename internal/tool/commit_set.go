@@ -155,8 +155,14 @@ func cleanTouchPath(p string) string {
 // only shrinks what a commit offers, so it stands even when the patch that follows
 // fails. For every pure rename it also fingerprints the source, for Applied.
 //
-// For a path not yet in the set it asks git, under Begin's own budget (10 seconds
-// a call and 20 in all, so a patch does not wait on a hung git), in this order and
+// The whole of Begin, the fingerprint reads above and the git calls below, runs
+// under one budget: 10 seconds a call and 20 in all. A git call that outlives its
+// budget is interrupted and killed one second later (commitBeginWaitDelay), so
+// Begin returns within 21 seconds whatever git does; a fingerprint read that finds
+// the budget spent records unknown, which leaves the path out of a commit. A patch
+// therefore never waits on a hung git for longer than that.
+//
+// For a path not yet in the set it asks git, in this order and
 // stopping at the first step that does not pass, which marks every such path
 // baseUnknown and runs no further call: the configuration check, rev-parse
 // --show-prefix (a workspace below the top level), an ls-files --stage read of the
@@ -202,11 +208,24 @@ func (s *TouchSet) Begin(ctx context.Context, ws *workspace.Workspace, changes [
 			need[rn.src] = true
 		}
 	}
+	// One budget covers the fingerprint reads and the git calls below, so Begin as a
+	// whole returns within the total limit plus the kill delay (design 2.2).
+	callLimit, totalLimit, wait := s.runner.beginLimits()
+	bctx, cancel := context.WithTimeout(ctx, totalLimit)
+	defer cancel()
+	stepErr := s.runner.stepErr("begin-fingerprint")
 	now := make(map[string]string, len(need))
 	for _, q := range p.paths { // in patch order, so a cancelled ctx stops at a stable point
-		if need[q] {
-			now[q] = touchFingerprint(ctx, filepath.Join(p.root, filepath.FromSlash(q)))
+		if !need[q] {
+			continue
 		}
+		if stepErr != nil || bctx.Err() != nil {
+			// Out of budget: not vouched for. touchFingerprint alone would still
+			// answer "absent" for a missing path, which needs no read.
+			now[q] = fpUnknown
+			continue
+		}
+		now[q] = touchFingerprint(bctx, filepath.Join(p.root, filepath.FromSlash(q)))
 	}
 	for q, entry := range stored {
 		if fp, ok := now[q]; ok && (fp == fpUnknown || fp != entry.after) {
@@ -225,7 +244,7 @@ func (s *TouchSet) Begin(ctx context.Context, ws *workspace.Workspace, changes [
 			fresh = append(fresh, q)
 		}
 	}
-	p.readBefore(ctx, ws, fresh)
+	p.readBefore(bctx, ws, fresh, callLimit, wait)
 	return p
 }
 
@@ -259,8 +278,10 @@ func (s *TouchSet) leave(path, reason string) {
 
 // readBefore fills p.before for the paths not yet in the set, as Begin's comment
 // describes. Every path ends in the map: a step that cannot pass marks all of
-// them unknown.
-func (p *PendingTouch) readBefore(ctx context.Context, ws *workspace.Workspace, fresh []string) {
+// them unknown. bctx is Begin's budget context (its total limit already running),
+// each git call gets callLimit of it, and a call past its limit is killed wait
+// after it is interrupted.
+func (p *PendingTouch) readBefore(bctx context.Context, ws *workspace.Workspace, fresh []string, callLimit, wait time.Duration) {
 	if len(fresh) == 0 {
 		return
 	}
@@ -286,9 +307,6 @@ func (p *PendingTouch) readBefore(ctx context.Context, ws *workspace.Workspace, 
 	}
 
 	r := p.set.runner
-	callLimit, totalLimit := r.beginLimits()
-	bctx, cancel := context.WithTimeout(ctx, totalLimit)
-	defer cancel()
 	// call runs one git call under its own slice of the budget. pre, when set, runs
 	// after that budget has started and before git does (the seam's begin-status).
 	call := func(pre func() error, sub string, args ...string) (string, error) {
@@ -299,13 +317,13 @@ func (p *PendingTouch) readBefore(ctx context.Context, ws *workspace.Workspace, 
 				return "", err
 			}
 		}
-		return r.commitGit(cctx, ws.Root, sub, args...)
+		return r.commitGitWait(cctx, ws.Root, wait, sub, args...)
 	}
 
 	if err := func() error {
 		cctx, ccancel := context.WithTimeout(bctx, callLimit)
 		defer ccancel()
-		return r.checkConfig(cctx, ws.Root)
+		return r.checkConfigWait(cctx, ws.Root, wait)
 	}(); err != nil {
 		unknownAll(fresh)
 		return

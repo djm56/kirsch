@@ -29,6 +29,98 @@ func beginApply(t *testing.T, set *TouchSet, ws *workspace.Workspace, changes ..
 	set.Begin(ctx, ws, modifies(changes...)).Applied(ctx)
 }
 
+// TestTouchSetBeginHungGit: entry point TouchSet.Begin (design 2.2, review 5a-2 W3).
+// A git that ignores the interrupt and never ends (a stub that traps SIGINT and
+// sleeps) is stopped by the kill after Begin's short wait delay, so Begin returns
+// within its total budget plus that delay, far inside the 5 second default delay,
+// and leaves the path unknown. Control: the same shortened budget with the real git
+// gives clean (with a generous call limit), so the bound is about the hang.
+func TestTouchSetBeginHungGit(t *testing.T) {
+	// The call limit leaves the stub time to start and install its trap (a first run
+	// of a fresh script can be slow), so the interrupt finds it ignoring SIGINT.
+	const call, budget, wait = time.Second, 1500 * time.Millisecond, 300 * time.Millisecond
+	_, ws := newRepo(t)
+
+	// The control gives the real git a generous budget, so a slow start cannot fail it.
+	set := newTouchSetForTest(&commitSeam{beginCallLimit: 5 * time.Second, beginWaitDelay: wait})
+	beginApply(t, set, ws, "top.txt")
+	if got := entryOf(t, set, "top.txt").Before; got != baseClean {
+		t.Fatalf("control: Before with the real git = %v, want clean", got)
+	}
+
+	// The script ignores SIGINT, which is all the cancel sends, so only the kill
+	// after the wait delay ends it. Its loop makes one sleep of a second at a time, so
+	// when the kill takes the shell the one orphaned sleep is gone within a second and
+	// none is left behind.
+	marker := filepath.Join(t.TempDir(), "marker")
+	stubGit(t, "echo started >> '"+marker+"'\ntrap '' INT\ni=0\nwhile [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done\necho ended >> '"+marker+"'\n")
+	hung := newTouchSetForTest(&commitSeam{beginCallLimit: call, beginTotalLimit: budget, beginWaitDelay: wait})
+	start := time.Now()
+	beginApply(t, hung, ws, "top.txt")
+	elapsed := time.Since(start)
+	if got, _ := os.ReadFile(marker); string(got) != "started\n" {
+		t.Fatalf("the stub's marker = %q, want it started and not ended: the stub did not hang as the test needs", got)
+	}
+	if elapsed < call+wait {
+		t.Errorf("Begin returned after %v, before the call limit and the kill delay (%v): the stub did not outlive the interrupt, so the kill is not what this test shows", elapsed, call+wait)
+	}
+	if bound := budget + wait + 2*time.Second; elapsed > bound {
+		t.Errorf("Begin with a hung git took %v, want at most %v (the budget, the kill delay and slack)", elapsed, bound)
+	}
+	if got := entryOf(t, hung, "top.txt").Before; got != baseUnknown {
+		t.Errorf("Before after a hung git = %v, want unknown", got)
+	}
+}
+
+// TestTouchSetBeginFingerprintBudget: entry point TouchSet.Begin (design 2.2,
+// review 5a-2 W3). The fingerprint reads of paths already in the set run under
+// Begin's total budget: when it is spent they give unknown, so the entry is left
+// out, and that holds for a path that is absent too, which needs no read. The
+// budget is spent by the begin-fingerprint step sleeping past it. Control: with no
+// delay the same two entries, unchanged, keep no Left.
+func TestTouchSetBeginFingerprintBudget(t *testing.T) {
+	setup := func(t *testing.T, seam *commitSeam) (*TouchSet, *workspace.Workspace) {
+		t.Helper()
+		root, ws := newRepo(t)
+		ctx := context.Background()
+		set := newTouchSetForTest(seam)
+		pt := set.Begin(ctx, ws, modifies("a.txt", "b.txt"))
+		if err := os.Remove(filepath.Join(root, "a.txt")); err != nil { // After: absent
+			t.Fatal(err)
+		}
+		writeRel(t, root, "b.txt", "new\n") // After: a regular file
+		pt.Applied(ctx)
+		return set, ws
+	}
+
+	t.Run("spent budget gives unknown", func(t *testing.T) {
+		seam := &commitSeam{beginTotalLimit: 100 * time.Millisecond}
+		seam.step = func(name string) error {
+			if name == "begin-fingerprint" {
+				time.Sleep(400 * time.Millisecond)
+			}
+			return nil
+		}
+		set, ws := setup(t, seam)
+		set.Begin(context.Background(), ws, modifies("a.txt", "b.txt"))
+		for _, p := range []string{"a.txt", "b.txt"} {
+			if got := entryOf(t, set, p).Left; got != leftBetweenPatches {
+				t.Errorf("Left of %s after fingerprint reads past the budget = %q, want %q", p, got, leftBetweenPatches)
+			}
+		}
+	})
+
+	t.Run("control: within the budget nothing is left out", func(t *testing.T) {
+		set, ws := setup(t, &commitSeam{})
+		set.Begin(context.Background(), ws, modifies("a.txt", "b.txt"))
+		for _, p := range []string{"a.txt", "b.txt"} {
+			if got := entryOf(t, set, p).Left; got != "" {
+				t.Errorf("Left of %s with the budget unspent = %q, want none", p, got)
+			}
+		}
+	})
+}
+
 // TestTouchSetLifecycle: entry point TouchSet.Begin, PendingTouch.Applied, Forget
 // and Reset on a real repository. Patch 1 changes a.txt and creates b.txt; patch 2
 // changes a.txt again with no edit between (control: no Left, Before kept, After
@@ -490,7 +582,11 @@ func TestTouchSetBeginBudgets(t *testing.T) {
 		if got := entryOf(t, set, "top.txt").Before; got != baseUnknown {
 			t.Errorf("Before after a status that ran out of time = %v, want unknown", got)
 		}
-		fast := &commitSeam{beginCallLimit: 150 * time.Millisecond}
+		// The control's budget is generous: three git calls each get it, and a slow
+		// git start under -race or a loaded runner must not turn clean into unknown.
+		// The failing half above keeps its delay (600 ms) four times past its short
+		// budget (150 ms), so it fails on a loaded machine too.
+		fast := &commitSeam{beginCallLimit: 2 * time.Second}
 		set2 := newTouchSetForTest(fast)
 		beginApply(t, set2, ws, "top.txt")
 		if got := entryOf(t, set2, "top.txt").Before; got != baseClean {

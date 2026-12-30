@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -36,6 +37,11 @@ const (
 	// call and in all. A patch waits on Begin, so it does not get the 2 minute limit.
 	commitBeginCallLimit  = 10 * time.Second
 	commitBeginTotalLimit = 20 * time.Second
+	// commitBeginWaitDelay is how long a git call of Begin may run on after its
+	// budget ends and it has been interrupted, before it is killed. With it the
+	// budget is a hard limit: Begin returns within commitBeginTotalLimit plus this
+	// (21 seconds), the fingerprint reads and every git call included.
+	commitBeginWaitDelay = 1 * time.Second
 )
 
 // commitHookEvents are the hook events whose per-event switch every call turns off
@@ -101,7 +107,9 @@ type commitSeam struct {
 	// argv, when set, rewrites the argument list actually run, after record saw the
 	// original. It is how a test takes one flag out to show the control fires.
 	argv func(sub string, args []string) []string
-	// step is called at the named points of a run: "begin-status" (TouchSet.Begin,
+	// step is called at the named points of a run: "begin-fingerprint" (TouchSet.Begin,
+	// after its budget started and before its fingerprint reads; an error counts as a
+	// spent budget), "begin-status" (TouchSet.Begin,
 	// immediately before its status call) and, in the commit tool, "after-add",
 	// "before-commit" and "after-commit". An error ends the run there. A test can
 	// also cancel a context or sleep from it.
@@ -117,6 +125,8 @@ type commitSeam struct {
 	// beginCallLimit and beginTotalLimit replace Begin's 10 and 20 second budgets
 	// when non-zero, so a test can shorten them.
 	beginCallLimit, beginTotalLimit time.Duration
+	// beginWaitDelay replaces commitBeginWaitDelay when non-zero.
+	beginWaitDelay time.Duration
 }
 
 // commitRunner runs every git call of the commit tool and of TouchSet.Begin. It is
@@ -133,10 +143,14 @@ func (r *commitRunner) stepErr(name string) error {
 	return r.seam.step(name)
 }
 
-// beginLimits returns Begin's per-call and total budgets.
-func (r *commitRunner) beginLimits() (call, total time.Duration) {
-	call, total = commitBeginCallLimit, commitBeginTotalLimit
+// beginLimits returns Begin's per-call and total budgets and the delay between the
+// interrupt and the kill of a git call that runs past its budget.
+func (r *commitRunner) beginLimits() (call, total, wait time.Duration) {
+	call, total, wait = commitBeginCallLimit, commitBeginTotalLimit, commitBeginWaitDelay
 	if r != nil && r.seam != nil {
+		if r.seam.beginWaitDelay > 0 {
+			wait = r.seam.beginWaitDelay
+		}
 		if r.seam.beginCallLimit > 0 {
 			call = r.seam.beginCallLimit
 		}
@@ -144,7 +158,7 @@ func (r *commitRunner) beginLimits() (call, total time.Duration) {
 			total = r.seam.beginTotalLimit
 		}
 	}
-	return call, total
+	return call, total, wait
 }
 
 // commitFlags is the flag list every call carries, in the order of design 3.1:
@@ -165,20 +179,32 @@ func commitFlags() []string {
 // commitGit runs `git -C root <flags> sub [--ignore-submodules=all] args...` and
 // returns its standard output.
 //
-// sub must be in the closed set of design 3.9, and for the subcommands that have a
-// restricted form (config, ls-files, add, reset, commit, diff-tree, cat-file) args
-// must be that form; anything else returns errCommitSubcommand without running
+// sub must be in the closed set of design 3.9, and args must be exactly one of the
+// forms checkCommitForm lists for it: every subcommand of the set has an allow
+// list, so a caller can pass only the forms sections 3.1 to 3.9 name, with data
+// (the message, the paths after "--") and picked values (an object id, a state
+// name) checked by kind. Anything else returns errCommitSubcommand without running
 // git. Every call carries commitFlags and the environment workspace.GitCallEnv
 // builds from the process environment, so an inherited GIT_* variable cannot
 // change it. A status call also gets --ignore-submodules=all, added here so no
 // caller can miss it. The call has a 2 minute limit (the caller's context may be
 // shorter), standard output is capped at 8 MiB (a call that passes the cap has
 // failed, whatever git reported) and standard error at 64 KiB (the text is cut).
+// After the context is done git is interrupted and killed DefaultGitWaitDelay (5
+// seconds) later, so a call can outlive its limit by that much.
 //
 // The error of a call git ran to a non-zero exit wraps the *exec.ExitError, so a
 // caller can read the exit status with errors.As, and carries git's standard error
 // text. It is raw text: the caller cleans it before it is shown.
 func (r *commitRunner) commitGit(ctx context.Context, root, sub string, args ...string) (string, error) {
+	return r.commitGitWait(ctx, root, 0, sub, args...)
+}
+
+// commitGitWait is commitGit with the time git may run on after its context is
+// done and it has been interrupted, before it is killed. A zero wait means
+// DefaultGitWaitDelay. TouchSet.Begin passes commitBeginWaitDelay so its budget is a
+// hard limit (design 2.2).
+func (r *commitRunner) commitGitWait(ctx context.Context, root string, wait time.Duration, sub string, args ...string) (string, error) {
 	if !commitSubcommands[sub] {
 		return "", fmt.Errorf("%w: %q", errCommitSubcommand, sub)
 	}
@@ -211,7 +237,7 @@ func (r *commitRunner) commitGit(ctx context.Context, root, sub string, args ...
 
 	stdout := &cappedWriter{limit: commitOutCap, failPast: true}
 	stderr := &cappedWriter{limit: commitErrCap}
-	_, err := RunGitWith(ctx, root, GitOptions{Stdout: stdout, Stderr: stderr, Env: env}, full...)
+	_, err := RunGitWith(ctx, root, GitOptions{Stdout: stdout, Stderr: stderr, Env: env, WaitDelay: wait}, full...)
 	out := stdout.String()
 	if r != nil && r.seam != nil && r.seam.output != nil {
 		out = r.seam.output(sub, out)
@@ -230,65 +256,105 @@ func (r *commitRunner) commitGit(ctx context.Context, root, sub string, args ...
 	return out, nil
 }
 
-// checkCommitForm refuses a form of sub that the closed set does not allow (design
-// 3.9). Subcommands without a restricted form pass.
+// commitStateNames are the only names `rev-parse --git-path` is asked about: the
+// marker files and folders of an operation in progress (design 3.4 step 4).
+var commitStateNames = []string{
+	"MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG",
+	"rebase-merge", "rebase-apply", "sequencer",
+}
+
+// commitIdentVars are the only variables `git var` is asked for (design 3.4 step 6).
+var commitIdentVars = []string{"GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"}
+
+// commitStatusPrefix is the fixed part of the one status form; the paths follow.
+// commitGit adds --ignore-submodules=all after the subcommand, so no caller passes it.
+var commitStatusPrefix = []string{"--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", "--"}
+
+// commitCommitPrefix is the fixed part of the one commit form: after it come the
+// message (the value of -m, any text) and "--" and the paths (design 3.6).
+var commitCommitPrefix = []string{"--only", "--no-verify", "--quiet", "--cleanup=whitespace", "-m"}
+
+// commitDiffTreeForm is the fixed part of the one diff-tree form (design 3.6); the
+// full object id follows. It prints names and statuses only, so no external diff or
+// textconv driver is ever asked for.
+var commitDiffTreeForm = []string{"--no-commit-id", "--name-status", "-r", "-z", "--no-renames"}
+
+// pathsAfter reports whether args is exactly prefix followed by one or more
+// non-empty paths. The prefix ends in "--", so each path is a literal name.
+func pathsAfter(args []string, prefix ...string) bool {
+	if len(args) <= len(prefix) || !slices.Equal(args[:len(prefix)], prefix) {
+		return false
+	}
+	return !slices.Contains(args[len(prefix):], "")
+}
+
+// checkCommitForm is the allow list of design 3.9: every subcommand of the closed
+// set is accepted in the exact forms sections 3.1 to 3.9 name and in no other, so a
+// caller cannot reach an option the design never uses. A value that is data (the
+// commit message, a path after "--") is accepted as any text; a value that picks
+// something (an object id, a config key, a state name, an identity variable) is
+// checked by kind. It returns errCommitSubcommand wrapped, without running git,
+// for anything else.
 func checkCommitForm(sub string, args []string) error {
 	bad := func(why string) error {
 		return fmt.Errorf("%w: %s %s", errCommitSubcommand, sub, why)
 	}
 	switch sub {
+	case "rev-parse":
+		ok := slices.Equal(args, []string{"--show-prefix"}) ||
+			slices.Equal(args, []string{"HEAD"}) ||
+			slices.Equal(args, []string{"--verify", "--quiet", "HEAD"}) ||
+			len(args) == 2 && args[0] == "--git-path" && slices.Contains(commitStateNames, args[1])
+		if !ok {
+			return bad("is only allowed as --show-prefix, HEAD, --verify --quiet HEAD or --git-path <state name>")
+		}
+	case "symbolic-ref":
+		if !slices.Equal(args, []string{"-q", "HEAD"}) {
+			return bad("is only allowed as -q HEAD")
+		}
+	case "var":
+		if len(args) != 1 || !slices.Contains(commitIdentVars, args[0]) {
+			return bad("is only allowed for GIT_AUTHOR_IDENT and GIT_COMMITTER_IDENT")
+		}
 	case "config":
-		readIgnoring := len(args) == 4 && args[0] == "--no-includes" && args[1] == "--name-only" && args[2] == "--get-regexp"
-		readSigning := len(args) == 3 && args[0] == "--type=bool" && args[1] == "--get" && args[2] == "commit.gpgsign"
+		readIgnoring := len(args) == 4 && args[0] == "--no-includes" && args[1] == "--name-only" && args[2] == "--get-regexp" && args[3] == commitConfigPattern
+		readSigning := slices.Equal(args, []string{"--type=bool", "--get", "commit.gpgsign"})
 		if !readIgnoring && !readSigning {
 			return bad("is only allowed as one of the two read forms")
 		}
+	case "status":
+		if !pathsAfter(args, commitStatusPrefix...) {
+			return bad("is only allowed as --porcelain=v1 -z --no-renames --untracked-files=all -- <paths>")
+		}
 	case "ls-files":
-		if len(args) < 3 || args[0] != "--stage" || args[1] != "-z" || args[2] != "--" {
+		if !pathsAfter(args, "--stage", "-z", "--") {
 			return bad("is only allowed as --stage -z -- <paths>")
 		}
 	case "add":
-		if len(args) < 3 || args[0] != "--intent-to-add" || args[1] != "--" {
+		if !pathsAfter(args, "--intent-to-add", "--") {
 			return bad("is only allowed as --intent-to-add -- <paths>")
 		}
 	case "reset":
-		if len(args) < 3 || args[0] != "-q" || args[1] != "--" {
+		if !pathsAfter(args, "-q", "--") {
 			return bad("is only allowed as -q -- <paths>")
+		}
+	case "commit":
+		n := len(commitCommitPrefix)
+		// prefix, the message, "--", then the paths.
+		if len(args) < n+3 || !slices.Equal(args[:n], commitCommitPrefix) || !pathsAfter(args[n+1:], "--") {
+			return bad("is only allowed as --only --no-verify --quiet --cleanup=whitespace -m <message> -- <paths>")
+		}
+	case "diff-tree":
+		n := len(commitDiffTreeForm)
+		if len(args) != n+1 || !slices.Equal(args[:n], commitDiffTreeForm) || !isFullOID(args[n]) {
+			return bad("is only allowed as --no-commit-id --name-status -r -z --no-renames <full object id>, never HEAD")
 		}
 	case "cat-file":
 		if len(args) != 2 || args[0] != "commit" || !isFullOID(args[1]) {
 			return bad("is only allowed as commit <full object id>")
 		}
-	case "diff-tree":
-		if len(args) == 0 || !isFullOID(args[len(args)-1]) {
-			return bad("must name a full object id and never HEAD")
-		}
-	case "commit":
-		return checkCommitArgs(args)
-	}
-	return nil
-}
-
-// forbiddenCommitFlags are the options a commit made by this tool never carries.
-var forbiddenCommitFlags = map[string]bool{
-	"--amend": true, "--allow-empty": true, "-a": true, "--all": true,
-	"--author": true, "--signoff": true, "-s": true, "--no-gpg-sign": true,
-	"--date": true,
-}
-
-// checkCommitArgs refuses a commit argument list that holds a forbidden option. It
-// reads up to the "--" terminator and skips the value of -m, so a message that
-// itself reads like an option is never mistaken for one.
-func checkCommitArgs(args []string) error {
-	for i := 0; i < len(args); i++ {
-		switch a := args[i]; {
-		case a == "--":
-			return nil
-		case a == "-m":
-			i++ // the message is the next element, never an option
-		case forbiddenCommitFlags[a], strings.HasPrefix(a, "--author="), strings.HasPrefix(a, "--date="):
-			return fmt.Errorf("%w: commit %s", errCommitSubcommand, a)
-		}
+	default:
+		return bad("has no allowed form")
 	}
 	return nil
 }
@@ -379,10 +445,15 @@ func (e *commitConfigRefusal) Error() string {
 // means no key matched; any other failure is an error. With the seam's
 // skipConfigCheck set it returns nil without running git (tests only).
 func (r *commitRunner) checkConfig(ctx context.Context, root string) error {
+	return r.checkConfigWait(ctx, root, 0)
+}
+
+// checkConfigWait is checkConfig with the kill delay of commitGitWait.
+func (r *commitRunner) checkConfigWait(ctx context.Context, root string, wait time.Duration) error {
 	if r != nil && r.seam != nil && r.seam.skipConfigCheck {
 		return nil
 	}
-	out, err := r.commitGit(ctx, root, "config", "--no-includes", "--name-only", "--get-regexp", commitConfigPattern)
+	out, err := r.commitGitWait(ctx, root, wait, "config", "--no-includes", "--name-only", "--get-regexp", commitConfigPattern)
 	if err != nil {
 		var exit *exec.ExitError
 		if errors.As(err, &exit) && exit.ExitCode() == 1 {

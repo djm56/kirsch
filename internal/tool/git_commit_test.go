@@ -100,12 +100,13 @@ func assertGitCallEnv(t *testing.T, env []string) {
 // fail differently). Control: every subcommand and form the tool needs passes
 // the check, and a real allowed call in a repository runs.
 func TestCommitGitClosedSet(t *testing.T) {
-	oid := strings.Repeat("a", 40)
-	refused := []struct {
+	type formCase struct {
 		name string
 		sub  string
 		args []string
-	}{
+	}
+	oid := strings.Repeat("a", 40)
+	refused := []formCase{
 		{"log", "log", []string{"-1"}},
 		{"push", "push", nil},
 		{"fetch", "fetch", nil},
@@ -127,6 +128,58 @@ func TestCommitGitClosedSet(t *testing.T) {
 		{"cat-file HEAD", "cat-file", []string{"commit", "HEAD"}},
 		{"cat-file short id", "cat-file", []string{"commit", "abc123"}},
 		{"diff-tree HEAD", "diff-tree", []string{"--name-status", "HEAD"}},
+		{"ls-files without paths", "ls-files", []string{"--stage", "-z", "--"}},
+		{"add with an empty path", "add", []string{"--intent-to-add", "--", ""}},
+		{"commit without paths", "commit", commitForm("x")[:7]},
+		{"commit with an empty path", "commit", append(commitForm("x"), "")},
+		{"commit without the terminator", "commit", []string{"--only", "--no-verify", "--quiet", "--cleanup=whitespace", "-m", "x", "a"}},
+		{"commit without --no-verify", "commit", []string{"--only", "--quiet", "--cleanup=whitespace", "-m", "x", "--", "a"}},
+		{"commit without --only", "commit", []string{"--no-verify", "--quiet", "--cleanup=whitespace", "-m", "x", "--", "a"}},
+		{"commit another cleanup", "commit", []string{"--only", "--no-verify", "--quiet", "--cleanup=verbatim", "-m", "x", "--", "a"}},
+		{"status without paths", "status", append([]string(nil), commitStatusPrefix...)},
+		{"status without the porcelain form", "status", []string{"--short", "--", "a"}},
+		{"status with another ignore-submodules", "status", append(append([]string(nil), commitStatusPrefix[:4]...), "--ignore-submodules=none", "--", "a")},
+		{"config read of another key", "config", []string{"--no-includes", "--name-only", "--get-regexp", "user.name"}},
+		{"config read with a value", "config", []string{"--type=bool", "--get", "commit.gpgsign", "extra"}},
+		{"rev-parse git-dir", "rev-parse", []string{"--git-dir"}},
+		{"rev-parse show-toplevel", "rev-parse", []string{"--show-toplevel"}},
+		{"rev-parse a ref", "rev-parse", []string{"refs/heads/main"}},
+		{"rev-parse show-prefix extra", "rev-parse", []string{"--show-prefix", "--git-dir"}},
+		{"rev-parse git-path hooks", "rev-parse", []string{"--git-path", "hooks"}},
+		{"rev-parse git-path config", "rev-parse", []string{"--git-path", "config"}},
+		{"rev-parse git-path an option", "rev-parse", []string{"--git-path", "--git-dir"}},
+		{"rev-parse bare", "rev-parse", nil},
+		{"symbolic-ref write", "symbolic-ref", []string{"HEAD", "refs/heads/x"}},
+		{"symbolic-ref short", "symbolic-ref", []string{"-q", "--short", "HEAD"}},
+		{"symbolic-ref delete", "symbolic-ref", []string{"-d", "HEAD"}},
+		{"var other", "var", []string{"GIT_EDITOR"}},
+		{"var list", "var", []string{"-l"}},
+		{"var two", "var", []string{"GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"}},
+	}
+	// Every spelling of an option the commit tool never carries, in each place one
+	// could go: alone in front of the message, after the fixed flags, and in front of
+	// the paths. The deny list this replaced let the bundled and shortened ones pass.
+	for _, opt := range []string{
+		"-am", "-as", "-a", "--all", "--amend", "--amen", "--am", "--allow-empty", "--allow-empty-message",
+		"--author=x <y>", "--auth=x <y>", "--signoff", "--sign", "-s", "--no-gpg-sign", "--no-gpg", "-S", "--gpg-sign",
+		"--date=2020-01-01", "-e", "--edit", "-F", "-C", "-c", "--reuse-message", "--reedit-message", "--fixup", "--squash",
+		"-p", "--patch", "--interactive", "--include", "-i", "--pathspec-from-file=x", "--no-edit", "--template=x", "-t",
+		"--trailer=x", "--no-verify=x", "-n", "-q", "--dry-run", "--status", "-v", "--untracked-files=all",
+	} {
+		refused = append(refused,
+			formCase{"commit " + opt + " alone", "commit", []string{opt, "-m", "x", "--", "a"}},
+			formCase{"commit " + opt + " after the flags", "commit", []string{"--only", "--no-verify", "--quiet", "--cleanup=whitespace", opt, "-m", "x", "--", "a"}},
+			formCase{"commit " + opt + " before the paths", "commit", []string{"--only", "--no-verify", "--quiet", "--cleanup=whitespace", "-m", "x", opt, "--", "a"}},
+		)
+	}
+	// diff-tree: the options that write a file or run a driver, in front of the id
+	// and in place of the fixed ones.
+	oidDiffTree := []string{"--no-commit-id", "--name-status", "-r", "-z", "--no-renames"}
+	for _, opt := range []string{"--output=/x", "--ext-diff", "--textconv", "-p", "--patch", "--stat", "-c", "--cc", "-m", "--root", "--no-ext-diff"} {
+		refused = append(refused,
+			formCase{"diff-tree " + opt + " with the form", "diff-tree", append(append(append([]string(nil), oidDiffTree...), opt), oid)},
+			formCase{"diff-tree " + opt + " alone", "diff-tree", []string{opt, oid}},
+		)
 	}
 	for _, c := range refused {
 		t.Run("refuses "+c.name, func(t *testing.T) {
@@ -143,15 +196,21 @@ func TestCommitGitClosedSet(t *testing.T) {
 		args []string
 	}{
 		{"rev-parse", []string{"--show-prefix"}},
+		{"rev-parse", []string{"HEAD"}},
+		{"rev-parse", []string{"--verify", "--quiet", "HEAD"}},
+		{"rev-parse", []string{"--git-path", "MERGE_HEAD"}},
+		{"rev-parse", []string{"--git-path", "rebase-merge"}},
 		{"symbolic-ref", []string{"-q", "HEAD"}},
-		{"config", []string{"--no-includes", "--name-only", "--get-regexp", "x"}},
+		{"config", []string{"--no-includes", "--name-only", "--get-regexp", commitConfigPattern}},
 		{"config", []string{"--type=bool", "--get", "commit.gpgsign"}},
 		{"var", []string{"GIT_AUTHOR_IDENT"}},
-		{"status", []string{"--porcelain=v1", "-z"}},
+		{"var", []string{"GIT_COMMITTER_IDENT"}},
+		{"status", append(append([]string(nil), commitStatusPrefix...), "a", "-n")}, // a path that reads like an option
 		{"ls-files", []string{"--stage", "-z", "--", "a"}},
 		{"add", []string{"--intent-to-add", "--", "a"}},
 		{"reset", []string{"-q", "--", "a"}},
-		{"commit", []string{"--only", "-m", "--amend", "--", "a"}}, // a message that reads like an option
+		{"commit", commitForm("--amend")}, // a message that reads like an option
+		{"commit", append(commitForm("x"), "-a", "--amend")},
 		{"diff-tree", []string{"--no-commit-id", "--name-status", "-r", "-z", "--no-renames", oid}},
 		{"cat-file", []string{"commit", oid}},
 		{"cat-file", []string{"commit", strings.Repeat("b", 64)}},
@@ -167,6 +226,71 @@ func TestCommitGitClosedSet(t *testing.T) {
 	out, err := r.commitGit(context.Background(), root, "rev-parse", "--show-prefix")
 	if err != nil || out != "\n" {
 		t.Errorf("control: rev-parse --show-prefix at the top level = %q, %v, want an empty line", out, err)
+	}
+}
+
+// commitForm returns the one allowed commit form with message and the path a.txt.
+func commitForm(message string) []string {
+	return []string{"--only", "--no-verify", "--quiet", "--cleanup=whitespace", "-m", message, "--", "a.txt"}
+}
+
+// TestCommitGitEveryFormRuns: entry point commitGit. Each exact form of the
+// allow list runs on a real repository and succeeds, so the list refuses nothing
+// the tool needs: the reads of the preflight and the post-check, the intent-to-add
+// and the reset that undoes it, the commit itself and the three reads that follow
+// it. The commit is made with a message that reads like an option.
+func TestCommitGitEveryFormRuns(t *testing.T) {
+	root, _ := newRepo(t)
+	ctx := context.Background()
+	var r commitRunner
+	run := func(sub string, args ...string) string {
+		t.Helper()
+		out, err := r.commitGit(ctx, root, sub, args...)
+		if err != nil {
+			t.Fatalf("git %s %v: %v", sub, args, err)
+		}
+		return out
+	}
+
+	run("rev-parse", "--show-prefix")
+	run("symbolic-ref", "-q", "HEAD")
+	run("var", "GIT_AUTHOR_IDENT")
+	run("var", "GIT_COMMITTER_IDENT")
+	run("rev-parse", "--verify", "--quiet", "HEAD")
+	run("rev-parse", "--git-path", "MERGE_HEAD")
+	head0 := strings.TrimSpace(run("rev-parse", "HEAD"))
+	run("ls-files", "--stage", "-z", "--", "a.txt")
+	if err := r.checkConfig(ctx, root); err != nil { // the pattern read, exit 1: none set
+		t.Fatalf("checkConfig: %v", err)
+	}
+	// signing is unset in the fixture's isolated config, which is exit status 1
+	if _, err := r.commitGit(ctx, root, "config", "--type=bool", "--get", "commit.gpgsign"); err != nil {
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) {
+			t.Fatalf("config --get commit.gpgsign: %v", err)
+		}
+	}
+
+	writeRel(t, root, "a.txt", "two\n")
+	writeRel(t, root, "new.txt", "new\n")
+	status := run("status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", "--", "a.txt", "new.txt")
+	if !strings.Contains(status, "a.txt") || !strings.Contains(status, "new.txt") {
+		t.Errorf("status = %q, want both paths", status)
+	}
+	run("add", "--intent-to-add", "--", "new.txt")
+	run("reset", "-q", "--", "new.txt")
+	run("add", "--intent-to-add", "--", "new.txt")
+	run("commit", "--only", "--no-verify", "--quiet", "--cleanup=whitespace", "-m", "--amend", "--", "a.txt", "new.txt")
+	oid := strings.TrimSpace(run("rev-parse", "HEAD"))
+	if oid == head0 {
+		t.Fatalf("HEAD did not move: the commit form did not commit")
+	}
+	if obj := run("cat-file", "commit", oid); !strings.Contains(obj, "parent "+head0) || !strings.Contains(obj, "\n\n--amend") {
+		t.Errorf("cat-file commit = %q, want the parent and the message", obj)
+	}
+	list := run("diff-tree", "--no-commit-id", "--name-status", "-r", "-z", "--no-renames", oid)
+	if list != "M\x00a.txt\x00A\x00new.txt\x00" {
+		t.Errorf("diff-tree = %q, want M a.txt and A new.txt", list)
 	}
 }
 
@@ -190,7 +314,7 @@ func TestCommitGitFlagsAndEnv(t *testing.T) {
 	if _, err := r.commitGit(ctx, root, "rev-parse", "--show-prefix"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.commitGit(ctx, root, "status", "--porcelain=v1", "-z", "--", "a.txt"); err != nil {
+	if _, err := r.commitGit(ctx, root, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", "--", "a.txt"); err != nil {
 		t.Fatal(err)
 	}
 
