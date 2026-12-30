@@ -15,7 +15,9 @@ import (
 // card or the drawn screen. Control: the raw argv does hold every one of them, so
 // the test can see a card that stores its text raw.
 func TestNudgeCardSanitised(t *testing.T) {
-	argv := []string{"go", "test\x1b[31m", "a\nb", "c\rd", "e\u2028f", "g\u2029h"}
+	// The last element holds a space, so it takes the quoted path (strconv.Quote)
+	// with a hostile rune inside the quotes (review 5d S1).
+	argv := []string{"go", "test\x1b[31m", "a\nb", "c\rd", "e\u2028f", "g\u2029h", "x y\x1b[31m"}
 	raw := strings.Join(argv, " ")
 	for _, bad := range []string{"\x1b", "\n", "\r", "\u2028", "\u2029"} {
 		if !strings.Contains(raw, bad) {
@@ -42,7 +44,8 @@ func TestNudgeCardSanitised(t *testing.T) {
 		t.Errorf("the newline and carriage return did not become spaces: %q", it.Notice.Text)
 	}
 	// The harmless text beside the hostile characters is kept.
-	for _, want := range []string{"2 patches applied", "Test command: go test", "e·f", "g·h"} {
+	// The quoted argument shows its escape as visible text, not as the rune.
+	for _, want := range []string{"2 patches applied", "Test command: go test", "e·f", "g·h", "\"x y\\x1b[31m\""} {
 		if !strings.Contains(it.Notice.Text, want) {
 			t.Errorf("card text %q lacks %q", it.Notice.Text, want)
 		}

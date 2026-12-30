@@ -387,10 +387,15 @@ func TestRunNoHooksUnchanged(t *testing.T) {
 			t.Errorf("lines = %v holds a %s line in a run with no hooks", types, banned)
 		}
 	}
-	if want := []string{"session_started", "text", "usage", "session_usage", "turn_complete", "session_ended"}; !slices.Equal(types, want) {
-		t.Errorf("lines = %v, want %v (the lines of a one-turn run before m85-d9)", types, want)
+	if !slices.Equal(types, oneTurnRunTypes) {
+		t.Errorf("lines = %v, want %v (the lines of a one-turn run before m85-d9)", types, oneTurnRunTypes)
 	}
 }
+
+// oneTurnRunTypes is the stream types of a one-turn run with no hooks and no patch.
+// TestRunNoHooksUnchanged and TestNoNudgeNoChange (m8-d8) both check against it, so a
+// nudge line in a run with no patch fails both.
+var oneTurnRunTypes = []string{"session_started", "text", "usage", "session_usage", "turn_complete", "session_ended"}
 
 // newSessionPattern finds a use of the /new path or the refused latch in Go source.
 // \b is not a boundary inside StartNewSession, and RefusedApprovals has no "(" right

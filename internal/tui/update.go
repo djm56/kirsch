@@ -2601,7 +2601,9 @@ func nudgeArg(arg string) string {
 // command, if any. It states facts and names the command; it gives no instruction
 // and does not speak as the model. The result is cleaned as a single line (escape
 // sequences, newlines, other control characters, and U+2028 and U+2029 removed or
-// replaced), so a hostile command string cannot reach the screen raw.
+// replaced), so a hostile command string cannot reach the screen raw. m.notice
+// cleans the text again; this first pass is kept so the text is already clean
+// when nudgeText is tested directly.
 func nudgeText(n NudgeMsg) string {
 	patches := strconv.Itoa(n.Patches) + " patches applied"
 	if n.Patches == 1 {

@@ -83,7 +83,7 @@ func TestVerifyTestCommandGlobal(t *testing.T) {
 					t.Errorf("String() does not carry the message: %q", vw[0].String())
 				}
 				if strings.Contains(vw[0].String(), "\x1b") || strings.Contains(vw[0].String(), "\n") {
-					t.Errorf("warning repeats raw value text: %q", vw[0].Msg)
+					t.Errorf("warning repeats raw value text: %q", vw[0].String())
 				}
 				if r.msg != "" && !strings.Contains(vw[0].Msg, r.msg) {
 					t.Errorf("message = %q, want it to hold %q", vw[0].Msg, r.msg)

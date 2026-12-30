@@ -4399,8 +4399,8 @@ func (a *App) adaptTurnEvent(ev agent.Event, textBlock, thinkingBlock *int64, ca
 	case agent.EventNudge:
 		// The verify-before-done nudge (m8-d8). The message is event.Nudge itself,
 		// which both frontends receive: the headless frontend writes it as a nudge
-		// line, and the TUI has no case for it until step 4d (its card), so it
-		// ignores it for now. The command is a copy of the operator's global
+		// line, and the TUI draws it as a notice card (NudgeMsg, nudgeText). The
+		// command is a copy of the operator's global
 		// [verify] test_command, never nil, so the stream line holds [] when none is
 		// set. Nothing the model wrote reaches the message.
 		return []tea.Msg{event.Nudge{

@@ -276,6 +276,10 @@ func (o *observer) Outcome() runOutcome {
 }
 
 // observe updates the outcome for msg and writes its progress line.
+//
+// event.Nudge (m8-d8) has no case here, deliberately: it is an event line only.
+// It never reaches runOutcome, so it cannot change an exit code, a status or the
+// turn count, and it writes no progress line in plain mode.
 func (o *observer) observe(msg any) {
 	switch m := msg.(type) {
 	case barrierMsg:
