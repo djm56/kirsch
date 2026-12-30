@@ -2,11 +2,18 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -336,11 +343,11 @@ func TestRunWorktreeEndToEnd(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		w1, err := startWorktree(main, "t1", workspace.ModeCreateOrReuse)
+		w1, err := startWorktree(context.Background(), main, "t1", workspace.ModeCreateOrReuse)
 		if err != nil {
 			t.Fatal(err)
 		}
-		w2, err := startWorktree(main, "t2", workspace.ModeCreateOrReuse)
+		w2, err := startWorktree(context.Background(), main, "t2", workspace.ModeCreateOrReuse)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -487,12 +494,20 @@ func TestRunWorktreeApprovalFileRefusals(t *testing.T) {
 			t.Error("missing file: the worktree was not left in place")
 		}
 
-		// An existing worktree is not created, so the pre-check does not run, and the
-		// loader's refusal says it already existed.
+		// An existing worktree gets the same pre-check (review 5c, S1: it runs whenever
+		// --approve and --worktree are both given): the file under .kirsch is refused
+		// before anything is touched, so the message does not claim a worktree was left
+		// in place, though t1 exists and stays as it was.
 		bad := writeIn(t, s.repo, ".kirsch/policy.toml", approveValid)
 		res = s.run("--worktree", "t1", "--approve", bad)
-		if res.code != exitFailure || !strings.Contains(res.stderr, "worktree .kirsch/worktrees/t1 already existed and was left in place") {
-			t.Errorf("reused worktree: code %d, stderr %q", res.code, res.stderr)
+		if res.code != exitFailure || !strings.HasPrefix(res.stderr, "kirsch run: approval file: ") || !strings.Contains(res.stderr, "lies inside") {
+			t.Errorf("reused worktree: code %d, stderr %q, want the pre-check's location refusal", res.code, res.stderr)
+		}
+		if strings.Contains(res.stderr, "left in place") {
+			t.Errorf("reused worktree: the refusal claims a worktree was left: %q", res.stderr)
+		}
+		if !pathExists(worktreePath(s.repo, "t1")) || kirschBranches(t, s.repo) == "" {
+			t.Error("reused worktree: the pre-check refusal removed the existing worktree or its branch")
 		}
 	})
 
@@ -552,7 +567,7 @@ func TestMainCheckoutDoesNotSeeWorktrees(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := startWorktree(main, "t1", workspace.ModeCreateOrReuse); err != nil {
+	if _, err := startWorktree(context.Background(), main, "t1", workspace.ModeCreateOrReuse); err != nil {
 		t.Fatal(err)
 	}
 	inside := ".kirsch/worktrees/t1/a.go"
@@ -631,7 +646,7 @@ func TestWorktreeProjectNotTrusted(t *testing.T) {
 		t.Fatalf("control: the trusted main checkout asked for `true` (asked %v, ok %v)", asked, res.OK)
 	}
 
-	wt, err := startWorktree(main, "t1", workspace.ModeCreateOrReuse)
+	wt, err := startWorktree(context.Background(), main, "t1", workspace.ModeCreateOrReuse)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -936,5 +951,365 @@ func TestDriverSendsTheWorktreeInSessionStarted(t *testing.T) {
 	}
 	if got := sessionWorktree(newSpy(nil)); got != nil {
 		t.Errorf("sessionWorktree with no worktree = %+v, want nil", got)
+	}
+}
+
+// ---- Review 5c, W1 and S3: signals during the create, and the TUI's order ----------
+
+// TestStartSignals pins the forwarding that lets a signal end the worktree create and
+// still reach drive (review 5c, W1). No process signal is sent: the channel is the
+// test's own. The control is the inactive form (no --worktree), which hands the
+// channel through untouched and never ends its context.
+func TestStartSignals(t *testing.T) {
+	t.Run("inactive: the channel is passed through and nothing ends", func(t *testing.T) {
+		in := make(chan os.Signal, 4)
+		ss, stop := newStartSignals(in, false)
+		defer stop()
+		if ss.Out != (<-chan os.Signal)(in) {
+			t.Error("Out is not the original channel")
+		}
+		in <- syscall.SIGTERM
+		time.Sleep(50 * time.Millisecond)
+		if ss.Ctx.Err() != nil || ss.Code() != 0 {
+			t.Errorf("an inactive handling saw the signal: ctx %v, code %d", ss.Ctx.Err(), ss.Code())
+		}
+		if got := <-ss.Out; got != syscall.SIGTERM {
+			t.Errorf("the signal was taken from the channel: got %v", got)
+		}
+	})
+
+	t.Run("active: the first signal ends the context, sets its code, and is passed on", func(t *testing.T) {
+		in := make(chan os.Signal, 4)
+		ss, stop := newStartSignals(in, true)
+		defer stop()
+		if ss.Ctx.Err() != nil || ss.Code() != 0 {
+			t.Fatalf("control: before any signal, ctx %v and code %d", ss.Ctx.Err(), ss.Code())
+		}
+		in <- syscall.SIGTERM
+		in <- syscall.SIGHUP
+		select {
+		case <-ss.Ctx.Done():
+		case <-time.After(5 * time.Second):
+			t.Fatal("the context did not end on the first signal")
+		}
+		if ss.Code() != 143 {
+			t.Errorf("code = %d, want 143 (the first signal, SIGTERM)", ss.Code())
+		}
+		for _, want := range []os.Signal{syscall.SIGTERM, syscall.SIGHUP} {
+			select {
+			case got := <-ss.Out:
+				if got != want {
+					t.Errorf("passed on %v, want %v (in order)", got, want)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%v was not passed on", want)
+			}
+		}
+		if ss.Code() != 143 {
+			t.Errorf("a later signal changed the code to %d", ss.Code())
+		}
+	})
+}
+
+var (
+	worktreeBinOnce sync.Once
+	worktreeBin     string
+	worktreeBinErr  error
+)
+
+// worktreeTestBinary builds the real program once per test process, into
+// isolatedRoot (which TestMain removes). It skips the test under -short, when go is
+// not on PATH, and on Windows (the test sends signals and runs a shell script).
+func worktreeTestBinary(t *testing.T) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("signals and a sh script: not run on Windows")
+	}
+	if testing.Short() {
+		t.Skip("builds the binary; skipped under -short")
+	}
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("go is not on PATH; cannot build the binary")
+	}
+	worktreeBinOnce.Do(func() {
+		worktreeBin = filepath.Join(isolatedRoot, "kirsch-worktree-test")
+		if out, err := exec.Command("go", "build", "-o", worktreeBin, ".").CombinedOutput(); err != nil { // #nosec G204 -- fixed arguments
+			worktreeBinErr = fmt.Errorf("go build: %v\n%s", err, out)
+		}
+	})
+	if worktreeBinErr != nil {
+		t.Fatal(worktreeBinErr)
+	}
+	return worktreeBin
+}
+
+// holdingGit puts a stand-in `git` first on a PATH of its own and returns the folder
+// to prepend and the two files the test uses to talk to it. The stand-in passes every
+// call to the real git except the `worktree add` call: that one writes its pid to the
+// pid file and waits until the release file exists, then runs the real git. The wait
+// has no end of its own, so a run that never stops it shows as a run that is still
+// going after the test's bound, never as a flake of a few milliseconds.
+func holdingGit(t *testing.T) (binDir, pidFile, releaseFile string) {
+	t.Helper()
+	gitPath, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git is not installed")
+	}
+	dir := t.TempDir()
+	pidFile, releaseFile = filepath.Join(dir, "pid"), filepath.Join(dir, "release")
+	binDir = filepath.Join(dir, "bin")
+	if err := os.MkdirAll(binDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\n" +
+		"for a in \"$@\"; do\n" +
+		"  if [ \"$a\" = add ]; then\n" +
+		"    echo $$ > '" + pidFile + "'\n" +
+		"    while [ ! -e '" + releaseFile + "' ]; do sleep 0.1; done\n" +
+		"  fi\n" +
+		"done\n" +
+		"exec '" + gitPath + "' \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(binDir, "git"), []byte(script), 0o700); err != nil { // #nosec G306 -- a stand-in program must be executable
+		t.Fatal(err)
+	}
+	return binDir, pidFile, releaseFile
+}
+
+// readPidFile waits up to 20 s for the stand-in's pid file and returns the pid.
+func readPidFile(t *testing.T, path string) int {
+	t.Helper()
+	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		b, err := os.ReadFile(path) // #nosec G304 -- the test's own temp file
+		if err != nil {
+			continue
+		}
+		if pid, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && pid > 0 {
+			return pid
+		}
+	}
+	t.Fatalf("the git stand-in never reached the worktree add call (no %s)", path)
+	return 0
+}
+
+// pidRunning reports whether a process with pid is in the process table, read with
+// ps so that no signal is sent to anything.
+func pidRunning(t *testing.T, pid int) bool {
+	t.Helper()
+	out, err := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "pid=").Output() // #nosec G204 -- fixed arguments
+	if err != nil {
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			return false // ps exits 1 when no process matches
+		}
+		t.Skipf("ps is needed to read the process table: %v", err)
+	}
+	return strings.TrimSpace(string(out)) != ""
+}
+
+// lockedBuffer is a buffer that can be read while the os/exec copy goroutines of a
+// running command still write to it.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+// Write implements io.Writer.
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+// String returns what has been written so far.
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.String()
+}
+
+// Len returns the number of bytes written so far.
+func (l *lockedBuffer) Len() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Len()
+}
+
+// kirschProc is one run of the built binary in TestRunWorktreeSignalEndsCreate. Its
+// command is waited for once, by a goroutine that closes done; waitErr is read only
+// after done is closed.
+type kirschProc struct {
+	s                    *shadowE2E
+	cmd                  *exec.Cmd
+	out, errOut          *lockedBuffer
+	pidFile, releaseFile string
+	done                 chan struct{}
+	waitErr              error
+}
+
+// wait waits for the program to end, at most bound, and returns its exit code
+// (-1 when a signal ended it). It fails the test when the bound passes first.
+func (p *kirschProc) wait(t *testing.T, bound time.Duration) int {
+	t.Helper()
+	select {
+	case <-p.done:
+		var ee *exec.ExitError
+		if p.waitErr != nil && !errors.As(p.waitErr, &ee) {
+			t.Fatalf("wait: %v", p.waitErr)
+		}
+		return p.cmd.ProcessState.ExitCode()
+	case <-time.After(bound):
+		t.Fatalf("the program was still running after %v\nstdout:\n%s\nstderr:\n%s", bound, p.out.String(), p.errOut.String())
+		return 0
+	}
+}
+
+// TestRunWorktreeSignalEndsCreate (review 5c, W1): a signal sent to the kirsch
+// process alone, while its git child is making the worktree, ends that child and
+// the run, with the signal's own code (130, 143, 129), status interrupted, no model
+// call, and the refusal naming what the stop left. The built binary is run in a
+// subprocess, the only way to send it a real signal; signals go only to that
+// process, by its pid. The git child is a stand-in that holds at `worktree add`
+// (holdingGit), and the test shows it is running before the signal and gone after.
+// The control is the same run with no signal: the stand-in is released and the
+// create completes.
+//
+// Timing: the run must end within 10 s of the signal. The mechanism needs well under
+// a second (git is interrupted at once), and the create's own limit is 2 minutes, so
+// a signal that is only held shows as a run still going at the bound.
+func TestRunWorktreeSignalEndsCreate(t *testing.T) {
+	bin := worktreeTestBinary(t)
+
+	// start runs the binary on a fresh environment with the stand-in first on PATH.
+	start := func(t *testing.T) *kirschProc {
+		t.Helper()
+		s := newWorktreeE2E(t)
+		binDir, pidFile, releaseFile := holdingGit(t)
+		p := &kirschProc{s: s, out: &lockedBuffer{}, errOut: &lockedBuffer{}, pidFile: pidFile, releaseFile: releaseFile, done: make(chan struct{})}
+		p.cmd = exec.Command(bin, "run", "--workspace", s.repo, "--worktree", "t1", "do the task") // #nosec G204 -- the binary this test built
+		p.cmd.Env = append(os.Environ(), "PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		p.cmd.Stdout, p.cmd.Stderr = p.out, p.errOut
+		if err := p.cmd.Start(); err != nil {
+			t.Fatalf("start %s: %v", bin, err)
+		}
+		// The one Wait of this command: everything else reads done.
+		go func() {
+			p.waitErr = p.cmd.Wait()
+			close(p.done)
+		}()
+		t.Cleanup(func() {
+			// Only processes this test started: the stand-in the program started, by pid,
+			// and the program itself, each only if still running (a test that failed).
+			// The stand-in goes first: it holds the program's output pipes open, so Wait
+			// would not return while it ran.
+			if b, err := os.ReadFile(pidFile); err == nil { // #nosec G304 -- the test's own temp file
+				if pid, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && pid > 0 && pidRunning(t, pid) {
+					if q, err := os.FindProcess(pid); err == nil {
+						_ = q.Kill()
+					}
+				}
+			}
+			select {
+			case <-p.done:
+			default:
+				_ = p.cmd.Process.Kill()
+			}
+			select {
+			case <-p.done:
+			case <-time.After(10 * time.Second):
+				t.Error("the program did not end after it was killed")
+			}
+		})
+		return p
+	}
+
+	for _, tc := range []struct {
+		name string
+		sig  syscall.Signal
+		code int
+	}{
+		{"SIGINT", syscall.SIGINT, 130},
+		{"SIGTERM", syscall.SIGTERM, 143},
+		{"SIGHUP", syscall.SIGHUP, 129},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := start(t)
+			pid := readPidFile(t, p.pidFile)
+			if !pidRunning(t, pid) {
+				t.Fatal("control: the git stand-in is not running before the signal")
+			}
+
+			if err := p.cmd.Process.Signal(tc.sig); err != nil {
+				t.Fatalf("signal: %v", err)
+			}
+			out, errOut := p.out, p.errOut
+			if got := p.wait(t, 10*time.Second); got != tc.code {
+				t.Errorf("exit status = %d, want %d\nstderr:\n%s", got, tc.code, errOut.String())
+			}
+			// The program waited for its child, so the child is gone by the time it
+			// has exited; a short poll covers the process table catching up.
+			gone := false
+			for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+				if gone = !pidRunning(t, pid); gone {
+					break
+				}
+			}
+			if !gone {
+				t.Error("the git child was still running when the program had exited")
+			}
+			if !strings.Contains(errOut.String(), "was stopped") {
+				t.Errorf("stderr has no refusal that says the git call was stopped: %q", errOut.String())
+			}
+			if want := fmt.Sprintf("kirsch: interrupted (exit %d)", tc.code); !strings.Contains(errOut.String(), want) {
+				t.Errorf("stderr has no %q: %q", want, errOut.String())
+			}
+			if out.Len() != 0 {
+				t.Errorf("stdout = %q, want nothing: no session started", out.String())
+			}
+			if n := p.s.model.requests.Load(); n != 0 {
+				t.Errorf("the model received %d requests, want none", n)
+			}
+		})
+	}
+
+	t.Run("control: with no signal the create completes", func(t *testing.T) {
+		p := start(t)
+		readPidFile(t, p.pidFile)
+		if err := os.WriteFile(p.releaseFile, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := p.wait(t, 60*time.Second); got != exitDone {
+			t.Fatalf("exit status = %d, want %d\nstderr:\n%s", got, exitDone, p.errOut.String())
+		}
+		if !pathExists(worktreePath(p.s.repo, "t1")) || kirschBranches(t, p.s.repo) != "kirsch/t1" {
+			t.Error("the worktree or its branch was not made")
+		}
+		if n := p.s.model.requests.Load(); n != 1 {
+			t.Errorf("the model received %d requests, want 1: the run did not go on past the create", n)
+		}
+	})
+}
+
+// TestTUIAttachesTheWorktreeBeforeTheSessionStarts (review 5c, S3): in run(), the
+// worktree record goes to the App before startupPostAttach, which opens the session
+// store; App.SetWorktree refuses once a store is open, so the other order would make
+// every `kirsch --worktree` fail at start. run() starts the program and cannot be
+// driven, so the order is read from main.go's source, as TestLoaderHasOneCaller
+// reads the loader's callers.
+func TestTUIAttachesTheWorktreeBeforeTheSessionStarts(t *testing.T) {
+	src, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(src)
+	attach := strings.Index(text, "wt.attach(a)")
+	post := strings.Index(text, "startupPostAttach(a, p, ver, initSession)")
+	if attach < 0 || post < 0 {
+		t.Fatalf("main.go no longer holds both calls (attach at %d, startupPostAttach at %d); update this test with them", attach, post)
+	}
+	if attach > post {
+		t.Error("run() calls startupPostAttach before wt.attach: the session store is open when the record is set")
+	}
+	if strings.Count(text, "wt.attach(a)") != 1 {
+		t.Error("run() attaches the worktree record more than once")
 	}
 }

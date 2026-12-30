@@ -22,7 +22,7 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
+	"sync/atomic"
 
 	"github.com/djm56/kirsch/internal/app"
 	"github.com/djm56/kirsch/internal/event"
@@ -131,11 +131,26 @@ type worktreeStart struct {
 // with session.ValidateWorktree here, so a bad one is a refusal of the start and
 // not a failed write later.
 //
-// The context is the background one: a signal during the git calls is held until
-// the start is over, as `kirsch run` holds any start-time signal, and every git
-// call has its own timeout (internal/workspace).
-func startWorktree(main *workspace.Workspace, name string, mode workspace.WorktreeMode) (*worktreeStart, error) {
-	res, err := workspace.OpenWorktree(context.Background(), main, name, mode)
+// ctx ends the git calls: the running call gets an interrupt, then a kill after a
+// short wait (internal/workspace), and the refusal says what the stop left behind.
+// Which frontend ends it, and how, differs (design note section 8):
+//
+//   - `kirsch run` has its signal handler installed before the start, so a signal
+//     aimed at the kirsch process alone (a supervisor, timeout, kill <pid>) would
+//     not reach git. It passes a context that the first signal cancels
+//     (newStartSignals), and drive still sees that signal afterwards, so the run
+//     ends with the signal's own code and status interrupted before any model call.
+//   - The TUI has no handler before the start (the exit-tail handler is installed
+//     after p.Run), so the signal's default action ends the whole process, git child
+//     included when the signal went to the process group. It passes
+//     context.Background(); a signal sent to the kirsch pid alone ends kirsch and
+//     leaves git to finish its own call or hit its own time limit. A trivial handler
+//     is not added here: the TUI's start is interactive, so the operator's Ctrl-C
+//     reaches the whole process group.
+//
+// Every git call also has its own time limit (internal/workspace).
+func startWorktree(ctx context.Context, main *workspace.Workspace, name string, mode workspace.WorktreeMode) (*worktreeStart, error) {
+	res, err := workspace.OpenWorktree(ctx, main, name, mode)
 	if err != nil {
 		return nil, fmt.Errorf("worktree: %w", err)
 	}
@@ -157,18 +172,21 @@ func startTUIWorktree(main *workspace.Workspace, w worktreeFlag, subcommand stri
 	if subcommand == "resume" {
 		mode = workspace.ModeReuseOnly
 	}
-	return startWorktree(main, w.name, mode)
+	// The TUI holds no signal handler at this point; see startWorktree.
+	return startWorktree(context.Background(), main, w.name, mode)
 }
 
 // startRunWorktree is `kirsch run`'s switch. A run never resumes, so it creates or
-// reuses. When --approve is given and the worktree would be created, the approval
-// file's location is checked against the main workspace first (design note 7.1), so
-// the common mistake of a file under .kirsch ends the run before a branch and a
-// worktree are made. The full loader still runs afterwards, unchanged. In plain
+// reuses. When --approve is given, the approval file's location is checked against
+// the main workspace first (design note 7.1), so the common mistake of a file under
+// .kirsch ends the run before a branch and a worktree are made. The check runs
+// whether the worktree is new or already there: a file the rule refuses is refused
+// in either case, and a window between looking and creating would not be a fact the
+// rule could rely on. The full loader still runs afterwards, unchanged. In plain
 // mode (no --json) the worktree's absolute path is one extra line on stderr; the
-// event stream and the session file never carry it. It returns nil, nil when
-// --worktree is absent.
-func startRunWorktree(f runFlags, main *workspace.Workspace, stderr io.Writer) (*worktreeStart, error) {
+// event stream and the session file never carry it. ctx ends the create (see
+// startWorktree). It returns nil, nil when --worktree is absent.
+func startRunWorktree(ctx context.Context, f runFlags, main *workspace.Workspace, stderr io.Writer) (*worktreeStart, error) {
 	if !f.worktree.given() {
 		return nil, nil
 	}
@@ -178,12 +196,12 @@ func startRunWorktree(f runFlags, main *workspace.Workspace, stderr io.Writer) (
 			return nil, fmt.Errorf("worktree: %w", err)
 		}
 	}
-	if f.approve.calls > 0 && worktreeWouldCreate(main, name) {
+	if f.approve.calls > 0 {
 		if err := approvalPreCheck(f.approve.path, main); err != nil {
 			return nil, fmt.Errorf("approval file: %w", err)
 		}
 	}
-	wt, err := startWorktree(main, name, workspace.ModeCreateOrReuse)
+	wt, err := startWorktree(ctx, main, name, workspace.ModeCreateOrReuse)
 	if err != nil {
 		return nil, err
 	}
@@ -193,26 +211,92 @@ func startRunWorktree(f runFlags, main *workspace.Workspace, stderr io.Writer) (
 	return wt, nil
 }
 
-// worktreeWouldCreate reports whether starting the worktree name would make it:
-// auto always does, and a name does when nothing is at its path. A path that
-// cannot be read counts as not created, so the pre-check is skipped and the
-// worktree code refuses it.
-func worktreeWouldCreate(main *workspace.Workspace, name string) bool {
-	if name == workspace.AutoWorktreeName {
-		return true
+// startSignals is the signal handling of the start of `kirsch run` when the run has
+// --worktree. The run's signal channel is installed before the start, and nothing
+// reads it until drive does, so a signal aimed at the kirsch process alone would not
+// reach a git child of the create. startSignals reads the channel from the start on:
+// Ctx ends on the first signal (which ends the git call, see startWorktree), and
+// every signal is passed on to Out, the channel drive reads, so the run still ends
+// with the signal's own code and status interrupted.
+type startSignals struct {
+	// Ctx ends on the first signal; it is context.Background() when the run has no
+	// --worktree.
+	Ctx context.Context
+	// Out is the channel to give drive: the signals read from the original channel,
+	// in order, or that channel itself when the run has no --worktree.
+	Out  <-chan os.Signal
+	code atomic.Int32
+}
+
+// Code returns the exit code of the first signal seen, or 0 when none came. It is
+// set before Ctx ends, so it is read safely once a create stopped by Ctx has
+// returned.
+func (s *startSignals) Code() int {
+	return int(s.code.Load())
+}
+
+// newStartSignals returns the handling for sigs. With active false (no --worktree)
+// it changes nothing: Out is sigs and Ctx never ends. Otherwise it starts a
+// goroutine that moves each signal from sigs to Out (dropping one when Out is full,
+// as the signal package drops one for a full channel) and ends Ctx on the first.
+// stop ends the goroutine; call it when the start is over, with defer. A signal
+// that arrives after stop is not read by this goroutine.
+func newStartSignals(sigs <-chan os.Signal, active bool) (s *startSignals, stop func()) {
+	if !active {
+		return &startSignals{Ctx: context.Background(), Out: sigs}, func() {}
 	}
-	_, err := os.Lstat(filepath.Join(main.CanonicalRoot, ".kirsch", "worktrees", name))
-	return errors.Is(err, os.ErrNotExist)
+	ctx, cancel := context.WithCancel(context.Background())
+	out := make(chan os.Signal, cap(sigs)+1)
+	s = &startSignals{Ctx: ctx, Out: out}
+	done := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case sig := <-sigs:
+				s.code.CompareAndSwap(0, signalExitCode(sig))
+				cancel()
+				select {
+				case out <- sig:
+				default:
+				}
+			case <-done:
+				return
+			}
+		}
+	}()
+	return s, func() {
+		close(done)
+		cancel()
+	}
+}
+
+// interruptedStart ends a `kirsch run` whose worktree start was stopped by a signal
+// (code, from startSignals): it writes the refusal, which says what the stop left
+// behind, and returns the signal's own code, as drive does for a signal later in the
+// run. In plain mode the closing status line says interrupted; with --json there is
+// no stream yet (no session started), so there is no event to carry the status and
+// the exit code is the result.
+func interruptedStart(jsonOut bool, err error, code int, stdout, stderr io.Writer) int {
+	_, _ = fmt.Fprintln(stderr, "kirsch run:", err)
+	if jsonOut {
+		return code
+	}
+	return emitReport(driveResult{Code: code, Status: statusInterrupted}, "", stdout, stderr)
 }
 
 // approvalPreCheck runs the approval file's location rule against the main
 // workspace, with nothing opened: the path is resolved to its nearest existing
 // ancestor, as the full loader does, and checked. It refuses a file inside the main
 // checkout and one inside any folder named .kirsch, which are refused whatever
-// worktree is made. A file that does not exist passes when its existing ancestors
-// pass; the full loader refuses it after the create (design note 7.1, review 3-f
-// S-4).
+// worktree is made. On a platform that cannot apply every check of the loader it
+// refuses first, as the loader does (approveSupported), so such a run ends before a
+// branch and a worktree are made. A file that does not exist passes when its
+// existing ancestors pass; the full loader refuses it after the create (design note
+// 7.1, review 3-f S-4).
 func approvalPreCheck(path string, main *workspace.Workspace) error {
+	if err := approveSupported(); err != nil {
+		return err
+	}
 	resolved, err := existingAncestor(path)
 	if err != nil {
 		return fmt.Errorf("cannot be resolved: %w", err)

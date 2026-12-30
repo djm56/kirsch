@@ -372,8 +372,16 @@ func startRun(f runFlags, task string, sigs <-chan os.Signal, stdout, stderr io.
 	// (m8-d5, worktree.go). The order is built: the worktree exists before the
 	// approval loader below runs, because the loader checks the file's place against
 	// the root the run will use.
-	wt, err := startRunWorktree(f, ws, stderr)
+	// With --worktree the first signal ends the create's git call and still reaches
+	// drive (startSignals, worktree.go).
+	ss, stopSigs := newStartSignals(sigs, f.worktree.given())
+	defer stopSigs()
+	sigs = ss.Out
+	wt, err := startRunWorktree(ss.Ctx, f, ws, stderr)
 	if err != nil {
+		if code := ss.Code(); code != 0 {
+			return interruptedStart(f.json, err, code, stdout, stderr)
+		}
 		return failRun(stderr, err)
 	}
 	ws = wt.rootOr(ws)
