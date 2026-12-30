@@ -161,16 +161,20 @@ own sessions, so two runs in different worktrees do not contend, and `kirsch res
 in one never finds a session of the other. The session file holds one `worktree`
 line (name, relative path, branch, base commit, and whether this start created it).
 With `kirsch run --json`, `session_started` carries a `worktree` object with the
-same fields and no absolute path; without the flag the line has no `worktree` key.
+same keys and no absolute path; its `base` is the first 12 hex digits of the base
+commit, where the session line holds the full commit id. Without the flag the line
+has no `worktree` key.
 The absolute path goes to standard error only. A removed worktree made again under
 the same name has the same session key, so `kirsch resume --worktree <name>` finds
 the earlier session; use a new name, or `kirsch --new`, to start clean.
 
 **Exit codes and `--json`.** A refusal exits 1 before any model call, with
 `kirsch run: worktree: <reason>` on standard error (`kirsch: worktree: <reason>`
-for the interface), and no new exit code is added. A signal during the create ends
-git's call and exits with the signal's code (130 for Ctrl+C, 143 for SIGTERM, 129
-for SIGHUP). With `--json`, a stopped or failed create writes **no stream** to
+for the interface), and no new exit code is added. With `kirsch run`, a signal
+during the create ends git's call and exits with the signal's code (130 for Ctrl+C,
+143 for SIGTERM, 129 for SIGHUP). The interface installs no handler before the
+start: a signal sent to the kirsch process alone ends kirsch and leaves git to
+finish its own call, while Ctrl+C in the terminal reaches git too. With `--json`, a stopped or failed create writes **no stream** to
 standard output: no session has started, so there is no `session_ended` event, and
 the exit code is the whole result. A consumer that waits for `session_ended` must
 treat an exit with nothing on standard output as a start failure, as it already does
