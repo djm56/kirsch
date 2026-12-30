@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -676,6 +677,119 @@ func TestHooksDocExampleLoads(t *testing.T) {
 	cfg, warns := hooksMustLoad(t, bodies[0], "")
 	if len(warns) != 0 || len(cfg.Hooks) != 1 || cfg.Hooks[0].Name != "record" || cfg.Hooks[0].Event != HookEventPatchApplied {
 		t.Fatalf("hooks %+v, warnings %v", cfg.Hooks, warns)
+	}
+}
+
+// hooksPageBlocks returns every toml block of doc/hooks.md, with its layer and
+// markers read by parseDocBlock. A block with no layer comment fails the test.
+func hooksPageBlocks(t *testing.T) []docBlock {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(moduleRoot(t), "doc", "hooks.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bodies, lines, err := extractTOMLBlocks(string(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []docBlock
+	for i, body := range bodies {
+		b, err := parseDocBlock("doc/hooks.md", lines[i], body)
+		if err != nil {
+			t.Fatalf("doc/hooks.md:%d: %v", lines[i], err)
+		}
+		out = append(out, b)
+	}
+	return out
+}
+
+// loadHooksBlock loads b through Load in the layer it names, with no other file.
+func loadHooksBlock(t *testing.T, b docBlock) Config {
+	t.Helper()
+	global, project := b.body, ""
+	if b.project {
+		global, project = "", b.body
+	}
+	cfg, _ := hooksMustLoad(t, global, project)
+	return cfg
+}
+
+// TestHooksPageExamplesYieldHooks: every toml block of doc/hooks.md, loaded through
+// the real loader in its layer and resolved as trusted, holds at least one hook. A
+// block that loads clean only because it is empty (the generic loader test would
+// pass it) fails here.
+func TestHooksPageExamplesYieldHooks(t *testing.T) {
+	blocks := hooksPageBlocks(t)
+	if len(blocks) < 2 {
+		t.Fatalf("doc/hooks.md holds %d toml blocks, want at least 2 (the project snippet and the example)", len(blocks))
+	}
+	for _, b := range blocks {
+		t.Run(fmt.Sprintf("line %d", b.line), func(t *testing.T) {
+			cfg := loadHooksBlock(t, b)
+			if w := cfg.ResolveHooks(true); len(w) != 0 {
+				t.Errorf("ResolveHooks(true) warnings: %v", w)
+			}
+			if len(cfg.Hooks) == 0 {
+				t.Error("the block applies no hook when trusted")
+			}
+			if len(cfg.HookEntries(true)) == 0 {
+				t.Error("HookEntries(true) lists no hook")
+			}
+		})
+	}
+}
+
+// TestHooksPageProjectBlockNeedsTrust: a block of doc/hooks.md marked "# needs trust"
+// is a project-layer block whose hooks are applied only after trust. Resolved
+// untrusted, it gives one WarnHookNotTrusted warning that tells the reader to run
+// kirsch trust, and Config.Hooks, the list the host runs, holds none of its hooks.
+// Resolved trusted, there is no such warning and Config.Hooks holds them. The
+// assertions are on Config.Hooks, the list ResolveHooks sets: HookEntries sets Taken
+// from its own argument, so a check on it could not fail when the gate broke. The
+// trusted half is the control: a block that was not subject to trust would fail the
+// untrusted half.
+func TestHooksPageProjectBlockNeedsTrust(t *testing.T) {
+	n := 0
+	for _, b := range hooksPageBlocks(t) {
+		if !b.trust {
+			continue
+		}
+		n++
+		t.Run(fmt.Sprintf("line %d", b.line), func(t *testing.T) {
+			cfg := loadHooksBlock(t, b)
+
+			warns := cfg.ResolveHooks(false)
+			var notTrusted []Warning
+			for _, w := range warns {
+				if w.Kind == WarnHookNotTrusted {
+					notTrusted = append(notTrusted, w)
+				}
+			}
+			if len(notTrusted) != 1 || !strings.Contains(notTrusted[0].Msg, "kirsch trust") {
+				t.Errorf("untrusted: want one WarnHookNotTrusted warning that names kirsch trust, got %v", warns)
+			}
+			if len(cfg.Hooks) != 0 {
+				t.Errorf("untrusted: Config.Hooks holds %+v, want none", cfg.Hooks)
+			}
+
+			warns = cfg.ResolveHooks(true)
+			for _, w := range warns {
+				if w.Kind == WarnHookNotTrusted {
+					t.Errorf("trusted: unexpected warning %v", w)
+				}
+			}
+			if len(cfg.Hooks) == 0 {
+				t.Fatal("trusted: Config.Hooks holds no hook")
+			}
+			for _, h := range cfg.Hooks {
+				if h.Source != HookSourceProject {
+					t.Errorf("trusted: hook %q has source %q, want %q", h.Name, h.Source, HookSourceProject)
+				}
+			}
+		})
+	}
+	if n == 0 {
+		t.Fatal("doc/hooks.md has no toml block marked \"# needs trust\"")
 	}
 }
 

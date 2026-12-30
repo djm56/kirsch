@@ -39,6 +39,7 @@ The [install page](https://maidens.co.za/kirsch/docs/install/) has the other pla
 | [Configuration](Configuration) | Where the config files live, layers and precedence, project trust, the tunable limits, worked examples |
 | [Command approvals](Command-approvals) | Allow entries and wildcards, deny entries, session grants, the path check, and what deny cannot do |
 | [Patch approval](Patch-approval) | The four patch levels, what always asks and what is always refused, `/patches`, and a safe setup |
+| [Hooks](Hooks) | Commands Kirsch runs at the start and end of a session and after a patch or a command: what a hook is, one example, and the three safety rules |
 | [Development setup](Development-setup) | Requirements, build, test, run from source |
 | [Architecture](Architecture) | Package layout, dependency rules, design principles |
 | [Contributing](Contributing) | How to contribute, PR process, code standards |
