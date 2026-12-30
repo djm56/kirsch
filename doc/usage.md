@@ -634,7 +634,7 @@ run since, Kirsch adds a dim note under the reply:
 The note only tells you what happened and names the command. It runs nothing, puts
 nothing in the composer and has no key. To run the command, ask for it; the model's
 `run_command` call then goes through the usual approval. The model is not told the
-note was shown, so its next reply is the same with or without it.
+note was shown, so what Kirsch sends it is the same with or without the note.
 
 **What triggers it.**
 
@@ -661,12 +661,12 @@ test_command = ["go", "test", "./..."]
 
 A project file cannot set it. See [`[verify]`](configuration.md#verify) for the
 rules and for what a value that does not validate does. An element with a space,
-a tab, a quote or a backslash, or an empty element, is shown in double quotes, so
+a tab, a double quote or a backslash, or an empty element, is shown in double quotes, so
 `["go", "test", "-run", "A B"]` reads `go test -run "A B"`. The note is a
 description and not a line to paste into a shell.
 
-**With `kirsch run --json`.** The note is a `nudge` line, `{"type":"nudge","data":{...}}`
-whose `data` has `reason` (always `"unverified_patches"` today), `patches` (the
+**With `kirsch run --json`.** The note is a `nudge` line, `{"type":"nudge","seq":N,"data":{...}}`
+(like every line of the stream, it carries a `seq`), whose `data` has `reason` (always `"unverified_patches"` today), `patches` (the
 applied patches since the last command that ran, 1 or more) and `command` (the
 configured test command as a list of strings, `[]` when none is set). It comes
 after the reply's last `text` line and its `usage` and `session_usage` lines, and

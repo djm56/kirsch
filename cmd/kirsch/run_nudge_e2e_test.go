@@ -152,7 +152,8 @@ func TestRunNudgeEventOnly(t *testing.T) {
 // U+2028/U+2029 characters: the load gives a notice line that names
 // verify.test_command (asserted here), no command is configured, the nudge line
 // holds [], and the stream still holds no escape byte and no raw newline inside a
-// line. The global config check and jsonfe's scrub are two layers, and the scrub
+// line (the no-raw-newline check comes from e.run's JSON parse, which fails on a
+// line that is split). The global config check and jsonfe's scrub are two layers, and the scrub
 // itself is pinned for every string field of every type in internal/jsonfe
 // (TestEveryStringFieldIsScrubbed). An escape in the command cannot be set through
 // the file, so this end-to-end test cannot send one to the scrub directly. It can
