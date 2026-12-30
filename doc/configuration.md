@@ -916,7 +916,7 @@ works as the `[compaction]` rule above does.
 
 | Key | Default | Valid values | Scope | What it does |
 |---|---|---|---|---|
-| `verify.test_command` | none | A list of 1 to 32 strings, each 1 to 256 bytes with no control, format or line-separator character, such as `["go", "test", "./..."]`. An empty list means none. | Global only; a project file's value is ignored with a warning | The test command Kirsch will name when it reminds you to verify patches that were applied with no command run since. Kirsch only shows it and never runs it. A value that is not a list of valid strings is ignored with a warning and does not stop Kirsch from starting. |
+| `verify.test_command` | none | A list of 1 to 32 strings, each 1 to 256 bytes with no control, format or line-separator character, such as `["go", "test", "./..."]`. An empty list means none. | Global only; a project file's value is ignored with a warning | The test command Kirsch will name when it reminds you to verify patches that were applied with no command run since. Kirsch only shows it and never runs it. A value that is not a list of valid strings is ignored with a start-up notice that names `verify.test_command`, no test command is set, and Kirsch still starts. |
 
 An older Kirsch that reads a global file holding `[verify]` does not know the
 table. It starts, and warns about two unknown keys: `verify` and

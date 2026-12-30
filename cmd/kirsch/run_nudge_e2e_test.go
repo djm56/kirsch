@@ -65,7 +65,13 @@ func outcome(t *testing.T, res runResult) outcomeOf {
 // turns and final report equal the first run's: the nudge changes none of them.
 // Controls: a denied patch exits 4 with no nudge; an applied patch and then a denied
 // run_command has a nudge (a denied command did not run) and still exits 4, so a
-// nudge neither makes nor hides a failure code.
+// nudge neither makes nor hides a failure code. The session file's nudge line is
+// checked for its turn (1) and for having no command key when none is configured.
+//
+// What the comparison proves: the final report is the same text in both runs because
+// the fake model's last reply is fixed, so the report cannot differ and is not
+// evidence. The comparison rests on the exit code, the status and the turn count,
+// which come from the product.
 func TestRunNudgeEventOnly(t *testing.T) {
 	deniedPatchPolicy := "[commands]\nallow = [\"ls\"]\n"
 	rows := []struct {
@@ -123,8 +129,12 @@ func TestRunNudgeEventOnly(t *testing.T) {
 			if len(d) != 3 {
 				t.Errorf("nudge data = %+v, want exactly reason, patches and command", d)
 			}
-			if file[0]["patches"] != float64(1) {
-				t.Errorf("session nudge line = %+v, want patches 1", file[0])
+			if file[0]["patches"] != float64(1) || file[0]["turn"] != float64(1) {
+				t.Errorf("session nudge line = %+v, want patches 1 and turn 1", file[0])
+			}
+			// No command is configured, so the line leaves the key out (omitempty).
+			if _, has := file[0]["command"]; has {
+				t.Errorf("session nudge line = %+v, want no command key when none is configured", file[0])
 			}
 		})
 	}
@@ -138,20 +148,27 @@ func TestRunNudgeEventOnly(t *testing.T) {
 // stream as the operator wrote it, and a hostile one does not reach it at all. A
 // command with a space and a quote in its elements comes through as the same argv, in
 // a stream with no escape byte. A command holding an escape sequence and a newline
-// is refused at load (a verify.test_command warning, no command configured), so the
-// nudge line holds [] and the stream still holds no escape byte and no raw newline
-// inside a line: the global config check and jsonfe's scrub are two layers, and the
-// scrub itself is pinned for every string field of every type in internal/jsonfe
+// is refused at load, because checkVerifyCommand rejects control, format and
+// U+2028/U+2029 characters: the load gives a notice line that names
+// verify.test_command (asserted here), no command is configured, the nudge line
+// holds [], and the stream still holds no escape byte and no raw newline inside a
+// line. The global config check and jsonfe's scrub are two layers, and the scrub
+// itself is pinned for every string field of every type in internal/jsonfe
 // (TestEveryStringFieldIsScrubbed). An escape in the command cannot be set through
-// the file, so this end-to-end test cannot send one to the scrub directly.
+// the file, so this end-to-end test cannot send one to the scrub directly. It can
+// send U+FFFD, which the config check accepts (it is neither a control nor a format
+// character) and textsafe.Scrub replaces with "·": the row with "a\uFFFDb" proves
+// the stream scrub end to end, and fails if the Command field skips Scrub.
 func TestNudgeStreamScrubbed(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		toml string
-		want []string
+		name   string
+		toml   string
+		want   []string
+		notice bool // the load must give a notice that names verify.test_command
 	}{
-		{"plain command", `["go", "test", "-run", "A B", "say \"hi\""]`, []string{"go", "test", "-run", "A B", `say "hi"`}},
-		{"hostile command refused (control for the layer)", `["go", "test\u001b[31m", "a\nb"]`, []string{}},
+		{"plain command", `["go", "test", "-run", "A B", "say \"hi\""]`, []string{"go", "test", "-run", "A B", `say "hi"`}, false},
+		{"hostile command refused (control for the layer)", `["go", "test\u001b[31m", "a\nb"]`, []string{}, true},
+		{"replacement character scrubbed in the stream", `["go", "a\uFFFDb"]`, []string{"go", "a·b"}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newE2E(t, "[verify]\ntest_command = "+tc.toml+"\n", modelTurn{calls: []modelCall{patchA()}})
@@ -161,6 +178,18 @@ func TestNudgeStreamScrubbed(t *testing.T) {
 			}
 			if strings.Contains(res.stdout, "\x1b") {
 				t.Errorf("the stream holds an escape byte:\n%q", res.stdout)
+			}
+			named := 0
+			for _, n := range res.ofType("notice") {
+				if strings.Contains(fmt.Sprint(n.Data["text"]), "verify.test_command") {
+					named++
+				}
+			}
+			if tc.notice && named != 1 {
+				t.Errorf("notice lines naming verify.test_command = %d, want 1\n%s", named, res.stdout)
+			}
+			if !tc.notice && named != 0 {
+				t.Errorf("notice lines naming verify.test_command = %d, want none for a valid command\n%s", named, res.stdout)
 			}
 			nudges := res.ofType("nudge")
 			if len(nudges) != 1 {
@@ -189,7 +218,10 @@ func TestNudgeStreamScrubbed(t *testing.T) {
 // moved: no golden file of the stream bytes exists (session_started carries values
 // that change per run), and one recorded after the change would prove nothing.
 // Control: the same run with an approved patch has a nudge line, and its plain-mode
-// output is still the model's last text with no nudge on standard error.
+// output is still the model's last text. Its standard error is exactly the progress
+// lines of the patch, its approval and the end (unexpectedPatchedStderr), so a
+// nudge line added there, in any wording, fails the test; the words of the card are
+// also looked for (mentionsNudge).
 func TestNoNudgeNoChange(t *testing.T) {
 	storage := t.TempDir()
 	e := newE2E(t, storageConfig(storage))
@@ -231,18 +263,65 @@ func TestNoNudgeNoChange(t *testing.T) {
 	if mentionsNudge(perr) {
 		t.Errorf("control: plain standard error mentions a nudge:\n%s", perr)
 	}
+	// The stronger form: the patched run's standard error is exactly the progress
+	// lines of the patch, its approval and the end, so a line the nudge added (with
+	// any wording) would be an extra line and fail here. The model's script is fixed,
+	// so this has no timing in it.
+	if extra := unexpectedPatchedStderr(perr); len(extra) != 0 {
+		t.Errorf("control: plain standard error of a patched run has lines no patched run should have: %q\nfull:\n%s", extra, perr)
+	}
 }
 
-// mentionsNudge reports whether a plain-mode standard error says "nudge" in a
-// progress line. The line that names the approval file is skipped: its path holds
-// the test's own name.
+// patchedPlainStderrPrefixes are the progress lines of the plain run that applies
+// one patch approved by the policy file and then ends with text, in order. A line
+// must start with the prefix at the same position. The line that names the
+// approval file is not listed: its path holds the test's own name, and
+// unexpectedPatchedStderr skips it.
+var patchedPlainStderrPrefixes = []string{
+	"kirsch: notice: approval file loaded: ",
+	"kirsch: tool apply_patch",
+	"kirsch: approval requested: ",
+	"kirsch: approval granted (policy-file)",
+	"kirsch: done (exit 0)",
+}
+
+// unexpectedPatchedStderr returns the lines of a plain run's standard error, apart
+// from the approval-file path line, that are not the expected progress lines of
+// patchedPlainStderrPrefixes (same lines, same order). A missing line is reported
+// too, so a change to the progress lines is seen and not hidden.
+func unexpectedPatchedStderr(stderr string) []string {
+	var lines []string
+	for _, l := range strings.Split(stderr, "\n") {
+		if l == "" || strings.HasPrefix(l, "kirsch: approval file ") {
+			continue
+		}
+		lines = append(lines, l)
+	}
+	var bad []string
+	for i, l := range lines {
+		if i >= len(patchedPlainStderrPrefixes) || !strings.HasPrefix(l, patchedPlainStderrPrefixes[i]) {
+			bad = append(bad, l)
+		}
+	}
+	if len(lines) < len(patchedPlainStderrPrefixes) {
+		bad = append(bad, fmt.Sprintf("only %d progress lines, want %d", len(lines), len(patchedPlainStderrPrefixes)))
+	}
+	return bad
+}
+
+// mentionsNudge reports whether a plain-mode standard error says "nudge", or holds
+// words of the card's own text, in a progress line. The line that names the
+// approval file is skipped: its path holds the test's own name.
 func mentionsNudge(stderr string) bool {
 	for _, l := range strings.Split(stderr, "\n") {
 		if strings.HasPrefix(l, "kirsch: approval file ") {
 			continue
 		}
-		if strings.Contains(strings.ToLower(l), "nudge") {
-			return true
+		low := strings.ToLower(l)
+		for _, w := range []string{"nudge", "no command has run since", "patches applied", "patch applied", "test command", "[verify]"} {
+			if strings.Contains(low, w) {
+				return true
+			}
 		}
 	}
 	return false
@@ -263,22 +342,31 @@ func runPlain(t *testing.T, e *e2e, args ...string) (stdout, stderr string) {
 
 // TestShadowRunNoNudge (m8-d8 test 21): a --shadow run whose proposals the approval
 // file approves applies nothing, so it writes no nudge line to the stream or the
-// session file. Control: the same task and file without --shadow applies the patch
-// and writes one.
+// session file, which holds other lines (turn.completed), and the run exits done
+// (the proposal was approved, so the test exercises what it is for). Control: the
+// same task and file without --shadow applies the patch and writes one.
 func TestShadowRunNoNudge(t *testing.T) {
 	policy := "[patches]\nlevel = \"edits\"\npaths = [\"**\"]\n"
 
 	storage := t.TempDir()
 	e := newE2E(t, storageConfig(storage), modelTurn{calls: []modelCall{patchA()}})
 	res := e.run("--shadow", "--approve", e.policyFile(policy))
-	if res.code != exitDone && res.code != exitDenied {
-		t.Fatalf("shadow run: code = %d\nstderr:\n%s\nstdout:\n%s", res.code, res.stderr, res.stdout)
+	// The approval file approves the proposal, so the run is done. Accepting
+	// exitDenied as well would let the test pass with the proposal refused, without
+	// testing what it is for.
+	if res.code != exitDone {
+		t.Fatalf("shadow run: code = %d, want %d (the proposal approved)\nstderr:\n%s\nstdout:\n%s", res.code, exitDone, res.stderr, res.stdout)
 	}
 	if len(res.ofType("patch_proposed")) == 0 {
 		t.Fatalf("shadow run: no patch_proposed line, so the test did not exercise a shadow patch\n%s", res.stdout)
 	}
 	if n := res.ofType("nudge"); len(n) != 0 {
 		t.Errorf("shadow run: %d nudge lines, want none", len(n))
+	}
+	// The session file must hold other lines, or "no nudge line" would also be true
+	// of a file that was never written.
+	if other := sessionLines(t, storage, "turn.completed"); len(other) == 0 {
+		t.Fatalf("shadow run: the session file holds no turn.completed line, so it was not read")
 	}
 	if n := sessionLines(t, storage, "nudge"); len(n) != 0 {
 		t.Errorf("shadow run: the session file holds %d nudge lines, want none", len(n))
