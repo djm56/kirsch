@@ -324,7 +324,7 @@ func TestExportUnknownTypesCounted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	listed, moreNames, moreLines := sc.unknownTypes()
+	listed, moreNames, moreLines := sc.unknownTypes(redactOptions{})
 	if len(listed) != 32 || moreNames != 12 || moreLines != 12+1 {
 		t.Fatalf("listed %d, more names %d, more lines %d; want 32, 12, 13", len(listed), moreNames, moreLines)
 	}

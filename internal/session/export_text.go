@@ -197,6 +197,16 @@ type exportNotes struct {
 // ruleHits is the number of values each redaction rule replaced in one value.
 type ruleHits [redactRuleCount]int
 
+// addPrepared adds the counts of a value that was cleaned and redacted earlier
+// than the place that writes it (a tool name or an unknown record type name, which
+// are grouped by their redacted text), so the totals still count it once.
+func (n *exportNotes) addPrepared(shortened int, hits ruleHits) {
+	n.backtickRunsShortened += shortened
+	for i := range hits {
+		n.redactions[i] += hits[i]
+	}
+}
+
 // Any reports whether any rule replaced anything.
 func (h ruleHits) Any() bool {
 	for _, n := range h {
@@ -241,14 +251,16 @@ var (
 	// Group 2 is the value, the first alternative that fits:
 	//   - an escaped-quote value, \"...\", to the next \" or to the end of the line
 	//     (a JSON string inside a JSON string, so a value with spaces is whole);
-	//   - a double- or single-quoted value, to its closing quote or, when there is
-	//     none, to the end of the line, so an unclosed quote hides the rest of the
-	//     line and does not leave a tail;
+	//   - a double-quoted value, to its closing quote or, when there is none, to the
+	//     end of the line, so an unclosed quote hides the rest of the line and does
+	//     not leave a tail; a backslash escapes the character after it, so an
+	//     escaped quote inside the value ("ab\"cd") does not end it (review 4c-2 W2);
+	//   - a single-quoted value, to its closing quote or the end of the line;
 	//   - an unquoted value, to the next space or the end of the line, whatever
 	//     quote characters it holds (password=ab'cd is one value).
 	// A value that starts with a quote is never read as an unquoted one, so the
 	// quoted forms are what the rows above are for (review 4a-p WA).
-	reAssignment = regexp.MustCompile(`(?i)((?:TOKEN|SECRET|PASSWORD|PASSWD|API[_-]?KEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY|CREDENTIAL)[A-Za-z0-9_.-]*(?:\\?["'])?[ \t]*[=:][ \t]*)(\\"(?:[^\n]*?\\"|[^\n]*)|"[^"\n]*"?|'[^'\n]*'?|[^\s"'][^\s]*)`)
+	reAssignment = regexp.MustCompile(`(?i)((?:TOKEN|SECRET|PASSWORD|PASSWD|API[_-]?KEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY|CREDENTIAL)[A-Za-z0-9_.-]*(?:\\?["'])?[ \t]*[=:][ \t]*)(\\"(?:[^\n]*?\\"|[^\n]*)|"(?:[^"\\\n]|\\.)*"?|'[^'\n]*'?|[^\s"'][^\s]*)`)
 
 	// Rule 4: known token shapes. \b keeps "task-..." from reading as "sk-...".
 	reTokenShape = regexp.MustCompile(`\b(?:sk-ant-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9_-]{20,}|gh[pos]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[bp]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)`)
@@ -307,10 +319,31 @@ func redactCounted(s string, opts redactOptions) (string, ruleHits) {
 	s = redactPrivateKeys(s, &n[redactPrivateKey])
 	s = replaceGroup(reAuthorization, s, 2, placeholderRedacted, &n[redactAuthorization])
 	s = replaceGroup(reAssignment, s, 2, placeholderRedacted, &n[redactAssignment])
-	s = replaceGroup(reTokenShape, s, 0, placeholderRedacted, &n[redactTokenShape])
-	s = replaceGroup(reURLCredential, s, 2, placeholderRedacted, &n[redactURLCredential])
+	// Rules 4 and 5 are tried only when the value holds a literal that every match
+	// of the rule starts with or holds; the check is exact, so it changes no output
+	// and spares the regexp engine a scan of every byte (review 4c-2 W5).
+	if containsAny(s, tokenShapeLiterals) {
+		s = replaceGroup(reTokenShape, s, 0, placeholderRedacted, &n[redactTokenShape])
+	}
+	if strings.Contains(s, "://") {
+		s = replaceGroup(reURLCredential, s, 2, placeholderRedacted, &n[redactURLCredential])
+	}
 	s = hideLocalPaths(s, opts, &n[redactLocalPath])
 	return s, n
+}
+
+// tokenShapeLiterals is the start of every alternative of reTokenShape: a match
+// of rule 4 holds one of them.
+var tokenShapeLiterals = []string{"sk-", "ghp_", "gho_", "ghs_", "github_pat_", "xoxb-", "xoxp-", "AKIA", "eyJ"}
+
+// containsAny reports whether s holds any of the literals.
+func containsAny(s string, literals []string) bool {
+	for _, l := range literals {
+		if strings.Contains(s, l) {
+			return true
+		}
+	}
+	return false
 }
 
 // maxOrphanKeyBodyBytes bounds what one orphan END line removes: the text before
@@ -330,7 +363,14 @@ const maxOrphanKeyBodyBytes = 16 << 10
 // Several orphan END lines each remove their own stretch, none reaching back into
 // what the one before removed.
 func redactPrivateKeys(s string, count *int) string {
-	s = replaceGroup(rePrivateKey, s, 0, placeholderPrivateKey, count)
+	// A block holds "-----BEGIN " and an END line holds "-----END ": with neither
+	// literal there is nothing for the patterns to find (review 4c-2 W5).
+	if strings.Contains(s, "-----BEGIN ") {
+		s = replaceGroup(rePrivateKey, s, 0, placeholderPrivateKey, count)
+	}
+	if !strings.Contains(s, "-----END ") {
+		return s
+	}
 	ends := reOrphanKeyEnd.FindAllStringIndex(s, -1)
 	if len(ends) == 0 {
 		return s
@@ -428,15 +468,47 @@ func hideLocalPaths(s string, opts redactOptions, count *int) string {
 	// path after the colon.
 	// The spaced forms first, each keeping its terminator (group 2), then the plain
 	// ones.
-	for _, re := range [...]*regexp.Regexp{reWindowsHomeSpaced, reWSLHomeSpaced, reUnixHomeSpaced} {
-		*count += len(re.FindAllStringIndex(s, -1))
-		s = re.ReplaceAllString(s, "${1}~${2}")
+	// Each form is tried only when the literal text every match of it holds is
+	// there: the patterns start with an alternation, so the regexp engine has no
+	// literal to skip ahead to and would otherwise scan every byte of a large
+	// value (a hidden diff) six times. The checks are exact: a form that holds
+	// none of its literal cannot match, so the output does not change (review 4c-2
+	// W5).
+	windows := strings.Contains(s, "Users")
+	wsl := strings.Contains(s, "/mnt/") && windows
+	unix := strings.Contains(s, "/Users/") || strings.Contains(s, "/home/")
+	if windows {
+		s = replaceHomeCounted(reWindowsHomeSpaced, s, "${1}~${2}", count)
 	}
-	for _, re := range [...]*regexp.Regexp{reWindowsHome, reWSLHome, reUnixHome} {
-		*count += len(re.FindAllStringIndex(s, -1))
-		s = re.ReplaceAllString(s, "${1}~")
+	if wsl {
+		s = replaceHomeCounted(reWSLHomeSpaced, s, "${1}~${2}", count)
+	}
+	if unix {
+		s = replaceHomeCounted(reUnixHomeSpaced, s, "${1}~${2}", count)
+	}
+	if windows {
+		s = replaceHomeCounted(reWindowsHome, s, "${1}~", count)
+	}
+	if wsl {
+		s = replaceHomeCounted(reWSLHome, s, "${1}~", count)
+	}
+	if unix {
+		s = replaceHomeCounted(reUnixHome, s, "${1}~", count)
 	}
 	return s
+}
+
+// replaceHomeCounted replaces every match of re in s with repl (which may use the
+// groups), adds the number of matches to *count and returns the result. It finds
+// the matches once and returns s as it is when there are none, so the second pass
+// of a replace is run only when it changes something.
+func replaceHomeCounted(re *regexp.Regexp, s, repl string, count *int) string {
+	n := len(re.FindAllStringIndex(s, -1))
+	if n == 0 {
+		return s
+	}
+	*count += n
+	return re.ReplaceAllString(s, repl)
 }
 
 // pathStartOK reports whether a root found at s[i:] begins a path of its own and

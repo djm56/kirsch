@@ -683,6 +683,16 @@ func TestRedactAssignmentQuotedForms(t *testing.T) {
 		{"double quote that is never closed", `password="abc ` + tail + "\nnext line", "password=[redacted]\nnext line"},
 		{"a quote inside an unquoted value", `password=ab'` + tail + ` next`, `password=[redacted] next`},
 		{"an escaped quote inside an unquoted value", `password=ab\"` + tail + ` next`, `password=[redacted] next`},
+		// Review 4c-2 W2: an escaped quote inside a double-quoted value does not end it.
+		{"escaped quote inside a double-quoted json value", `{"password": "ab\"` + tail + `", "x": 1}`, `{"password": [redacted], "x": 1}`},
+		{"escaped quote then spaces in a double-quoted value", `password="ab\"cd ` + tail + `" next`, `password=[redacted] next`},
+		{"escaped quote with no closing quote runs to the line end", `password="ab\"` + tail + "\nnext line", "password=[redacted]\nnext line"},
+		// Controls for the same form: a closed quote with no escape, an escaped
+		// backslash before the closing quote (the quote does close the value), and a
+		// backslash that escapes another character.
+		{"double-quoted value with no escape", `password="ab` + tail + `" next`, `password=[redacted] next`},
+		{"escaped backslash before the closing quote", `password="ab\\` + `" next`, `password=[redacted] next`},
+		{"backslash escaping another character", `password="a\nb` + tail + `" next`, `password=[redacted] next`},
 		// Controls: what the rule did before, and what it leaves alone.
 		{"plain value is still redacted", `password=` + tail + ` next`, `password=[redacted] next`},
 		{"closed double quotes are still one value", `password="abc ` + tail + `" next`, `password=[redacted] next`},

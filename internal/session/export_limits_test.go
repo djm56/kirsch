@@ -142,16 +142,22 @@ func TestExportSizeLimits(t *testing.T) {
 		})
 	}
 
-	// The sum of the caps, with each entry's worst case, leaves 1 MiB of the 16.
+	// The sum of the caps, with each entry's worst case, leaves 1 MiB of the 16. A
+	// span is at most maxSpanBytes plus its cut marker and delimiters, which the
+	// 200 bytes of fixed words per entry cover. Review 4c-2 W4 corrected the count of
+	// spans: a fallback group writes four (from, to, model, reason), and the Summary
+	// and the Models section each write the agent profile (two spans), the worktree
+	// (three spans and a cut base) and the unknown record types (32 of 64 bytes).
 	sum := maxFilesRead*(maxSpanBytes+200) +
 		maxSearches*(2*maxSpanBytes+200) +
 		maxPatches*(maxPatchPaths*(2*maxPatchPathBytes+64)+maxSpanBytes+400) +
 		maxCommands*(3*maxSpanBytes+8<<10+1000) +
 		maxEvents*(4*maxSpanBytes+300) +
 		maxModelBullets*(2*maxSpanBytes+300) +
-		maxFallbackGroups*(3*maxSpanBytes+300) +
+		maxFallbackGroups*(4*maxSpanBytes+300) +
 		maxCostSegments*(2*maxSpanBytes+300) +
 		maxOtherTools*(maxSpanBytes+200) +
+		2*(2*maxSpanBytes+100) + (3*maxSpanBytes + 300) + maxUnknownTypesListed*(maxUnknownTypeNameBytes+100) +
 		diffBudgetBytes + maxTaskBytes + maxReportBytes
 	if limit := 16<<20 - 1<<20; sum > limit {
 		t.Errorf("the sum of the caps is %d bytes, over %d (16 MiB less 1 MiB)", sum, limit)
@@ -176,7 +182,9 @@ func TestExportSizeLimits(t *testing.T) {
 	big := func() string {
 		var lines []string
 		lines = append(lines, exRec(t, "turn.started", "turn", 1), exRec(t, "user.message", "content", "go"))
-		for i := 1; i <= 5; i++ {
+		// Six diffs: a cut that falls inside the first line takes the last of the
+		// budget, so the one after it finds the budget spent.
+		for i := 1; i <= 6; i++ {
 			var b strings.Builder
 			b.WriteString("diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -1 +1,100 @@\n one\n")
 			for j := 0; j < 100; j++ {
@@ -198,11 +206,15 @@ func TestExportSizeLimits(t *testing.T) {
 	}
 	// A diff is cut to what is left of the budget, down to its first line.
 	exMustContain(t, spent, "the first line was cut")
+	// The later diffs find the budget spent and show the replacement line, which says
+	// so, and Export notes counts them (review 4c-2 W4).
+	exMustContain(t, spent, "[diff not shown: the 6 MiB diff budget of this export is spent;",
+		"Proposal diffs not shown because the diff budget was spent: ")
 	whole, err := Export(p, ExportOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	exMustNotContain(t, whole, "the first line was cut")
+	exMustNotContain(t, whole, "the first line was cut", "diff budget of this export is spent", "diff budget was spent")
 
 	// The hostile log that reaches every cap.
 	hostileLog := func() string {
@@ -212,14 +224,56 @@ func TestExportSizeLimits(t *testing.T) {
 		add := func(i int, tool string, in map[string]any) {
 			calls = append(calls, map[string]any{"id": fmt.Sprintf("h%d", len(calls)), "tool": tool, "input": in})
 		}
-		kib := func(tag string, i int) string { return fmt.Sprintf("%s%d-", tag, i) + strings.Repeat("d", 1000) }
+		// kib is a distinct untrusted field made of the longest backtick runs the
+		// cleaning leaves: runs of 12 (shortened to 8) a letter apart, so the cleaned
+		// text is 9 bytes for each 13 it came from and the span cap of 1 KiB acts on
+		// it (review 4c-2 W4: every untrusted field, not plain letters).
+		kib := func(tag string, i int) string {
+			return fmt.Sprintf("%s%d-", tag, i) + strings.Repeat(strings.Repeat("`", 12)+"x", 200)
+		}
 		for i := 0; i < maxFilesRead+5; i++ {
 			add(i, "read_file", map[string]any{"path": kib("f", i)})
 		}
 		for i := 0; i < maxSearches+5; i++ {
 			add(i, "search_code", map[string]any{"query": kib("q", i), "glob": kib("g", i)})
 		}
-		for i := 0; i < maxPatches+5; i++ {
+		// 100 distinct unlisted tool names of 1 KiB and more (maxOtherTools).
+		for i := 0; i < maxOtherTools+5; i++ {
+			add(i, kib("tool", i), map[string]any{})
+		}
+		// The proposals come first among the patches: a Proposed entry is written
+		// before an Outcome unknown one, and the cap of 200 patches would otherwise
+		// leave them out. Their diffs of about 250 KiB spend the 6 MiB budget.
+		proposals := 30
+		proposalBody := func(i int) string {
+			var b strings.Builder
+			b.WriteString("diff --git a/p b/p\n--- a/p\n+++ b/p\n@@ -1 +1,9999 @@\n one\n")
+			for j := 0; b.Len() < 250<<10; j++ {
+				fmt.Fprintf(&b, "+%d %d %s%s\n", i, j, strings.Repeat("`", 12), strings.Repeat("p", 200))
+			}
+			return b.String()
+		}
+		var proposalLines []string
+		proposalResults := make(map[string]string)
+		for i := 0; i < proposals; i++ {
+			id := fmt.Sprintf("h%d", len(calls))
+			proposalResults[id] = fmt.Sprintf("patch proposed (#%d, not applied): %d files", i+1, maxPatchPaths+1)
+			add(i, "apply_patch", map[string]any{"diff": "diff --git a/a b/a\n", "description": kib("d", i)})
+			p := Proposal{N: i + 1, Call: id, Description: kib("d", i), Added: 1, Removed: 0, Diff: proposalBody(i)}
+			for r := 0; r < maxPatchPaths+1; r++ {
+				p.Paths = append(p.Paths, fmt.Sprintf("new%d-%d-", i, r)+strings.Repeat("d", 520))
+				p.Ops = append(p.Ops, "rename")
+				p.OldPaths = append(p.OldPaths, fmt.Sprintf("old%d-%d-", i, r)+strings.Repeat("d", 520))
+				p.AfterSHA256 = append(p.AfterSHA256, sumHex(fmt.Sprintf("after %d %d", i, r)))
+			}
+			p.DiffBytes, p.DiffSHA256 = len(p.Diff), sumHex(p.Diff)
+			line, err := marshalProposalLine(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			proposalLines = append(proposalLines, string(line))
+		}
+		for i := 0; i < maxPatches+5-proposals; i++ {
 			var d strings.Builder
 			// 11 renames (one over maxPatchPaths) with paths a little over the 512-byte
 			// path cut: the longest entry the document can be made to write.
@@ -239,10 +293,32 @@ func TestExportSizeLimits(t *testing.T) {
 			if c["tool"] == "run_command" {
 				out = strings.Repeat(strings.Repeat("世", 240)+"\n", 60)
 			}
-			lines = append(lines, exRec(t, "tool.completed", "id", c["id"], "ok", true, "content", out+fmt.Sprint(i), "truncated", false))
+			content := out + fmt.Sprint(i)
+			if r, ok := proposalResults[c["id"].(string)]; ok {
+				content = r // the result that makes a patch Proposed
+			}
+			lines = append(lines, exRec(t, "tool.completed", "id", c["id"], "ok", true, "content", content, "truncated", false))
 		}
+		lines = append(lines, proposalLines...)
 		for i := 0; i < maxEvents+5; i++ {
 			lines = append(lines, exRec(t, "hook_ran", "name", kib("n", i), "event", kib("e", i), "source", kib("s", i), "exit_code", 1, "duration_ms", 1, "error", kib("x", i)))
+		}
+		// 100 distinct model_changed lines (each followed by a usage line, so each
+		// opens a Cost segment) and 100 distinct fallback groups, all of 1 KiB names.
+		for i := 0; i < maxModelBullets+5; i++ {
+			lines = append(lines, exRec(t, "model_changed", "endpoint", kib("ep", i), "model", kib("m", i)),
+				exRec(t, "usage", "input_tokens", 1, "output_tokens", 1, "cache_read", 0, "cache_write", 0, "compaction", false))
+		}
+		for i := 0; i < maxFallbackGroups+5; i++ {
+			lines = append(lines, exRec(t, "fallback_used", "from", kib("from", i), "to", kib("to", i), "model", kib("fm", i), "reason", kib("r", i), "ok", true))
+		}
+		// The agent profile and the worktree, which the Summary and Models write, and
+		// unknown record types with long names.
+		lines = append(lines, exRec(t, "agent_changed", "name", kib("agent", 0), "source", kib("src", 0)),
+			exRec(t, "worktree", "name", kib("wt", 0), "path", worktreePathPrefix+strings.Repeat("w", 1500),
+				"branch", kib("br", 0), "base", strings.Repeat("a", 40)))
+		for i := 0; i < maxUnknownTypesListed+8; i++ {
+			lines = append(lines, exRec(t, kib("type", i)))
 		}
 		lines = append(lines, exRec(t, "turn.completed", "status", "success"))
 		return strings.Join(lines, "")
@@ -255,9 +331,13 @@ func TestExportSizeLimits(t *testing.T) {
 	if len(hdoc) > 15<<20 {
 		t.Errorf("the worst-case document is %d bytes, over 15 MiB", len(hdoc))
 	}
-	for _, label := range []string{"Files read", "Searches", "Patches", "Commands", "Session events"} {
+	for _, label := range []string{"Files read", "Searches", "Patches", "Commands", "Session events", "Models", "Fallback groups", "Other tools"} {
 		exMustContain(t, hdoc, "Cap reached, "+label+":")
 	}
+	// The proposals spent the diff budget, so the document says so; and the unknown
+	// record types, the worktree and the agent profile are in it.
+	exMustContain(t, hdoc, "[diff not shown: the 6 MiB diff budget of this export is spent;",
+		"Proposal diffs not shown because the diff budget was spent: ", "- Unknown record type `", "- Worktree: `")
 	// The control for the document limit is the lowered-limit refusal above: the
 	// same check that let this document through refuses a small one at 100 bytes.
 	t.Logf("worst-case document: %d bytes", len(hdoc))

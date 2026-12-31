@@ -682,19 +682,37 @@ type usageSegment struct {
 
 // unknownType is one unknown line type and how many lines had it.
 type unknownType struct {
+	// Name is the name after clean, redact and cut: safe to write as it is.
 	Name  string
 	Count int
+	// Shortened is the number of backtick runs the cleaning shortened in the raw
+	// names that merged into this one, and Hits the values each redaction rule
+	// replaced in them; the caller adds them to the notes when it lists the name.
+	Shortened int
+	Hits      ruleHits
 }
 
 // unknownTypes returns the unknown line types for the document: each name
-// cleaned and cut at 64 bytes (names that clean to the same text are merged),
-// sorted, and the first 32 listed. moreNames is how many further distinct names
-// there were and moreLines how many lines they and the untracked overflow held.
-func (sc *sessionScan) unknownTypes() (listed []unknownType, moreNames, moreLines int) {
-	merged := make(map[string]int, len(sc.Unknown))
+// cleaned, redacted whole and only then cut at 64 bytes (the fixed order of design
+// 3.3; names that come to the same text are merged), sorted, and the first 32
+// listed. ro is the redaction's options. moreNames is how many further distinct
+// names there were and moreLines how many lines they and the untracked overflow
+// held.
+func (sc *sessionScan) unknownTypes(ro redactOptions) (listed []unknownType, moreNames, moreLines int) {
+	merged := make(map[string]*unknownType, len(sc.Unknown))
 	for raw, n := range sc.Unknown {
-		name, _ := cleanExportText(raw)
-		merged[cutAtRune(name, maxUnknownTypeNameBytes)] += n
+		text, info := prepareText(raw, ro, nil)
+		name := cutAtRune(text, maxUnknownTypeNameBytes)
+		u := merged[name]
+		if u == nil {
+			u = &unknownType{Name: name}
+			merged[name] = u
+		}
+		u.Count += n
+		u.Shortened += info.Shortened
+		for i := range info.Hits {
+			u.Hits[i] += info.Hits[i]
+		}
 	}
 	names := make([]string, 0, len(merged))
 	for name := range merged {
@@ -703,11 +721,11 @@ func (sc *sessionScan) unknownTypes() (listed []unknownType, moreNames, moreLine
 	sort.Strings(names)
 	for i, name := range names {
 		if i < maxUnknownTypesListed {
-			listed = append(listed, unknownType{Name: name, Count: merged[name]})
+			listed = append(listed, *merged[name])
 			continue
 		}
 		moreNames++
-		moreLines += merged[name]
+		moreLines += merged[name].Count
 	}
 	return listed, moreNames, moreLines + sc.UnknownOverflow
 }

@@ -330,6 +330,141 @@ func TestExportHiddenDigestsWD(t *testing.T) {
 	doc = proposal(cred, ".env")
 	exMustContain(t, doc, "Diff sha256: "+noDigestCredentialNote)
 	exMustNotContain(t, doc, sumHex(cred), sumHex("after " + cred)[:12])
+
+	// A rename away from a credential file touches one too (review 4c-2 W1): the
+	// old path counts, in a hidden diff and in a proposal, whatever the new name.
+	renameDiff := func(from, to string) string {
+		return "diff --git a/" + from + " b/" + to + "\nsimilarity index 90%\nrename from " + from +
+			"\nrename to " + to + "\n--- a/" + from + "\n+++ b/" + to + "\n@@ -1 +1 @@\n-one\n+two\n"
+	}
+	renamed := renameDiff(".env", "env.txt")
+	doc = hidden(renamed)
+	exMustContain(t, doc, "Diff sha256: "+noDigestCredentialNote)
+	exMustNotContain(t, doc, sumHex(renamed))
+	// Control: the same rename between two ordinary names shows its digest.
+	plainRename := renameDiff("old.txt", "env.txt")
+	exMustContain(t, hidden(plainRename), "Diff sha256: `"+sumHex(plainRename)+"`")
+
+	renameProposal := func(diff, from, to string) string {
+		p := Proposal{
+			N: 1, Call: "p1", Description: "d",
+			Paths: []string{to}, Ops: []string{"rename"}, OldPaths: []string{from}, AfterSHA256: []string{sumHex("after " + diff)},
+			Added: 1, Removed: 1, Diff: diff, DiffBytes: len(diff), DiffSHA256: sumHex(diff),
+		}
+		line, err := marshalProposalLine(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return exDoc(t, nil, strings.Join(exTurnWith(t, 1, "patch",
+			exApplyPatchCall(t, "p1", diff, "d"), string(line),
+			exResult(t, "p1", true, "patch proposed (#1, not applied): 1 file")), ""))
+	}
+	doc = renameProposal(renamed, ".env", "env.txt")
+	exMustContain(t, doc, "Diff sha256: "+noDigestCredentialNote)
+	exMustNotContain(t, doc, sumHex(renamed), sumHex("after " + renamed)[:12])
+	doc = renameProposal(plainRename, "old.txt", "env.txt")
+	exMustContain(t, doc, sumHex(plainRename), "after `"+sumHex("after " + plainRename)[:12]+"`")
+
+	// A hidden diff over 1 MiB is not checked, so no digest is printed; a diff just
+	// under it is, and its digest is shown.
+	huge := exPatchDiff(strings.Repeat("x", maxRedactBytes))
+	doc = hidden(huge)
+	exMustContain(t, doc, "Diff sha256: "+noDigestTooLargeNote)
+	exMustNotContain(t, doc, sumHex(huge))
+	big := exPatchDiff(strings.Repeat("x", maxRedactBytes/2))
+	exMustContain(t, hidden(big), "Diff sha256: `"+sumHex(big)+"`")
+}
+
+// TestExportRedactBeforeCutC1 (review 4c-2 C1): every cut falls on text that has
+// already been redacted. A token that straddles a cut, with the cut leaving fewer
+// than the 20 characters rule 4 needs, must not print its head: the description
+// (cut at 200 runes), an unlisted tool's name (1 KiB) and an unknown record type's
+// name (64 bytes). The worktree's base (12 bytes) is validated hex, so it cannot
+// hold a token. Controls: the same token well
+// inside the cap is redacted, and an ordinary long value is cut as before.
+func TestExportRedactBeforeCutC1(t *testing.T) {
+	token := "ghp_" + strings.Repeat("a", 36) // built in code, never a literal
+	const diff = "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -1 +1,2 @@\n one\n+two\n"
+
+	desc := func(d string) string {
+		return exDoc(t, nil, strings.Join(exTurnWith(t, 1, "patch",
+			exApplyPatchCall(t, "p1", diff, d), exResult(t, "p1", true, "patch applied")), ""))
+	}
+	// The token starts at rune 190: a cut at 200 runes would leave "ghp_" and six
+	// characters.
+	doc := desc(strings.Repeat("a ", 95) + token)
+	exMustNotContain(t, doc, "ghp_")
+	exMustContain(t, doc, "[redacted]")
+	// Controls: a token well inside the cap is redacted; a long plain description is
+	// cut at 200 runes with "...".
+	doc = desc("fix " + token + " now")
+	exMustNotContain(t, doc, "ghp_")
+	exMustContain(t, doc, "description `fix [redacted] now`")
+	doc = desc(strings.Repeat("b", 300))
+	exMustContain(t, doc, "description `"+strings.Repeat("b", 200)+"...`")
+
+	// A tool name of 1 KiB with the token across byte 1024 (ten characters of it
+	// would be left).
+	tool := func(name string) string {
+		return exDoc(t, nil, strings.Join(exTurnWith(t, 1, "go",
+			exCall(t, "x1", name, map[string]any{}), exResult(t, "x1", true, "ok")), ""))
+	}
+	doc = tool(strings.Repeat("t", 1009) + "-" + token)
+	exMustNotContain(t, doc, "ghp_")
+	exMustContain(t, doc, "Other tool `"+strings.Repeat("t", 1009)+"-[redacted]`")
+	doc = tool("tool-" + token)
+	exMustNotContain(t, doc, "ghp_")
+	exMustContain(t, doc, "Other tool `tool-[redacted]`")
+
+	// An unknown record type's name, with the token across byte 64.
+	unknown := func(name string) string {
+		return exDoc(t, nil, strings.Join(exTurnWith(t, 1, "go", exRec(t, name)), ""))
+	}
+	doc = unknown(strings.Repeat("u", 51) + "-" + token)
+	exMustNotContain(t, doc, "ghp_")
+	exMustContain(t, doc, "Unknown record type `"+strings.Repeat("u", 51)+"-[redacted]` skipped: 1 lines")
+	doc = unknown("unk-" + token)
+	exMustNotContain(t, doc, "ghp_")
+	exMustContain(t, doc, "Unknown record type `unk-[redacted]` skipped: 1 lines")
+	// Control: a long plain name is still cut at 64 bytes.
+	doc = unknown(strings.Repeat("v", 100))
+	exMustContain(t, doc, "Unknown record type `"+strings.Repeat("v", 64)+"` skipped")
+}
+
+// TestExportPreparedNameMarkersW3 (review 4c-2 W3): an unlisted tool's name and an
+// unknown record type's name carry the per-entry backtick marker, and their runs
+// and redactions are in Export notes. Control: a plain name carries neither.
+func TestExportPreparedNameMarkersW3(t *testing.T) {
+	long := strings.Repeat("`", 12)
+	token := "ghp_" + strings.Repeat("a", 36)
+	doc := exDoc(t, nil, strings.Join(exTurnWith(t, 1, "go",
+		exCall(t, "x1", "odd"+long+"tool", map[string]any{}), exResult(t, "x1", true, "ok"),
+		exCall(t, "x2", "plain_tool", map[string]any{}), exResult(t, "x2", true, "ok"),
+		exRec(t, "weird"+long+"type"), exRec(t, "plain_type"),
+		exCall(t, "x3", "secret-"+token, map[string]any{}), exResult(t, "x3", true, "ok")), ""))
+	seen := 0
+	for _, l := range strings.Split(doc, "\n") {
+		switch {
+		// The span of a name with backtick runs is wrapped in a longer delimiter, so
+		// the lines are told apart by the name they hold.
+		case strings.HasPrefix(l, "- Other tool ") && strings.Contains(l, "odd"),
+			strings.HasPrefix(l, "- Unknown record type ") && strings.Contains(l, "weird"):
+			seen++
+			if !strings.HasSuffix(l, "[backtick runs shortened in this entry: 1]") {
+				t.Errorf("entry has no marker: %s", l)
+			}
+		case strings.HasPrefix(l, "- Other tool ") && strings.Contains(l, "plain_tool"),
+			strings.HasPrefix(l, "- Unknown record type ") && strings.Contains(l, "plain_type"):
+			seen++
+			if strings.Contains(l, "backtick runs") {
+				t.Errorf("control entry has a marker: %s", l)
+			}
+		}
+	}
+	if seen != 4 {
+		t.Errorf("the check read %d of the 4 entries", seen)
+	}
+	exMustContain(t, doc, "- Backtick runs shortened: 2\n", "Values redacted: 1 ")
 }
 
 // TestExportPerEntryMarkersW3 (review deferred item W3): an entry whose text had

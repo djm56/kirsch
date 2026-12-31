@@ -150,7 +150,7 @@ func renderExport(id string, sc *sessionScan, opts ExportOptions) (string, error
 	w.line(exportNote)
 	w.line("")
 
-	calls := groupCalls(sc)
+	calls := groupCalls(sc, w.ro)
 	patches := classifyPatches(sc, calls.patches)
 
 	w.summary(id, sc, opts)
@@ -225,6 +225,30 @@ func (w *docWriter) span(s string, short *int) string {
 	return w.spanLimit(s, maxSpanBytes, short)
 }
 
+// spanRunes returns s as a code span after the whole pipeline in its fixed
+// order: clean, redact the whole value, then cut to n runes (cutLineRunes, which
+// appends "..."). It is for a value whose cap is counted in runes and carries no
+// " [... cut ..." marker (the patch description). Cutting first would let a cut
+// fall inside a secret, leaving a fragment no rule recognises (review 4c-2 C1).
+func (w *docWriter) spanRunes(s string, n int, short *int) string {
+	text, info := prepareText(s, w.ro, &w.notes)
+	if short != nil {
+		*short += info.Shortened
+	}
+	text, _ = cutLineRunes(text, n)
+	return codeSpan(text)
+}
+
+// spanBytes is spanRunes for a cap counted in bytes with no marker (the first 12
+// characters of a commit id): clean, redact the whole value, then cut.
+func (w *docWriter) spanBytes(s string, n int, short *int) string {
+	text, info := prepareText(s, w.ro, &w.notes)
+	if short != nil {
+		*short += info.Shortened
+	}
+	return codeSpan(cutAtRune(text, n))
+}
+
 // marks is the per-entry marker of review 2-p W3: it says that this entry's text
 // had backtick runs shortened. An entry that did not carries no marker, so a
 // reader can tell which entry was changed.
@@ -269,6 +293,12 @@ func (w *docWriter) capNote(what string, shown, total int) {
 // toolCount is a tool's calls by outcome.
 type toolCount struct {
 	ok, failed, none int
+	// short is the number of backtick runs the cleaning shortened in the tool's
+	// name, and hits the values each redaction rule replaced in it. They are
+	// counted once per name, when the name is first seen, and added to the notes
+	// and to the entry's own marker where the entry is written (review 4c-2 W3).
+	short int
+	hits  ruleHits
 }
 
 // callGroups is the scan's tool calls split by tool, in file order.
@@ -282,9 +312,21 @@ type callGroups struct {
 }
 
 // groupCalls splits sc.Calls by tool name. A call to a tool the document has no
-// section for is counted by cleaned name and nothing else is kept of it.
-func groupCalls(sc *sessionScan) callGroups {
+// section for is counted by its name after the fixed order of design 3.3: cleaned,
+// redacted whole, then cut at maxSpanBytes, so a cut never falls inside a secret
+// (review 4c-2 C1). Nothing else is kept of such a call. A name over
+// maxRedactBytes is kept as it is, because the writer's own check then shows the
+// fixed notice for it and counts it. ro is the redaction's options.
+func groupCalls(sc *sessionScan, ro redactOptions) callGroups {
 	g := callGroups{other: make(map[string]*toolCount)}
+	// prepared remembers the key of a raw name, so a tool called many times is
+	// cleaned and redacted once.
+	type preparedName struct {
+		key   string
+		short int
+		hits  ruleHits
+	}
+	prepared := make(map[string]preparedName)
 	for i := range sc.Calls {
 		c := &sc.Calls[i]
 		switch c.Tool {
@@ -297,12 +339,20 @@ func groupCalls(sc *sessionScan) callGroups {
 		case "run_command":
 			g.commands = append(g.commands, c)
 		default:
-			name, _ := cleanExportText(c.Tool)
-			name = cutAtRune(name, maxSpanBytes)
-			n := g.other[name]
+			p, seen := prepared[c.Tool]
+			if !seen {
+				text, info := prepareText(c.Tool, ro, nil)
+				if info.TooLarge {
+					p = preparedName{key: c.Tool}
+				} else {
+					p = preparedName{key: cutAtRune(text, maxSpanBytes), short: info.Shortened, hits: info.Hits}
+				}
+				prepared[c.Tool] = p
+			}
+			n := g.other[p.key]
 			if n == nil {
-				n = &toolCount{}
-				g.other[name] = n
+				n = &toolCount{short: p.short, hits: p.hits}
+				g.other[p.key] = n
 			}
 			switch {
 			case c.Result == nil:
@@ -387,12 +437,8 @@ func (w *docWriter) summary(id string, sc *sessionScan, opts ExportOptions) {
 	}
 	if rec := sc.Worktree; rec != nil {
 		var s int
-		base := rec.Base
-		if len(base) > 12 {
-			base = base[:12]
-		}
 		text := "Worktree: " + w.span(rec.Name, &s) + " at " + w.span(rec.Path, &s) +
-			", branch " + w.span(rec.Branch, &s) + ", base " + w.span(base, &s)
+			", branch " + w.span(rec.Branch, &s) + ", base " + w.spanBytes(rec.Base, 12, &s)
 		w.bullet(s, text)
 	} else {
 		w.bullet(0, "Worktree: none recorded")
@@ -623,8 +669,12 @@ func (w *docWriter) searches(g callGroups) {
 		if i >= maxOtherTools {
 			continue
 		}
-		var s int
-		text := "Other tool " + w.span(name, &s) + fmt.Sprintf(": ok %d, failed %d", n.ok, n.failed)
+		// The name was cleaned and redacted when the calls were grouped; what that
+		// did is counted here, once, for the entry that shows it.
+		s := n.short
+		w.notes.addPrepared(n.short, n.hits)
+		nameSpan := w.span(name, &s)
+		text := "Other tool " + nameSpan + fmt.Sprintf(": ok %d, failed %d", n.ok, n.failed)
 		if n.none > 0 {
 			text += fmt.Sprintf(", no result recorded %d", n.none)
 		}
@@ -915,8 +965,7 @@ func (w *docWriter) patchEntry(e *patchEntry) {
 		desc = e.proposal.Description
 	}
 	if desc != "" {
-		cut, _ := cutLineRunes(desc, maxDescriptionRunes)
-		text += "description " + w.span(cut, &short) + ". "
+		text += "description " + w.spanRunes(desc, maxDescriptionRunes, &short) + ". "
 	}
 	if e.state == patchFailed {
 		text += "Reason: " + e.reason + ". "
@@ -950,8 +999,10 @@ func (w *docWriter) patchEntry(e *patchEntry) {
 	case inputOK:
 		digestNote = hiddenDiffDigestNote(in.Diff, w.ro)
 	}
-	for _, p := range facts.paths {
-		if isCredentialName(p) {
+	// A rename away from a credential file touches one as much as a rename to it
+	// does, so the old paths count too (review 4c-2 W1).
+	for _, p := range append(append([]string(nil), facts.paths...), facts.oldPaths...) {
+		if p != "" && isCredentialName(p) {
 			digestNote = noDigestCredentialNote
 		}
 	}
@@ -1499,6 +1550,14 @@ func (w *docWriter) exportNotes(sc *sessionScan, g callGroups) {
 	w.section("Export notes")
 	n, r := &w.notes, &w.rn
 
+	// The unknown record types are prepared first (cleaned, redacted, cut), and
+	// what that did is added to the totals before they are written below, so the
+	// totals include them.
+	listed, moreNames, moreLines := sc.unknownTypes(w.ro)
+	for _, u := range listed {
+		n.addPrepared(u.Shortened, u.Hits)
+	}
+
 	total := 0
 	var parts []string
 	for i, c := range n.redactions {
@@ -1533,10 +1592,12 @@ func (w *docWriter) exportNotes(sc *sessionScan, g callGroups) {
 		w.bullet(0, "Cap reached, "+l)
 	}
 
-	listed, moreNames, moreLines := sc.unknownTypes()
 	for _, u := range listed {
-		var s int
-		w.bullet(s, "Unknown record type "+w.span(u.Name, &s)+fmt.Sprintf(" skipped: %d lines", u.Count))
+		// The name is already cleaned, redacted and cut; the span is computed before
+		// the bullet call because Go does not fix the order in which an argument list
+		// reads a variable and runs a call that changes it (review 4c-2 W3).
+		nameSpan := codeSpan(u.Name)
+		w.bullet(u.Shortened, "Unknown record type "+nameSpan+fmt.Sprintf(" skipped: %d lines", u.Count))
 	}
 	if moreNames > 0 || moreLines > 0 {
 		w.bullet(0, fmt.Sprintf("More unknown record types not listed: %d names, %d lines", moreNames, moreLines))
