@@ -40,8 +40,13 @@ func fakeToken(p1, p2 string, n, offset int) string {
 	return prefix + keyBody(n-len(prefix), offset)
 }
 
-// pemHeader and pemFooter build the private key block lines from fragments.
+// pemHeader builds a private key block's BEGIN line from fragments, so the
+// header never appears whole in the source. kind is the words before "PRIVATE
+// KEY", with their trailing space ("RSA ") or empty.
 func pemHeader(kind string) string { return "-----" + "BEGIN " + kind + "PRIVATE KEY-----" }
+
+// pemFooter builds the matching END line of pemHeader, from fragments for the
+// same reason.
 func pemFooter(kind string) string { return "-----" + "END " + kind + "PRIVATE KEY-----" }
 
 // fragmentLeaked reports whether any n-character window of secret appears in
@@ -59,6 +64,14 @@ func fragmentLeaked(out, secret string, n int) bool {
 // redact. It is the control that must leak.
 func naiveOutput(s string) string {
 	trimmed := trimOutput(s).Text
+	out, _ := prepareText(trimmed, redactOptions{}, nil)
+	return out
+}
+
+// naiveDiff is the same forbidden order for a diff: cut it first (no digest, so
+// the marker is the redacted form), then clean and redact what is left.
+func naiveDiff(s string) string {
+	trimmed := trimDiff(s, "", newDiffBudget()).Text
 	out, _ := prepareText(trimmed, redactOptions{}, nil)
 	return out
 }
@@ -131,9 +144,10 @@ func TestShortenBacktickRunsReportsCount(t *testing.T) {
 // notes. Control: a value with no long run reports zero.
 func TestPrepareTextReportsShortenedPerEntry(t *testing.T) {
 	var notes exportNotes
-	_, n1 := prepareText("a"+strings.Repeat("`", 12)+"b", redactOptions{}, &notes)
-	_, n2 := prepareText(strings.Repeat("`", 9)+"x"+strings.Repeat("`", 9), redactOptions{}, &notes)
-	_, n0 := prepareText("no long run `` here", redactOptions{}, &notes)
+	_, i1 := prepareText("a"+strings.Repeat("`", 12)+"b", redactOptions{}, &notes)
+	_, i2 := prepareText(strings.Repeat("`", 9)+"x"+strings.Repeat("`", 9), redactOptions{}, &notes)
+	_, i0 := prepareText("no long run `` here", redactOptions{}, &notes)
+	n1, n2, n0 := i1.Shortened, i2.Shortened, i0.Shortened
 	if n1 != 1 || n2 != 2 || n0 != 0 {
 		t.Fatalf("per-entry counts = %d, %d, %d; want 1, 2, 0", n1, n2, n0)
 	}
@@ -174,6 +188,9 @@ func TestRedact(t *testing.T) {
 	jwt := "ey" + "Jhbgcioi" + "." + "eyJzdWIiOiIx" + "." + "c2lnbmF0dXJl"
 	pk := pemHeader("RSA ")
 	pkEnd := pemFooter("RSA ")
+	// The PGP form ends its words with "BLOCK".
+	pgpBegin := "-----" + "BEGIN PGP " + "PRIVATE KEY BLOCK-----"
+	pgpEnd := "-----" + "END PGP " + "PRIVATE KEY BLOCK-----"
 
 	cases := []struct {
 		name string
@@ -192,6 +209,10 @@ func TestRedact(t *testing.T) {
 		{"key block mid line", redactPrivateKey, "key=" + pk + " AAAA " + pkEnd + " tail", "key=[redacted: private key] tail", 1},
 		{"public key is not a private key", redactPrivateKey, "-----" + "BEGIN PUBLIC KEY-----\nAAAA\n-----" + "END PUBLIC KEY-----", "-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----", 0},
 		{"certificate is not a private key", redactPrivateKey, "-----" + "BEGIN CERTIFICATE-----", "-----BEGIN CERTIFICATE-----", 0},
+		{"pgp private key block", redactPrivateKey, "before\n" + pgpBegin + "\nAAAA\n" + pgpEnd + "\nafter", "before\n[redacted: private key]\nafter", 1},
+		{"end line with no begin takes the value before it", redactPrivateKey, "AAAA\nBBBB\n" + pkEnd + "\nafter", "[redacted: private key]\nafter", 1},
+		{"end line with no begin, behind a diff plus", redactPrivateKey, "+AAAA\n+BBBB\n+" + pkEnd + "\n+next", "[redacted: private key]\n+next", 1},
+		{"orphan public key end is not a private key", redactPrivateKey, "AAAA\n-----" + "END PUBLIC KEY-----", "AAAA\n-----END PUBLIC KEY-----", 0},
 
 		// Rule 2: authorization values.
 		{"bearer", redactAuthorization, "Authorization: Bearer abc.def-123", "Authorization: Bearer [redacted]", 1},
@@ -200,6 +221,8 @@ func TestRedact(t *testing.T) {
 		{"json form", redactAuthorization, `"Authorization": "Bearer abc"`, `"Authorization": "Bearer [redacted]"`, 1},
 		{"authorization with no scheme", redactAuthorization, "Authorization: required for this call", "Authorization: required for this call", 0},
 		{"the word authorization in prose", redactAuthorization, "the Authorization header is optional", "the Authorization header is optional", 0},
+		{"bearer with a quoted word", redactAuthorization, `Authorization: Bearer "abc"`, `Authorization: Bearer "[redacted]"`, 1},
+		{"basic with a single quoted word", redactAuthorization, `authorization: basic 'dXNlcjpwYXNz'`, `authorization: basic '[redacted]'`, 1},
 
 		// Rule 3: secret assignments.
 		{"api key", redactAssignment, "API_KEY=abcdef", "API_KEY=[redacted]", 1},
@@ -212,6 +235,10 @@ func TestRedact(t *testing.T) {
 		{"password in prose with no value", redactAssignment, "PASSWORD must be set before login", "PASSWORD must be set before login", 0},
 		{"name with no value", redactAssignment, "TOKEN=\nnext line", "TOKEN=\nnext line", 0},
 		{"prompt ending in a colon", redactAssignment, "Enter token:\nnext", "Enter token:\nnext", 0},
+		{"hyphen api key header", redactAssignment, "x-api-key: opaque123", "x-api-key: [redacted]", 1},
+		{"hyphen api key in json", redactAssignment, `{"api-key": "opaque 123"}`, `{"api-key": [redacted]}`, 1},
+		{"hyphen forms of the other key names", redactAssignment, "private-key=a access-key=b", "private-key=[redacted] access-key=[redacted]", 2},
+		{"api-key in prose with no value", redactAssignment, "the api-key is set", "the api-key is set", 0},
 
 		// Rule 4: known token shapes.
 		{"sk-ant token", redactTokenShape, "key " + skAnt + " end", "key [redacted] end", 1},
@@ -234,6 +261,9 @@ func TestRedact(t *testing.T) {
 		{"url without credentials", redactURLCredential, "https://example.invalid:8080/x", "https://example.invalid:8080/x", 0},
 		{"url with a user only", redactURLCredential, "ssh://git@example.invalid/x", "ssh://git@example.invalid/x", 0},
 		{"a path ending in .key", redactURLCredential, "see certs/server.key and /etc/ssl/a.key", "see certs/server.key and /etc/ssl/a.key", 0},
+		{"url with an empty user", redactURLCredential, "REDIS=redis://:pw123@cache.invalid:6379/0", "REDIS=redis://:[redacted]@cache.invalid:6379/0", 1},
+		{"url with a port and no credentials", redactURLCredential, "redis://cache.invalid:6379/0", "redis://cache.invalid:6379/0", 0},
+		{"url with a user and a port", redactURLCredential, "ssh://git@host.invalid:22/x", "ssh://git@host.invalid:22/x", 0},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -277,6 +307,41 @@ func TestRedactOneValueByTwoRulesCountsOnce(t *testing.T) {
 	if notes.redactions[redactAssignment] != 1 || notes.redactions[redactAuthorization] != 1 || notes.redactions[redactTokenShape] != 0 {
 		t.Fatalf("counts = %v", notes.redactions)
 	}
+
+	// Review 4a W4: a placeholder that is not the whole of the later rule's group
+	// (a quoted JSON value, or a value its pattern ends inside at a space) is
+	// still left alone, and a key block named by a secret name is counted once
+	// with its placeholder whole.
+	pk, pkEnd := pemHeader(""), pemFooter("")
+	cases := []struct {
+		name, in, want string
+	}{
+		{"service account json", `{"private_key": "` + pk + `\n` + keyBody(20, 0) + `\n` + pkEnd + `\n", "x": 1}`, `{"private_key": "[redacted: private key]", "x": 1}`},
+		{"assignment of a block", "PRIVATE_KEY=" + pk + "\n" + keyBody(20, 1) + "\n" + pkEnd + " tail", "PRIVATE_KEY=[redacted: private key] tail"},
+		{"a token under a secret name", "TOKEN=" + fakeToken("gh", "p_", 40, 3) + " x", "TOKEN=[redacted] x"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var notes exportNotes
+			got := redactText(tc.in, redactOptions{}, &notes)
+			total := 0
+			for _, n := range notes.redactions {
+				total += n
+			}
+			if got != tc.want || total != 1 {
+				t.Fatalf("got (%q, %d hits %v), want (%q, 1 hit)", got, total, notes.redactions, tc.want)
+			}
+		})
+	}
+
+	// The skip is for a whole placeholder only: text next to one is a value.
+	t.Run("a typed placeholder does not shelter a value", func(t *testing.T) {
+		var notes exportNotes
+		got := redactText("PASS"+"WORD=hunter2[redacted]", redactOptions{}, &notes)
+		if want := "PASS" + "WORD=[redacted]"; got != want || notes.redactions[redactAssignment] != 1 {
+			t.Fatalf("got %q (%v), want %q", got, notes.redactions, want)
+		}
+	})
 }
 
 // TestRedactRunsInLinearTime runs a 1 MiB input made of near misses and of the
@@ -349,6 +414,14 @@ func TestRedactBeforeTrim(t *testing.T) {
 	// (a) again, at the byte cap and the head and tail cut together: the tail
 	// lines are tokens that fill the line, and the sizes are searched so the 8
 	// KiB cap lands 10 to 16 characters into one of them.
+	//
+	// Why the control leaks although the real pipeline may not cut at all: the
+	// real order redacts first, so each token line shrinks to a placeholder and
+	// the shown text may stay under the cap; the assertion is only that no
+	// fragment survives. The trim-first order measures the cap on the unredacted
+	// lines, so the cap acts and lands inside a token, leaving a prefix shorter
+	// than rule 4's minimum that no rule recognises. Reversing the order
+	// therefore still makes this row fail, by the control's check.
 	t.Run("token straddling the byte cap and the head and tail cut", func(t *testing.T) {
 		const capMarker = "[... output cut to 8 KiB ...]"
 		const omitted = "[... 5 lines omitted ...]"
@@ -395,7 +468,12 @@ func TestRedactBeforeTrim(t *testing.T) {
 	})
 
 	// (c) A private key in a diff, behind a diff prefix, with the 4000 line cut
-	// falling inside the body.
+	// falling inside the body. This row has no trim-first control that can leak,
+	// and cannot have one: a diff is cut from the end, so the key's header is
+	// always in the kept head, and a key with no END line is redacted to the end
+	// of whatever text is left, which is every kept body line. A trim-first
+	// order would still pass here. The diff's order is pinned by the next row,
+	// which does have a control that leaks.
 	t.Run("private key in a diff cut inside the body", func(t *testing.T) {
 		var lines []string
 		lines = append(lines, "--- a/k", "+++ b/k", "@@ -0,0 +1,4100 @@", "+"+pemHeader("RSA "))
@@ -419,37 +497,73 @@ func TestRedactBeforeTrim(t *testing.T) {
 		}
 	})
 
-	// (c) again at the command output cut: the key begins in the lines the head
-	// and tail rule omits, so the tail starts inside the body and has no header.
-	t.Run("private key in output cut inside the body", func(t *testing.T) {
-		var lines []string
-		var body []string
-		for i := 0; i < 100; i++ {
-			switch {
-			case i == 24:
-				lines = append(lines, pemHeader("RSA "))
-			case i == 89:
-				lines = append(lines, pemFooter("RSA "))
-			case i > 24 && i < 89:
-				l := keyBody(64, i)
-				body = append(body, l)
-				lines = append(lines, l)
-			default:
-				lines = append(lines, fmt.Sprintf("line %d", i))
-			}
+	// (c) again, the diff row with a control that can leak: the first line is the
+	// only one the byte cap can cut inside, and a token that straddles that cut
+	// is shortened below rule 4's minimum when the cut comes first. The line is
+	// built so the cap lands 16 characters into the token.
+	t.Run("token straddling the diff's first-line byte cut", func(t *testing.T) {
+		tok := fakeToken("gh", "p_", 40, 3)
+		in := "+" + strings.Repeat(".", maxDiffBytes-17) + tok + " tail"
+		var notes exportNotes
+		res := prepareDiff(in, redactOptions{}, &notes, newDiffBudget())
+		if fragmentLeaked(res.Text, tok, 8) {
+			t.Fatalf("a fragment of the token survived the cut (%d bytes shown)", len(res.Text))
 		}
-		in := strings.Join(lines, "\n")
-		got := prepareOutput(in, redactOptions{}, nil).Text
-		for _, l := range body {
-			if fragmentLeaked(got, l, 8) {
-				t.Fatalf("a body line leaked: %q", got)
-			}
+		if notes.redactions[redactTokenShape] != 1 || !strings.HasSuffix(res.Text, "[redacted] tail") {
+			t.Fatalf("token not redacted whole: hits %v", notes.redactions)
 		}
-		// Line 85 is in the tail of the naive trim and has no header above it.
-		if !fragmentLeaked(naiveOutput(in), lines[85], 8) {
-			t.Fatal("control: the trim-first pipeline did not leak")
+		leak := naiveDiff(in)
+		if !fragmentLeaked(leak, tok, 8) {
+			t.Fatal("control: the trim-first pipeline did not leak, so the test cannot fail")
 		}
 	})
+
+	// (c) again at the command output cut: the key begins in the lines the head
+	// and tail rule omits, so the tail starts inside the body and has no header.
+	// The key's value ends inside the body (the output stops there), so there is
+	// no END line, and a trim-first pipeline has nothing to find: it leaks.
+	// With an END line in the tail the trim-first order does not leak either,
+	// because the orphan END rule (rule 1) redacts back from it to the start of
+	// the text; the second row pins that, and says so, since no control can leak
+	// there.
+	for _, withFooter := range []bool{false, true} {
+		name := "private key in output cut inside the body, no end line"
+		if withFooter {
+			name = "private key in output cut inside the body, end line in the tail"
+		}
+		t.Run(name, func(t *testing.T) {
+			var lines, body []string
+			for i := 0; i < 100; i++ {
+				switch {
+				case i == 24:
+					lines = append(lines, pemHeader("RSA "))
+				case i == 89 && withFooter:
+					lines = append(lines, pemFooter("RSA "))
+				case i > 24 && (i < 89 || !withFooter):
+					l := keyBody(64, i)
+					body = append(body, l)
+					lines = append(lines, l)
+				default:
+					lines = append(lines, fmt.Sprintf("line %d", i))
+				}
+			}
+			in := strings.Join(lines, "\n")
+			got := prepareOutput(in, redactOptions{}, nil).Text
+			for _, l := range body {
+				if fragmentLeaked(got, l, 8) {
+					t.Fatalf("a body line leaked: %q", got)
+				}
+			}
+			// Line 85 is in the tail of the naive trim and has no header above it.
+			leaks := fragmentLeaked(naiveOutput(in), lines[85], 8)
+			if !withFooter && !leaks {
+				t.Fatal("control: the trim-first pipeline did not leak")
+			}
+			if withFooter && leaks {
+				t.Fatal("the orphan end line rule did not cover the cut tail")
+			}
+		})
+	}
 }
 
 // TestHideLocalPaths is design test 30 at the helper level, with the pins on
@@ -475,6 +589,27 @@ func TestHideLocalPaths(t *testing.T) {
 		{"workspace inside another path", "/other/work/proj/a", "/other/work/proj/a", 0},
 		{"workspace-like name", "/work/projx/a", "/work/projx/a", 0},
 		{"home in the middle of a longer path", "/mnt/data/dev/x", "/mnt/data/dev/x", 0},
+
+		// Shapes the rule's own wording covers (review 4a W2 and S3).
+		{"file url, generic home", "file:///Users/alice/proj/x", "file://~/proj/x", 1},
+		{"file url, exact home", "file:///data/dev/x", "file://~/x", 1},
+		{"file url, exact workspace", "file:///work/proj/x", "file://<workspace>/x", 1},
+		{"flag, generic mac home", "cc -I/Users/alice/include", "cc -I~/include", 1},
+		{"flag, generic linux home", "ld -L/home/bob/lib", "ld -L~/lib", 1},
+		{"flag, exact home", "cc -I/data/dev/include", "cc -I~/include", 1},
+		{"flag, exact workspace", "cc -I/work/proj/inc", "cc -I<workspace>/inc", 1},
+		{"flag at the start of the text", "-L/home/bob/lib", "-L~/lib", 1},
+		{"home with no trailing slash", "HOME=/Users/alice", "HOME=~", 1},
+		{"two homes in one path list", "/home/bob:/home/carol/bin:", "~:~/bin:", 2},
+		{"windows forward slashes", "C:/Users/x/proj", "~/proj", 1},
+		{"windows json escaped", `C:\\Users\\x\\proj`, `~\\proj`, 1},
+		{"wsl mount", "/mnt/c/Users/x/proj", "~/proj", 1},
+		{"root followed by a dot and a name is another path", "/work/proj.bak/x", "/work/proj.bak/x", 0},
+		{"root followed by a sentence dot", "see /work/proj. Then", "see <workspace>. Then", 1},
+		{"a flag with a longer name is no flag", "-include/Users/alice/y", "-include/Users/alice/y", 0},
+		{"a flag glued to a word is no flag", "x-I/Users/alice/y", "x-I/Users/alice/y", 0},
+		{"a placeholder user name is not a name", "/Users/<name>/x", "/Users/<name>/x", 0},
+		{"users folder on a web host", "http://example.invalid/Users/x/y", "http://example.invalid/Users/x/y", 0},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -752,6 +887,26 @@ func TestTrimDiff(t *testing.T) {
 		if !got.Shown || !utf8.ValidString(got.Text) || got.LinesCut != 1 || !strings.HasPrefix(got.Text, "+éé") {
 			t.Fatalf("got %+v", got)
 		}
+		// The marker says the first line was cut as well as the later lines.
+		const want = "\n[... diff cut: the first line was cut, 1 more lines, sha256 abc of the whole diff ...]"
+		if !got.FirstLineCut || !strings.HasSuffix(got.Text, want) {
+			t.Fatalf("first-line cut not marked: %q", got.Text[len(got.Text)-60:])
+		}
+	})
+	// Review 4a W1: when the first line is the only line, no later line makes a
+	// marker, so the cut itself must.
+	t.Run("a single line over the cap is cut and says so", func(t *testing.T) {
+		got := trimDiff("+"+strings.Repeat("a", maxDiffBytes+10)+"\n", "abc", newDiffBudget())
+		const want = "\n[... diff cut: the first line was cut, sha256 abc of the whole diff ...]"
+		if !got.Shown || !got.FirstLineCut || got.LinesCut != 0 || !strings.HasSuffix(got.Text, want) || len(got.Text) != maxDiffBytes+len(want) {
+			t.Fatalf("Shown=%v FirstLineCut=%v LinesCut=%d len=%d", got.Shown, got.FirstLineCut, got.LinesCut, len(got.Text))
+		}
+	})
+	t.Run("a single line that fits is shown with no marker", func(t *testing.T) {
+		got := trimDiff("+"+strings.Repeat("a", 100)+"\n", "abc", newDiffBudget())
+		if got.FirstLineCut || strings.Contains(got.Text, "[...") {
+			t.Fatalf("got %+v", got)
+		}
 	})
 	t.Run("a spent budget shows no text and keeps the digest", func(t *testing.T) {
 		got := trimDiff("+secret\n", "abc123", &diffBudget{})
@@ -776,6 +931,99 @@ func TestTrimDiff(t *testing.T) {
 			t.Fatalf("shown=%d replaced=%d bytes=%d", shown, replaced, bytesShown)
 		}
 	})
+}
+
+// TestDiffDigestNotPrintedForARedactedDiff pins review 4a W7: a digest of text
+// that held a redacted value would let a reader check guesses for that value, so
+// no marker carries one when any redaction rule acted. Control: a diff no rule
+// touched keeps its digest.
+func TestDiffDigestNotPrintedForARedactedDiff(t *testing.T) {
+	sumOf := func(s string) string {
+		h := sha256.Sum256([]byte(s))
+		return hex.EncodeToString(h[:])
+	}
+	filler := strings.Repeat("+x\n", maxDiffLines+5)
+	secret := "+" + "PASS" + "WORD=hunter2\n"
+	pathHit := "+open /home/bob/x\n"
+	for _, tc := range []struct {
+		name, in string
+		redacted bool
+	}{
+		{"a secret assignment", secret + filler, true},
+		{"a local path", pathHit + filler, true},
+		{"a token shape", "+" + fakeToken("gh", "p_", 40, 1) + "\n" + filler, true},
+		{"nothing to redact", "+plain\n" + filler, false},
+	} {
+		t.Run(tc.name+", cut by the line cap", func(t *testing.T) {
+			var notes exportNotes
+			res := prepareDiff(tc.in, redactOptions{}, &notes, newDiffBudget())
+			if res.LinesCut == 0 {
+				t.Fatalf("the diff was not cut")
+			}
+			if res.Hits.Any() != tc.redacted {
+				t.Fatalf("Hits = %v, want any = %v", res.Hits, tc.redacted)
+			}
+			if got := strings.Contains(res.Text, sumOf(tc.in)); got == tc.redacted {
+				t.Fatalf("digest printed = %v, want %v", got, !tc.redacted)
+			}
+			if tc.redacted != strings.Contains(res.Text, noDigestNote) {
+				t.Fatalf("marker does not match the case: %q", res.Text[len(res.Text)-80:])
+			}
+		})
+		t.Run(tc.name+", budget spent", func(t *testing.T) {
+			res := prepareDiff(tc.in, redactOptions{}, nil, &diffBudget{})
+			if res.Shown || strings.Contains(res.Text, sumOf(tc.in)) == tc.redacted || strings.Contains(res.Text, noDigestNote) != tc.redacted {
+				t.Fatalf("got %q", res.Text)
+			}
+		})
+	}
+	t.Run("a first line cut with a redacted value", func(t *testing.T) {
+		in := "+" + "PASS" + "WORD=hunter2 " + strings.Repeat("a", maxDiffBytes)
+		res := prepareDiff(in, redactOptions{}, nil, newDiffBudget())
+		want := "\n[... diff cut: the first line was cut, " + noDigestNote + " ...]"
+		if !res.FirstLineCut || !strings.HasSuffix(res.Text, want) || strings.Contains(res.Text, sumOf(in)) {
+			t.Fatalf("FirstLineCut=%v, marker %q", res.FirstLineCut, res.Text[len(res.Text)-100:])
+		}
+	})
+}
+
+// TestValueOverTheReadCapIsNotShown pins review 4a W6: a value over
+// maxRedactBytes is replaced by a fixed notice in every pipeline, never shown
+// and never shown unredacted, and counted. Controls: a value exactly at the cap
+// is still redacted and shown.
+func TestValueOverTheReadCapIsNotShown(t *testing.T) {
+	tok := fakeToken("gh", "p_", 40, 2)
+	over := strings.Repeat("a", maxRedactBytes) + " " + tok
+	want := fmt.Sprintf("[... value of %d bytes not shown ...]", len(over))
+	var notes exportNotes
+	budget := newDiffBudget()
+	got := map[string]string{}
+	got["text"], _ = prepareText(over, redactOptions{}, &notes)
+	got["output"] = prepareOutput(over, redactOptions{}, &notes).Text
+	got["block"] = prepareBlock(over, maxTaskBytes, redactOptions{}, &notes).Text
+	got["span"] = prepareSpan(over, redactOptions{}, &notes).Text
+	diff := prepareDiff(over, redactOptions{}, &notes, budget)
+	got["diff"] = diff.Text
+	for name, text := range got {
+		if text != want {
+			t.Fatalf("%s: got %.60q (%d bytes), want %q", name, text, len(text), want)
+		}
+	}
+	if !diff.Shown || budget.remaining != diffBudgetBytes {
+		t.Fatalf("diff Shown=%v remaining=%d: the notice must cost no budget", diff.Shown, budget.remaining)
+	}
+	if notes.valuesTooLarge != len(got) {
+		t.Fatalf("valuesTooLarge = %d, want %d", notes.valuesTooLarge, len(got))
+	}
+	// Control: at the cap the value is processed, so the token is redacted.
+	at := strings.Repeat("a", maxRedactBytes-len(tok)-1) + " " + tok
+	if len(at) != maxRedactBytes {
+		t.Fatalf("test setup: len = %d", len(at))
+	}
+	text, info := prepareText(at, redactOptions{}, nil)
+	if info.TooLarge || !strings.HasSuffix(text, " [redacted]") || fragmentLeaked(text, tok, 8) {
+		t.Fatalf("a value at the cap was not redacted: TooLarge=%v", info.TooLarge)
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -859,7 +1107,9 @@ func checkExportMarkdown(doc string, wantFences int) []string {
 		trimmed := strings.TrimLeft(line, " ")
 		run := len(trimmed) - len(strings.TrimLeft(trimmed, "`"))
 		if inFence {
-			if run >= openLen && strings.Trim(trimmed, "`") == "" {
+			// A closing fence may carry trailing spaces or tabs (CommonMark), so a
+			// line that does is still a close and is not read as text inside.
+			if run >= openLen && strings.Trim(trimmed[run:], " \t") == "" {
 				if trimmed != line {
 					add(n, "closing fence is indented")
 				}
@@ -1091,6 +1341,15 @@ func TestMarkdownCheckerRules(t *testing.T) {
 				t.Fatalf("the checker passed %q", tc.doc)
 			}
 		})
+	}
+	// A closing fence with trailing spaces closes the fence, as CommonMark reads
+	// it: the heading after it is then outside a fence, and is reported.
+	bad := checkExportMarkdown("```text\nx\n```  \n# Something else\n", 1)
+	if len(bad) != 1 || !strings.Contains(bad[0], "line is not the fixed skeleton") {
+		t.Fatalf("a closing fence with trailing spaces was not read as a close: %q", bad)
+	}
+	if bad := checkExportMarkdown("```text\nx\n```  \n", 1); len(bad) != 0 {
+		t.Fatalf("a closing fence with trailing spaces failed: %q", bad)
 	}
 	// A tab inside a fence is kept as it was and is allowed.
 	if bad := checkExportMarkdown("```text\na\tb\n```\n", 1); len(bad) != 0 {

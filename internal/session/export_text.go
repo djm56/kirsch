@@ -52,6 +52,17 @@ const (
 	maxDiffLines    = 4000
 	maxDiffBytes    = 256 << 10
 	diffBudgetBytes = 6 << 20
+
+	// maxRedactBytes is the read cap of design 2.3 and 3.3: the largest single
+	// value the helpers clean and redact. A value over it is not shown at all
+	// (prepareText returns a fixed notice), because redacting the whole untrimmed
+	// value copies it several times and the Task (the first user message) has no
+	// cap upstream. 1 MiB is four times the largest diff a proposal can hold
+	// (MaxProposedDiffBytes, 256 KiB) and thirty-two times the Final report's cap;
+	// command output and diffs are also capped upstream, so only the Task and a
+	// field the log's writer never capped can reach it. At roughly ten copies the
+	// peak stays near 10 MiB for one value.
+	maxRedactBytes = 1 << 20
 )
 
 // Fence info strings. They are fixed words, never log text.
@@ -178,7 +189,30 @@ type exportNotes struct {
 	redactions [redactRuleCount]int
 	// backtickRunsShortened counts runs cut to maxBacktickRun by the cleaning.
 	backtickRunsShortened int
+	// valuesTooLarge counts values over maxRedactBytes that were replaced by the
+	// fixed notice and not shown.
+	valuesTooLarge int
 }
+
+// ruleHits is the number of values each redaction rule replaced in one value.
+type ruleHits [redactRuleCount]int
+
+// Any reports whether any rule replaced anything.
+func (h ruleHits) Any() bool {
+	for _, n := range h {
+		if n > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// The placeholders the rules write. A later rule leaves a value that an earlier
+// one already replaced alone (see isPlaceholderValue).
+const (
+	placeholderRedacted   = "[redacted]"
+	placeholderPrivateKey = "[redacted: private key]"
+)
 
 // The redaction patterns. They are Go regexp (RE2), so the running time of each
 // is linear in its input whatever the input holds (test 29 times a 1 MiB input).
@@ -186,40 +220,54 @@ var (
 	// Rule 1: the header matched anywhere in a line, so a diff prefix before it
 	// is no cover. The block runs to the matching END line, or to the end of the
 	// value when there is none; the diff prefix before the END line is inside
-	// the match, so the block's prefixed lines go with it.
-	rePrivateKey = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\z)`)
+	// the match, so the block's prefixed lines go with it. "PRIVATE KEY BLOCK" is
+	// the PGP form. Any JSON-escaped newlines (backslash and n) right after the
+	// END line are part of the match, so a value in a JSON string is replaced
+	// whole and not left as a placeholder followed by an escape.
+	rePrivateKey = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:\\[nrt])*|\z)`)
 
-	// Rule 2: group 2 is the word after Bearer, Basic or token.
-	reAuthorization = regexp.MustCompile(`(?i)(\bauthorization["']?[ \t]*:[ \t]*["']?(?:bearer|basic|token)[ \t]+)([^\s"']+)`)
+	// Rule 1, the other end: an END line that no BEGIN went with, which is what
+	// the tail of a value is when the tool dropped its middle. Whatever stands
+	// before it in the value could be the body, so it is all replaced.
+	reOrphanKeyEnd = regexp.MustCompile(`-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:\\[nrt])*`)
 
-	// Rule 3: a name holding one of the keywords, an = or :, and a value up to
-	// the next space or end of line (or a quoted value, for the JSON form).
-	// Group 2 is the value.
-	reAssignment = regexp.MustCompile(`(?i)((?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL)[A-Za-z0-9_.-]*["']?[ \t]*[=:][ \t]*)("[^"\n]*"|'[^'\n]*'|[^\s"']+)`)
+	// Rule 2: group 2 is the word after Bearer, Basic or token, which may itself
+	// be quoted (the quote stays in group 1).
+	reAuthorization = regexp.MustCompile(`(?i)(\bauthorization["']?[ \t]*:[ \t]*["']?(?:bearer|basic|token)[ \t]+["']?)([^\s"']+)`)
+
+	// Rule 3: a name holding one of the keywords (the key names also in their
+	// hyphen form, as scripts/secret-scan.sh reads api[_-]?key), an = or :, and a
+	// value up to the next space or end of line (or a quoted value, for the JSON
+	// form). Group 2 is the value.
+	reAssignment = regexp.MustCompile(`(?i)((?:TOKEN|SECRET|PASSWORD|PASSWD|API[_-]?KEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY|CREDENTIAL)[A-Za-z0-9_.-]*["']?[ \t]*[=:][ \t]*)("[^"\n]*"|'[^'\n]*'|[^\s"']+)`)
 
 	// Rule 4: known token shapes. \b keeps "task-..." from reading as "sk-...".
 	reTokenShape = regexp.MustCompile(`\b(?:sk-ant-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9_-]{20,}|gh[pos]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[bp]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)`)
 
-	// Rule 5: scheme://user:password@host; group 2 is the password.
-	reURLCredential = regexp.MustCompile(`(\b[A-Za-z][A-Za-z0-9+.-]*://[^\s:/@"']+:)([^\s@/"']+)(@)`)
+	// Rule 5: scheme://user:password@host; group 2 is the password. The user may
+	// be empty (redis://:password@host).
+	reURLCredential = regexp.MustCompile(`(\b[A-Za-z][A-Za-z0-9+.-]*://[^\s:/@"']*:)([^\s@/"']+)(@)`)
 
-	// Rule 6, the generic forms. Group 1 keeps the character before the path,
-	// which must not itself belong to a longer path.
-	reUnixHome    = regexp.MustCompile(`(^|[^A-Za-z0-9_./~-])/(?:Users|home)/[^/\s]+/`)
-	reWindowsHome = regexp.MustCompile(`(^|[^A-Za-z0-9])[A-Za-z]:\\Users\\[^\\\s]+\\`)
+	// Rule 6, the generic forms. Group 1 keeps what stands before the path: the
+	// start, a character that does not belong to a longer path, the "://" of a
+	// file URL, or a one-letter flag such as -I. The user name stops at a
+	// separator, a quote or a bracket, so /home/bob:/home/carol/bin hides both.
+	reUnixHome    = regexp.MustCompile(`(^|[^A-Za-z0-9_./~-]|://|(?:^|[^A-Za-z0-9_./~-])-[A-Za-z])/(?:Users|home)/` + homeName)
+	reWSLHome     = regexp.MustCompile(`(^|[^A-Za-z0-9_./~-])/mnt/[A-Za-z]/Users/` + homeName)
+	reWindowsHome = regexp.MustCompile(`(^|[^A-Za-z0-9])[A-Za-z]:[\\/]+Users[\\/]+` + homeName)
 )
+
+// homeName is the regexp for a user name after /Users/, /home/ or Users\: at
+// least one character that is not white space, a slash, a backslash, a list
+// separator, a quote, an angle or round or square or curly bracket, a comma, a
+// pipe or an equals sign. "/Users/<name>/" in prose therefore does not match.
+const homeName = "[^\\s/\\\\:;\"'`<>|,()\\[\\]{}=]+"
 
 // redactText applies the six rules of design 3.3 to s, in order, and returns the
 // result. Each replaced value is counted in notes (nil is allowed). s should
 // already be cleaned and must be the whole, untrimmed value.
 func redactText(s string, opts redactOptions, notes *exportNotes) string {
-	var n [redactRuleCount]int
-	s = replaceGroup(rePrivateKey, s, 0, "[redacted: private key]", &n[redactPrivateKey])
-	s = replaceGroup(reAuthorization, s, 2, "[redacted]", &n[redactAuthorization])
-	s = replaceGroup(reAssignment, s, 2, "[redacted]", &n[redactAssignment])
-	s = replaceGroup(reTokenShape, s, 0, "[redacted]", &n[redactTokenShape])
-	s = replaceGroup(reURLCredential, s, 2, "[redacted]", &n[redactURLCredential])
-	s = hideLocalPaths(s, opts, &n[redactLocalPath])
+	s, n := redactCounted(s, opts)
 	if notes != nil {
 		for i := range n {
 			notes.redactions[i] += n[i]
@@ -228,10 +276,59 @@ func redactText(s string, opts redactOptions, notes *exportNotes) string {
 	return s
 }
 
+// redactCounted is redactText returning the hits of this one value, so a caller
+// can tell whether any rule acted on it (the diff digest depends on that).
+func redactCounted(s string, opts redactOptions) (string, ruleHits) {
+	var n ruleHits
+	s = redactPrivateKeys(s, &n[redactPrivateKey])
+	s = replaceGroup(reAuthorization, s, 2, placeholderRedacted, &n[redactAuthorization])
+	s = replaceGroup(reAssignment, s, 2, placeholderRedacted, &n[redactAssignment])
+	s = replaceGroup(reTokenShape, s, 0, placeholderRedacted, &n[redactTokenShape])
+	s = replaceGroup(reURLCredential, s, 2, placeholderRedacted, &n[redactURLCredential])
+	s = hideLocalPaths(s, opts, &n[redactLocalPath])
+	return s, n
+}
+
+// redactPrivateKeys is rule 1: each BEGIN...END block, or BEGIN...end of value,
+// becomes the private key placeholder. An END line with no BEGIN before it is
+// what is left of a block whose start was cut upstream, so everything from the
+// start of the value to the last such END line is replaced as one block.
+func redactPrivateKeys(s string, count *int) string {
+	s = replaceGroup(rePrivateKey, s, 0, placeholderPrivateKey, count)
+	ends := reOrphanKeyEnd.FindAllStringIndex(s, -1)
+	if len(ends) == 0 {
+		return s
+	}
+	*count++
+	return placeholderPrivateKey + s[ends[len(ends)-1][1]:]
+}
+
+// isPlaceholderValue reports whether s[start:end], a rule's value group, is only
+// a placeholder written by an earlier rule (so it must not be replaced or counted
+// again). The value may be one quote on each side, and its end may fall inside
+// the placeholder when the rule's own pattern stops at a space ("[redacted:" of
+// "[redacted: private key]"). A value with any other text next to a placeholder,
+// such as password=x[redacted], is not one: it is replaced whole.
+func isPlaceholderValue(s string, start, end int) bool {
+	if start < end && (s[start] == '"' || s[start] == '\'') {
+		quote := s[start]
+		start++
+		if end > start && s[end-1] == quote {
+			end--
+		}
+	}
+	for _, p := range [...]string{placeholderRedacted, placeholderPrivateKey} {
+		if strings.HasPrefix(s[start:], p) && start < end && end <= start+len(p) {
+			return true
+		}
+	}
+	return false
+}
+
 // replaceGroup replaces capture group `group` of every match of re in s with
-// repl and adds the number of replacements to *count. A match whose group
-// already reads repl is left alone and not counted, so one value redacted by an
-// earlier rule is not counted twice.
+// repl and adds the number of replacements to *count. A match whose group is
+// only a placeholder of an earlier rule is left alone and not counted, so one
+// value redacted by an earlier rule is not counted twice or mangled.
 func replaceGroup(re *regexp.Regexp, s string, group int, repl string, count *int) string {
 	matches := re.FindAllStringSubmatchIndex(s, -1)
 	if matches == nil {
@@ -242,7 +339,7 @@ func replaceGroup(re *regexp.Regexp, s string, group int, repl string, count *in
 	changed := false
 	for _, m := range matches {
 		start, end := m[2*group], m[2*group+1]
-		if start < 0 || s[start:end] == repl {
+		if start < 0 || isPlaceholderValue(s, start, end) {
 			continue
 		}
 		b.WriteString(s[last:start])
@@ -259,10 +356,12 @@ func replaceGroup(re *regexp.Regexp, s string, group int, repl string, count *in
 }
 
 // hideLocalPaths is rule 6: the workspace roots become "<workspace>", the home
-// directory "~", and whatever matches /Users/<name>/, /home/<name>/ or
-// C:\Users\<name>\ becomes "~/" or "~\". It adds the number of replacements to
-// *count. Best effort and narrow on purpose (design 3.5): a path of another
-// machine in any other shape passes through.
+// directory "~", and whatever matches /Users/<name>, /home/<name>,
+// /mnt/<drive>/Users/<name> or C:\Users\<name> (either slash, any number of
+// them, so JSON-escaped text too) becomes "~", with the rest of the path kept.
+// It adds the number of replacements to *count. Best effort and narrow on
+// purpose (design 3.5): a path of another machine in any other shape passes
+// through.
 func hideLocalPaths(s string, opts redactOptions, count *int) string {
 	// Longest root first, so a root nested in another is not half replaced.
 	roots := append([]string(nil), opts.Workspaces...)
@@ -271,18 +370,38 @@ func hideLocalPaths(s string, opts redactOptions, count *int) string {
 		s = replacePathRoot(s, root, "<workspace>", count)
 	}
 	s = replacePathRoot(s, opts.Home, "~", count)
-	*count += len(reUnixHome.FindAllStringIndex(s, -1))
-	s = reUnixHome.ReplaceAllString(s, "${1}~/")
-	*count += len(reWindowsHome.FindAllStringIndex(s, -1))
-	s = reWindowsHome.ReplaceAllString(s, `${1}~\`)
+	// The Windows form goes first: "C:/Users/x" would otherwise read as a Unix
+	// path after the colon.
+	for _, re := range [...]*regexp.Regexp{reWindowsHome, reWSLHome, reUnixHome} {
+		*count += len(re.FindAllStringIndex(s, -1))
+		s = re.ReplaceAllString(s, "${1}~")
+	}
 	return s
 }
 
+// pathStartOK reports whether a root found at s[i:] begins a path of its own and
+// is not the tail of a longer one. It does when it starts the text, when the
+// byte before it is no path character, when it follows the "://" of a file URL
+// (file:///Users/x), or when it follows a one-letter flag that is itself a
+// separate word (-I/Users/x, -L/home/y).
+func pathStartOK(s string, i int) bool {
+	if i == 0 || !isPathByte(s[i-1]) {
+		return true
+	}
+	if i >= 3 && s[i-3:i] == "://" {
+		return true
+	}
+	c := s[i-1]
+	letter := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+	return letter && i >= 2 && s[i-2] == '-' && (i == 2 || !isPathByte(s[i-3]))
+}
+
 // replacePathRoot replaces each occurrence of root in s that stands as a whole
-// path prefix with repl. An occurrence preceded by a path character (it would be
-// the tail of a longer path) or followed by a name character (/data/devious for
-// root /data/dev) is left alone. An empty root, or one that is only separators,
-// is skipped.
+// path prefix with repl. An occurrence that does not begin a path (pathStartOK:
+// it would be the tail of a longer path) or that is followed by a name character
+// (/data/devious for root /data/dev) or by a dot and a name character
+// (/work/proj.bak) is left alone; a dot ending a sentence is not part of a name.
+// An empty root, or one that is only separators, is skipped.
 func replacePathRoot(s, root, repl string, count *int) string {
 	root = strings.TrimRight(root, `/\`)
 	if root == "" {
@@ -298,10 +417,13 @@ func replacePathRoot(s, root, repl string, count *int) string {
 		i += from
 		end := i + len(root)
 		from = i + 1
-		if i > 0 && isPathByte(s[i-1]) {
+		if !pathStartOK(s, i) {
 			continue
 		}
 		if end < len(s) && isNameByte(s[end]) {
+			continue
+		}
+		if end+1 < len(s) && s[end] == '.' && isNameByte(s[end+1]) {
 			continue
 		}
 		b.WriteString(s[written:i])
@@ -327,17 +449,45 @@ func isPathByte(c byte) bool {
 	return isNameByte(c) || c == '.' || c == '/' || c == '\\' || c == '~'
 }
 
+// textInfo is what prepareText reports about one value, for the caller to mark
+// on the entry (design 2.3); notes also gets the totals.
+type textInfo struct {
+	// Shortened is the number of backtick runs the cleaning shortened.
+	Shortened int
+	// Hits is the number of values each redaction rule replaced.
+	Hits ruleHits
+	// TooLarge reports that the value was over maxRedactBytes: the text returned
+	// is the fixed notice, and the value was neither cleaned nor redacted.
+	TooLarge bool
+}
+
+// valueTooLargeNotice is what is shown in place of a value of n bytes that is
+// over maxRedactBytes. It holds nothing of the value but its length.
+func valueTooLargeNotice(n int) string {
+	return fmt.Sprintf("[... value of %d bytes not shown ...]", n)
+}
+
 // prepareText is the first two steps of the fixed order for one value: clean
-// it, then redact the whole untrimmed result. It returns the text and the
-// number of backtick runs the cleaning shortened in this value, for the caller
-// to mark on the entry; notes (nil is allowed) also gets the totals.
-func prepareText(s string, opts redactOptions, notes *exportNotes) (string, int) {
+// it, then redact the whole untrimmed result. A value over maxRedactBytes is
+// checked first, before any copy of it is made, and is replaced by
+// valueTooLargeNotice: it is never shown, and never shown unredacted. notes (nil
+// is allowed) gets the totals.
+func prepareText(s string, opts redactOptions, notes *exportNotes) (string, textInfo) {
+	if len(s) > maxRedactBytes {
+		if notes != nil {
+			notes.valuesTooLarge++
+		}
+		return valueTooLargeNotice(len(s)), textInfo{TooLarge: true}
+	}
 	s, shortened := cleanExportText(s)
-	s = redactText(s, opts, notes)
+	s, hits := redactCounted(s, opts)
 	if notes != nil {
 		notes.backtickRunsShortened += shortened
+		for i := range hits {
+			notes.redactions[i] += hits[i]
+		}
 	}
-	return s, shortened
+	return s, textInfo{Shortened: shortened, Hits: hits}
 }
 
 // ---------------------------------------------------------------------------
@@ -435,9 +585,9 @@ func cutLineRunes(line string, n int) (string, bool) {
 // whole untrimmed text, then trim. The caller removes a leading
 // "command_failed: ..." header first and puts the result in a console fence.
 func prepareOutput(s string, opts redactOptions, notes *exportNotes) outputTrim {
-	s, shortened := prepareText(s, opts, notes)
+	s, info := prepareText(s, opts, notes)
 	res := trimOutput(s)
-	res.Shortened = shortened
+	res.Shortened = info.Shortened
 	return res
 }
 
@@ -451,23 +601,23 @@ type blockTrim struct {
 	Shortened int
 }
 
-// trimBlock cuts already redacted text to max bytes on a rune boundary and, when
-// it cut, adds the line "[... cut: N bytes not shown ...]".
-func trimBlock(s string, max int) blockTrim {
-	if len(s) <= max {
+// trimBlock cuts already redacted text to limit bytes on a rune boundary and,
+// when it cut, adds the line "[... cut: N bytes not shown ...]".
+func trimBlock(s string, limit int) blockTrim {
+	if len(s) <= limit {
 		return blockTrim{Text: s}
 	}
-	kept := cutAtRune(s, max)
+	kept := cutAtRune(s, limit)
 	n := len(s) - len(kept)
 	return blockTrim{Text: fmt.Sprintf("%s\n[... cut: %d bytes not shown ...]", kept, n), BytesCut: n}
 }
 
-// prepareBlock is the whole pipeline for the Task (max maxTaskBytes) and the
-// Final report (max maxReportBytes): clean, redact the whole text, then cut.
-func prepareBlock(s string, max int, opts redactOptions, notes *exportNotes) blockTrim {
-	s, shortened := prepareText(s, opts, notes)
-	res := trimBlock(s, max)
-	res.Shortened = shortened
+// prepareBlock is the whole pipeline for the Task (limit maxTaskBytes) and the
+// Final report (limit maxReportBytes): clean, redact the whole text, then cut.
+func prepareBlock(s string, limit int, opts redactOptions, notes *exportNotes) blockTrim {
+	s, info := prepareText(s, opts, notes)
+	res := trimBlock(s, limit)
+	res.Shortened = info.Shortened
 	return res
 }
 
@@ -494,9 +644,9 @@ func cutSpan(s string) spanTrim {
 // query, glob, argv, pattern, name): clean, redact, cut. codeSpan turns it into
 // one line.
 func prepareSpan(s string, opts redactOptions, notes *exportNotes) spanTrim {
-	s, shortened := prepareText(s, opts, notes)
+	s, info := prepareText(s, opts, notes)
 	res := cutSpan(s)
-	res.Shortened = shortened
+	res.Shortened = info.Shortened
 	return res
 }
 
@@ -520,19 +670,36 @@ type diffTrim struct {
 	Shown bool
 	// LinesCut is the number of lines not shown (0: none).
 	LinesCut int
+	// FirstLineCut reports that the first line was cut inside, because it alone
+	// passed the cap; the marker says so.
+	FirstLineCut bool
 	// Shortened is the number of backtick runs shortened in this value.
 	Shortened int
+	// Hits is the number of values each redaction rule replaced in this diff. When
+	// any is set no digest is printed (see prepareDiff).
+	Hits ruleHits
 }
+
+// noDigestNote is what stands where a digest would, for a diff a redaction rule
+// changed. A digest of the unredacted text would let a reader who sees all of a
+// diff but one redacted value test guesses for that value offline.
+const noDigestNote = "digest not shown: the diff was redacted"
 
 // trimDiff applies design 2.3's diff rule to an already redacted diff: at most
 // maxDiffLines lines, at most maxDiffBytes bytes and at most what is left of b,
 // the smallest of the three. sum is the sha256 (hex) of the whole diff as it was
-// sent, which the markers carry. The cut falls on a line boundary unless the
-// first line alone is too long. What is shown is taken from b. A spent budget
-// shows no text, only the replacement line.
+// sent, which the markers carry; an empty sum means the digest is not to be
+// printed, and the markers say so instead. The cut falls on a line boundary
+// unless the first line alone is too long, in which case that line is cut and
+// the marker says so, even when it is the only line. What is shown is taken from
+// b. A spent budget shows no text, only the replacement line.
 func trimDiff(s, sum string, b *diffBudget) diffTrim {
 	if b.remaining <= 0 {
-		return diffTrim{Text: fmt.Sprintf("[diff not shown: the 6 MiB diff budget of this export is spent; sha256 %s]", sum)}
+		digest := noDigestNote
+		if sum != "" {
+			digest = "sha256 " + sum
+		}
+		return diffTrim{Text: fmt.Sprintf("[diff not shown: the 6 MiB diff budget of this export is spent; %s]", digest)}
 	}
 	limit := min(maxDiffBytes, b.remaining)
 	lines := strings.Split(strings.TrimSuffix(s, "\n"), "\n")
@@ -542,32 +709,65 @@ func trimDiff(s, sum string, b *diffBudget) diffTrim {
 		n++
 	}
 	var text string
+	firstCut := false
 	if n == 0 {
 		// The first line alone passes the cap: show the part that fits.
 		text = cutAtRune(lines[0], limit)
+		firstCut = len(text) < len(lines[0])
 		used = len(text) + 1
 		n = 1
 	} else {
 		text = strings.Join(lines[:n], "\n")
 	}
-	res := diffTrim{Text: text, Shown: true}
+	res := diffTrim{Text: text, Shown: true, FirstLineCut: firstCut}
 	if n < len(lines) {
 		res.LinesCut = len(lines) - n
-		res.Text += fmt.Sprintf("\n[... diff cut: %d more lines, sha256 %s of the whole diff ...]", res.LinesCut, sum)
+	}
+	if res.LinesCut > 0 || firstCut {
+		res.Text += "\n" + diffCutMarker(firstCut, res.LinesCut, sum)
 	}
 	b.remaining -= used
 	return res
 }
 
+// diffCutMarker is the marker line after a cut diff. It names each cut that
+// acted (the first line, the later lines) and then either the digest of the whole
+// diff or, for an empty sum, noDigestNote.
+func diffCutMarker(firstCut bool, moreLines int, sum string) string {
+	var parts []string
+	if firstCut {
+		parts = append(parts, "the first line was cut")
+	}
+	if moreLines > 0 {
+		parts = append(parts, fmt.Sprintf("%d more lines", moreLines))
+	}
+	digest := noDigestNote
+	if sum != "" {
+		digest = "sha256 " + sum + " of the whole diff"
+	}
+	return "[... diff cut: " + strings.Join(parts, ", ") + ", " + digest + " ...]"
+}
+
 // prepareDiff is the whole pipeline for a proposal's diff: clean, redact the
 // whole untrimmed diff, then trim. The digest in the markers is of the diff as
 // sent (the argument), not of the redacted text, so it can be matched against
-// the bytes the log holds.
+// the bytes the log holds, but only when no redaction rule changed the diff: a
+// digest of text that held a redacted value is a way to check guesses for that
+// value, so it is never printed then. A diff over maxRedactBytes is replaced by
+// the fixed notice, with no digest and no share of the budget.
 func prepareDiff(s string, opts redactOptions, notes *exportNotes, b *diffBudget) diffTrim {
-	sum := sha256.Sum256([]byte(s))
-	cleaned, shortened := prepareText(s, opts, notes)
-	res := trimDiff(cleaned, hex.EncodeToString(sum[:]), b)
-	res.Shortened = shortened
+	cleaned, info := prepareText(s, opts, notes)
+	if info.TooLarge {
+		return diffTrim{Text: cleaned, Shown: true}
+	}
+	sum := ""
+	if !info.Hits.Any() {
+		h := sha256.Sum256([]byte(s))
+		sum = hex.EncodeToString(h[:])
+	}
+	res := trimDiff(cleaned, sum, b)
+	res.Shortened = info.Shortened
+	res.Hits = info.Hits
 	return res
 }
 
