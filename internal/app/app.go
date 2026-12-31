@@ -2330,6 +2330,13 @@ func (a *App) ResumeLastSession() error {
 	// cannot say whether a command ran after the last patch, so the state is reset,
 	// not rebuilt (m8-d8 section 1.6).
 	a.verify.Reset()
+	// The resumed session starts with no patched files to commit (m8-d9): the log does
+	// not say which files its patches wrote and which are still as they left them.
+	// Reset here, not left to the App being new, so the empty set does not depend on
+	// the order of calls.
+	if a.touches != nil {
+		a.touches.Reset()
+	}
 	a.store = store
 	a.layout = layout
 	a.currentSessionID = id

@@ -9,6 +9,7 @@ package app
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -20,6 +21,7 @@ import (
 	"github.com/djm56/kirsch/internal/agent"
 	"github.com/djm56/kirsch/internal/config"
 	"github.com/djm56/kirsch/internal/hook"
+	"github.com/djm56/kirsch/internal/patch"
 	"github.com/djm56/kirsch/internal/tool"
 	"github.com/djm56/kirsch/internal/tui"
 )
@@ -196,6 +198,13 @@ func TestCommitSetLifecycle(t *testing.T) {
 		e.mustApply(modifyDiff("a.txt", "a\n", "A\n"))
 		e.flush()
 		resumed := e.newApp()
+		// apply_patch refuses with no session open, so an entry is put in the new App's
+		// set the way the tool does it (Begin, then Applied) after b.txt is written. The
+		// set holds b.txt when the resume runs, so the resume itself must empty it: the
+		// set does not start empty by luck of the call order.
+		e.write("b.txt", "B\n")
+		pending := resumed.touches.Begin(context.Background(), resumed.ws, []patch.FileChange{{Op: patch.OpModify, Path: "b.txt"}})
+		pending.Applied(context.Background())
 		if err := resumed.ResumeLastSession(); err != nil {
 			t.Fatalf("ResumeLastSession: %v", err)
 		}
@@ -236,20 +245,94 @@ func TestCommitSetLifecycle(t *testing.T) {
 		}
 	})
 
-	t.Run("a refused /undo keeps the paths", func(t *testing.T) {
+	// The three cases below reach the Forget guard in App.Undo (it runs only when the
+	// restore returned no Refusal) with a real seq and session, so the refusal comes
+	// from buildUndoPlan or restorePlan and not from the session check. Each patches
+	// a.txt and b.txt together, then after the failed undo commits: a path still in
+	// the set is offered (or named as left out), an empty set refuses with
+	// nothingToCommit. The swapHook seam is the one the undo tests use to make the
+	// swap fail at a chosen step.
+	twoFiles := modifyDiff("a.txt", "a\n", "A\n") + modifyDiff("b.txt", "b\n", "B\n")
+
+	t.Run("an /undo refused by its plan keeps the paths", func(t *testing.T) {
 		e := newCommitEnv(t, files)
 		e.mustApply(modifyDiff("a.txt", "a\n", "A\n"))
-		e.write("a.txt", "edited by the user after the patch\n")
 		plan := e.a.UndoPlan()
+		if plan.Refusal != "" {
+			t.Fatalf("UndoPlan refused before the edit: %s", plan.Refusal)
+		}
+		// The user edits the file after the list was shown: Undo's own buildUndoPlan
+		// refuses, with the seq and session the user confirmed.
+		e.write("a.txt", "edited by the user after the patch\n")
 		out := e.a.Undo(plan.Seq, plan.Session)
-		if plan.Refusal == "" && out.Refusal == "" {
-			t.Fatal("the undo of a file the user edited was not refused")
+		if !strings.Contains(out.Refusal, "changed after the patch") {
+			t.Fatalf("Undo refusal = %q, want the plan's changed-after-the-patch refusal", out.Refusal)
 		}
 		// The set still holds a.txt, so the refusal names it and its reason; had Forget
 		// run, the text would be the empty-set one.
 		res := commitCall(e.a, "after refused undo")
 		if res.OK || strings.Contains(res.Content, nothingToCommit) || !strings.Contains(res.Content, "a.txt (changed after the last patch") {
 			t.Fatalf("git_commit = %+v, want a.txt left out as changed after the last patch", res)
+		}
+	})
+
+	t.Run("an /undo refused by its restore keeps the paths", func(t *testing.T) {
+		e := newCommitEnv(t, files)
+		e.mustApply(twoFiles)
+		// The user edits b.txt between the plan's check and its swap: restorePlan
+		// refuses and rolls a.txt back to what the patch wrote.
+		e.a.checkpoints.swapHook = func(step int, rollback bool) error {
+			if step == 1 && !rollback {
+				e.write("b.txt", "edited just now\n")
+			}
+			return nil
+		}
+		out := e.a.Undo(1, liveSession(e.a))
+		if !strings.Contains(out.Refusal, "every file is as it was") {
+			t.Fatalf("Undo refusal = %q, want the restore's every-file-is-as-it-was refusal", out.Refusal)
+		}
+		e.a.checkpoints.swapHook = nil
+		// Both paths are still in the set: a.txt is offered, b.txt is left out because
+		// the user changed it. Had Forget run, git_commit would refuse with nothingToCommit.
+		res := mustCommit(t, e.a, "after refused restore")
+		if got := committedFiles(t, e.repo); !slices.Equal(got, []string{"a.txt"}) {
+			t.Errorf("committed %v, want [a.txt]", got)
+		}
+		if !strings.Contains(res.Content, "b.txt: changed after the last patch") {
+			t.Errorf("result does not name b.txt as left out: %q", res.Content)
+		}
+
+		// Control: the same patch and undo with no failure forgets both paths.
+		c := newCommitEnv(t, files)
+		c.mustApply(twoFiles)
+		undoOKOn(t, c.a)
+		if res := commitCall(c.a, "after undo"); res.OK || !strings.Contains(res.Content, nothingToCommit) {
+			t.Fatalf("control: git_commit = %+v, want the empty-set refusal", res)
+		}
+	})
+
+	t.Run("a part-failed /undo keeps the paths", func(t *testing.T) {
+		e := newCommitEnv(t, files)
+		e.mustApply(twoFiles)
+		// Step 1 of the swap fails and so does the rollback of step 0: the undo ends
+		// "failed part way", with a.txt restored and b.txt as the patch left it.
+		e.a.checkpoints.swapHook = func(step int, rollback bool) error {
+			if step == 1 && !rollback || step == 0 && rollback {
+				return errors.New("disk on fire")
+			}
+			return nil
+		}
+		out := e.a.Undo(1, liveSession(e.a))
+		if !strings.Contains(out.Refusal, "undo failed part way") {
+			t.Fatalf("Undo refusal = %q, want the part-failed refusal", out.Refusal)
+		}
+		e.a.checkpoints.swapHook = nil
+		// b.txt is still in the set and unchanged since its patch, so it is committed;
+		// a.txt is in the set too (it is left out, as it changed). Had Forget run,
+		// git_commit would refuse with nothingToCommit.
+		mustCommit(t, e.a, "after part-failed undo")
+		if got := committedFiles(t, e.repo); !slices.Equal(got, []string{"b.txt"}) {
+			t.Errorf("committed %v, want [b.txt]", got)
 		}
 	})
 
@@ -319,6 +402,23 @@ func TestCommitIdentity(t *testing.T) {
 	if _, _, ok := fresh.commitIdentity(); ok {
 		t.Error("commitIdentity is ok on an App with no session")
 	}
+}
+
+// TestGitCommitOutsideARepository: entry point toolExecutor.Invoke for git_commit.
+// An App over a folder that is not a git repository, with an open session (so the
+// identity is there), refuses git_commit with "not a git repository". The control
+// is the same call over a repository after a patch, which commits.
+func TestGitCommitOutsideARepository(t *testing.T) {
+	e := newCPEnv(t, false, map[string]string{"a.txt": "a\n"})
+	e.mustApply(modifyDiff("a.txt", "a\n", "A\n"))
+	res := commitCall(e.a, "no repository")
+	if res.OK || !strings.Contains(res.Content, "this workspace is not a git repository") {
+		t.Fatalf("git_commit = %+v, want the not-a-repository refusal", res)
+	}
+
+	c := newCommitEnv(t, map[string]string{"a.txt": "a\n"})
+	c.mustApply(modifyDiff("a.txt", "a\n", "A\n"))
+	mustCommit(t, c.a, "in a repository")
 }
 
 // TestGitCommitProfilesAndLatch (test 34): entry points App.Submit (the tools a

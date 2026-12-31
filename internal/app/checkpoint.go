@@ -1155,7 +1155,10 @@ func (a *App) UndoPlan() UndoPlanInfo {
 // /undo would pick. It refuses, writing nothing, when the live session is not
 // that one: a checkpoint number alone does not say which session it is from. It
 // builds the plan again from scratch and never trusts an earlier UndoPlan: every
-// check of design note section 5 runs again. It holds opMu and the
+// check of design note section 5 runs again. After a restore that returned no
+// Refusal it makes the verify nudge forget the patch and tells the commit set to
+// Forget the undone paths, so git_commit does not offer them; a refused or
+// part-failed undo leaves the set as it was. It holds opMu and the
 // checkpointer's slot from the plan through the "undo" event, so no patch can be
 // checkpointed or sealed in between, and a session change (which holds opMu too)
 // cannot happen under it.

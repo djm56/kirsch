@@ -30,8 +30,9 @@ const (
 	// and the whole command allowlist off, the entries policy.New always adds as
 	// well as those the config adds, so every command asks.
 	PolicyCareful = "careful"
-	// PolicyReadOnly does what PolicyCareful does and also removes the tools that
-	// change files or run commands.
+	// PolicyReadOnly does what PolicyCareful does and also offers the profile only
+	// the tools of readOnlyAllowed: any other tool, one added later included, is
+	// withheld.
 	PolicyReadOnly = "read-only"
 )
 

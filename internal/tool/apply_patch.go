@@ -33,8 +33,8 @@ type ApplyPatch struct {
 	// Touches, when set, records the files this tool writes, for git_commit (m8-d9).
 	// Begin runs after the approval and the context check and before the
 	// checkpoint; Applied runs right after Commit succeeded. Nil means nothing is
-	// recorded, as with Checkpoints; production leaves it nil until the commit tool
-	// is wired in.
+	// recorded, as with Checkpoints; the app always sets it, to the set it gives
+	// git_commit.
 	Touches *TouchSet
 }
 
