@@ -42,7 +42,16 @@ import (
 // MiB) plus what the scan decodes from them. A line is decoded into its own
 // fields, so a file that is mostly one enormous line is held once as bytes and
 // again, at least once, as that line's decoded text; a file that size can need
-// about twice the cap or a little more, not the cap alone.
+// about twice the cap or a little more, not the cap alone. A commit line can be
+// held a third time while it is checked: applyCommit copies its fields raw and
+// then decodes the subject and the kept file names from those copies, so a file
+// that is one enormous commit line can need about three times the cap. What a
+// commit line costs is linear in its bytes, not in how many file names it lists:
+// the list is walked in place and only the names kept (maxCommitFilesEach) are
+// decoded (review 4e W1). This bound does not cover assistant.message: every
+// element of its tool_calls is decoded and kept as a call, so a line of many
+// tiny elements costs well over a hundred bytes per element, many times the
+// line's own size (known, not yet bounded; review 4e W1).
 var maxExportFileBytes int64 = 512 << 20
 
 // quietPeriod is how long a session file must have gone unmodified before the
@@ -1254,26 +1263,114 @@ func (st *scanState) applyCommit(line []byte) error {
 	if !jsonStarts(raw.Subject, '"') || json.Unmarshal(raw.Subject, &c.Subject) != nil {
 		return bad("subject is not a string")
 	}
-	var elems []json.RawMessage
-	if !jsonStarts(raw.Files, '[') || json.Unmarshal(raw.Files, &elems) != nil {
-		return bad("files is not a list of strings")
-	}
+	// files is walked in place, not decoded into a slice of its elements: a list of
+	// N elements decoded that way costs a slice header and an allocation per element
+	// whatever the cap, so one line of tiny elements could need many times the
+	// file's size (review 4e W1). Only the names kept are decoded.
 	keep := len(sc.Commits) < maxCommits
-	for _, el := range elems {
+	takeNames := 0
+	if keep {
+		takeNames = maxCommitFilesEach
+	}
+	n, ok := eachJSONString(raw.Files, takeNames, func(el []byte) bool {
 		var name string
-		if !jsonStarts(el, '"') || json.Unmarshal(el, &name) != nil {
-			return bad("files is not a list of strings")
+		if json.Unmarshal(el, &name) != nil {
+			return false
 		}
-		if keep && len(c.Files) < maxCommitFilesEach {
-			c.Files = append(c.Files, name)
-		}
+		c.Files = append(c.Files, name)
+		return true
+	})
+	if !ok {
+		return bad("files is not a list of strings")
 	}
 	sc.CommitCount++
 	if keep {
-		c.Line, c.FileCount = st.line, len(elems)
+		c.Line, c.FileCount = st.line, n
 		sc.Commits = append(sc.Commits, c)
 	}
 	return nil
+}
+
+// eachJSONString walks raw, a JSON value as json.RawMessage holds it, and reports
+// whether it is a list whose every element is a string. It calls take with the raw
+// bytes of each of the first limit elements (quotes and escapes included, a
+// sub-slice of raw, not a copy) and returns how many elements the list holds. A
+// take that returns false, an absent value, null, any other kind of value and any
+// element that is not a string make it return false.
+//
+// raw must come from a json.Unmarshal that succeeded, which has checked the whole
+// line as JSON: the walk relies on that for the inside of a string (it skips the
+// byte after each backslash and ends at the first unescaped quote) and does not
+// check escapes or UTF-8 itself. It still fails closed on any byte it does not
+// expect where an element, a comma or the closing bracket must stand.
+//
+// It allocates nothing of its own, and it reads each byte of raw once, so the
+// memory a list costs beyond raw is what take keeps: O(limit), not O(elements).
+func eachJSONString(raw []byte, limit int, take func(el []byte) bool) (int, bool) {
+	i := skipJSONSpace(raw, 0)
+	if i >= len(raw) || raw[i] != '[' {
+		return 0, false
+	}
+	i = skipJSONSpace(raw, i+1)
+	if i < len(raw) && raw[i] == ']' {
+		return 0, skipJSONSpace(raw, i+1) == len(raw)
+	}
+	n := 0
+	for {
+		if i >= len(raw) || raw[i] != '"' {
+			return n, false
+		}
+		end := endOfJSONString(raw, i)
+		if end < 0 {
+			return n, false
+		}
+		if n < limit && !take(raw[i:end]) {
+			return n, false
+		}
+		n++
+		i = skipJSONSpace(raw, end)
+		if i >= len(raw) {
+			return n, false
+		}
+		switch raw[i] {
+		case ',':
+			i = skipJSONSpace(raw, i+1)
+		case ']':
+			return n, skipJSONSpace(raw, i+1) == len(raw)
+		default:
+			return n, false
+		}
+	}
+}
+
+// skipJSONSpace returns the index of the first byte of raw at or after i that is
+// not JSON white space (space, tab, newline, carriage return), or len(raw).
+func skipJSONSpace(raw []byte, i int) int {
+	for i < len(raw) {
+		switch raw[i] {
+		case ' ', '\t', '\n', '\r':
+			i++
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+// endOfJSONString returns the index just past the closing quote of the JSON
+// string whose opening quote is raw[start], or -1 when raw ends first. A
+// backslash escapes the byte after it; in valid JSON that byte is never the
+// start of a longer escape that could hold a quote (\uXXXX is hex digits).
+func endOfJSONString(raw []byte, start int) int {
+	for j := start + 1; j < len(raw); j++ {
+		switch raw[j] {
+		case '\\':
+			j++
+		case '"':
+			return j + 1
+		}
+	}
+	return -1
 }
 
 // jsonStarts reports whether the JSON value raw (as json.RawMessage holds it,
