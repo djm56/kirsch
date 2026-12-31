@@ -72,6 +72,71 @@ func TestTouchSetBeginHungGit(t *testing.T) {
 	}
 }
 
+// subStubGit returns a stub git script that answers by subcommand: config exits 1 (no
+// key set), rev-parse prints an empty line (the top level), ls-files prints nothing,
+// and status runs statusBody. It finds the subcommand by skipping `-C <dir>`, `-c <kv>`
+// and every other option, as subOf does.
+func subStubGit(statusBody string) string {
+	return "sub=\"\"\nskip=0\n" +
+		"for a in \"$@\"; do\n" +
+		"  if [ \"$skip\" = 1 ]; then skip=0; continue; fi\n" +
+		"  case \"$a\" in\n" +
+		"    -C|-c) skip=1 ;;\n" +
+		"    -*) ;;\n" +
+		"    *) sub=\"$a\"; break ;;\n" +
+		"  esac\n" +
+		"done\n" +
+		"case \"$sub\" in\n" +
+		"  config) exit 1 ;;\n" +
+		"  rev-parse) echo; exit 0 ;;\n" +
+		"  ls-files) exit 0 ;;\n" +
+		"  status)\n" + statusBody + "\n  ;;\n" +
+		"esac\nexit 0\n"
+}
+
+// TestTouchSetBeginHungStatus: entry point TouchSet.Begin (design 2.2, review 5a-2
+// W3), the second hung-git case. The earlier calls get through (the configuration
+// read exits 1, the prefix read prints an empty line, the index read prints nothing)
+// and the status call ignores the interrupt and never ends; the kill after Begin's wait
+// delay stops it, Begin returns within its budget plus that delay, and the path is
+// unknown. Control: the same stub with a status that answers at once gives clean, so
+// the stub gets as far as status and the bound is about the hang.
+func TestTouchSetBeginHungStatus(t *testing.T) {
+	const call, budget, wait = time.Second, 1500 * time.Millisecond, 300 * time.Millisecond
+
+	t.Run("control: a status that answers gives clean", func(t *testing.T) {
+		_, ws := newRepo(t)
+		stubGit(t, subStubGit("    exit 0"))
+		set := newTouchSetForTest(&commitSeam{beginCallLimit: 5 * time.Second, beginWaitDelay: wait})
+		beginApply(t, set, ws, "top.txt")
+		if got := entryOf(t, set, "top.txt").Before; got != baseClean {
+			t.Fatalf("control: Before = %v, want clean", got)
+		}
+	})
+
+	t.Run("a status that never ends", func(t *testing.T) {
+		_, ws := newRepo(t)
+		marker := filepath.Join(t.TempDir(), "marker")
+		stubGit(t, subStubGit("    echo started >> '"+marker+"'\n    trap '' INT\n    i=0\n    while [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done\n    echo ended >> '"+marker+"'"))
+		hung := newTouchSetForTest(&commitSeam{beginCallLimit: call, beginTotalLimit: budget, beginWaitDelay: wait})
+		start := time.Now()
+		beginApply(t, hung, ws, "top.txt")
+		elapsed := time.Since(start)
+		if got, _ := os.ReadFile(marker); string(got) != "started\n" {
+			t.Fatalf("the stub's marker = %q, want it started and not ended: the status call did not hang as the test needs", got)
+		}
+		if elapsed < call {
+			t.Errorf("Begin returned after %v, before the call limit (%v): the status call did not outlive its limit", elapsed, call)
+		}
+		if bound := budget + wait + 2*time.Second; elapsed > bound {
+			t.Errorf("Begin with a hung status took %v, want at most %v", elapsed, bound)
+		}
+		if got := entryOf(t, hung, "top.txt").Before; got != baseUnknown {
+			t.Errorf("Before after a hung status = %v, want unknown", got)
+		}
+	})
+}
+
 // TestTouchSetBeginFingerprintBudget: entry point TouchSet.Begin (design 2.2,
 // review 5a-2 W3). The fingerprint reads of paths already in the set run under
 // Begin's total budget: when it is spent they give unknown, so the entry is left
@@ -104,8 +169,10 @@ func TestTouchSetBeginFingerprintBudget(t *testing.T) {
 		set, ws := setup(t, seam)
 		set.Begin(context.Background(), ws, modifies("a.txt", "b.txt"))
 		for _, p := range []string{"a.txt", "b.txt"} {
-			if got := entryOf(t, set, p).Left; got != leftBetweenPatches {
-				t.Errorf("Left of %s after fingerprint reads past the budget = %q, want %q", p, got, leftBetweenPatches)
+			// Not "changed between two patches": the budget ran out, so nothing is
+			// known to have changed (review 5a-2p S4).
+			if got := entryOf(t, set, p).Left; got != leftNotCheckedInTime {
+				t.Errorf("Left of %s after fingerprint reads past the budget = %q, want %q", p, got, leftNotCheckedInTime)
 			}
 		}
 	})
@@ -194,20 +261,20 @@ func TestTouchSetLifecycle(t *testing.T) {
 		t.Errorf("Forget(B.TXT) left b.txt = %v, a.txt = %v", hasEntry(set, "b.txt"), hasEntry(set, "a.txt"))
 	}
 	set.Reset()
-	if n := len(set.Snapshot()); n != 0 {
+	if n := len(set.snapshot()); n != 0 {
 		t.Errorf("Reset left %d entries", n)
 	}
 }
 
-// TestTouchSetKeysAreExact: entry point TouchSet.Snapshot and Forget. Entries are
-// keyed by the exact path, so A.go and a.go are two entries; Snapshot marks both
+// TestTouchSetKeysAreExact: entry point TouchSet.snapshot and Forget. Entries are
+// keyed by the exact path, so A.go and a.go are two entries; snapshot marks both
 // with the collision reason (neither would be offered), and Forget("a.go") removes
 // both. Control: two paths with different keys are not marked.
 func TestTouchSetKeysAreExact(t *testing.T) {
 	ws := newTestWorkspace(t) // not a repository: Before is unknown, which is not what is tested
 	set := NewTouchSet()
 	beginApply(t, set, ws, "A.go", "a.go", "x.go", "y.go")
-	snap := set.Snapshot()
+	snap := set.snapshot()
 	if len(snap) != 4 {
 		t.Fatalf("the set holds %d entries, want 4 (A.go and a.go are two)", len(snap))
 	}
@@ -228,7 +295,7 @@ func TestTouchSetKeysAreExact(t *testing.T) {
 			}
 		}
 	}
-	// A stored entry carries no collision: it is computed per Snapshot.
+	// A stored entry carries no collision: it is computed per snapshot.
 	set.mu.Lock()
 	for _, e := range set.entries {
 		if e.Collision != "" {
@@ -243,7 +310,7 @@ func TestTouchSetKeysAreExact(t *testing.T) {
 	}
 }
 
-// TestTouchSetConcurrent: entry point TouchSet. Begin, Applied, Forget, Snapshot
+// TestTouchSetConcurrent: entry point TouchSet. Begin, Applied, Forget, snapshot
 // and Reset from several goroutines at once, for the race detector.
 func TestTouchSetConcurrent(t *testing.T) {
 	ws := newTestWorkspace(t)
@@ -257,7 +324,7 @@ func TestTouchSetConcurrent(t *testing.T) {
 			for i := 0; i < 40; i++ {
 				name := string(rune('a'+g)) + ".txt"
 				set.Begin(ctx, ws, modifies(name)).Applied(ctx)
-				set.Snapshot()
+				set.snapshot()
 				switch i % 10 {
 				case 3:
 					set.Forget([]string{name})
@@ -910,8 +977,8 @@ func TestApplyPatchTouches(t *testing.T) {
 		if res := invoke(context.Background(), tl, conflict); res.OK {
 			t.Fatal("a conflicting patch applied")
 		}
-		if n := len(log.all()); n != 0 || len(set.Snapshot()) != 0 {
-			t.Errorf("after a denied and an unstageable patch: %d git calls, %d entries, want none", n, len(set.Snapshot()))
+		if n := len(log.all()); n != 0 || len(set.snapshot()) != 0 {
+			t.Errorf("after a denied and an unstageable patch: %d git calls, %d entries, want none", n, len(set.snapshot()))
 		}
 
 		// Commit refuses: the file changes after Begin and before Commit.
@@ -1079,7 +1146,7 @@ type orderCheckpointer struct {
 // Begin implements Checkpointer.
 func (o *orderCheckpointer) Begin(_ context.Context, _ []patch.FileChange) (PatchCheckpoint, error) {
 	o.callsAtBegin = len(o.log.all())
-	o.entriesAtBegin = len(o.set.Snapshot())
+	o.entriesAtBegin = len(o.set.snapshot())
 	return orderOpen{o}, nil
 }
 
@@ -1088,7 +1155,7 @@ type orderOpen struct{ o *orderCheckpointer }
 
 // Applied implements PatchCheckpoint.
 func (p orderOpen) Applied(context.Context) string {
-	p.o.entriesAtApplied = len(p.o.set.Snapshot())
+	p.o.entriesAtApplied = len(p.o.set.snapshot())
 	return ""
 }
 

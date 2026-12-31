@@ -19,6 +19,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -59,6 +60,10 @@ const (
 const (
 	leftBetweenPatches = "changed between two patches (not by Kirsch)"
 	leftWhileApplied   = "changed while the patch was applied (not by Kirsch)"
+	// leftNotCheckedInTime is the reason when Begin's budget ran out before the file
+	// could be fingerprinted: nothing is known to have changed, but nothing is
+	// vouched for either (review 5a-2p S4).
+	leftNotCheckedInTime = "could not be checked in time (it may not have changed)"
 )
 
 // baseState is what git said about a path before the first patch that touched it.
@@ -89,7 +94,7 @@ type touchEntry struct {
 	// Left is "" or the reason this entry is left out of a commit. Once set it never
 	// clears, not when the user reverts an edit and not when a later patch succeeds.
 	Left string
-	// Collision is set by Snapshot and never stored: the reason this entry shares a
+	// Collision is set by snapshot and never stored: the reason this entry shares a
 	// name, under pathkey.Key, with another entry.
 	Collision string
 }
@@ -215,21 +220,28 @@ func (s *TouchSet) Begin(ctx context.Context, ws *workspace.Workspace, changes [
 	defer cancel()
 	stepErr := s.runner.stepErr("begin-fingerprint")
 	now := make(map[string]string, len(need))
+	outOfTime := make(map[string]bool)
 	for _, q := range p.paths { // in patch order, so a cancelled ctx stops at a stable point
 		if !need[q] {
 			continue
 		}
 		if stepErr != nil || bctx.Err() != nil {
-			// Out of budget: not vouched for. touchFingerprint alone would still
-			// answer "absent" for a missing path, which needs no read.
+			// Out of budget: not vouched for, but not known to have changed either, so
+			// it gets its own reason. touchFingerprint alone would still answer "absent"
+			// for a missing path, which needs no read.
 			now[q] = fpUnknown
+			outOfTime[q] = true
 			continue
 		}
 		now[q] = touchFingerprint(bctx, filepath.Join(p.root, filepath.FromSlash(q)))
 	}
 	for q, entry := range stored {
 		if fp, ok := now[q]; ok && (fp == fpUnknown || fp != entry.after) {
-			s.leave(q, leftBetweenPatches)
+			if outOfTime[q] {
+				s.leave(q, leftNotCheckedInTime)
+			} else {
+				s.leave(q, leftBetweenPatches)
+			}
 		}
 	}
 	for _, rn := range p.renames {
@@ -334,37 +346,35 @@ func (p *PendingTouch) readBefore(bctx context.Context, ws *workspace.Workspace,
 		return
 	}
 
-	// A path below a gitlink is unknown with no status call for it: a submodule has
-	// its own configuration and attributes, which no check here read.
-	ancestors := ancestorFolders(fresh)
-	remaining := fresh
-	if len(ancestors) > 0 {
-		if bytesOf(ancestors) > touchMaxPathBytes {
-			unknownAll(fresh)
-			return
+	// A path below a gitlink, or a gitlink itself, is unknown with no status call
+	// for it: a submodule has its own configuration and attributes, which no check
+	// here read. The read names the ancestor folders and the paths themselves, since a
+	// path that is itself a gitlink shows in no ancestor's listing.
+	specs := gitlinkSpecs(fresh)
+	if bytesOf(specs) > touchMaxPathBytes {
+		unknownAll(fresh)
+		return
+	}
+	out, err := call(nil, "ls-files", append([]string{"--stage", "-z", "--"}, specs...)...)
+	if err != nil {
+		unknownAll(fresh)
+		return
+	}
+	links := gitlinksIn(out)
+	var remaining []string
+	for _, q := range fresh {
+		if insideAny(q, links) {
+			p.before[q] = baseUnknown
+		} else {
+			remaining = append(remaining, q)
 		}
-		out, err := call(nil, "ls-files", append([]string{"--stage", "-z", "--"}, ancestors...)...)
-		if err != nil {
-			unknownAll(fresh)
-			return
-		}
-		links := gitlinksIn(out)
-		var rest []string
-		for _, q := range fresh {
-			if insideAny(q, links) {
-				p.before[q] = baseUnknown
-			} else {
-				rest = append(rest, q)
-			}
-		}
-		remaining = rest
 	}
 	if len(remaining) == 0 {
 		return
 	}
 
-	out, err := call(func() error { return r.stepErr("begin-status") },
-		"status", append([]string{"--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", "--"}, remaining...)...)
+	out, err = call(func() error { return r.stepErr("begin-status") },
+		"status", append(slices.Clone(commitStatusPrefix), remaining...)...)
 	if err != nil {
 		unknownAll(remaining)
 		return
@@ -383,11 +393,15 @@ func (p *PendingTouch) readBefore(bctx context.Context, ws *workspace.Workspace,
 	}
 }
 
-// ancestorFolders returns each distinct ancestor folder of paths, sorted: for
-// "a/b/c.go" that is "a" and "a/b". A top-level file has none.
-func ancestorFolders(paths []string) []string {
+// gitlinkSpecs returns the pathspecs of the ls-files read that finds gitlinks: each
+// distinct ancestor folder of paths and each path itself, sorted. For "a/b/c.go"
+// that is "a", "a/b" and "a/b/c.go". The ancestors show a gitlink above a path; the
+// path itself is added because a path that is a gitlink shows in no ancestor's
+// listing (review 5a-2 S2). Begin and the commit's offer share this read.
+func gitlinkSpecs(paths []string) []string {
 	set := make(map[string]bool)
 	for _, q := range paths {
+		set[q] = true
 		for dir := path.Dir(q); dir != "." && dir != "/" && dir != ""; dir = path.Dir(dir) {
 			set[dir] = true
 		}
@@ -551,11 +565,13 @@ func (s *TouchSet) Reset() {
 	s.entries = make(map[string]*touchEntry)
 }
 
-// Snapshot returns a copy of the entries, sorted by path. It also computes, and
+// snapshot returns a copy of the entries, sorted by path. It also computes, and
 // does not store, each entry's Collision: entries that share a pathkey.Key are
 // all marked, naming the first other member of the group, so two paths that a file
-// system may treat as one file are never committed on a guess.
-func (s *TouchSet) Snapshot() []touchEntry {
+// system may treat as one file are never committed on a guess. It is unexported
+// because it returns the unexported touchEntry (review 5a-2 S4); only this package
+// reads the set.
+func (s *TouchSet) snapshot() []touchEntry {
 	s.mu.Lock()
 	out := make([]touchEntry, 0, len(s.entries))
 	for _, e := range s.entries {

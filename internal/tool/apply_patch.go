@@ -143,6 +143,10 @@ type ApprovalRequest struct {
 	// workspace root ("." for the root), the folder run_command passes to the
 	// policy. It is empty for a patch.
 	Cwd string
+	// Commit is the commit a git_commit call asks the user to approve: the message,
+	// the branch, the files and the files left out. It is set only when Operation is
+	// OperationCommit and is nil for a command and a patch.
+	Commit *CommitProposal
 }
 
 type applyPatchInput struct {

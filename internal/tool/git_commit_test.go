@@ -9,6 +9,7 @@ package tool
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -180,6 +181,32 @@ func TestCommitGitClosedSet(t *testing.T) {
 			formCase{"diff-tree " + opt + " with the form", "diff-tree", append(append(append([]string(nil), oidDiffTree...), opt), oid)},
 			formCase{"diff-tree " + opt + " alone", "diff-tree", []string{opt, oid}},
 		)
+	}
+	// Path shapes (review 5a-2p S1): in every form that takes paths, a path that is
+	// empty, ".", "..", absolute, has a trailing slash or holds an empty, "." or ".."
+	// component is refused, alone and among good paths. Under --literal-pathspecs git
+	// would accept them, and "." names the whole work tree.
+	pathForms := map[string]func(paths ...string) []string{
+		"status":   func(p ...string) []string { return append(slices.Clone(commitStatusPrefix), p...) },
+		"ls-files": func(p ...string) []string { return append([]string{"--stage", "-z", "--"}, p...) },
+		"add":      func(p ...string) []string { return append([]string{"--intent-to-add", "--"}, p...) },
+		"reset":    func(p ...string) []string { return append([]string{"-q", "--"}, p...) },
+		"commit":   func(p ...string) []string { return append(slices.Clone(commitForm("x")[:7]), p...) },
+	}
+	badPaths := []string{"", ".", "..", "/abs/x", "/", "dir/", "a//b", "./a", "a/./b", "a/../b", "../a", "a/..", "a/."}
+	for sub, form := range pathForms {
+		for _, p := range badPaths {
+			refused = append(refused,
+				formCase{fmt.Sprintf("%s with the path %q", sub, p), sub, form(p)},
+				formCase{fmt.Sprintf("%s with the path %q after a good one", sub, p), sub, form("good.txt", p)},
+			)
+		}
+		// Control: a nested path, a leading dash and a dot inside a name pass the same form.
+		for _, p := range []string{"dir/sub/a.txt", "-n", "a.b/.hidden", "a b.txt", "..x", "x.."} {
+			if err := checkCommitForm(sub, form(p)); err != nil {
+				t.Errorf("control: %s with the path %q was refused: %v", sub, p, err)
+			}
+		}
 	}
 	for _, c := range refused {
 		t.Run("refuses "+c.name, func(t *testing.T) {

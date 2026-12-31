@@ -24,13 +24,22 @@ import (
 	"github.com/djm56/kirsch/internal/workspace"
 )
 
-// minGitConfigHooks is the first git version that has the hook.<event>.enabled and
-// hook.<name>.command keys. Its value is not known yet: step 4a-3 reads git's release
-// notes and replaces it, recording the source (design 8, skip rule 1; Q28, a v0.4.0
-// release blocker). Until then it is the placeholder 99.0.0, which no real git
-// reaches: every control that arms a configured hook skips on every git, and fails
-// under KIRSCH_TEST_NO_SKIP=1, which is the signal that nothing exercised it.
-const minGitConfigHooks = "99.0.0"
+// minGitConfigHooks is the first git version that has both the hook.<name>.command
+// key and the hook.<event>.enabled key (design 8, skip rule 1; Q28, a v0.4.0 release
+// blocker). Source, read from git's own files on 2026-12-30:
+//   - hook.<name>.command, .event and .enabled are new in 2.54.0:
+//     Documentation/RelNotes/2.54.0.adoc, "Hook commands are now allowed to be defined
+//     (possibly centrally) in the configuration files".
+//   - hook.<event>.enabled is not in Documentation/config/hook.adoc at v2.54.0 and is
+//     in it at v2.55.0 ("Switch to enable or disable all hooks for the <event> hook
+//     event"), together with "Using a known event name as a friendly-name is a fatal
+//     error". The 2.55.0 release notes do not list it, so the tag's documentation is
+//     the source.
+//
+// The constant is the later of the two: a control that arms a configured hook and
+// the per-event switch together needs 2.55.0. On a git below it the controls skip,
+// and under KIRSCH_TEST_NO_SKIP=1 they fail, which says nothing exercised them.
+const minGitConfigHooks = "2.55.0"
 
 // skipTest is the one place a test skips for a reason of the environment. With
 // KIRSCH_TEST_NO_SKIP=1 it fails instead, so a run that must exercise every control
@@ -259,10 +268,10 @@ func renameChange(oldPath, newPath string, withEdit bool) patch.FileChange {
 	return c
 }
 
-// entryOf returns the Snapshot entry for path, or fails the test.
+// entryOf returns the snapshot entry for path, or fails the test.
 func entryOf(t *testing.T, s *TouchSet, path string) touchEntry {
 	t.Helper()
-	for _, e := range s.Snapshot() {
+	for _, e := range s.snapshot() {
 		if e.Path == path {
 			return e
 		}
@@ -273,7 +282,7 @@ func entryOf(t *testing.T, s *TouchSet, path string) touchEntry {
 
 // hasEntry reports whether the set holds path.
 func hasEntry(s *TouchSet, path string) bool {
-	for _, e := range s.Snapshot() {
+	for _, e := range s.snapshot() {
 		if e.Path == path {
 			return true
 		}
