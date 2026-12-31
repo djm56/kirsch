@@ -106,8 +106,9 @@ func exCapLog(t *testing.T, kind string, n int) string {
 
 // TestExportSizeLimits (test 32): each cap acts with its marker and is quiet one
 // under; the document limit refuses with no text; the diff budget is spent with a
-// note; the sum of the caps leaves at least 1 MiB under the limit; a hostile log
-// that reaches every cap, the Final report's included, exports under 16 MiB with no
+// note; the sum of the caps, the Commits section's included (step 5e), leaves at
+// least 1 MiB under the limit; a hostile log that reaches every cap, the Final
+// report's and the Commits section's included, exports under 16 MiB with no
 // refusal; and a second log that passes 16 MiB only because the diff budget was
 // removed through its seam is refused with no text (design 2.3, test 32). Controls:
 // a small document is refused when the limit is lowered and not at the default;
@@ -125,6 +126,8 @@ func TestExportSizeLimits(t *testing.T) {
 		"other tools": {maxOtherTools, 100}, "patch paths": {maxPatchPaths, 10}, "patch path bytes": {maxPatchPathBytes, 512},
 		"span": {maxSpanBytes, 1 << 10}, "task": {maxTaskBytes, 8 << 10}, "report": {maxReportBytes, 32 << 10},
 		"diff budget": {diffBudgetBytes, 6 << 20}, "diff bytes": {maxDiffBytes, 256 << 10}, "read cap": {maxRedactBytes, 1 << 20},
+		"commits": {maxCommits, 100}, "commit files each": {maxCommitFilesEach, 200}, "commit file names": {maxCommitFileNames, 500},
+		"commit subject runes": {maxCommitSubjectShownRunes, 200},
 	} {
 		if c[0] != c[1] {
 			t.Errorf("cap %s is %d, the design says %d", name, c[0], c[1])
@@ -153,7 +156,12 @@ func TestExportSizeLimits(t *testing.T) {
 	// spans: a fallback group writes four (from, to, model, reason), and the Summary
 	// and the Models section each write the agent profile (two spans), the worktree
 	// (three spans and a cut base) and the unknown record types (32 of 64 bytes).
+	// Step 5e added the Commits section: per commit a bullet with the id span and a
+	// subject of 200 runes (at most 800 bytes, its "..." and delimiters, inside one
+	// maxSpanBytes) and the files bullet's own words, and per listed name one span
+	// of maxSpanBytes with its cut marker, delimiters and separator.
 	sum := maxFilesRead*(maxSpanBytes+200) +
+		maxCommits*(maxSpanBytes+400) + maxCommitFileNames*(maxSpanBytes+64) +
 		maxSearches*(2*maxSpanBytes+200) +
 		maxPatches*(maxPatchPaths*(2*maxPatchPathBytes+64)+maxSpanBytes+400) +
 		maxCommands*(3*maxSpanBytes+8<<10+1000) +
@@ -167,6 +175,7 @@ func TestExportSizeLimits(t *testing.T) {
 	if limit := 16<<20 - 1<<20; sum > limit {
 		t.Errorf("the sum of the caps is %d bytes, over %d (16 MiB less 1 MiB)", sum, limit)
 	}
+	t.Logf("sum of the caps: %d bytes, %d under 16 MiB", sum, 16<<20-sum)
 
 	// A lowered document limit refuses with no text; the default does not.
 	small := strings.Join(exTurn(t, 1, "go"), "")
@@ -330,6 +339,19 @@ func TestExportSizeLimits(t *testing.T) {
 		for i := 0; i < maxUnknownTypesListed+8; i++ {
 			lines = append(lines, exRec(t, kib("type", i)))
 		}
+		// Commit lines past the commit cap, with subjects and names made of the longest
+		// backtick runs; the first three hold more names than one commit lists, so both
+		// the per-commit cap and the section's name budget act (step 5e).
+		for i := 0; i < maxCommits+5; i++ {
+			files := []string{kib("cf", i)}
+			if i < 3 {
+				files = nil
+				for r := 0; r < maxCommitFilesEach+1; r++ {
+					files = append(files, kib(fmt.Sprintf("cf%d-", i), r))
+				}
+			}
+			lines = append(lines, exRec(t, "commit", "turn", 1, "id", exCommitID40, "subject", kib("cs", i), "files", files))
+		}
 		lines = append(lines, exRec(t, "turn.completed", "status", "success"))
 		return strings.Join(lines, "")
 	}()
@@ -341,7 +363,7 @@ func TestExportSizeLimits(t *testing.T) {
 	if len(hdoc) > 15<<20 {
 		t.Errorf("the worst-case document is %d bytes, over 15 MiB", len(hdoc))
 	}
-	for _, label := range []string{"Files read", "Searches", "Patches", "Commands", "Session events", "Models", "Fallback groups", "Other tools"} {
+	for _, label := range []string{"Files read", "Searches", "Patches", "Commands", "Session events", "Models", "Fallback groups", "Other tools", "Commits", "Commit file names"} {
 		exMustContain(t, hdoc, "Cap reached, "+label+":")
 	}
 	// The proposals spent the diff budget, so the document says so; and the unknown

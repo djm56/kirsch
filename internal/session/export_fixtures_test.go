@@ -87,7 +87,34 @@ func exFixtures() []exFixture {
 			handWritten: "raw bytes the writers clean or refuse (an escape, a NUL, a bidi override, invalid UTF-8) cannot be written by the Store",
 			raw:         hostileFixtureBytes, options: fixtureOptions,
 		},
+		{name: "commit", id: fixtureID(6), build: buildCommitFixture, options: fixtureOptions},
 	}
+}
+
+// buildCommitFixture records a turn that commits through git_commit, with the
+// commit line written by the real Store.RecordCommit after the call's result, as
+// the App writes it (internal/app/commit_record.go): the fixture that sends a real
+// m8-d9 commit line through the export (step 5e, review 6 W1). A second commit
+// line in a later turn has no file. One name holds a backslash, which the section
+// shows as data. There is no secret in it; test 28 builds its secrets in code.
+func buildCommitFixture(t *testing.T, s *Store) {
+	s.RecordModelChanged("main", "model-a", false)
+	s.RecordTurnStarted(1)
+	s.Record(agent.RecordAppend, fxUser("Commit the greeting change."))
+	fxCall(s, "g1", "git_commit", fxJSON(t, map[string]any{"message": "add Greet to a.go\n\nThe body is not recorded."}))
+	fxResult(s, "g1", true, "committed 0123456 on main: add Greet to a.go\n")
+	s.RecordCommit(1, "0123456789abcdef0123456789abcdef01234567", "add Greet to a.go\n\nThe body is not recorded.", []string{"a.go", `docs\notes.txt`})
+	s.RecordUsage(agent.Usage{InputTokens: 1000, OutputTokens: 100})
+	s.Record(agent.RecordAppend, fxAssistant("Committed a.go."))
+	s.RecordTurnCompleted("success")
+
+	s.RecordTurnStarted(2)
+	s.Record(agent.RecordAppend, fxUser("Make an empty commit."))
+	fxCall(s, "g2", "git_commit", fxJSON(t, map[string]any{"message": "mark the release"}))
+	fxResult(s, "g2", true, "committed 89abcde on main: mark the release\n")
+	s.RecordCommit(2, strings.Repeat("89abcdef", 8), "mark the release", nil)
+	s.Record(agent.RecordAppend, fxAssistant("Done."))
+	s.RecordTurnCompleted("success")
 }
 
 // mustJSON marshals v, failing the test on an error.

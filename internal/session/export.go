@@ -89,6 +89,13 @@ var sessionFileName = regexp.MustCompile(`^[0-9]{8}T[0-9]{6}-[0-9A-HJKMNP-TV-Z]{
 // minSessionPrefix is the shortest id prefix ResolveSession accepts.
 const minSessionPrefix = 8
 
+// reCommitID is the shape a commit line's id must have: a full SHA-1 or SHA-256
+// object id in lowercase hex (design 6.1). It is a check of shape only; the export
+// never asks git about the id. m8-d9's writer writes the id as given
+// (marshalCommit), and git_commit reports a full id, so a line that fails this was
+// not written by that pair.
+var reCommitID = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
+
 // Refusals of the export. Each is a reason to show nothing; errors.Is finds them
 // through any wrapping. Their messages are the texts of design 1.4 and 1.5.
 var (
@@ -576,6 +583,13 @@ type sessionScan struct {
 	Usage    UsageTotals
 	Segments []usageSegment
 
+	// Commits are the first maxCommits commit lines (m8-d9), in file order, each
+	// checked for shape by applyCommit; CommitCount is the number of commit lines in
+	// the file, every one of them checked, kept or not. The Commits section exists
+	// only when CommitCount is above zero (design 6.1).
+	Commits     []scanCommit
+	CommitCount int
+
 	// Unknown holds one entry per distinct raw unknown type name (unknownKey): the
 	// name as it will be listed, already cleaned, redacted whole with the options
 	// the scan was given and only then cut at maxUnknownTypeNameBytes, its line
@@ -699,6 +713,23 @@ type scanEvent struct {
 	// approvalScopeGrantedEvent, approvalScopesClearedEvent or
 	// compactionAppliedEvent (with Summary emptied).
 	Data any
+}
+
+// scanCommit is one commit line as the Commits section needs it. Its strings are
+// what the line held; the section cleans, redacts and cuts them before it shows
+// them, and treats the file names as data, never as paths to be trusted.
+type scanCommit struct {
+	// Line is the line of the commit record; Turn the turn number it recorded.
+	Line int
+	Turn int
+	// ID is the object id, already checked against reCommitID; Subject the
+	// recorded subject.
+	ID      string
+	Subject string
+	// Files holds at most maxCommitFilesEach of the recorded names, in order;
+	// FileCount is how many names the line held.
+	Files     []string
+	FileCount int
 }
 
 // usageSegment is the usage lines written while one model_changed line was the
@@ -1140,6 +1171,9 @@ func (st *scanState) apply(line []byte) error {
 		}
 		sc.Proposals = append(sc.Proposals, e.Proposal)
 
+	case eventTypeCommit:
+		return st.applyCommit(line)
+
 	default:
 		st.countUnknown(base.Type)
 	}
@@ -1176,6 +1210,86 @@ func (st *scanState) countUnknown(raw string) {
 		u.TooLarge = 1
 	}
 	sc.Unknown[key] = u
+}
+
+// applyCommit checks one commit line (m8-d9, design 6.1) for shape and keeps its
+// facts, within maxCommits lines and maxCommitFilesEach names a line.
+//
+// The shape is the one marshalCommit writes, and nothing more is asked of it: turn
+// is present and a whole number (the writer's int); id is a string of 40 or 64
+// lowercase hex digits; subject is a string; files is a list whose every element
+// is a string (the writer always writes a list, empty rather than null). A key
+// that is absent or null fails, so a hand-made line cannot pass by leaving a field
+// out. A line that fails is refused like any recognised line that does not decode:
+// a *LineError wrapping ErrMalformedSession, whose message names the field and
+// quotes nothing of the line. The values themselves (the subject's words, a name
+// with a backslash, a name cut at 512 bytes, a control character) are not judged:
+// they are data the section cleans, redacts and cuts. Every commit line is checked,
+// including those past maxCommits, which are only counted.
+//
+// The rule differs from Resume and repair on purpose: both ignore a commit line
+// whatever it holds, while the export refuses one that is not the writer's shape
+// (the restrictive reading, as for an invalid worktree record).
+func (st *scanState) applyCommit(line []byte) error {
+	sc := st.sc
+	var raw struct {
+		Turn    json.RawMessage `json:"turn"`
+		ID      json.RawMessage `json:"id"`
+		Subject json.RawMessage `json:"subject"`
+		Files   json.RawMessage `json:"files"`
+	}
+	if err := st.decodeLine(line, eventTypeCommit, &raw); err != nil {
+		return err
+	}
+	bad := func(what string) error {
+		return lineErr(st.line, nil, "line %d: invalid commit record: %s", st.line, what)
+	}
+	var c scanCommit
+	if !jsonStarts(raw.Turn, '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9') || json.Unmarshal(raw.Turn, &c.Turn) != nil {
+		return bad("turn is not a whole number")
+	}
+	if !jsonStarts(raw.ID, '"') || json.Unmarshal(raw.ID, &c.ID) != nil || !reCommitID.MatchString(c.ID) {
+		return bad("id is not 40 or 64 lowercase hex digits")
+	}
+	if !jsonStarts(raw.Subject, '"') || json.Unmarshal(raw.Subject, &c.Subject) != nil {
+		return bad("subject is not a string")
+	}
+	var elems []json.RawMessage
+	if !jsonStarts(raw.Files, '[') || json.Unmarshal(raw.Files, &elems) != nil {
+		return bad("files is not a list of strings")
+	}
+	keep := len(sc.Commits) < maxCommits
+	for _, el := range elems {
+		var name string
+		if !jsonStarts(el, '"') || json.Unmarshal(el, &name) != nil {
+			return bad("files is not a list of strings")
+		}
+		if keep && len(c.Files) < maxCommitFilesEach {
+			c.Files = append(c.Files, name)
+		}
+	}
+	sc.CommitCount++
+	if keep {
+		c.Line, c.FileCount = st.line, len(elems)
+		sc.Commits = append(sc.Commits, c)
+	}
+	return nil
+}
+
+// jsonStarts reports whether the JSON value raw (as json.RawMessage holds it,
+// with no space before it) begins with one of the bytes in first. An absent value
+// (empty) begins with none, and null begins with 'n', so a caller that lists only
+// the bytes of the kind it wants refuses both.
+func jsonStarts(raw json.RawMessage, first ...byte) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	for _, b := range first {
+		if raw[0] == b {
+			return true
+		}
+	}
+	return false
 }
 
 // applyToolCompleted pairs a tool.completed line with a call by Resume's rule:

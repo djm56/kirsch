@@ -52,6 +52,20 @@ const (
 
 	// maxDescriptionRunes cuts a patch's description (design 2.3).
 	maxDescriptionRunes = 200
+
+	// The caps of the Commits section (design 6.1 and 2.3, step 5e). maxCommits is
+	// how many commits the section lists; the scan keeps no more. maxCommitFilesEach
+	// is how many file names one commit lists, the 200 of design 6.1 and of m8-d9's
+	// own writer (maxCommitFiles). maxCommitFileNames is how many file names the
+	// whole section lists: without it 100 commits of 200 names of 1 KiB would be
+	// about 21 MiB, past the document limit, so it holds the section to about 0.66
+	// MiB, which the sum of test 32 counts. maxCommitSubjectShownRunes cuts a
+	// subject, as m8-d9's writer does (maxCommitSubjectRunes); a name is cut at the
+	// standard 1 KiB span cap.
+	maxCommits                 = 100
+	maxCommitFilesEach         = 200
+	maxCommitFileNames         = 500
+	maxCommitSubjectShownRunes = 200
 )
 
 // maxDocumentBytes is the largest document Export returns, 16 MiB; a document
@@ -163,6 +177,7 @@ func renderExport(id string, sc *sessionScan, opts ExportOptions) (string, error
 	w.searches(calls)
 	w.patchesSection(patches)
 	w.commands(calls.commands, opts)
+	w.commitsSection(sc)
 	w.events(sc)
 	w.cost(sc, opts)
 	w.finalReport(sc)
@@ -461,6 +476,11 @@ func (w *docWriter) summary(id string, sc *sessionScan, opts ExportOptions) {
 	w.bullet(0, "Exported by: "+w.span("kirsch "+opts.Version, &short))
 	w.bullet(0, "Turns: "+turnBreakdown(sc.Turns))
 	w.bullet(0, fmt.Sprintf("Prompts: %d", sc.Prompts))
+	if sc.CommitCount > 0 {
+		// Only a log that holds a commit line says so, as only such a log has the
+		// Commits section (design 6.1).
+		w.bullet(0, fmt.Sprintf("Commits: %d", sc.CommitCount))
+	}
 	if sc.Torn {
 		w.bullet(0, fmt.Sprintf("Log state: no end record; ends at a torn final line (%d bytes ignored)", sc.TornBytes))
 	} else {
@@ -1338,6 +1358,68 @@ func (w *docWriter) command(n int, c *scanCall, opts ExportOptions) {
 	}
 	w.rn.outputLinesCut += trim.LinesCut
 	w.fenced(label, fenceConsole, trim.Text, trim.Shortened)
+}
+
+// ---------------------------------------------------------------------------
+// Commits (design 6.1, step 5e)
+// ---------------------------------------------------------------------------
+
+// commitsSection writes the Commits section, and only when the log holds a commit
+// line: it is the one section left out when empty (design 2). Each listed commit is
+// one bullet with its ordinal, its turn, the first 12 digits of its id and its
+// subject (cleaned, redacted whole, then cut to maxCommitSubjectShownRunes), and a
+// second bullet with its file names, each cleaned, redacted and cut at the 1 KiB
+// span cap in a span of its own. A name is data, not a path to be trusted: a
+// backslash, a name m8-d9 cut at 512 bytes and any other shape are shown as they
+// read, never refused or resolved.
+//
+// Caps, each with its marker and a line in Export notes: maxCommits commits (then
+// "N more commits not shown"); maxCommitFilesEach names a commit and
+// maxCommitFileNames names in the whole section (then "and N more not shown" on the
+// commit whose names were cut).
+func (w *docWriter) commitsSection(sc *sessionScan) {
+	if sc.CommitCount == 0 {
+		return
+	}
+	w.section("Commits")
+	names, namesTotal := 0, 0
+	for i, c := range sc.Commits {
+		var s int
+		text := fmt.Sprintf("Commit %d%s: ", i+1, turnPrefix(c.Turn)) + w.spanBytes(c.ID, 12, &s) +
+			", subject " + w.spanRunes(c.Subject, maxCommitSubjectShownRunes, &s)
+		w.bullet(s, text)
+
+		label := fmt.Sprintf("Files of commit %d: ", i+1)
+		namesTotal += c.FileCount
+		if c.FileCount == 0 {
+			w.bullet(0, label+"none")
+			continue
+		}
+		var fs int
+		var parts []string
+		for _, f := range c.Files {
+			if names == maxCommitFileNames {
+				break
+			}
+			parts = append(parts, w.span(f, &fs))
+			names++
+		}
+		more := c.FileCount - len(parts)
+		switch {
+		case len(parts) == 0:
+			w.bullet(0, label+fmt.Sprintf("%d not shown", more))
+		case more > 0:
+			w.bullet(fs, label+strings.Join(parts, ", ")+fmt.Sprintf(" and %d more not shown", more))
+		default:
+			w.bullet(fs, label+strings.Join(parts, ", "))
+		}
+	}
+	if more := sc.CommitCount - len(sc.Commits); more > 0 {
+		w.bullet(0, fmt.Sprintf("%d more commits not shown", more))
+		w.capNote("Commits", len(sc.Commits), sc.CommitCount)
+	}
+	w.capNote("Commit file names", names, namesTotal)
+	w.endBlock()
 }
 
 // ---------------------------------------------------------------------------
