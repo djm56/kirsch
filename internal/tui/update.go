@@ -272,7 +272,7 @@ func (m *Model) clearApprovalRelease() {
 // from the cancelled turn cannot clear it. The two holds are independent: each is
 // applied only to a message after which its own flag is still set.
 //
-// TurnCancelledMsg does not depend on the hold: update hands it to cancelTurn,
+// TurnCancelledMsg does not depend on the hold: update hands it to turnCancelled,
 // which returns before its busy write while /new is pending.
 //
 // ManualCompactMsg also writes busy (it ends a compaction) and is held like
@@ -291,13 +291,18 @@ func (m *Model) clearApprovalRelease() {
 // started in such a gap leaves the ManualCompactMsg arriving while it is
 // pending. Holding busy is then what /new needs; the message's other effects
 // (compacting cleared, its notice) are kept.
+//
+// A turn cancelled while its git_commit call settles (turnEnding) gets the same
+// hold, until the turn's ending message clears the flag: the commit's own
+// ToolCompletedMsg, for one, would otherwise clear busy and let a prompt be sent
+// before the turn has ended.
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	next, cmd := m.update(msg)
-	if !m.newSessionPending && !m.undoPending {
+	if !m.newSessionPending && !m.undoPending && !m.turnEnding {
 		return next, cmd
 	}
 	if nm, ok := next.(Model); ok {
-		if (m.newSessionPending && nm.newSessionPending) || (m.undoPending && nm.undoPending) {
+		if (m.newSessionPending && nm.newSessionPending) || (m.undoPending && nm.undoPending) || (m.turnEnding && nm.turnEnding) {
 			nm.busy = m.busy
 			return nm, cmd
 		}
@@ -601,6 +606,7 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.textBlocks = map[int64]ItemID{}
 		m.thinkingBlocks = map[int64]ItemID{}
 		m.busy = Busy{}
+		m.turnEnding = false
 		m.status.EstimatedTokens = 0
 		m.relayout(m.layout())
 		return m, nil
@@ -624,12 +630,16 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.textBlocks = map[int64]ItemID{}
 		m.thinkingBlocks = map[int64]ItemID{}
 		m.busy = Busy{}
+		m.turnEnding = false
 		m.status.EstimatedTokens = 0
 		m.relayout(m.layout())
 		return m, nil
 
 	case TurnCancelledMsg:
-		m = m.cancelTurn()
+		// The report that a turn ended cancelled. It never cancels anything itself:
+		// it may arrive after another turn started, and calling Cancel then would
+		// cancel that turn (review 5d-f W1).
+		m = m.turnCancelled()
 		m.textBlocks = map[int64]ItemID{}
 		m.thinkingBlocks = map[int64]ItemID{}
 		m.status.EstimatedTokens = 0
@@ -1583,6 +1593,7 @@ func (m *Model) resetForNewSession() {
 	m.busy = Busy{}
 	m.compacting = false
 	m.undoPending = false
+	m.turnEnding = false
 	m.scroll.repin() // re-pin: a new session starts at the bottom
 	m.pendingDiffSeq++
 	m.pendingModelSeq++
@@ -1774,6 +1785,18 @@ func (m Model) updateApprovalOutcome(msg ApprovalResolvedMsg) Model {
 	return m
 }
 
+// commitSettlingNotice is the transcript notice shown when Esc cancels a turn while
+// its git_commit call is still running (review 5d-f W1).
+const commitSettlingNotice = "cancelling: waiting for git_commit to finish before the turn ends (up to about 35 seconds)"
+
+// cancelTurn is Esc (or Ctrl+C) while busy: it asks the app to cancel the turn and
+// updates the transcript for it.
+//
+// When CommitSettling reports a git_commit call running, the turn cannot end until
+// the call settles, so the TUI stays busy ("finishing git commit"), says why once,
+// and sets turnEnding; running tool cards are left running, since they are, and the
+// turn's ending message (turnCancelled) settles them. Otherwise busy is cleared at
+// once, as before.
 func (m Model) cancelTurn() Model {
 	// A new session is already cancelling the turn itself, and its done
 	// message clears busy.
@@ -1794,7 +1817,48 @@ func (m Model) cancelTurn() Model {
 	if m.compacting {
 		return m
 	}
+	if m.turnEnding || (m.CommitSettling != nil && m.CommitSettling()) {
+		if !m.turnEnding {
+			m.notice(commitSettlingNotice)
+		}
+		m.turnEnding = true
+		m.busy = Busy{Active: true, Verb: "finishing git commit"}
+		m.stopStreaming()
+		m.relayout(m.layout())
+		return m
+	}
+	return m.markTurnCancelled()
+}
 
+// turnCancelled handles TurnCancelledMsg, the app's report that a turn ended
+// cancelled. Unlike cancelTurn it never calls Cancel: the turn it reports is over,
+// and the message can arrive after a later turn began, which Cancel would cut off.
+// It clears turnEnding and, unless /new, /undo or /compact owns busy, clears busy and
+// marks what was still running as cancelled.
+func (m Model) turnCancelled() Model {
+	m.turnEnding = false
+	if m.newSessionPending || m.undoPending || m.compacting {
+		return m
+	}
+	return m.markTurnCancelled()
+}
+
+// stopStreaming ends every reply that is still streaming, as a cancelled one.
+func (m *Model) stopStreaming() {
+	for _, it := range m.tr.Items() {
+		if it.Kind == KindAssistant && it.Text.Streaming {
+			it.Text.Streaming = false
+			it.Text.Source = it.Text.Raw // as in TurnCompleteMsg
+			it.Text.Raw = ""
+			it.Text.Cancelled = true
+		}
+	}
+}
+
+// markTurnCancelled clears busy, marks running tool cards cancelled and ends the
+// streaming reply, then rebuilds the transcript. It is the shared tail of an Esc
+// that need not wait and of the turn's TurnCancelledMsg.
+func (m Model) markTurnCancelled() Model {
 	// When a turn is cancelled via Esc from the composer while the composer is
 	// busy, any pending approval must be resolved. However, that approval is
 	// already in ModeApprovalPending, so the keystroke that triggered the
@@ -1808,13 +1872,8 @@ func (m Model) cancelTurn() Model {
 		if it.Kind == KindTool && it.Tool.State == StateRunning {
 			it.Tool.State = StateCancelled
 		}
-		if it.Kind == KindAssistant && it.Text.Streaming {
-			it.Text.Streaming = false
-			it.Text.Source = it.Text.Raw // as in TurnCompleteMsg
-			it.Text.Raw = ""
-			it.Text.Cancelled = true
-		}
 	}
+	m.stopStreaming()
 	// A reply that was streaming is now a finished one, which draws differently
 	// (rendered markdown, the cancelled marker), so the flattened transcript is
 	// rebuilt here rather than at the next message.

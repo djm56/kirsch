@@ -1186,6 +1186,9 @@ func wireCallbacks(m *tui.Model, a *app.App, log *telemetry.Logger) {
 		log.Debug("tui requested cancel")
 		a.CancelTurn()
 	}
+	// CommitSettling lets Esc tell that the cancelled turn will wait for a running
+	// git_commit call, so the TUI stays busy and says why (m8-d9, review 5d-f W1).
+	m.CommitSettling = a.CommitSettling
 	// ResolveApproval wires the TUI's approval resolution to the app's decision channel.
 	// Deleting this assignment breaks the approval flow and causes Request to block indefinitely.
 	m.ResolveApproval = func(id int64, outcome tui.ApprovalOutcome) {

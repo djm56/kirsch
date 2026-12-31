@@ -25,6 +25,13 @@ package app
 // after that record. Only finish can write that line, and it does, because it
 // waits for the call. The queue is owned by one turn, so nothing can carry a commit
 // into another round, turn or session, and nothing holds a store after its turn.
+//
+// That wait makes a cancelled turn's end slow while a commit settles, so two more
+// rules keep turns apart (step 4d-fp, review 5d-f W1). RunTurn starts no turn while
+// the previous one has not yet recorded turn.completed (App.openTurn), whichever
+// frontend asks; and the TUI, told by App.CommitSettling that a git_commit call is
+// still running when Esc is pressed, stays busy with a notice until the turn's
+// ending message arrives, and an ending message never cancels a turn.
 
 import (
 	"context"
@@ -61,6 +68,9 @@ type turnCommits struct {
 	// live is the App's count of git_commit calls whose line may still have to be
 	// written; Close reads it to decide whether to wait longer for in-flight turns.
 	live *atomic.Int64
+	// running is the App's count of git_commit calls that have begun and not yet
+	// ended; CommitSettling reads it, so the TUI can say a cancel waits on a commit.
+	running *atomic.Int64
 
 	mu      sync.Mutex
 	sealed  bool
@@ -70,9 +80,10 @@ type turnCommits struct {
 }
 
 // newTurnCommits returns the turnCommits of turn number turn, whose lines go to
-// store (nil writes none), counting its calls in live.
-func newTurnCommits(store *session.Store, turn int, live *atomic.Int64) *turnCommits {
-	return &turnCommits{store: store, turn: turn, live: live}
+// store (nil writes none). live counts its calls until their lines are queued and
+// running counts them while they run; both are the App's and neither may be nil.
+func newTurnCommits(store *session.Store, turn int, live, running *atomic.Int64) *turnCommits {
+	return &turnCommits{store: store, turn: turn, live: live, running: running}
 }
 
 // withTurnCommits returns ctx carrying tc, for toolExecutor.Invoke to find.
@@ -93,7 +104,7 @@ func turnCommitsFrom(ctx context.Context) *turnCommits {
 // since a call outlives its turn only when the turn was cancelled). Every call for
 // which begin returned true must be followed by exactly one end. The check and the
 // count share one lock with finish's seal, so no call can be registered while finish
-// waits. Side effect: adds one to the App's live count.
+// waits. Side effect: adds one to the App's live and running counts.
 func (tc *turnCommits) begin() bool {
 	if tc == nil {
 		return true
@@ -106,6 +117,7 @@ func (tc *turnCommits) begin() bool {
 	tc.calls.Add(1)
 	tc.begun++
 	tc.live.Add(1)
+	tc.running.Add(1)
 	return true
 }
 
@@ -113,6 +125,8 @@ func (tc *turnCommits) begin() bool {
 // when it made none (failed, refused, rejected, cancelled before the commit, or a
 // shadow run). The outcome's file list is copied, so a later change by the tool
 // cannot reach the queue. The line is not written here; drain or finish writes it.
+// Side effect: takes the call off the App's running count (the live count waits for
+// finish).
 func (tc *turnCommits) end(made *tool.CommitOutcome) {
 	if tc == nil {
 		return
@@ -124,6 +138,7 @@ func (tc *turnCommits) end(made *tool.CommitOutcome) {
 		tc.pending = append(tc.pending, out)
 		tc.mu.Unlock()
 	}
+	tc.running.Add(-1)
 	tc.calls.Done()
 }
 
@@ -155,8 +170,11 @@ func (tc *turnCommits) drain() {
 //
 // The wait is bounded by the tool: a cancelled git_commit interrupts git, which is
 // killed 5 seconds later, and its post-check and rollback each have a 10 second
-// budget (design 3.6). Side effect: takes the turn's calls off the App's live count
-// once their lines are queued in the store.
+// budget (design 3.6), about 35 seconds at worst (design 5.6). Side effect: takes the
+// turn's calls off the App's live count once their lines are queued in the store.
+//
+// A second call is harmless: begun is taken and zeroed under the lock, so the calls
+// are taken off the live count once (review 5d-f S1).
 func (tc *turnCommits) finish() {
 	if tc == nil {
 		return
@@ -164,6 +182,7 @@ func (tc *turnCommits) finish() {
 	tc.mu.Lock()
 	tc.sealed = true
 	begun := tc.begun
+	tc.begun = 0
 	tc.mu.Unlock()
 	tc.calls.Wait()
 	tc.drain()

@@ -71,6 +71,10 @@ type spyApp struct {
 	// when Close runs before CloseFrontend: SendEvent then refuses, as it does with
 	// ErrFrontendClosing. CancelRoot does not set it.
 	closing bool
+	// closeHurry is the context CloseHurry was given, nil before the call, and
+	// hurryAtClose says whether it was already done when CloseHurry was called.
+	closeHurry   context.Context
+	hurryAtClose bool
 }
 
 // errSpyClosing stands for app.ErrFrontendClosing.
@@ -243,11 +247,24 @@ func (s *spyApp) CloseFrontend(ctx context.Context) error {
 	return errors.Join(s.obs.Close(), s.closeFEErr)
 }
 
-func (s *spyApp) Close() {
+// CloseHurry records the call as "Close", the App step it is, and keeps the hurry
+// context it was given and whether it was already done at the call, so a test can
+// ask whether a second signal reached it (drive cancels it on return anyway).
+func (s *spyApp) CloseHurry(hurry context.Context) {
 	s.rec("Close")
 	s.mu.Lock()
 	s.closing = true
+	s.closeHurry = hurry
+	s.hurryAtClose = hurry.Err() != nil
 	s.mu.Unlock()
+}
+
+// closeHurryDone reports whether CloseHurry was called and whether its hurry
+// context was done at that moment.
+func (s *spyApp) closeHurryDone() (called, done bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closeHurry != nil, s.hurryAtClose
 }
 
 // harness is one drive run with a real jsonfe frontend writing to out.
@@ -625,6 +642,11 @@ func TestDriveInterruptWhileWaiting(t *testing.T) {
 	if end := ls[len(ls)-1]; end.Type != "session_ended" || end.Data["status"] != "interrupted" {
 		t.Errorf("last line = %+v, want session_ended interrupted", end)
 	}
+	// One signal: App.Close is given a hurry context that is not done, so it still
+	// waits for a settling git_commit call (the control of TestDriveSecondSignalHurries).
+	if called, done := h.spy.closeHurryDone(); !called || done {
+		t.Errorf("CloseHurry called %v with hurry done %v, want called with hurry not done", called, done)
+	}
 }
 
 // TestDriveSignalExitCodes: SIGTERM and SIGHUP are handled like SIGINT, with the
@@ -729,6 +751,12 @@ func TestDriveSecondSignalHurries(t *testing.T) {
 	}
 	if n := countOf(h.spy.Calls(), "Close"); n != 1 {
 		t.Errorf("Close called %d times, want 1", n)
+	}
+	// Review 5d-f W2: App.Close gets the hurry context, already done, so its extra
+	// wait for a settling git_commit call is skipped and the exit bound holds.
+	// TestDriveInterruptWhileWaiting is the control (one signal: not done).
+	if called, done := h.spy.closeHurryDone(); !called || !done {
+		t.Errorf("CloseHurry called %v with hurry done %v, want the second signal to reach it", called, done)
 	}
 }
 

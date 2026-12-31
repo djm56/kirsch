@@ -899,6 +899,15 @@ type App struct {
 	// compacting is set, so conv has one writer at a time.
 	turnsLive  int
 	compacting bool
+	// turnOpen is set by RunTurn when it starts a turn and cleared by the turn's
+	// goroutine once it has recorded turn.completed (or, on an early return of the
+	// compaction block, decided its end) and before it queues its ending messages.
+	// RunTurn and Submit refuse a new turn while it is set, so a turn can neither
+	// start while the previous one still settles a git_commit call nor interleave
+	// its session lines with that turn's (m8-d9 step 4d-fp, review 5d-f W1). It is
+	// cleared before the ending messages are queued, so a frontend that submits on
+	// receiving one is never refused by it. Under mu.
+	turnOpen bool
 	// mainOverride names the main endpoint this run uses in place of
 	// cfg.MainEndpoint(), or is empty for none. SetStartupMainEndpoint (--model),
 	// SetMainEndpoint and ResumeLastSession (from a model_changed event) set it;
@@ -1192,6 +1201,10 @@ type App struct {
 	// 4d-f). Close reads it to wait longer for a turn that is still settling a
 	// commit.
 	commitsLive atomic.Int64
+	// commitsRunning counts the git_commit calls that have begun and not yet ended
+	// (turnCommits.begin and end). CommitSettling reads it: a cancel pressed while it
+	// is above zero makes the turn's end wait for the call.
+	commitsRunning atomic.Int64
 }
 
 // providerBuilder constructs a provider.Provider from an endpoint configuration.
@@ -1690,7 +1703,21 @@ func (a *App) AcquireLock() error {
 // Close logs a warning and sets the outbox's closing flag itself, so nothing
 // enqueued after the cancel is left blocked or added to the drain's WaitGroup. It
 // does not close the frontend: the flush would be of discarded lines.
+//
+// Close is CloseHurry with a context that is never done: the commit wait always
+// runs its course. The TUI's quit uses it.
 func (a *App) Close() {
+	a.CloseHurry(context.Background())
+}
+
+// CloseHurry is Close, with one difference: the extra wait for a settling git_commit
+// call (commitCloseGrace) ends as soon as hurry is done, and is skipped when hurry is
+// done already. The 2 second grace, the hook wait and every later step run as in
+// Close. `kirsch run` passes its second-signal context, so a second signal still cuts
+// the shutdown short (review 5d-f W2). What that costs: a commit made by the call
+// that was cut off is in the history, but its session line is not written. hurry
+// must not be nil.
+func (a *App) CloseHurry(hurry context.Context) {
 	// A restore under way finishes first: a restore cut partway leaves the tree
 	// half undone, which is worse than a wait bounded by undoTimeout. Done before
 	// anything below changes, so the restore still holds the workspace lock.
@@ -1716,10 +1743,12 @@ func (a *App) Close() {
 		// session line is written by its turn's end (commit_record.go). Closing the
 		// store now would lose the record of a commit that is in the history, so wait
 		// for the turn a while longer; with no such call the grace stays 2 seconds.
-		if a.commitsLive.Load() > 0 {
+		// A hurry (a second signal in `kirsch run`) ends or skips that wait.
+		if a.commitsLive.Load() > 0 && hurry.Err() == nil {
 			select {
 			case <-done:
 			case <-time.After(commitCloseGrace):
+			case <-hurry.Done():
 			}
 		}
 	}
@@ -3436,6 +3465,14 @@ func (a *App) Submit(userText string, getenv func(string) string) {
 		}})
 		return
 	}
+	// The previous turn has not ended yet (a cancelled turn waiting for its git_commit
+	// call, say). Refused here, before the store, the provider and the budget message,
+	// so a refused prompt changes nothing; RunTurn checks again under its own lock and
+	// that check is the guarantee.
+	if a.turnIsOpen() {
+		a.sendTurnOpenRefusal(gen)
+		return
+	}
 
 	// ep.Model is the session's model override when one is set (mainEndpointConfig),
 	// and every later read of the model in this turn uses it.
@@ -4025,6 +4062,55 @@ func (a *App) CancelTurn() {
 	}
 }
 
+// CommitSettling reports whether a git_commit call is running now. A turn cancelled
+// while it is true does not end until the call has settled (turnCommits.finish), up
+// to about 35 seconds, so the TUI reads it when Esc cancels a turn and, if it is
+// true, stays busy and says why until the turn's ending message arrives. It reads an
+// atomic, takes no lock and is safe on the Bubble Tea goroutine.
+func (a *App) CommitSettling() bool {
+	return a.commitsRunning.Load() > 0
+}
+
+// openTurn marks a turn open and reports true, or reports false, changing nothing,
+// when one is open already. RunTurn calls it before BeginTurn; the turn's goroutine
+// clears the mark with closeTurn. See turnOpen.
+func (a *App) openTurn() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.turnOpen {
+		return false
+	}
+	a.turnOpen = true
+	return true
+}
+
+// closeTurn clears the mark openTurn set, so the next turn may start.
+func (a *App) closeTurn() {
+	a.mu.Lock()
+	a.turnOpen = false
+	a.mu.Unlock()
+}
+
+// turnIsOpen reports whether a turn is open (see turnOpen). Submit reads it to refuse
+// early; RunTurn's openTurn is the check that holds.
+func (a *App) turnIsOpen() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.turnOpen
+}
+
+// sendTurnOpenRefusal tells the frontend a prompt was refused because the previous
+// turn has not ended, fenced to gen. It is a turn error of kind "busy", which makes
+// the TUI idle again, and it says when the wait is for a git_commit call, so the user
+// knows why. It takes no lock, so it is safe with or without opMu or mu held.
+func (a *App) sendTurnOpenRefusal(gen uint64) {
+	text := "The previous turn is still ending. Try again in a moment."
+	if a.CommitSettling() {
+		text = "The previous turn is still ending: it is waiting for its git_commit call to finish, which can take up to about 35 seconds. Try again then."
+	}
+	a.sendAsyncSequenceFenced(gen, []tea.Msg{tui.TurnErrorMsg{Kind: "busy", Message: text}})
+}
+
 // RunTurn starts a real agent turn and streams the events it emits into TUI
 // messages. It returns immediately; the turn runs on a background goroutine.
 //
@@ -4043,11 +4129,24 @@ func (a *App) CancelTurn() {
 // (turnCommits.finish, m8-d9 step 4d-f). A turn cancelled while a commit runs
 // therefore sends its ending messages, and lets NewSession and WaitTurns go on,
 // only once the commit's outcome is known; the wait is bounded by the tool.
+//
+// While that turn, or any turn, has not yet recorded turn.completed, RunTurn starts
+// nothing: it sends a "busy" TurnErrorMsg (sendTurnOpenRefusal) and returns, without
+// cancelling the open turn (step 4d-fp, review 5d-f W1). Before this rule a second
+// RunTurn cancelled the running turn's context and started at once.
 func (a *App) RunTurn(ag *agent.Agent, conv *agent.Conversation, userText string, compParams compactionParams) {
 	// A refused app starts no turn, whoever calls this: before a turn context, a
 	// goroutine or a model call exists (D7).
 	if r := a.Refused(); r != nil {
 		a.sendRefusedTurn(r)
+		return
+	}
+	// One turn at a time, whoever calls this: a turn still ending (a cancelled turn
+	// waiting in turnCommits.finish for its git_commit call) is neither overlapped nor
+	// cancelled by a new one, and BeginTurn below is not reached. The check and the
+	// set are one step under mu.
+	if !a.openTurn() {
+		a.sendTurnOpenRefusal(a.currentGen())
 		return
 	}
 	ctx := a.BeginTurn()
@@ -4071,6 +4170,17 @@ func (a *App) RunTurn(ag *agent.Agent, conv *agent.Conversation, userText string
 			a.turnsLive--
 			a.mu.Unlock()
 		}()
+		// endTurn clears turnOpen once. Every exit calls it after the turn's last
+		// session line and before the ending messages are queued; the deferred call
+		// covers a path that forgot to.
+		turnEnded := false
+		endTurn := func() {
+			if !turnEnded {
+				turnEnded = true
+				a.closeTurn()
+			}
+		}
+		defer endTurn()
 
 		var textBlock, thinkingBlock int64
 		callIDs := make(map[string]int64)
@@ -4131,6 +4241,7 @@ func (a *App) RunTurn(ag *agent.Agent, conv *agent.Conversation, userText string
 			case errors.Is(err, context.Canceled):
 				// Cancelled: runCompaction returned before touching conv or
 				// the store. The turn is not started.
+				endTurn()
 				a.sendAsyncSequenceFenced(gen, []tea.Msg{tui.TurnCancelledMsg{}})
 				a.flushStore(gen, store)
 				return
@@ -4139,6 +4250,7 @@ func (a *App) RunTurn(ag *agent.Agent, conv *agent.Conversation, userText string
 					// Above the threshold but within budget: proceed.
 					break
 				}
+				endTurn()
 				a.sendAsyncSequenceFenced(gen, []tea.Msg{tui.TurnErrorMsg{
 					Kind:    "context_overflow",
 					Message: "The request exceeds the model's context window.",
@@ -4149,6 +4261,7 @@ func (a *App) RunTurn(ag *agent.Agent, conv *agent.Conversation, userText string
 				a.flushStore(gen, store)
 				return
 			case err != nil:
+				endTurn()
 				a.sendAsyncSequenceFenced(gen, []tea.Msg{tui.TurnErrorMsg{
 					Kind:    "context_overflow",
 					Message: "Compaction failed. The request exceeds the model's context window.",
@@ -4164,6 +4277,7 @@ func (a *App) RunTurn(ag *agent.Agent, conv *agent.Conversation, userText string
 				a.sendAsyncSequenceFenced(gen, []tea.Msg{tui.SessionCompactedMsg{}})
 				newEstimated := a.estimateRequest(userText, conv, ag.Tools)
 				if newEstimated > budget {
+					endTurn()
 					a.sendAsyncSequenceFenced(gen, []tea.Msg{tui.TurnErrorMsg{
 						Kind:    "context_overflow",
 						Message: "The compacted request still exceeds the model's context window.",
@@ -4195,7 +4309,7 @@ func (a *App) RunTurn(ag *agent.Agent, conv *agent.Conversation, userText string
 		// of each round after its tool results, and finish below writes the rest
 		// once every call has settled. The turn number and the store are this turn's,
 		// fixed here, so a line can carry no other.
-		commits := newTurnCommits(store, turn, &a.commitsLive)
+		commits := newTurnCommits(store, turn, &a.commitsLive, &a.commitsRunning)
 		ctx = withTurnCommits(ctx, commits)
 		if ag.Recorder != nil {
 			ag.Recorder = &commitRecorder{next: ag.Recorder, commits: commits}
@@ -4261,6 +4375,9 @@ func (a *App) RunTurn(ag *agent.Agent, conv *agent.Conversation, userText string
 		if store != nil {
 			store.RecordTurnCompleted(status)
 		}
+		// After turn.completed, so the next turn's turn.started follows it, and before
+		// the ending message, so a frontend that submits on it is not refused.
+		endTurn()
 
 		a.sendAsyncSequenceFenced(gen, final)
 		a.flushStore(gen, store)

@@ -9,9 +9,11 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -72,6 +74,47 @@ func waitClosed(t *testing.T, what string, ch <-chan struct{}) {
 	case <-time.After(30 * time.Second):
 		t.Fatalf("timed out waiting for %s", what)
 	}
+}
+
+// heldRelease returns the channel a lateCommitTool's hold waits on and a release
+// that closes it once. The release is registered with t.Cleanup too, so a test that
+// fails before it releases does not strand the tool's goroutine (review 5d-f S2); it
+// is registered after the env's own cleanups, so it runs before them.
+func heldRelease(t *testing.T) (<-chan struct{}, func()) {
+	t.Helper()
+	held := make(chan struct{})
+	var once sync.Once
+	release := func() { once.Do(func() { close(held) }) }
+	t.Cleanup(release)
+	return held, release
+}
+
+// turnMarks lists the turn.started and turn.completed lines of lines in order, as
+// "started N" and "completed <status>".
+func turnMarks(lines []map[string]any) []string {
+	var out []string
+	for _, l := range lines {
+		switch l["type"] {
+		case "turn.started":
+			out = append(out, fmt.Sprintf("started %v", l["turn"]))
+		case "turn.completed":
+			out = append(out, fmt.Sprintf("completed %v", l["status"]))
+		}
+	}
+	return out
+}
+
+// busyRefusals returns the messages of the "busy" turn errors e has received.
+func busyRefusals(e *hkEnv) []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var out []string
+	for _, m := range e.msgs {
+		if te, ok := m.(event.TurnError); ok && te.Kind == "busy" {
+			out = append(out, te.Message)
+		}
+	}
+	return out
 }
 
 // liveStore returns e's live session store.
@@ -165,8 +208,8 @@ func TestGitCommitCancelledAfterItsCommitWritesItsLine(t *testing.T) {
 	e := newNudgeEnv(t)
 	setCommitIdentity(t, e.repo)
 	lateCommitScript(t, e)
-	release := make(chan struct{})
-	late := installLateCommit(t, e, func() { <-release })
+	held, release := heldRelease(t)
+	late := installLateCommit(t, e, func() { <-held })
 	id, st := e.sessionID(), liveStore(e)
 
 	e.Submit("fix it and commit", getenvKey)
@@ -178,7 +221,7 @@ func TestGitCommitCancelledAfterItsCommitWritesItsLine(t *testing.T) {
 	if got := len(sessionLinesOfType(linesOfSession(t, e, id, st), "commit")); got != 0 {
 		t.Fatalf("%d commit lines before the tool returned, want none", got)
 	}
-	close(release)
+	release()
 	hkUntil(t, "the cancelled turn to end", func() bool {
 		e.mu.Lock()
 		defer e.mu.Unlock()
@@ -211,8 +254,8 @@ func TestGitCommitLineStaysInItsSessionOnNew(t *testing.T) {
 	e := newNudgeEnv(t)
 	setCommitIdentity(t, e.repo)
 	lateCommitScript(t, e)
-	release := make(chan struct{})
-	late := installLateCommit(t, e, func() { <-release })
+	held, release := heldRelease(t)
+	late := installLateCommit(t, e, func() { <-held })
 	oldID, oldStore := e.sessionID(), liveStore(e)
 
 	e.Submit("fix it and commit", getenvKey)
@@ -220,7 +263,7 @@ func TestGitCommitLineStaysInItsSessionOnNew(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- e.NewSession(getenvKey) }()
 	hkUntil(t, "the cancelled result of c1", func() bool { return cancelledAt(linesOfSession(t, e, oldID, oldStore), "c1") >= 0 })
-	close(release)
+	release()
 	select {
 	case err := <-done:
 		if err != nil {
@@ -261,6 +304,123 @@ func TestCloseWaitsForASettlingCommit(t *testing.T) {
 	}
 }
 
+// TestPromptWhileACancelledTurnSettlesIsRefused (review 5d-f W1): entry points
+// App.Submit, App.CancelTurn, App.CommitSettling and RunTurn. A turn is cancelled
+// while git_commit is held after its commit, so the turn waits in finish. A second
+// prompt sent then, without waiting for TurnCancelled or inFlight (as the TUI let a
+// user do before step 4d-fp), is refused as busy, says it waits on git_commit, and
+// starts no turn: no turn.started 2 appears and the held turn is not cut off.
+// Control: once the cancelled turn has ended, the same prompt runs as turn 2, and the
+// session lines pair each turn.completed with its own turn.
+func TestPromptWhileACancelledTurnSettlesIsRefused(t *testing.T) {
+	e := newNudgeEnv(t)
+	setCommitIdentity(t, e.repo)
+	lateCommitScript(t, e)
+	held, release := heldRelease(t)
+	late := installLateCommit(t, e, func() { <-held })
+	id, st := e.sessionID(), liveStore(e)
+
+	e.Submit("fix it and commit", getenvKey)
+	waitClosed(t, "the commit", late.committed)
+	e.CancelTurn()
+	hkUntil(t, "the cancelled result of c1", func() bool { return cancelledAt(linesOfSession(t, e, id, st), "c1") >= 0 })
+	if !e.CommitSettling() {
+		t.Fatal("CommitSettling is false while git_commit is held")
+	}
+
+	e.Submit("status", getenvKey)
+	hkUntil(t, "the refusal of the second prompt", func() bool { return len(busyRefusals(e)) > 0 })
+	if got := busyRefusals(e)[0]; !strings.Contains(got, "git_commit") {
+		t.Errorf("refusal = %q, want it to say it waits on git_commit", got)
+	}
+	if marks := turnMarks(linesOfSession(t, e, id, st)); !slices.Equal(marks, []string{"started 1"}) {
+		t.Fatalf("turn lines while the commit settles = %v, want only [started 1]", marks)
+	}
+
+	release()
+	hkUntil(t, "the cancelled turn to end", func() bool {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		return slices.ContainsFunc(e.msgs, func(m any) bool { _, ok := m.(event.TurnCancelled); return ok })
+	})
+	e.inFlight.Wait()
+	if e.CommitSettling() {
+		t.Error("CommitSettling is still true after the turn ended")
+	}
+
+	nudgeTurn(t, e, "status")
+	lines := linesOfSession(t, e, id, st)
+	checkLateLine(t, lines, e.repo)
+	want := []string{"started 1", "completed cancelled", "started 2", "completed success"}
+	if marks := turnMarks(lines); !slices.Equal(marks, want) {
+		t.Errorf("turn lines = %v, want %v", marks, want)
+	}
+	if n := len(busyRefusals(e)); n != 1 {
+		t.Errorf("%d busy refusals, want 1 (the control prompt must run)", n)
+	}
+}
+
+// TestCloseHurryEndsTheCommitWait (review 5d-f W2): entry points App.Submit,
+// App.CloseHurry and toolExecutor.Invoke. With git_commit held after its commit, a
+// CloseHurry given a context that is already done returns while the call is still
+// held, within closeGrace plus half of commitCloseGrace: it does not wait out
+// commitCloseGrace. Control: CloseHurry with a context that is
+// not done does not return within closeGrace and a second while the call is held,
+// and writes the commit line once it is released.
+func TestCloseHurryEndsTheCommitWait(t *testing.T) {
+	t.Run("hurried", func(t *testing.T) {
+		e := newNudgeEnv(t)
+		setCommitIdentity(t, e.repo)
+		lateCommitScript(t, e)
+		held, release := heldRelease(t)
+		late := installLateCommit(t, e, func() { <-held })
+
+		e.Submit("fix it and commit", getenvKey)
+		waitClosed(t, "the commit", late.committed)
+		hurry, cancel := context.WithCancel(context.Background())
+		cancel()
+		closed := make(chan struct{})
+		go func() {
+			e.CloseHurry(hurry)
+			close(closed)
+		}()
+		// Close's own grace is closeGrace; the commit wait would add commitCloseGrace.
+		// Half of that is the bound: far above closeGrace, far below the full wait.
+		select {
+		case <-closed:
+		case <-time.After(closeGrace + commitCloseGrace/2):
+			t.Fatal("a hurried CloseHurry still waited for the settling git_commit call")
+		}
+		release()
+		e.inFlight.Wait()
+	})
+
+	t.Run("control", func(t *testing.T) {
+		e := newNudgeEnv(t)
+		setCommitIdentity(t, e.repo)
+		lateCommitScript(t, e)
+		held, release := heldRelease(t)
+		late := installLateCommit(t, e, func() { <-held })
+		id := e.sessionID()
+
+		e.Submit("fix it and commit", getenvKey)
+		waitClosed(t, "the commit", late.committed)
+		closed := make(chan struct{})
+		go func() {
+			e.CloseHurry(context.Background())
+			close(closed)
+		}()
+		select {
+		case <-closed:
+			t.Fatal("CloseHurry with no hurry returned while git_commit was held")
+		case <-time.After(closeGrace + time.Second):
+		}
+		release()
+		waitClosed(t, "CloseHurry", closed)
+		checkLateLine(t, linesOfSession(t, e, id, nil), e.repo)
+	})
+}
+
 // TestTurnCommitsSealsAndWaits: entry points turnCommits.begin, end and finish.
 // finish does not return while a begun call has not ended; after it, begin refuses
 // and the live count is back to zero. A nil turnCommits begins (a call outside a
@@ -274,13 +434,16 @@ func TestTurnCommitsSealsAndWaits(t *testing.T) {
 	nilTC.drain()
 	nilTC.finish()
 
-	var live atomic.Int64
-	tc := newTurnCommits(nil, 1, &live)
+	var live, running atomic.Int64
+	tc := newTurnCommits(nil, 1, &live, &running)
 	if !tc.begin() {
 		t.Fatal("control: begin refused before finish")
 	}
 	if got := live.Load(); got != 1 {
 		t.Fatalf("live = %d after begin, want 1", got)
+	}
+	if got := running.Load(); got != 1 {
+		t.Fatalf("running = %d after begin, want 1", got)
 	}
 	done := make(chan struct{})
 	go func() {
@@ -293,12 +456,20 @@ func TestTurnCommitsSealsAndWaits(t *testing.T) {
 	case <-time.After(50 * time.Millisecond):
 	}
 	tc.end(&tool.CommitOutcome{ID: "x"})
+	if got := running.Load(); got != 0 {
+		t.Errorf("running = %d after end, want 0", got)
+	}
 	waitClosed(t, "finish", done)
 	if tc.begin() {
 		t.Error("begin admitted a call after finish")
 	}
 	if got := live.Load(); got != 0 {
 		t.Errorf("live = %d after finish, want 0", got)
+	}
+	// Review 5d-f S1: a second finish takes nothing off the live count again.
+	tc.finish()
+	if got := live.Load(); got != 0 {
+		t.Errorf("live = %d after a second finish, want 0", got)
 	}
 }
 
@@ -311,7 +482,7 @@ func TestGitCommitAfterItsTurnEndedRunsNothing(t *testing.T) {
 	e.mustApply(modifyA)
 	head := repoGit(t, e.repo, "rev-parse", "HEAD")
 
-	ended := newTurnCommits(nil, 1, &e.a.commitsLive)
+	ended := newTurnCommits(nil, 1, &e.a.commitsLive, &e.a.commitsRunning)
 	ended.finish()
 	res := invokeTool(withTurnCommits(context.Background(), ended), e.a, "git_commit", map[string]any{"message": "late"})
 	if res.OK || res.ErrorKind != string(tool.KindCancelled) || res.Content != "cancelled: the turn has ended" {
@@ -321,7 +492,7 @@ func TestGitCommitAfterItsTurnEndedRunsNothing(t *testing.T) {
 		t.Errorf("HEAD moved from %s to %s for a refused call", strings.TrimSpace(head), strings.TrimSpace(got))
 	}
 
-	open := newTurnCommits(nil, 1, &e.a.commitsLive)
+	open := newTurnCommits(nil, 1, &e.a.commitsLive, &e.a.commitsRunning)
 	if res := invokeTool(withTurnCommits(context.Background(), open), e.a, "git_commit", map[string]any{"message": "on time"}); !res.OK {
 		t.Fatalf("control: git_commit in an open turn failed: %+v", res)
 	}
