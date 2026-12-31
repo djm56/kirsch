@@ -346,7 +346,52 @@ func filesOf(req ApprovalRequest) []string {
 	return out
 }
 
+// describeCall words a recorded call for a failure message from its argument list and
+// its context error only. It never reads Env, which is the whole process environment
+// minus the GIT_ variables: a message must not put any variable in a log.
+func describeCall(c *commitCall) string {
+	if c == nil {
+		return "no such call"
+	}
+	return fmt.Sprintf("a call with args %q and context error %v", c.Args, c.CtxErr)
+}
+
 // ── tests ───────────────────────────────────────────────────────────────────
+
+// TestCommitCallFormatNeverShowsEnv (review 5a-3, C2): a commitCall holds the whole
+// environment its git child gets, so formatting one with any verb, by value, by pointer,
+// in a slice or in a struct field, must not print it. The value in Env is a fixed marker
+// this test makes up; the test never reads the process environment. Control: the
+// marker is in Env, and the argument list is shown, so the check could fail.
+func TestCommitCallFormatNeverShowsEnv(t *testing.T) {
+	const marker = "ENV-MARKER-zq7-fixed-by-the-test"
+	call := commitCall{
+		Dir:    "/work",
+		Args:   []string{"status", "--short"},
+		Env:    []string{"KIRSCH_TEST_ONLY=" + marker},
+		CtxErr: context.Canceled,
+	}
+	if !slices.Contains(call.Env, "KIRSCH_TEST_ONLY="+marker) {
+		t.Fatal("control: the marker is not in Env")
+	}
+	holder := struct{ Call commitCall }{call}
+	for name, got := range map[string]string{
+		"%v":        fmt.Sprintf("%v", call),
+		"%+v":       fmt.Sprintf("%+v", call),
+		"%#v":       fmt.Sprintf("%#v", call),
+		"pointer":   fmt.Sprintf("%+v", &call),
+		"slice":     fmt.Sprintf("%+v", []commitCall{call}),
+		"pointers":  fmt.Sprintf("%+v", []*commitCall{&call}),
+		"in struct": fmt.Sprintf("%+v", holder),
+	} {
+		if strings.Contains(got, marker) {
+			t.Errorf("formatting with %s printed an Env value", name)
+		}
+		if !strings.Contains(got, "status") {
+			t.Errorf("formatting with %s does not show the arguments", name)
+		}
+	}
+}
 
 // TestGitCommitTwoPatches (design test 1): two patches, one modifying a.txt and one
 // adding b.txt, recorded through ApplyPatch, then one git_commit. The log ends with
@@ -1112,6 +1157,93 @@ func TestGitCommitStateChangesDuringApproval(t *testing.T) {
 			t.Errorf("the index holds %q, want other.txt still staged", got)
 		}
 	})
+
+	// The branch is part of what the card showed (review 5a-3, C1). Each case leaves HEAD
+	// at the same commit, so only the branch comparison can refuse it. Both branches and
+	// the index must be as the switch left them.
+	tip := func(t *testing.T, fx *cfx, branch string) string {
+		t.Helper()
+		return strings.TrimSpace(gitRead(t, fx.root, "rev-parse", "refs/heads/"+branch))
+	}
+	branchCases := []struct {
+		name, target string
+		switchTo     func(t *testing.T, fx *cfx)
+	}{
+		{"git switch to another branch at the same commit", "other", func(t *testing.T, fx *cfx) {
+			gitIn(t, fx.root, "branch", "other")
+			gitIn(t, fx.root, "switch", "-q", "other")
+		}},
+		{"git checkout -b a new branch", "newer", func(t *testing.T, fx *cfx) {
+			gitIn(t, fx.root, "checkout", "-q", "-b", "newer")
+		}},
+	}
+	for _, c := range branchCases {
+		t.Run("the branch changes: "+c.name, func(t *testing.T) {
+			fx := newCfx(t)
+			fx.apply(diffModify("a.txt", "one", "two"))
+			approved := fx.branch()
+			var s state
+			fx.ap.during = func() {
+				c.switchTo(t, fx)
+				s = fx.snap()
+			}
+			res := fx.commit("m")
+			fx.wantRefusal(res, "the branch changed from "+approved+" to "+c.target+" while the approval was open")
+			if fx.ap.count() != 1 {
+				t.Errorf("the approver was asked %d times, want once", fx.ap.count())
+			}
+			fx.assertUnchanged(s)
+			base := fx.head()
+			if got := tip(t, fx, approved); got != base {
+				t.Errorf("the approved branch moved to %s", shortOID(got))
+			}
+			if got := tip(t, fx, c.target); got != base {
+				t.Errorf("the branch the user switched to moved to %s", shortOID(got))
+			}
+			if !hasEntry(fx.set, "a.txt") {
+				t.Errorf("the set dropped a.txt although nothing was committed")
+			}
+		})
+	}
+
+	t.Run("control: a branch is made but not switched to", func(t *testing.T) {
+		fx := newCfx(t)
+		fx.apply(diffModify("a.txt", "one", "two"))
+		approved := fx.branch()
+		fx.ap.during = func() { gitIn(t, fx.root, "branch", "other") }
+		fx.mustCommit("m")
+		if got := fx.branch(); got != approved {
+			t.Errorf("HEAD names %s, want %s", got, approved)
+		}
+		if got, want := tip(t, fx, approved), fx.head(); got != want {
+			t.Errorf("the approved branch is at %s, want the new commit %s", shortOID(got), shortOID(want))
+		}
+		if got := tip(t, fx, "other"); got == fx.head() {
+			t.Errorf("the other branch moved to the new commit")
+		}
+	})
+
+	// The post-check reads the branch again: a switch after the second look, at the
+	// same commit, is the one case only it can see (a commit made on the wrong branch
+	// cannot be undone, so the result says so and the set keeps its entry).
+	t.Run("the branch changes after the second look", func(t *testing.T) {
+		fx := newCfx(t)
+		fx.apply(diffModify("a.txt", "one", "two"))
+		fx.seam.step = func(name string) error {
+			if name == "before-commit" {
+				gitIn(t, fx.root, "switch", "-q", "-c", "late")
+			}
+			return nil
+		}
+		res := fx.commit("m")
+		if res.OK || res.Error == nil || res.Error.Kind != KindInternal ||
+			!strings.Contains(res.Error.Message, "HEAD no longer names the branch the card showed") {
+			t.Fatalf("result = %+v, want an internal_error naming the branch", res.Error)
+		}
+		if !hasEntry(fx.set, "a.txt") {
+			t.Errorf("the set dropped a.txt although the commit was not made on the approved branch")
+		}
+	})
 }
 
 // TestGitCommitApprovalRequest (design test 13): the request carries OperationCommit,
@@ -1191,7 +1323,7 @@ func TestGitCommitPostCheck(t *testing.T) {
 		}
 		subs := fx.log.subs()
 		for i := len(subs) - 1; i >= 0 && subs[i] != "commit"; i-- {
-			if subs[i] != "rev-parse" && subs[i] != "cat-file" && subs[i] != "diff-tree" {
+			if subs[i] != "rev-parse" && subs[i] != "symbolic-ref" && subs[i] != "cat-file" && subs[i] != "diff-tree" {
 				t.Errorf("a %s call followed the commit: the tool made a further write", subs[i])
 			}
 		}
@@ -1289,7 +1421,7 @@ func TestGitCommitCancelledAfterCommit(t *testing.T) {
 			}
 		}
 		if post == nil || post.CtxErr != nil {
-			t.Errorf("the post-check read of HEAD = %+v, want one that ran with a live context", post)
+			t.Errorf("the post-check read of HEAD = %s, want one that ran with a live context", describeCall(post))
 		}
 		if got := commitFiles(t, fx.root, "HEAD"); !slices.Equal(got, []string{"M a.txt"}) {
 			t.Errorf("the commit holds %v", got)
@@ -1332,7 +1464,7 @@ func TestGitCommitCancelledAfterCommit(t *testing.T) {
 			}
 		}
 		if reset == nil || reset.CtxErr != nil {
-			t.Errorf("the rollback reset = %+v, want one that ran although the turn's context is done", reset)
+			t.Errorf("the rollback reset = %s, want one that ran although the turn's context is done", describeCall(reset))
 		}
 		if got := gitRead(t, fx.root, "ls-files", "--", "b.txt"); got != "" {
 			t.Errorf("the intent-to-add entry is still in the index: %q", got)
@@ -1370,8 +1502,9 @@ func TestGitCommitIsNotRepeatable(t *testing.T) {
 // rollback `reset` fail: the result is internal_error naming the path and the exact
 // `git reset -q --` command, the set keeps the path, and the next call leaves it out as
 // `already has an intent-to-add entry`. Controls: with the rollback taken out through the
-// argv seam the entry remains in the index (the test could fail), and a failure of the
-// add itself leaves nothing to roll back (no reset call).
+// argv seam the entry remains in the index (the test could fail). A failed add is rolled
+// back too: one the output seam makes fail after git wrote the entry, with and without a
+// cancel of the turn, leaves no entry; one that wrote nothing resets harmlessly.
 func TestGitCommitRollback(t *testing.T) {
 	stage := func(t *testing.T, fx *cfx) string {
 		return gitRead(t, fx.root, "ls-files", "--stage")
@@ -1454,9 +1587,94 @@ func TestGitCommitRollback(t *testing.T) {
 		}
 	})
 
-	t.Run("control: a failure of the add leaves nothing to roll back", func(t *testing.T) {
+	// A failed add is rolled back too (review 5a-3, W1): git may have written entries
+	// before the failure. The output seam stands for it: it rewrites the add's output to
+	// one over the cap after git ran, so the tool sees a failure while the index holds
+	// the entry; the cancel variant also cancels the turn's context from there.
+	hugeAddOutput := func(sub, out string) string {
+		if sub == "add" {
+			return strings.Repeat("x", commitOutCap+1)
+		}
+		return out
+	}
+	resetRan := func(fx *cfx) *commitCall {
+		var reset *commitCall
+		for _, c := range fx.log.all() {
+			if subOf(c.Args) == "reset" {
+				c := c
+				reset = &c
+			}
+		}
+		return reset
+	}
+
+	t.Run("an add that failed after git wrote the entry is rolled back", func(t *testing.T) {
 		fx := newCfx(t)
 		fx.apply(diffCreate("b.txt", "bee"))
+		head := fx.head()
+		fx.seam.output = hugeAddOutput
+		res := fx.commit("m")
+		if res.OK || res.Error == nil || res.Error.Kind != KindInternal {
+			t.Fatalf("result = %+v, want an internal_error", res)
+		}
+		if resetRan(fx) == nil {
+			t.Errorf("no reset ran after the failed add")
+		}
+		if got := gitRead(t, fx.root, "ls-files", "--", "b.txt"); got != "" {
+			t.Errorf("the intent-to-add entry is still in the index: %q", got)
+		}
+		if fx.head() != head {
+			t.Errorf("HEAD moved")
+		}
+		if !hasEntry(fx.set, "b.txt") {
+			t.Errorf("the set lost b.txt")
+		}
+	})
+
+	t.Run("an add cancelled after git wrote the entry is rolled back", func(t *testing.T) {
+		fx := newCfx(t)
+		fx.apply(diffCreate("b.txt", "bee"))
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		fx.seam.output = func(sub, out string) string {
+			if sub == "add" {
+				cancel()
+			}
+			return hugeAddOutput(sub, out)
+		}
+		res := fx.commitCtx(ctx, "m")
+		if res.OK || res.Error == nil || res.Error.Kind != KindCancelled {
+			t.Fatalf("result = %+v, want cancelled", res)
+		}
+		reset := resetRan(fx)
+		if reset == nil || reset.CtxErr != nil {
+			t.Errorf("the rollback reset = %s, want one that ran although the turn's context is done", describeCall(reset))
+		}
+		if got := gitRead(t, fx.root, "ls-files", "--", "b.txt"); got != "" {
+			t.Errorf("the intent-to-add entry is still in the index: %q", got)
+		}
+	})
+
+	t.Run("control: with the rollback taken out the entry of a failed add remains", func(t *testing.T) {
+		fx := newCfx(t)
+		fx.apply(diffCreate("b.txt", "bee"))
+		fx.seam.output = hugeAddOutput
+		fx.seam.argv = func(sub string, args []string) []string {
+			if sub == "reset" {
+				return append(commitFlags(), "status", "--short") // a harmless call instead
+			}
+			return args
+		}
+		fx.commit("m")
+		if got := gitRead(t, fx.root, "ls-files", "--", "b.txt"); got != "b.txt\n" {
+			t.Errorf("control: the entry is not in the index (%q), so the add rollback test could not fail", got)
+		}
+	})
+
+	t.Run("a failure of the add that changed nothing rolls back harmlessly", func(t *testing.T) {
+		fx := newCfx(t)
+		fx.apply(diffCreate("b.txt", "bee"))
+		beforeStage, head := stage(t, fx), fx.head()
 		fx.seam.argv = func(sub string, args []string) []string {
 			if sub == "add" {
 				return append(commitFlags(), "add", "--no-such-option-for-test")
@@ -1467,10 +1685,15 @@ func TestGitCommitRollback(t *testing.T) {
 		if res.OK || res.Error == nil || res.Error.Kind != KindInternal {
 			t.Fatalf("result = %+v", res)
 		}
-		for _, s := range fx.log.subs() {
-			if s == "reset" {
-				t.Errorf("a reset ran although the add failed")
-			}
+		if resetRan(fx) == nil {
+			t.Errorf("no reset ran after the failed add")
+		}
+		if strings.Contains(res.Error.Message, "still carry an intent-to-add entry") {
+			t.Errorf("the rollback of an add that wrote nothing failed")
+		}
+		// The reset may rewrite the index file, so compare what it lists, not its bytes.
+		if got := stage(t, fx); got != beforeStage || fx.head() != head {
+			t.Errorf("the index listing or HEAD changed")
 		}
 	})
 }
@@ -1892,4 +2115,129 @@ func TestGitCommitStatusTable(t *testing.T) {
 	if got := commitFiles(t, root, "HEAD"); !slices.Equal(got, []string{"M a.txt", "A staged.txt"}) {
 		t.Errorf("the commit holds %v", got)
 	}
+}
+
+// statusRecords rewrites the NUL-separated records of a `status -z` output with f, which
+// may return "" to drop one, and returns the text with the final NUL git prints.
+func statusRecords(out string, f func(rec string) []string) string {
+	var recs []string
+	for _, rec := range strings.Split(out, "\x00") {
+		if rec != "" {
+			recs = append(recs, f(rec)...)
+		}
+	}
+	return strings.Join(recs, "\x00") + "\x00"
+}
+
+// TestGitCommitOfferEdges (review 5a-3, W3): the refusals and left-out reasons of the
+// offer that no other test reaches. Real git cannot be brought to print these for a file
+// whose fingerprint still matches, so the output seam stands in for git's text. Each
+// case patches a.txt (modified) and b.txt (new), so the control, the same call with no
+// rewrite, commits both, and a case that leaves a.txt out still has b.txt to commit.
+// (a) git lists a path under another spelling: the path is left out as `git lists it as
+// <spelling>`; (b) an entry for a path that is not in the set: a folder or a nested
+// repository, refused; (c) an unmerged entry, refused, for each of the five forms;
+// (d) a malformed status line, refused, in both of its shapes; (e) a status or an
+// ls-files output over the cap, refused with the listing named. Every refusal comes
+// before the card and leaves HEAD and the index as they were.
+func TestGitCommitOfferEdges(t *testing.T) {
+	setup := func(t *testing.T, rewrite func(sub, out string) string) *cfx {
+		fx := newCfx(t)
+		fx.apply(diffModify("a.txt", "one", "two"))
+		fx.apply(diffCreate("b.txt", "bee"))
+		fx.seam.output = rewrite
+		return fx
+	}
+	statusOnly := func(f func(string) string) func(sub, out string) string {
+		return func(sub, out string) string {
+			if sub != "status" {
+				return out
+			}
+			return f(out)
+		}
+	}
+	refused := func(t *testing.T, rewrite func(sub, out string) string, want string) {
+		t.Helper()
+		fx := setup(t, rewrite)
+		before := fx.snap()
+		fx.wantRefusal(fx.commit("m"), want)
+		fx.assertUnchanged(before)
+		if fx.ap.count() != 0 {
+			t.Errorf("the approver was asked for a refused call")
+		}
+	}
+
+	t.Run("control: no rewrite commits both files", func(t *testing.T) {
+		fx := setup(t, nil)
+		fx.mustCommit("m")
+		if got := commitFiles(t, fx.root, "HEAD"); !slices.Equal(got, []string{"M a.txt", "A b.txt"}) {
+			t.Errorf("the commit holds %v", got)
+		}
+	})
+
+	t.Run("git lists a path under another spelling", func(t *testing.T) {
+		fx := setup(t, statusOnly(func(out string) string {
+			return statusRecords(out, func(rec string) []string {
+				if rec[3:] == "a.txt" {
+					rec = rec[:3] + "A.TXT"
+				}
+				return []string{rec}
+			})
+		}))
+		fx.mustCommit("m")
+		req := fx.request()
+		if got := leftOf(req, "a.txt"); got != "git lists it as A.TXT" {
+			t.Errorf("a.txt left out as %q, want %q", got, "git lists it as A.TXT")
+		}
+		if got := filesOf(req); !slices.Equal(got, []string{"A b.txt"}) {
+			t.Errorf("offered files = %v, want b.txt alone", got)
+		}
+		if got := commitFiles(t, fx.root, "HEAD"); !slices.Equal(got, []string{"A b.txt"}) {
+			t.Errorf("the commit holds %v, want b.txt alone", got)
+		}
+	})
+
+	t.Run("an entry for a folder or a nested repository", func(t *testing.T) {
+		refused(t, statusOnly(func(out string) string { return out + "?? nested/\x00" }),
+			"nested/ is now a folder or a nested repository")
+	})
+
+	for _, xy := range []string{"UU", "AA", "DD", "DU", "UD"} {
+		t.Run("an unmerged entry "+xy, func(t *testing.T) {
+			refused(t, statusOnly(func(out string) string {
+				return statusRecords(out, func(rec string) []string {
+					if rec[3:] == "a.txt" {
+						rec = xy + rec[2:]
+					}
+					return []string{rec}
+				})
+			}), "a.txt has an unmerged entry")
+		})
+	}
+
+	t.Run("a status line that is too short", func(t *testing.T) {
+		refused(t, statusOnly(func(out string) string { return out + "x\x00" }),
+			"git printed a status line this tool cannot read")
+	})
+	t.Run("a status line with the columns and no name", func(t *testing.T) {
+		refused(t, statusOnly(func(out string) string { return out + "MM \x00" }),
+			"git printed a status line this tool cannot read")
+	})
+	t.Run("a status line without the space after the two columns", func(t *testing.T) {
+		refused(t, statusOnly(func(out string) string { return out + "MMx a.txt\x00" }),
+			"git printed a status line this tool cannot read")
+	})
+
+	t.Run("a status output over the cap", func(t *testing.T) {
+		refused(t, statusOnly(func(string) string { return strings.Repeat("x", commitOutCap+1) }),
+			"the status listing is too large to read safely")
+	})
+	t.Run("an ls-files output over the cap", func(t *testing.T) {
+		refused(t, func(sub, out string) string {
+			if sub == "ls-files" {
+				return strings.Repeat("x", commitOutCap+1)
+			}
+			return out
+		}, "the index listing is too large to read safely")
+	})
 }

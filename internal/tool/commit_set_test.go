@@ -29,6 +29,22 @@ func beginApply(t *testing.T, set *TouchSet, ws *workspace.Workspace, changes ..
 	set.Begin(ctx, ws, modifies(changes...)).Applied(ctx)
 }
 
+// warmUpStub runs the stub git once while the flag file exists (the stub's script exits
+// at once for it), then removes the flag, so the timed run that follows does not pay the
+// cost of the first run of a fresh script. The stub is the git first on PATH.
+func warmUpStub(t *testing.T, flag string) {
+	t.Helper()
+	if err := os.WriteFile(flag, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec.Command("git", "status").Run(); err != nil { // #nosec G204 -- the stub git of this test
+		t.Fatalf("the warm-up run of the stub failed: %v", err)
+	}
+	if err := os.Remove(flag); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestTouchSetBeginHungGit: entry point TouchSet.Begin (design 2.2, review 5a-2 W3).
 // A git that ignores the interrupt and never ends (a stub that traps SIGINT and
 // sleeps) is stopped by the kill after Begin's short wait delay, so Begin returns
@@ -37,8 +53,11 @@ func beginApply(t *testing.T, set *TouchSet, ws *workspace.Workspace, changes ..
 // gives clean (with a generous call limit), so the bound is about the hang.
 func TestTouchSetBeginHungGit(t *testing.T) {
 	// The call limit leaves the stub time to start and install its trap (a first run
-	// of a fresh script can be slow), so the interrupt finds it ignoring SIGINT.
-	const call, budget, wait = time.Second, 1500 * time.Millisecond, 300 * time.Millisecond
+	// of a fresh script can be slow), so the interrupt finds it ignoring SIGINT. The
+	// limits are the stub's start allowance: the bound below is derived from the budget
+	// and the kill delay, so a longer call limit moves it with them and it still
+	// says "a hung git ends within the budget plus the kill delay plus slack".
+	const call, budget, wait = 1500 * time.Millisecond, 2500 * time.Millisecond, 300 * time.Millisecond
 	_, ws := newRepo(t)
 
 	// The control gives the real git a generous budget, so a slow start cannot fail it.
@@ -52,8 +71,14 @@ func TestTouchSetBeginHungGit(t *testing.T) {
 	// after the wait delay ends it. Its loop makes one sleep of a second at a time, so
 	// when the kill takes the shell the one orphaned sleep is gone within a second and
 	// none is left behind.
+	// The trap is installed before the marker is written, so a marker that exists means
+	// the interrupt is already ignored (review 5a-3, W4: with the marker first, an
+	// interrupt between the two lines killed the shell). A warm-up run, which exits at
+	// once while the flag file exists, absorbs the first-run cost of a fresh script.
 	marker := filepath.Join(t.TempDir(), "marker")
-	stubGit(t, "echo started >> '"+marker+"'\ntrap '' INT\ni=0\nwhile [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done\necho ended >> '"+marker+"'\n")
+	warm := filepath.Join(t.TempDir(), "warm")
+	stubGit(t, "trap '' INT\nif [ -e '"+warm+"' ]; then exit 0; fi\necho started >> '"+marker+"'\ni=0\nwhile [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done\necho ended >> '"+marker+"'\n")
+	warmUpStub(t, warm)
 	hung := newTouchSetForTest(&commitSeam{beginCallLimit: call, beginTotalLimit: budget, beginWaitDelay: wait})
 	start := time.Now()
 	beginApply(t, hung, ws, "top.txt")
@@ -102,7 +127,9 @@ func subStubGit(statusBody string) string {
 // unknown. Control: the same stub with a status that answers at once gives clean, so
 // the stub gets as far as status and the bound is about the hang.
 func TestTouchSetBeginHungStatus(t *testing.T) {
-	const call, budget, wait = time.Second, 1500 * time.Millisecond, 300 * time.Millisecond
+	// A longer call limit and budget than the kill delay needs give the stub time to
+	// start; the bound below is derived from them (see TestTouchSetBeginHungGit).
+	const call, budget, wait = 1500 * time.Millisecond, 2500 * time.Millisecond, 300 * time.Millisecond
 
 	t.Run("control: a status that answers gives clean", func(t *testing.T) {
 		_, ws := newRepo(t)
@@ -116,8 +143,12 @@ func TestTouchSetBeginHungStatus(t *testing.T) {
 
 	t.Run("a status that never ends", func(t *testing.T) {
 		_, ws := newRepo(t)
+		// The trap comes before the marker, and a warm-up run absorbs the first-run cost
+		// (see TestTouchSetBeginHungGit).
 		marker := filepath.Join(t.TempDir(), "marker")
-		stubGit(t, subStubGit("    echo started >> '"+marker+"'\n    trap '' INT\n    i=0\n    while [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done\n    echo ended >> '"+marker+"'"))
+		warm := filepath.Join(t.TempDir(), "warm")
+		stubGit(t, subStubGit("    trap '' INT\n    if [ -e '"+warm+"' ]; then exit 0; fi\n    echo started >> '"+marker+"'\n    i=0\n    while [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done\n    echo ended >> '"+marker+"'"))
+		warmUpStub(t, warm)
 		hung := newTouchSetForTest(&commitSeam{beginCallLimit: call, beginTotalLimit: budget, beginWaitDelay: wait})
 		start := time.Now()
 		beginApply(t, hung, ws, "top.txt")

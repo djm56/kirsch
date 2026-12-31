@@ -578,13 +578,37 @@ func TestGitCommitFlagListAndEnv(t *testing.T) {
 
 	// poisoned commits through the tool under the variables vars makes, then plainly
 	// under them again as the control.
-	poisoned := func(t *testing.T, vars func(hooks, trace string) []envVar, checkTrace, checkAuthor bool) {
+	//
+	// The tool's own -c core.hooksPath and hook.<event>.enabled flags win over a
+	// poisoned hooks path in the environment, so with them in place a test of the hooks
+	// path cannot fail for the reason it exists (review 5a-3, W2). With dropHookFlags
+	// the product run has them taken out through the argv seam, so only GitCallEnv's
+	// removal of the variables stands between the hook and git. The author check is the
+	// same idea for a key the flags never set (user.name).
+	poisoned := func(t *testing.T, vars func(hooks, trace string) []envVar, checkTrace, checkAuthor, dropHookFlags bool) {
 		root, ws := newRepo(t)
 		fx := newCfxOn(t, root, ws)
 		hooks, marker := t.TempDir(), filepath.Join(t.TempDir(), "marker")
 		writeHook(t, filepath.Join(hooks, "post-commit"), marker, "post-commit")
 		trace := filepath.Join(t.TempDir(), "trace")
 		poison := vars(hooks, trace)
+
+		dropped := 0
+		if dropHookFlags {
+			fx.seam.argv = func(sub string, args []string) []string {
+				var out []string
+				for i := 0; i < len(args); i++ {
+					if args[i] == "-c" && i+1 < len(args) &&
+						(strings.HasPrefix(args[i+1], "core.hooksPath=") || strings.HasPrefix(args[i+1], "hook.")) {
+						dropped++
+						i++
+						continue
+					}
+					out = append(out, args[i])
+				}
+				return out
+			}
+		}
 
 		unset := setEnv(t, poison)
 		fx.apply(diffModify("a.txt", "one", "two"))
@@ -593,6 +617,9 @@ func TestGitCommitFlagListAndEnv(t *testing.T) {
 		if !res.OK {
 			t.Fatalf("the commit under the poisoned environment failed: %+v", res.Error)
 		}
+		if dropHookFlags && dropped == 0 {
+			t.Fatalf("the argv seam took no hook flag out, so the hooks-path check is not isolated")
+		}
 		if got := readMarker(t, marker); len(got) != 0 {
 			t.Errorf("a poisoned hooks path ran %v", got)
 		}
@@ -600,7 +627,7 @@ func TestGitCommitFlagListAndEnv(t *testing.T) {
 			t.Errorf("GIT_TRACE reached git: the trace file was written")
 		}
 		if got := strings.TrimSpace(gitRead(t, root, "log", "-1", "--format=%an")); got != "Test User" {
-			t.Errorf("the commit's author is not the configured one (GIT_AUTHOR_NAME reached git)")
+			t.Errorf("the commit's author is not the configured one (a poisoned author, by GIT_AUTHOR_NAME or by a config variable, reached git)")
 		}
 
 		// Control: the same environment, a plain git commit.
@@ -631,18 +658,28 @@ func TestGitCommitFlagListAndEnv(t *testing.T) {
 				{"GIT_TRACE", trace},
 				{"GIT_AUTHOR_NAME", "intruder"},
 			}
-		}, true, true)
+		}, true, true, true)
+	})
+
+	t.Run("a poisoned environment: GIT_CONFIG_PARAMETERS carrying a key the flags do not set", func(t *testing.T) {
+		poisoned(t, func(hooks, trace string) []envVar {
+			return []envVar{
+				{"GIT_CONFIG_PARAMETERS", "'core.hooksPath=" + hooks + "' 'user.name=intruder'"},
+			}
+		}, false, true, false)
 	})
 
 	t.Run("a poisoned environment: GIT_CONFIG_COUNT", func(t *testing.T) {
 		requireGitAtLeast(t, "2.31", "reads GIT_CONFIG_COUNT, GIT_CONFIG_KEY_<n> and GIT_CONFIG_VALUE_<n>")
 		poisoned(t, func(hooks, trace string) []envVar {
 			return []envVar{
-				{"GIT_CONFIG_COUNT", "1"},
+				{"GIT_CONFIG_COUNT", "2"},
 				{"GIT_CONFIG_KEY_0", "core.hooksPath"},
 				{"GIT_CONFIG_VALUE_0", hooks},
+				{"GIT_CONFIG_KEY_1", "user.name"},
+				{"GIT_CONFIG_VALUE_1", "intruder"},
 			}
-		}, false, false)
+		}, false, true, true)
 	})
 }
 

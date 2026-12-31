@@ -107,6 +107,17 @@ type commitCall struct {
 	CtxErr error
 }
 
+// String implements fmt.Stringer. It names the directory, the argument list and the
+// context error and never the environment, which is the whole process environment minus
+// the GIT_ variables (tokens, keys, paths). A %v or %+v of a commitCall, or of a slice
+// of them, in a test failure message therefore cannot put a variable in a log.
+func (c commitCall) String() string {
+	return fmt.Sprintf("git call{dir: %q, args: %q, ctxErr: %v, env: %d variables, not shown}", c.Dir, c.Args, c.CtxErr, len(c.Env))
+}
+
+// GoString implements fmt.GoStringer, so %#v is as safe as %v (see String).
+func (c commitCall) GoString() string { return c.String() }
+
 // commitSeam lets a test watch and steer the commit runner (design 3.1). A nil
 // seam, which is every production call, does nothing. Nothing outside a test
 // builds one: the field that holds it is set only by test helpers.
@@ -808,7 +819,11 @@ type commitOffer struct {
 // commitLook is one pass of the preflight (design 3.4) and the eligibility read
 // (design 3.3): the state of the repository the card is built from, or checked against.
 type commitLook struct {
-	head0  string
+	head0 string
+	// ref is the full symbolic ref HEAD names (refs/heads/x), as git printed it. The
+	// approved branch is part of the proposal, so the second look and the post-check
+	// compare this, not the shortened name.
+	ref    string
 	branch string
 	offer  commitOffer
 }
@@ -881,6 +896,12 @@ func (t *GitCommit) Invoke(ctx context.Context, raw json.RawMessage) Result {
 	if second.head0 != first.head0 {
 		return refusalResult("HEAD moved while the approval was open")
 	}
+	// The branch is part of what the user approved: a switch to another branch at the
+	// same commit leaves head0 equal, so it is compared on its own.
+	if second.ref != first.ref {
+		return refusalResult("the branch changed from " + textsafe.SanitizeSingleLine(first.branch) +
+			" to " + textsafe.SanitizeSingleLine(second.branch) + " while the approval was open")
+	}
 	if d := offerDifference(first.offer, second.offer); d != "" {
 		return refusalResult(d + " while the approval was open")
 	}
@@ -898,14 +919,16 @@ func (t *GitCommit) commit(ctx context.Context, root string, look *commitLook, f
 	}
 
 	// commit --only refuses a path git does not know, so a new file first gets an
-	// intent-to-add entry, which records only its name. If the add itself fails, git
-	// changed nothing, so there is nothing to roll back.
+	// intent-to-add entry, which records only its name. A failed add may still have
+	// written some entries (a cancel or an output cap can land after git wrote the
+	// index), so the rollback runs for an add that failed too; resetting a path that
+	// has no entry changes nothing.
 	var added []string
 	if len(look.offer.Untrack) > 0 {
-		if _, err := r.commitGit(ctx, root, "add", append([]string{"--intent-to-add", "--"}, look.offer.Untrack...)...); err != nil {
-			return gitFailed(ctx, root, err)
-		}
 		added = look.offer.Untrack
+		if _, err := r.commitGit(ctx, root, "add", append([]string{"--intent-to-add", "--"}, added...)...); err != nil {
+			return t.abort(ctx, root, added, gitFailed(ctx, root, err))
+		}
 	}
 
 	// An error from a step ends the run there. The commit is attempted only when the
@@ -928,7 +951,7 @@ func (t *GitCommit) commit(ctx context.Context, root string, look *commitLook, f
 		return t.abort(ctx, root, added, gitFailed(ctx, root, commitErr))
 	}
 
-	check, err := t.postCheck(ctx, root, look.head0, final, files)
+	check, err := t.postCheck(ctx, root, look.head0, look.ref, final, files)
 	switch {
 	case err != nil:
 		return t.abort(ctx, root, added, Fail(KindInternal,
@@ -1032,13 +1055,14 @@ type commitCheck struct {
 }
 
 // postCheck decides whether the commit counts as made by this call (design 3.6): the
-// commit at HEAD has exactly one parent, head0; its message is byte-equal to the
-// approved final message; and its file list is exactly the approved one. All three
+// commit at HEAD has exactly one parent, head0; HEAD still names the approved branch
+// (ref, the full symbolic ref); its message is byte-equal to the approved final message;
+// and its file list is exactly the approved one. All four
 // reads run on a context a cancel does not stop, under one shared 10 second budget,
 // and cat-file and diff-tree name the id rev-parse printed, never the word HEAD, so a
 // commit another process lands between the reads cannot make them describe different
 // commits. An error means the check could not be made.
-func (t *GitCommit) postCheck(ctx context.Context, root, head0, final string, files []CommitFile) (commitCheck, error) {
+func (t *GitCommit) postCheck(ctx context.Context, root, head0, ref, final string, files []CommitFile) (commitCheck, error) {
 	r := t.Set.runner
 	bctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), commitCleanupTimeout)
 	defer cancel()
@@ -1055,6 +1079,20 @@ func (t *GitCommit) postCheck(ctx context.Context, root, head0, final string, fi
 		return commitCheck{oid: oid}, nil
 	}
 	check := commitCheck{oid: oid, moved: true}
+
+	// HEAD must still name the approved branch: the commit counts as made on the
+	// branch the card showed. A detached HEAD (exit status 1) is a difference too.
+	now, err := r.commitGit(bctx, root, "symbolic-ref", "-q", "HEAD")
+	if err != nil {
+		var exit *exec.ExitError
+		if bctx.Err() != nil || !errors.As(err, &exit) || exit.ExitCode() != 1 {
+			return commitCheck{}, err
+		}
+		now = "" // detached: it names no branch
+	}
+	if strings.TrimSpace(now) != ref {
+		check.problems = append(check.problems, "HEAD no longer names the branch the card showed")
+	}
 
 	obj, err := r.commitGit(bctx, root, "cat-file", "commit", oid)
 	if err != nil {
@@ -1342,7 +1380,7 @@ func (t *GitCommit) look(ctx context.Context, root string) (*commitLook, error) 
 	if err != nil {
 		return nil, err
 	}
-	return &commitLook{head0: head0, branch: branch, offer: offer}, nil
+	return &commitLook{head0: head0, ref: strings.TrimSpace(ref), branch: branch, offer: offer}, nil
 }
 
 // bytesOfPaths is the length of the paths as arguments, one separator each.
