@@ -430,7 +430,8 @@ exit: the quit goes on as a quit.
 
 While the session is read-only, Kirsch refuses every tool the model calls except
 `read_file`, `list_files`, `search_code`, `git_status` and `git_diff`. The list names
-what may run, so a tool added in a later release is refused until it is listed. A
+what may run, so a tool added in a later release is refused until it is listed.
+`git_commit` is not on the list, so a commit is refused like any other unlisted tool. A
 refused call comes back to the model as a policy-denied result that names the hook, its
 event and the reason.
 
