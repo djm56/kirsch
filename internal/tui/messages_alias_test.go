@@ -58,6 +58,18 @@ func TestMovedMessagesAreAliases(t *testing.T) {
 	}
 }
 
+// TestApprovalKindCommitAlias (m8-d9 test 32): the tui constant is the event
+// constant, and both are the string the app's kindString writes and the card's
+// switch reads. Control: the loop kind is a different string.
+func TestApprovalKindCommitAlias(t *testing.T) {
+	if ApprovalKindCommit != event.ApprovalKindCommit || event.ApprovalKindCommit != "commit" {
+		t.Errorf("tui.ApprovalKindCommit = %q, event.ApprovalKindCommit = %q, want both %q", ApprovalKindCommit, event.ApprovalKindCommit, "commit")
+	}
+	if ApprovalKindCommit == ApprovalKindLoop {
+		t.Errorf("the commit and loop kinds are both %q", ApprovalKindCommit)
+	}
+}
+
 // TestStayingMessagesAreNotAliases pins the other half: a message that holds a
 // tui-only type stays a tui type and prints under its tui name, which the
 // resume pin in testdata/capture-inputs.json relies on.

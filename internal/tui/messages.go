@@ -76,6 +76,10 @@ type NudgeMsg = event.Nudge
 // repeated tool call may run again. It is never offered a session grant.
 const ApprovalKindLoop = event.ApprovalKindLoop
 
+// ApprovalKindCommit is the Kind of an ApprovalRequestedMsg that asks whether the
+// git_commit tool may make one commit. It is never offered a session grant.
+const ApprovalKindCommit = event.ApprovalKindCommit
+
 // ApprovalRequestedMsg asks the user for approval on an action, as an approval
 // card. The ID correlates it with the Resolve call that answers it. The modal shows
 // the first file of a patch only.

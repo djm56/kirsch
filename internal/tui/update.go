@@ -828,6 +828,8 @@ func (m Model) receiveApprovalRequest(msg ApprovalRequestedMsg) (tea.Model, tea.
 		kind = ApprovalCommand
 	case ApprovalKindLoop:
 		kind = ApprovalLoop
+	case ApprovalKindCommit:
+		kind = ApprovalCommit // no grant scope: grantScope below is set for commands only
 	}
 
 	// GrantScope holds the argv prefix for display; it's non-empty iff [a] is offered.
@@ -1637,8 +1639,10 @@ func (m Model) openDetail(lay Layout) Model {
 				Kind: ModalDiff, Title: it.Approval.DiffFilename, Source: it.ID,
 				Lines: it.Approval.Diff, Added: it.Approval.Added, Removed: it.Approval.Removed,
 			})
-		case ApprovalCommand:
-			// Command approvals show a content modal with detail lines
+		case ApprovalCommand, ApprovalCommit:
+			// Command and commit approvals show a content modal with detail lines (a
+			// commit's are the message, the files and what is left out, which is where
+			// a long message or file list scrolls)
 			m.openModal(ModalState{
 				Kind: ModalContent, Title: "approval detail",
 				Source: it.ID, Lines: it.Approval.Detail,

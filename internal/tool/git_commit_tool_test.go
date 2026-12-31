@@ -1066,7 +1066,8 @@ func TestGitCommitTrailers(t *testing.T) {
 
 // TestGitCommitApprovalDenied (design test 11): the approver says no, says cancelled
 // (the context is cancelled and the answer is a deny) and says "ask the user" (a
-// decision that is not a plain allow). Each is policy_denied with `commit rejected`;
+// decision that is not a plain allow) and says "session" (a grant, which a commit never
+// has). Each is policy_denied with `commit rejected`;
 // HEAD, the index bytes and the work tree are unchanged and no intent-to-add entry
 // remains for the new file. Only DecisionAllow commits. Control: allow commits.
 func TestGitCommitApprovalDenied(t *testing.T) {
@@ -1078,6 +1079,9 @@ func TestGitCommitApprovalDenied(t *testing.T) {
 		{"deny", policy.DecisionDeny, false},
 		{"cancelled during approval", policy.DecisionDeny, true},
 		{"ask user is not an allow", policy.DecisionAskUser, false},
+		// A commit is never granted for a session, so a session verdict reaching the tool
+		// would mean something upstream broke that rule: it is refused, not committed.
+		{"a session grant is not an allow", policy.DecisionSession, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			fx := newCfx(t)
@@ -1279,17 +1283,23 @@ func TestGitCommitStateChangesDuringApproval(t *testing.T) {
 		switchTo     func(t *testing.T, fx *cfx, head0 string)
 		// onApproved is whether the commit is on the approved branch afterwards.
 		onApproved bool
+		// newFile makes the patch create b.txt instead of modifying a.txt. Only a new file
+		// has an intent-to-add entry, so only then does the tool's rollback run a reset
+		// after the commit (review 5a-3p, W2).
+		newFile bool
+		// entryGone is whether the index must no longer list the new file afterwards.
+		entryGone bool
 	}{
 		{
 			"before the commit, to a new branch at the same commit", "before-commit", "HEAD now names late and not the approved branch ", "late",
-			func(t *testing.T, fx *cfx, head0 string) { gitIn(t, fx.root, "switch", "-q", "-c", "late") }, false,
+			func(t *testing.T, fx *cfx, head0 string) { gitIn(t, fx.root, "switch", "-q", "-c", "late") }, false, false, false,
 		},
 		{
 			"after the commit, to a branch at the old head (case 1)", "after-commit", "HEAD now names old and not the approved branch ", "old",
 			func(t *testing.T, fx *cfx, head0 string) {
 				gitIn(t, fx.root, "branch", "old", head0)
 				gitIn(t, fx.root, "switch", "-q", "old")
-			}, true,
+			}, true, false, false,
 		},
 		{
 			"after the commit, to a branch at another commit (case 2)", "after-commit", "HEAD now names elsewhere and not the approved branch ", "elsewhere",
@@ -1297,21 +1307,50 @@ func TestGitCommitStateChangesDuringApproval(t *testing.T) {
 				gitIn(t, fx.root, "branch", "elsewhere", head0)
 				gitIn(t, fx.root, "switch", "-q", "elsewhere")
 				gitIn(t, fx.root, "commit", "-q", "--allow-empty", "-m", "elsewhere")
-			}, true,
+			}, true, false, false,
 		},
 		{
 			"after the commit, to a new branch at the new commit (case 3)", "after-commit", "HEAD now names late and not the approved branch ", "late",
-			func(t *testing.T, fx *cfx, head0 string) { gitIn(t, fx.root, "switch", "-q", "-c", "late") }, true,
+			func(t *testing.T, fx *cfx, head0 string) { gitIn(t, fx.root, "switch", "-q", "-c", "late") }, true, false, false,
 		},
 		{
 			"after the commit, to a detached HEAD", "after-commit", "HEAD is now detached and not the approved branch ", "",
-			func(t *testing.T, fx *cfx, head0 string) { gitIn(t, fx.root, "switch", "-q", "--detach") }, true,
+			func(t *testing.T, fx *cfx, head0 string) { gitIn(t, fx.root, "switch", "-q", "--detach") }, true, false, false,
+		},
+		// A new file carries an intent-to-add entry, so the rollback after the branch
+		// change really runs `git reset -q -- b.txt` (review 5a-3p, W2).
+		{
+			"a new file, before the commit, to a new branch at the same commit", "before-commit", "HEAD now names late and not the approved branch ", "late",
+			func(t *testing.T, fx *cfx, head0 string) { gitIn(t, fx.root, "switch", "-q", "-c", "late") }, false, true, false,
+		},
+		{
+			"a new file, after the commit, to a branch at the old head (git switch)", "after-commit", "HEAD now names old and not the approved branch ", "old",
+			func(t *testing.T, fx *cfx, head0 string) {
+				gitIn(t, fx.root, "branch", "old", head0)
+				gitIn(t, fx.root, "switch", "-q", "old")
+			}, true, true, false,
+		},
+		{
+			// Only the ref changes: the index still lists b.txt as committed, while the new
+			// HEAD (the old head) has no such file, so the rollback reset is the one call that
+			// changes the index here.
+			"a new file, after the commit, the ref alone to a branch without it", "after-commit", "HEAD now names old and not the approved branch ", "old",
+			func(t *testing.T, fx *cfx, head0 string) {
+				gitIn(t, fx.root, "branch", "old", head0)
+				gitIn(t, fx.root, "symbolic-ref", "HEAD", "refs/heads/old")
+			}, true, true, true,
 		},
 	}
 	for _, c := range lateCases {
 		t.Run("the branch changes late: "+c.name, func(t *testing.T) {
 			fx := newCfx(t)
-			fx.apply(diffModify("a.txt", "one", "two"))
+			file := "a.txt"
+			if c.newFile {
+				file = "b.txt"
+				fx.apply(diffCreate(file, "bee"))
+			} else {
+				fx.apply(diffModify(file, "one", "two"))
+			}
 			approved := fx.branch()
 			head0 := fx.head()
 			fx.seam.step = func(name string) error {
@@ -1330,8 +1369,8 @@ func TestGitCommitStateChangesDuringApproval(t *testing.T) {
 					t.Errorf("the message says %q, which the call cannot know: %q", bad, res.Error.Message)
 				}
 			}
-			if !hasEntry(fx.set, "a.txt") {
-				t.Errorf("the set dropped a.txt although the call cannot say where the commit is")
+			if !hasEntry(fx.set, file) {
+				t.Errorf("the set dropped %s although the call cannot say where the commit is", file)
 			}
 			// Where the commit really is: on the approved branch when the switch came after
 			// it, and nowhere on it when the switch came before.
@@ -1351,15 +1390,147 @@ func TestGitCommitStateChangesDuringApproval(t *testing.T) {
 					t.Errorf("HEAD names %s, want %s", got, c.target)
 				}
 			}
-			// The tool wrote nothing after the commit: only the post-check's reads.
-			subs := fx.log.subs()
-			for i := len(subs) - 1; i >= 0 && subs[i] != "commit"; i-- {
-				if subs[i] != "rev-parse" && subs[i] != "symbolic-ref" {
-					t.Errorf("a %s call followed the commit", subs[i])
+			// The tool wrote nothing after the commit but the rollback of the intent-to-add
+			// entries it made: the post-check's reads, and for a new file exactly one
+			// `reset -q -- <the new file>` (a modified file has no such entry, so none).
+			calls := fx.log.all()
+			last := -1
+			for i, call := range calls {
+				if subOf(call.Args) == "commit" {
+					last = i
+				}
+			}
+			if last < 0 {
+				t.Fatal("no commit call was recorded")
+			}
+			resets := 0
+			for _, call := range calls[last+1:] {
+				switch sub := subOf(call.Args); sub {
+				case "rev-parse", "symbolic-ref":
+				case "reset":
+					resets++
+					if !has(call.Args, "-q") || !has(call.Args, "--") || !has(call.Args, file) {
+						t.Errorf("the rollback reset is %s, want reset -q -- %s", describeCall(&call), file)
+					}
+				default:
+					t.Errorf("a %s call followed the commit", sub)
+				}
+			}
+			wantResets := 0
+			if c.newFile {
+				wantResets = 1
+			}
+			if resets != wantResets {
+				t.Errorf("%d reset calls followed the commit, want %d", resets, wantResets)
+			}
+			// After a switch of the ref alone the index still lists the new file as committed
+			// while the new HEAD has none, so the rollback reset is what removes its entry.
+			if c.entryGone {
+				if got := gitRead(t, fx.root, "ls-files", "--", file); got != "" {
+					t.Errorf("the index still lists %s after the rollback: %q", file, got)
 				}
 			}
 		})
 	}
+
+	// When git itself failed and the branch changed too, the result keeps git's own error
+	// (it may show that nothing was committed) and a cancelled turn still reads as a
+	// cancel, and neither says that a commit landed (review 5a-3p, W1). The commit is made
+	// to fail through the argv seam, and the branch is switched before it.
+	failCommit := func(sub string, args []string) []string {
+		if sub == "commit" {
+			return append(commitFlags(), "commit", "--no-such-option-for-test")
+		}
+		return args
+	}
+	t.Run("git failed and the branch changed: git's error is in the message", func(t *testing.T) {
+		fx := newCfx(t)
+		fx.apply(diffCreate("b.txt", "bee"))
+		approved, head0 := fx.branch(), fx.head()
+		fx.seam.argv = failCommit
+		fx.seam.step = func(name string) error {
+			if name == "before-commit" {
+				gitIn(t, fx.root, "switch", "-q", "-c", "late")
+			}
+			return nil
+		}
+		res := fx.commit("m")
+		if res.OK || res.Error == nil || res.Error.Kind != KindInternal {
+			t.Fatalf("result = %+v, want an internal_error", res.Error)
+		}
+		msg := res.Error.Message
+		for _, want := range []string{
+			"git commit failed (", "no-such-option-for-test",
+			"HEAD now names late and not the approved branch " + approved + "; if it made a commit, this tool cannot confirm where it landed",
+		} {
+			if !strings.Contains(msg, want) {
+				t.Errorf("the message %q does not hold %q", msg, want)
+			}
+		}
+		if strings.Contains(msg, "git commit ran, but") {
+			t.Errorf("the message says git commit ran, but git failed: %q", msg)
+		}
+		if got := strings.TrimSpace(gitRead(t, fx.root, "rev-parse", "refs/heads/"+approved)); got != head0 || fx.head() != head0 {
+			t.Errorf("a branch moved although git failed")
+		}
+		if !hasEntry(fx.set, "b.txt") {
+			t.Errorf("the set dropped b.txt although nothing was committed")
+		}
+		if got := gitRead(t, fx.root, "ls-files", "--", "b.txt"); got != "" {
+			t.Errorf("the intent-to-add entry is still in the index: %q", got)
+		}
+	})
+
+	t.Run("a cancelled turn and a branch change read as a cancel", func(t *testing.T) {
+		fx := newCfx(t)
+		fx.apply(diffCreate("b.txt", "bee"))
+		approved, head0 := fx.branch(), fx.head()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		fx.seam.argv = failCommit
+		fx.seam.step = func(name string) error {
+			if name == "before-commit" {
+				gitIn(t, fx.root, "switch", "-q", "-c", "late")
+				cancel()
+			}
+			return nil
+		}
+		res := fx.commitCtx(ctx, "m")
+		if res.OK || res.Error == nil || res.Error.Kind != KindCancelled {
+			t.Fatalf("result = %+v, want cancelled", res.Error)
+		}
+		want := "cancelled during git commit, and HEAD now names late and not the approved branch " + approved + ", so this tool cannot say whether a commit was made or where"
+		if !strings.Contains(res.Error.Message, want) {
+			t.Errorf("the message %q does not hold %q", res.Error.Message, want)
+		}
+		if got := strings.TrimSpace(gitRead(t, fx.root, "rev-parse", "refs/heads/"+approved)); got != head0 {
+			t.Errorf("the approved branch moved")
+		}
+		if !hasEntry(fx.set, "b.txt") {
+			t.Errorf("the set dropped b.txt although nothing was committed")
+		}
+		reset := (*commitCall)(nil)
+		for _, c := range fx.log.all() {
+			if subOf(c.Args) == "reset" {
+				c := c
+				reset = &c
+			}
+		}
+		if reset == nil || reset.CtxErr != nil {
+			t.Errorf("the rollback reset = %s, want one that ran although the turn's context is done", describeCall(reset))
+		}
+	})
+
+	t.Run("control: git failed and the branch did not change", func(t *testing.T) {
+		fx := newCfx(t)
+		fx.apply(diffCreate("b.txt", "bee"))
+		fx.seam.argv = failCommit
+		res := fx.commit("m")
+		if res.OK || res.Error == nil || res.Error.Kind != KindInternal ||
+			!strings.Contains(res.Error.Message, "git commit failed:") || strings.Contains(res.Error.Message, "HEAD now names") {
+			t.Fatalf("result = %+v, want git's own failure with no word about the branch", res.Error)
+		}
+	})
 
 	t.Run("control: the branch is not switched after the commit", func(t *testing.T) {
 		fx := newCfx(t)

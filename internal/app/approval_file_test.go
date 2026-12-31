@@ -321,11 +321,12 @@ func TestLoopUnderAFileIsRecordedAsPolicyFile(t *testing.T) {
 	}
 }
 
-// TestEveryOperationHasAnAnswer (10.2): every Operation value from 0 to 255 other
-// than command and patch is denied by the file, with the policy-file source,
-// including OperationUnspecified, whose kind string reads "patch", and
-// OperationCommit, which the approval file cannot approve until m8-d9 step 4b
-// adds its answer.
+// TestEveryOperationHasAnAnswer (10.2; m8-d9 test 30, the first half): every
+// Operation value from 0 to 255 other than command, patch and commit is denied by
+// the file, with the policy-file source, including OperationUnspecified, whose kind
+// string reads "patch". OperationCommit has its own answer (the commit branch of
+// fileAnswer, tested by TestFileAnswerCommit), so it is skipped here and its own
+// rows are the control that the loop skips only what is answered.
 func TestEveryOperationHasAnAnswer(t *testing.T) {
 	e := newFileEnv(t, nil)
 	setAllowFile(t, e.App, allowAll)
@@ -334,7 +335,7 @@ func TestEveryOperationHasAnAnswer(t *testing.T) {
 	}
 	for op := 0; op < 256; op++ {
 		o := policy.Operation(op)
-		if o == policy.OperationCommand || o == policy.OperationPatch {
+		if o == policy.OperationCommand || o == policy.OperationPatch || o == policy.OperationCommit {
 			continue
 		}
 		ans := e.fileAnswer(context.Background(), &approval{

@@ -539,7 +539,7 @@ const (
 	// commitGitLineRunes is the longest line of git's own text the model sees.
 	commitGitLineRunes = 200
 	// commitCleanupTimeout is the budget of the rollback, and the one shared budget of
-	// the three reads of the post-check. Both run on a context a cancelled turn does
+	// the four reads of the post-check. Both run on a context a cancelled turn does
 	// not stop, so a hung git still ends (design 3.6).
 	commitCleanupTimeout = 10 * time.Second
 )
@@ -961,15 +961,30 @@ func (t *GitCommit) commit(ctx context.Context, root string, look *commitLook, f
 		// HEAD names another branch (or none), so what it points at says nothing about the
 		// approved branch. The call cannot say whether it made a commit or where, so it
 		// states only what it read. The commit is counted as not made: the set keeps its
-		// entries.
+		// entries. When git itself failed (commitErr), the result keeps that: a cancelled
+		// turn reads as a cancel, and git's own error line is in the message, because it
+		// may show that no commit was made at all (review 5a-3p, W1).
 		now, was := branchNames(check.branchNow, look.ref)
 		named := "HEAD is now detached"
 		if check.branchNow != "" {
 			named = "HEAD now names " + now
 		}
-		return t.abort(ctx, root, added, Fail(KindInternal,
-			"git commit ran, but %s and not the approved branch %s, so this tool cannot confirm where its commit landed; look with git log and git reflog on both branches; the tool did not change them",
-			named, was))
+		var res Result
+		switch {
+		case commitErr != nil && ctx.Err() != nil:
+			res = Fail(KindCancelled,
+				"cancelled during git commit, and %s and not the approved branch %s, so this tool cannot say whether a commit was made or where; look with git log and git reflog on both branches; the tool did not change them",
+				named, was)
+		case commitErr != nil:
+			res = Fail(KindInternal,
+				"git commit failed (%s), and %s and not the approved branch %s; if it made a commit, this tool cannot confirm where it landed; look with git log and git reflog on both branches; the tool did not change them",
+				cleanGitText(commitErr, root), named, was)
+		default:
+			res = Fail(KindInternal,
+				"git commit ran, but %s and not the approved branch %s, so this tool cannot confirm where its commit landed; look with git log and git reflog on both branches; the tool did not change them",
+				named, was)
+		}
+		return t.abort(ctx, root, added, res)
 	case check.made:
 		// Made by this call, even if git returned an error: a cancel can land after the
 		// commit completed (design 3.6).

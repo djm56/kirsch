@@ -191,7 +191,12 @@ func TestParseFileRefuses(t *testing.T) {
 
 		// Keys.
 		{"unknown top key allow", []byte(`allow = ["ls"]`), "unknown key at the top level"},
-		{"unknown top key commit", []byte(`commit = "allow"`), "unknown key at the top level"},
+		// m8-d9 step 4b: commit is a known key now. Alone it is refused as approving
+		// nothing, with a bad value as a bad value, and the misspelling comit (the
+		// control that the key check still works) is unknown.
+		{"commit alone approves nothing", []byte(`commit = "allow"`), "approves nothing"},
+		{"commit with a bad value", []byte("commit = \"deny\"\n[commands]\nallow = [\"ls\"]\n"), "commit: must be the string"},
+		{"unknown top key comit", []byte(`comit = "allow"`), "unknown key at the top level"},
 		{"unknown top key version", []byte(`version = 1`), "unknown key at the top level"},
 		{"unknown key under patches", []byte("[patches]\n" + okPatches + "foo = 1\n"), "unknown key in [patches]"},
 		{"unknown key under commands", []byte("[commands]\nallow = [\"ls\"]\nbar = 1\n"), "unknown key in [commands]"},
@@ -1963,6 +1968,136 @@ func FuzzParseFile(f *testing.F) {
 		d := file.Decider(fakeFS{}.env())
 		_ = d.decideCommand(".", []string{"ls", "secrets"})
 		_ = d.decidePatch(edit(PatchModify, "a.go", 1))
+		_ = d.decideCommit([]string{"a.go", "secrets/k"}, "kirsch/t1", true)
+	})
+}
+
+// commitFile is a file with a command allowed and the commit key, the shape every
+// commit decision below starts from. extra is more top-level text (paths_deny),
+// which has to come before any table.
+func commitFile(extra string) string {
+	return "commit = \"allow\"\n" + extra + "[commands]\nallow = [\"ls\"]\n"
+}
+
+// TestFileCommitKey (m8-d9 test 29, the parser half): commit = "allow" parses and the
+// summary reports it; every other value, in any case or type, refuses the file with a
+// fixed message that does not repeat the value; a file whose only key is commit is
+// refused as approving nothing; a duplicate key is a syntax error; the unknown-key
+// message names commit. Control: a file with no commit key still parses and
+// summarises Commit false.
+func TestFileCommitKey(t *testing.T) {
+	f := mustParse(t, commitFile(""))
+	if !f.Summary().Commit {
+		t.Errorf("Summary().Commit = false for commit = \"allow\"")
+	}
+	if mustParse(t, "[commands]\nallow = [\"ls\"]\n").Summary().Commit {
+		t.Errorf("control: Summary().Commit = true for a file with no commit key")
+	}
+	if (*File)(nil).Summary().Commit {
+		t.Errorf("a nil file summarises as Commit true")
+	}
+
+	const tail = "[commands]\nallow = [\"ls\"]\n"
+	for _, c := range []struct{ name, data, secret string }{
+		{"uppercase", "commit = \"ALLOW\"\n" + tail, "ALLOW"},
+		{"deny", "commit = \"deny\"\n" + tail, "deny"},
+		{"ask", "commit = \"ask-for-it-x7\"\n" + tail, "ask-for-it-x7"},
+		{"empty", "commit = \"\"\n" + tail, ""},
+		{"a boolean", "commit = true\n" + tail, ""},
+		{"an integer", "commit = 1\n" + tail, ""},
+		{"a table", "commit = { allow = true }\n" + tail, ""},
+		{"an array", "commit = [\"allow\"]\n" + tail, ""},
+		{"a padded string", "commit = \" allow\"\n" + tail, " allow"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			got, err := ParseFile([]byte(c.data))
+			if err == nil || got != nil {
+				t.Fatalf("ParseFile accepted it: %+v", got)
+			}
+			if !strings.Contains(err.Error(), "commit: must be the string") {
+				t.Errorf("error %q lacks the commit refusal", err)
+			}
+			if c.secret != "" && strings.Contains(err.Error(), c.secret) {
+				t.Errorf("error %q repeats the value %q", err, c.secret)
+			}
+		})
+	}
+
+	// Only commit: the file approves nothing, so it is refused with the old message.
+	if _, err := ParseFile([]byte("commit = \"allow\"\n")); err == nil || !strings.Contains(err.Error(), "approves nothing") {
+		t.Errorf("commit alone: error %v, want the approves-nothing refusal", err)
+	}
+	// A duplicate key is a TOML error, not a second chance.
+	if _, err := ParseFile([]byte("commit = \"allow\"\ncommit = \"allow\"\n" + tail)); err == nil || !strings.Contains(err.Error(), "not valid TOML at line 2") {
+		t.Errorf("a duplicate commit key: error %v", err)
+	}
+	// The unknown-key message names commit and still refuses a misspelling.
+	_, err := ParseFile([]byte("comit = \"allow\"\n" + tail))
+	if err == nil || !strings.Contains(err.Error(), "unknown key at the top level") || !strings.Contains(err.Error(), "commit") {
+		t.Errorf("a misspelt key: error %v, want the unknown-key message naming commit", err)
+	}
+}
+
+// TestFileDeciderCommit (m8-d9 test 29, the decider half): without the key a commit
+// is denied with the fixed reason; with the key, a Kirsch worktree and a kirsch/ branch
+// it is approved; the key with kirschWorktree false denies with the worktree reason,
+// including for a branch named kirsch/t1; each of the five protected names denies in
+// lower, upper and mixed case even with the worktree flag set; a file under
+// paths_deny denies. Control: the same call with everything in place approves.
+func TestFileDeciderCommit(t *testing.T) {
+	files := []string{"internal/a.go", "doc/b.md"}
+	ok := newDecider(t, commitFile(""), fakeFS{}.env())
+
+	// The control every denial below is a change of.
+	if got := ok.Commit(files, "kirsch/t1", true); !got.Allow || got.Reason != `allowed by commit = "allow"` {
+		t.Fatalf("control: Commit = %+v, want an approval", got)
+	}
+
+	want := func(t *testing.T, got FileAnswer, allow bool, reason string) {
+		t.Helper()
+		if got.Allow != allow || (reason != "" && !strings.Contains(got.Reason, reason)) || got.Reason == "" {
+			t.Errorf("answer = %+v, want Allow %v with reason holding %q", got, allow, reason)
+		}
+	}
+
+	t.Run("no key denies", func(t *testing.T) {
+		d := newDecider(t, "[commands]\nallow = [\"ls\"]\n", fakeFS{}.env())
+		want(t, d.Commit(files, "kirsch/t1", true), false, `the file has no commit = "allow"`)
+	})
+	t.Run("a nil and a zero decider deny", func(t *testing.T) {
+		want(t, (*FileDecider)(nil).Commit(files, "kirsch/t1", true), false, `the file has no commit = "allow"`)
+		want(t, (&FileDecider{}).Commit(files, "kirsch/t1", true), false, `the file has no commit = "allow"`)
+		want(t, (*File)(nil).Decider(FileEnv{}).Commit(files, "kirsch/t1", true), false, `the file has no commit = "allow"`)
+	})
+	t.Run("not a Kirsch worktree denies, whatever the branch is called", func(t *testing.T) {
+		for _, branch := range []string{"kirsch/t1", "feature/x", "kirsch/main"} {
+			want(t, ok.Commit(files, branch, false), false, "applies only to a run that created its own --worktree")
+		}
+	})
+	t.Run("an empty branch denies", func(t *testing.T) {
+		want(t, ok.Commit(files, "", true), false, "applies only to a run that created its own --worktree")
+	})
+	t.Run("a protected name denies in any case", func(t *testing.T) {
+		for _, name := range []string{"main", "master", "staging", "development", "develop"} {
+			for _, branch := range []string{name, strings.ToUpper(name), strings.ToUpper(name[:1]) + name[1:]} {
+				want(t, ok.Commit(files, branch, true), false, "the branch is a protected name")
+			}
+		}
+		// Control: a name that only starts with a protected one is not protected.
+		want(t, ok.Commit(files, "kirsch/main", true), true, "")
+		want(t, ok.Commit(files, "maintenance", true), true, "")
+	})
+	t.Run("no files denies", func(t *testing.T) {
+		want(t, ok.Commit(nil, "kirsch/t1", true), false, "the commit lists no files")
+	})
+	t.Run("a file under paths_deny denies", func(t *testing.T) {
+		d := newDecider(t, commitFile("paths_deny = [\"secrets/**\", \"**/*.pem\"]\n"), fakeFS{}.env())
+		want(t, d.Commit([]string{"internal/a.go", "secrets/key.txt"}, "kirsch/t1", true), false, "denied by the approval file: \"secrets/key.txt\" matches paths_deny")
+		want(t, d.Commit([]string{"tls/x.pem"}, "kirsch/t1", true), false, "matches paths_deny")
+		want(t, d.Commit([]string{"/abs/x.go"}, "kirsch/t1", true), false, "cannot be placed")
+		want(t, d.Commit([]string{"../x.go"}, "kirsch/t1", true), false, "cannot be placed")
+		// Control: the same decider approves files outside the globs.
+		want(t, d.Commit([]string{"internal/a.go"}, "kirsch/t1", true), true, "")
 	})
 }
 

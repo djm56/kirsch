@@ -38,6 +38,7 @@ import (
 	"github.com/djm56/kirsch/internal/provider"
 	"github.com/djm56/kirsch/internal/session"
 	"github.com/djm56/kirsch/internal/telemetry"
+	"github.com/djm56/kirsch/internal/textsafe"
 	"github.com/djm56/kirsch/internal/tool"
 	"github.com/djm56/kirsch/internal/tui"
 	"github.com/djm56/kirsch/internal/workspace"
@@ -77,31 +78,83 @@ type compactionParams struct {
 // exists only to be derived is not stored, so the invalid combination has
 // nowhere to live.
 type ApprovalRequest struct {
-	ID          int64              // Approval ID; non-zero when mapped from a tool invocation, zero to let App allocate
-	Description string             // Human-readable text for the approval card
-	Operation   policy.Operation   // The operation type; drives both policy enforcement and the TUI's rendering kind
-	Argv        []string           // Command argv for session grant; nil if not applicable
-	Changes     []patch.FileChange // File changes for patch operations; nil for commands
-	Cwd         string             // Cleaned working folder of a command, relative to the workspace root; empty for a patch
+	ID          int64                // Approval ID; non-zero when mapped from a tool invocation, zero to let App allocate
+	Description string               // Human-readable text for the approval card
+	Operation   policy.Operation     // The operation type; drives both policy enforcement and the TUI's rendering kind
+	Argv        []string             // Command argv for session grant; nil if not applicable
+	Changes     []patch.FileChange   // File changes for patch operations; nil for commands
+	Cwd         string               // Cleaned working folder of a command, relative to the workspace root; empty for a patch
+	Commit      *tool.CommitProposal // The commit git_commit asks to make; nil for a command and a patch
 }
 
-// kindString derives the "command"/"patch" string that
+// kindString derives the "command"/"patch"/"commit" string that
 // tui.ApprovalRequestedMsg.Kind expects, from the policy Operation that
 // governs the same request. It exists so that string is computed, never
-// supplied — see the ApprovalRequest doc comment. Anything other than
-// OperationCommand renders as "patch", the more restrictive kind, matching
-// Policy.CanApproveForSession, which also refuses everything but
-// OperationCommand.
+// supplied — see the ApprovalRequest doc comment. OperationCommit renders as
+// "commit"; anything other than OperationCommand and OperationCommit renders as
+// "patch", the more restrictive kind, matching Policy.CanApproveForSession, which
+// also refuses everything but OperationCommand.
 //
 // The string is for display and is not a key: it is "patch" for
 // policy.OperationUnspecified too, so a request that is neither a command nor a
 // patch reads as one. The approval policy file therefore decides on the typed
 // operation (fileAnswer), never on this string.
 func kindString(op policy.Operation) string {
-	if op == policy.OperationCommand {
+	switch op {
+	case policy.OperationCommand:
 		return "command"
+	case policy.OperationCommit:
+		return event.ApprovalKindCommit
+	case policy.OperationPatch, policy.OperationUnspecified:
+		return "patch"
 	}
 	return "patch"
+}
+
+// formatCommitDisplay computes the card title, the Subject and the Detail lines
+// of a commit approval (design m8-d9, 5.2). The title is "Commit N files to
+// <branch>" and the Subject the same without the verb, which the resolved line
+// shows after the tool name. The detail is, in order: the message with its
+// trailers, each line indented; the files with their statuses; the files left out
+// with the reason, when there are any; and the proposal's fixed notes ("git hooks:
+// not run", "signing: not configured"). Every piece of text goes through
+// textsafe.SanitizeSingleLine, so an escape sequence or a newline in the model's
+// message, a path or a branch name cannot reach a frontend. A nil proposal gives
+// a card that says so.
+func formatCommitDisplay(c *tool.CommitProposal) (title, subject string, detail []string) {
+	if c == nil {
+		return "Commit 0 files", "0 files", nil
+	}
+	noun := "files"
+	if len(c.Files) == 1 {
+		noun = "file"
+	}
+	subject = fmt.Sprintf("%d %s to %s", len(c.Files), noun, textsafe.SanitizeSingleLine(c.Branch))
+	title = "Commit " + subject
+
+	detail = append(detail, "message:")
+	// The message ends with a newline (the trailers' last line), which is not a line of its own.
+	for _, line := range strings.Split(strings.TrimSuffix(c.Message, "\n"), "\n") {
+		if clean := textsafe.SanitizeSingleLine(line); clean != "" {
+			detail = append(detail, "  "+clean)
+		} else {
+			detail = append(detail, "")
+		}
+	}
+	detail = append(detail, "files:")
+	for _, f := range c.Files {
+		detail = append(detail, "  "+textsafe.SanitizeSingleLine(f.Status)+" "+textsafe.SanitizeSingleLine(f.Path))
+	}
+	if len(c.LeftOut) > 0 {
+		detail = append(detail, "not committed:")
+		for _, l := range c.LeftOut {
+			detail = append(detail, "  "+textsafe.SanitizeSingleLine(l.Path)+": "+textsafe.SanitizeSingleLine(l.Reason))
+		}
+	}
+	for _, n := range c.Notes {
+		detail = append(detail, textsafe.SanitizeSingleLine(n))
+	}
+	return title, subject, detail
 }
 
 // formatPatchDisplay computes the Subject and Detail lines for a patch approval.
@@ -633,9 +686,10 @@ type approval struct {
 	// What the approval policy file decides from (fileAnswer). Request fills
 	// them; ApproveLoop sets loop and leaves the rest empty, so a request that
 	// carries no data is denied, not approved.
-	cwd     string             // working folder of a command, cleaned, relative to the root
-	changes []patch.FileChange // every file change of a patch
-	loop    bool               // a repeated-call request (ApproveLoop)
+	cwd     string               // working folder of a command, cleaned, relative to the root
+	changes []patch.FileChange   // every file change of a patch
+	loop    bool                 // a repeated-call request (ApproveLoop)
+	commit  *tool.CommitProposal // the commit git_commit asks to make
 }
 
 // App owns the root context and the wiring between the TUI and the tools.
@@ -4551,6 +4605,7 @@ func (a *App) Request(ctx context.Context, req ApprovalRequest) (ApprovalOutcome
 		operation: req.Operation,
 		cwd:       req.Cwd,
 		changes:   req.Changes,
+		commit:    req.Commit,
 	}
 
 	// Calculate whether session approval is possible by consulting policy.
@@ -4561,6 +4616,7 @@ func (a *App) Request(ctx context.Context, req ApprovalRequest) (ApprovalOutcome
 
 	// Compute display strings for the card
 	var subject, grantScope string
+	description := req.Description
 	var detail []string
 	var diffFilename string
 	var diffLines []string
@@ -4574,14 +4630,16 @@ func (a *App) Request(ctx context.Context, req ApprovalRequest) (ApprovalOutcome
 		subject, grantScope = formatCommandDisplay(req.Argv)
 		detail = formatCommandDetail(req.Description, req.Argv)
 	case policy.OperationCommit:
-		// The commit card is built in m8-d9 step 4b; no registered tool asks for one yet.
+		// The card's title is the commit's own ("Commit N files to <branch>"); no grant
+		// scope and no diff, and canApproveForSession is false (policy refuses it).
+		description, subject, detail = formatCommitDisplay(req.Commit)
 	case policy.OperationUnspecified:
 		// Unspecified operation should not occur in practice.
 	}
 
 	return a.askApproval(ctx, app, tui.ApprovalRequestedMsg{
 		ToolID:               tool.ToolIDFrom(ctx),
-		Description:          req.Description,
+		Description:          description,
 		Kind:                 kindString(req.Operation),
 		CanApproveForSession: canApproveForSession,
 		Subject:              subject,
@@ -4779,6 +4837,7 @@ func (a *App) RequestToolApproval(ctx context.Context, req tool.ApprovalRequest)
 		Argv:        req.Argv,
 		Changes:     req.Changes,
 		Cwd:         req.Cwd,
+		Commit:      req.Commit,
 	}
 
 	// Get the approval outcome and any grant error (blocks until user responds or
