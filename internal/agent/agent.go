@@ -50,11 +50,12 @@ const (
 const StopMaxTokens = "max_tokens"
 
 // The exported texts below are the starts of the results this package makes
-// itself for a tool call, as opposed to results a tool made. The session export
-// (internal/session, export_texts.go) reads a patch's or a command's fate from the
-// start of such a result, so the starts are exported constants that the export
-// and the agent share; the rest of each text stays private. A test in this
-// package pins that every agent-made result begins with them.
+// itself for a tool call, as opposed to results a tool made. The session export's
+// document step reads a patch's or a command's fate from the start of such a
+// result (internal/session/export_texts.go holds only the tools' texts, not
+// these), so the starts are exported constants that the export and the agent
+// share; the rest of each text stays private. A test in this package pins that
+// every agent-made result begins with them.
 const (
 	// NotRunPrefix begins the content of every result for a call that was not run
 	// (cut-off reply, repeated call stopped by the user, earlier call failed).

@@ -3,12 +3,20 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
+	"github.com/djm56/kirsch/internal/app"
 	"github.com/djm56/kirsch/internal/config"
 	"github.com/djm56/kirsch/internal/policy"
 	"github.com/djm56/kirsch/internal/session"
@@ -65,16 +73,11 @@ func (p exportTextsCommandPolicy) ForCommandIn(string, []string) (policy.Decisio
 }
 
 // exportTextsModelContent is what the model reads for res: the content of a
-// success, else the "kind: message" line, then any content. It repeats
-// modelToolContent of internal/app, which this package cannot call.
+// success, else the "kind: message" line, then any content. It calls the real
+// function of internal/app (through its seam, app.ModelToolContent), not a copy,
+// so a change to that shape reaches this test.
 func exportTextsModelContent(res tool.Result) string {
-	if res.OK || res.Error == nil {
-		return res.Content
-	}
-	if res.Content == "" {
-		return res.Error.Error()
-	}
-	return res.Error.Error() + "\n\n" + res.Content
+	return app.ModelToolContent(res)
 }
 
 // exportTextsWorkspace returns a workspace in a new temporary folder holding
@@ -89,6 +92,81 @@ func exportTextsWorkspace(t *testing.T) *workspace.Workspace {
 		t.Fatal(err)
 	}
 	return ws
+}
+
+// exportTextsToolKinds returns the values of the Kind constants declared in
+// internal/tool/tool.go, in declaration order, read from the source with go/parser.
+// Go runs a test with the package folder (cmd/kirsch) as its working directory, so
+// the file is two folders up. Reading the source is what lets a kind added to
+// tool.go reach this test: a hand-written list would only check itself.
+func exportTextsToolKinds(t *testing.T) []string {
+	t.Helper()
+	path := filepath.Join("..", "..", "internal", "tool", "tool.go")
+	file, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
+	if err != nil {
+		t.Fatalf("parse %s: %v", path, err)
+	}
+	var kinds []string
+	for _, decl := range file.Decls {
+		gen, ok := decl.(*ast.GenDecl)
+		if !ok || gen.Tok != token.CONST {
+			continue
+		}
+		for _, spec := range gen.Specs {
+			vs, ok := spec.(*ast.ValueSpec)
+			if !ok {
+				continue
+			}
+			// Only constants declared with the type Kind: "KindX Kind = "...".
+			if id, ok := vs.Type.(*ast.Ident); !ok || id.Name != "Kind" {
+				continue
+			}
+			for _, v := range vs.Values {
+				lit, ok := v.(*ast.BasicLit)
+				if !ok || lit.Kind != token.STRING {
+					t.Fatalf("a Kind constant in %s is not a string literal", path)
+				}
+				s, err := strconv.Unquote(lit.Value)
+				if err != nil {
+					t.Fatalf("Kind constant %s: %v", lit.Value, err)
+				}
+				kinds = append(kinds, s)
+			}
+		}
+	}
+	return kinds
+}
+
+// exportTextsKillBackground ends the background child of the "failed to run"
+// subtest. It reads the pid the test's own shell wrote to pidFile, SIGKILLs that
+// pid if it is still alive (the pattern of startGroupProbe in internal/tool), and
+// fails the test if the process is still there afterwards, so a child left behind
+// is reported, not silently orphaned. It signals only that recorded pid, never a
+// process found by name. The child sleeps 60 seconds and the kill runs as the
+// test ends, so the pid cannot have been reused in between in practice.
+func exportTextsKillBackground(t *testing.T, pidFile string) {
+	t.Helper()
+	data, err := os.ReadFile(pidFile)
+	if err != nil {
+		return // the shell never recorded a pid, so there is nothing to kill
+	}
+	var pid int
+	if _, err := fmt.Sscanf(string(data), "%d", &pid); err != nil || pid <= 1 {
+		return
+	}
+	if syscall.Kill(pid, 0) != nil {
+		return // already gone
+	}
+	_ = syscall.Kill(pid, syscall.SIGKILL)
+	// A killed process can linger as a zombie for a moment before init reaps it.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if syscall.Kill(pid, 0) != nil {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Errorf("background child %d is still alive after SIGKILL", pid)
 }
 
 // exportTextsPatchInput is the input of an apply_patch call that changes a.go.
@@ -108,9 +186,16 @@ func exportTextsPatchInput(t *testing.T) json.RawMessage {
 // result.
 func exportTextsRunCommand(t *testing.T, cmdPolicy, approval policy.Decision, argv []string, timeout int) (string, tool.Result) {
 	t.Helper()
+	return exportTextsRunCommandIn(t, exportTextsWorkspace(t), cmdPolicy, approval, argv, timeout)
+}
+
+// exportTextsRunCommandIn is exportTextsRunCommand in a workspace the caller
+// made, so a test can read or write files in the folder the command runs in.
+func exportTextsRunCommandIn(t *testing.T, ws *workspace.Workspace, cmdPolicy, approval policy.Decision, argv []string, timeout int) (string, tool.Result) {
+	t.Helper()
 	conf := config.Defaults()
 	rc := &tool.RunCommand{
-		WS:       exportTextsWorkspace(t),
+		WS:       ws,
 		Config:   &conf,
 		Policy:   exportTextsCommandPolicy{decision: cmdPolicy},
 		Approver: exportTextsApprover{decision: approval},
@@ -171,16 +256,26 @@ func TestExportToolTextsMatchTheTools(t *testing.T) {
 		}
 	})
 
-	t.Run("error kinds", func(t *testing.T) {
-		want := []string{
-			string(tool.KindWorkspaceViolation), string(tool.KindPolicyDenied), string(tool.KindToolInputInvalid),
-			string(tool.KindFileNotFound), string(tool.KindFileTooLarge), string(tool.KindBinaryFile),
-			string(tool.KindPatchConflict), string(tool.KindCommandTimeout), string(tool.KindCommandFailed),
-			string(tool.KindCancelled), string(tool.KindProviderError), string(tool.KindContextOverflow),
-			string(tool.KindMaxTurnsExceeded), string(tool.KindInternal),
+	t.Run("shadow apply_patch rejected", func(t *testing.T) {
+		// The shadow tool's denial is its own call (shadow_apply_patch.go), so it is
+		// pinned apart from the real tool's.
+		ws := exportTextsWorkspace(t)
+		sp := &tool.ShadowApplyPatch{WS: ws, Approver: exportTextsApprover{decision: policy.DecisionDeny}, Proposer: exportTextsProposer{}}
+		res := sp.Invoke(context.Background(), exportTextsPatchInput(t))
+		if res.OK {
+			t.Fatalf("shadow apply_patch result = %+v, want a failure", res)
 		}
-		if len(want) != 14 {
-			t.Fatalf("the test lists %d kinds, want the fourteen of tool.go", len(want))
+		if got := exportTextsModelContent(res); got != session.TextPatchRejected {
+			t.Errorf("shadow rejected content = %q, want exactly %q", got, session.TextPatchRejected)
+		}
+	})
+
+	t.Run("error kinds", func(t *testing.T) {
+		// The kinds come from tool.go's own source, so a new, renamed or removed
+		// Kind constant there makes the export's list differ and fails here.
+		want := exportTextsToolKinds(t)
+		if len(want) == 0 {
+			t.Fatal("no Kind constants found in internal/tool/tool.go, so the comparison would prove nothing")
 		}
 		if got := session.ToolErrorKinds(); !reflect.DeepEqual(got, want) {
 			t.Errorf("session.ToolErrorKinds() = %q, want %q", got, want)
@@ -235,10 +330,16 @@ func TestExportToolTextsMatchTheTools(t *testing.T) {
 
 	t.Run("run_command failed to run", func(t *testing.T) {
 		// The shell exits 0 at once but leaves a child holding the output pipe, so
-		// the tool's WaitDelay expires and Wait returns an error that is not an
-		// exit status: the "failed to run command" path. The child ends by itself
-		// after two seconds.
-		got, res := exportTextsRunCommand(t, policy.DecisionAllow, policy.DecisionAllow, []string{"sh", "-c", "sleep 2 & exit 0"}, 0)
+		// the tool's WaitDelay (500 ms) expires and Wait returns an error that is
+		// not an exit status: the "failed to run command" path. The child sleeps
+		// far longer than WaitDelay, so the result does not depend on timing. The
+		// shell records the child's pid in the workspace (by rename, so a reader
+		// never sees a partial line), and the cleanup kills that one pid.
+		ws := exportTextsWorkspace(t)
+		pidFile := filepath.Join(ws.Root, "bgpid")
+		t.Cleanup(func() { exportTextsKillBackground(t, pidFile) })
+		script := `sleep 60 & echo $! > bgpid.tmp; mv bgpid.tmp bgpid; exit 0`
+		got, res := exportTextsRunCommandIn(t, ws, policy.DecisionAllow, policy.DecisionAllow, []string{"sh", "-c", script}, 0)
 		if res.OK || !strings.HasPrefix(got, session.TextCommandRunFailedPrefix) {
 			t.Errorf("failed-to-run content = %q, want it to begin %q", got, session.TextCommandRunFailedPrefix)
 		}
