@@ -1712,7 +1712,7 @@ and shows, in order:
 ```
 message:
   | Add input validation to divide
-  |
+
   | Kirsch-Session: <session id>
   | Kirsch-Model: <endpoint>/<model>
 files:
@@ -1724,10 +1724,11 @@ git hooks: not run
 signing: not configured
 ```
 
-The message is shown in full, each line after `  | `, with the two trailers Kirsch
-adds; it is the exact text git records. `M`, `A` and `D` mark a modified, added or
-deleted file; a rename shows as a `D` and an `A`. The card shows no diff, because
-you approved each diff when its patch was applied. The keys are
+The message is shown in full, each line after `  | ` and each blank line as an
+empty row, with the two trailers Kirsch adds; it is the exact text git records.
+`M`, `A` and `D` mark a modified, added or deleted file; a rename shows as a `D`
+and an `A`. The card shows no diff, because you approved each diff when its patch
+was applied. The keys are
 `[y] approve   [n] reject   [d] detail`; `d` opens the message and the lists in a
 modal you can scroll. You cannot edit the message on the card: reject it and tell
 the model what to change.
