@@ -1,0 +1,57 @@
+{"v":1,"type":"agent_changed","name":"build","source":"built-in"}
+{"v":1,"type":"model_changed","endpoint":"main","model":"model-a"}
+{"v":1,"type":"worktree","name":"feature-x","path":".kirsch/worktrees/feature-x","branch":"kirsch/feature-x","base":"0123456789abcdef0123456789abcdef01234567","created":true}
+{"v":1,"type":"turn.started","turn":1}
+{"v":1,"type":"user.message","content":"Add a greeting function to a.go and run the tests."}
+{"v":1,"type":"assistant.thinking","content":"private reasoning that is never exported"}
+{"v":1,"type":"assistant.message","content":"","tool_calls":[{"id":"r1","tool":"read_file","input":{"path":"a.go"}}]}
+{"v":1,"type":"tool.completed","id":"r1","ok":true,"content":"package a\n\nfunc One() {}\n","truncated":false}
+{"v":1,"type":"assistant.message","content":"","tool_calls":[{"id":"r2","tool":"read_file","input":{"path":"a.go"}}]}
+{"v":1,"type":"tool.completed","id":"r2","ok":true,"content":"package a\n","truncated":false}
+{"v":1,"type":"assistant.message","content":"","tool_calls":[{"id":"r3","tool":"read_file","input":{"path":"internal/b/b.go"}}]}
+{"v":1,"type":"tool.completed","id":"r3","ok":true,"content":"package b\n","truncated":false}
+{"v":1,"type":"assistant.message","content":"","tool_calls":[{"id":"r4","tool":"read_file","input":{"path":"missing.go"}}]}
+{"v":1,"type":"tool.completed","id":"r4","ok":false,"content":"file_not_found: missing.go","truncated":false}
+{"v":1,"type":"assistant.message","content":"","tool_calls":[{"id":"s1","tool":"search_code","input":{"glob":"**/*.go","query":"func One"}}]}
+{"v":1,"type":"tool.completed","id":"s1","ok":true,"content":"a.go:3:func One() {}\n","truncated":false}
+{"v":1,"type":"assistant.message","content":"","tool_calls":[{"id":"s2","tool":"search_code","input":{"query":"Greet[A-Z]+","regex":true}}]}
+{"v":1,"type":"tool.completed","id":"s2","ok":true,"content":"no matches","truncated":false}
+{"v":1,"type":"assistant.message","content":"","tool_calls":[{"id":"l1","tool":"list_files","input":{"path":"."}}]}
+{"v":1,"type":"tool.completed","id":"l1","ok":true,"content":"a.go\nb.go\n","truncated":false}
+{"v":1,"type":"assistant.message","content":"","tool_calls":[{"id":"p1","tool":"apply_patch","input":{"description":"add Greet to a.go","diff":"diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -1,3 +1,5 @@\n package a\n \n func One() {}\n+\n+func Greet() string { return \"hello\" }\n"}}]}
+{"v":1,"type":"checkpoint","seq":1,"phase":"before","files":[{"path":"a.go","pre":{"exists":true,"mode":"0644","src":"copy","sha256":"6db7d803e74f1ffa7d8f5adc0bf95b3e15bf4c8373fffadf546227cc6c6742cb"}}]}
+{"v":1,"type":"checkpoint","seq":1,"phase":"applied","files":[{"path":"a.go","post":{"exists":true,"mode":"0644","sha256":"f39592393ef0859cb196a52693d2cea00fb2df784b3c04ae54aa7cadb8e562f8"}}]}
+{"v":1,"type":"tool.completed","id":"p1","ok":true,"content":"patch applied (auto-approved by patch level files)","truncated":false}
+{"v":1,"type":"assistant.message","content":"","tool_calls":[{"id":"p2","tool":"apply_patch","input":{"description":"comment in b.go","diff":"diff --git a/b.go b/b.go\n--- a/b.go\n+++ b/b.go\n@@ -1 +1,2 @@\n package b\n+// rejected\n"}}]}
+{"v":1,"type":"tool.completed","id":"p2","ok":false,"content":"policy_denied: patch rejected","truncated":false}
+{"v":1,"type":"assistant.message","content":"","tool_calls":[{"id":"p3","tool":"apply_patch","input":{"description":"comment in c.go","diff":"diff --git a/c.go b/c.go\n--- a/c.go\n+++ b/c.go\n@@ -1 +1,2 @@\n package c\n+// failed\n"}}]}
+{"v":1,"type":"tool.completed","id":"p3","ok":false,"content":"patch_conflict: hunk 1 does not apply to c.go","truncated":false}
+{"v":1,"type":"assistant.message","content":"","tool_calls":[{"id":"c1","tool":"run_command","input":{"argv":["go","test","./..."],"cwd":"."}}]}
+{"v":1,"type":"tool.completed","id":"c1","ok":true,"content":"ok line 1\nok line 2\nok line 3\nok line 4\nok line 5\nok line 6\nok line 7\nok line 8\nok line 9\nok line 10\na very long line xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\nmulti-byte: éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé\nmore output 1\nmore output 2\nmore output 3\nmore output 4\nmore output 5\nmore output 6\nmore output 7\nmore output 8\nmore output 9\nmore output 10\nmore output 11\nmore output 12\nmore output 13\nmore output 14\nmore output 15\nmore output 16\nmore output 17\nmore output 18\nmore output 19\nmore output 20\nmore output 21\nmore output 22\nmore output 23\nmore output 24\nmore output 25\nmore output 26\nmore output 27\nmore output 28\nmore output 29\nmore output 30\nmore output 31\nmore output 32\nmore output 33\nmore output 34\nmore output 35\nmore output 36\nmore output 37\nmore output 38\nmore output 39\nmore output 40\nmore output 41\nmore output 42\nmore output 43\nmore output 44\nmore output 45\nmore output 46\nmore output 47\nmore output 48\nmore output 49\nmore output 50\n","truncated":false}
+{"v":1,"type":"assistant.message","content":"","tool_calls":[{"id":"c2","tool":"run_command","input":{"argv":["go","vet","./pkg dir"],"cwd":"sub","timeout_seconds":30}}]}
+{"v":1,"type":"tool.completed","id":"c2","ok":false,"content":"command_failed: exit status 2\n\n# pkg\nvet: undefined: Greet\n","truncated":false}
+{"v":1,"type":"assistant.message","content":"","tool_calls":[{"id":"c3","tool":"run_command","input":{"argv":["env"],"cwd":"."}}]}
+{"v":1,"type":"tool.completed","id":"c3","ok":true,"content":"ENVIRONMENT VALUES THAT MUST NOT APPEAR\n","truncated":false}
+{"v":1,"type":"assistant.message","content":"","tool_calls":[{"id":"c4","tool":"run_command","input":{"argv":["sleep","99"],"cwd":".","timeout_seconds":1}}]}
+{"v":1,"type":"tool.completed","id":"c4","ok":false,"content":"command_timeout: command timeout after 1 seconds","truncated":false}
+{"v":1,"type":"usage","input_tokens":2000,"output_tokens":500,"cache_read":1000,"cache_write":1000}
+{"v":1,"type":"assistant.message","content":"I added Greet; the vet check still fails."}
+{"v":1,"type":"hook_ran","name":"fmt-check","event":"post_tool","source":"project","exit_code":0,"duration_ms":12}
+{"v":1,"type":"hook_ran","name":"lint","event":"post_tool","source":"global","exit_code":1,"duration_ms":30,"error":"lint failed: 2 findings"}
+{"v":1,"type":"approval.scope_granted","action":"run_command","pattern":"go test"}
+{"v":1,"type":"approval.scopes_cleared"}
+{"v":1,"type":"compaction.applied","replaced_from":0,"replaced_to":1,"summary":"An earlier summary that is never exported."}
+{"v":1,"type":"nudge","turn":1,"patches":1,"command":["go","test","./..."]}
+{"v":1,"type":"turn.completed","status":"success"}
+{"v":1,"type":"model_changed","endpoint":"main","model":"model-b","discovered":true}
+{"v":1,"type":"fallback_used","from":"main","to":"backup","model":"model-c","reason":"rate_limited","ok":false}
+{"v":1,"type":"fallback_used","from":"main","to":"backup","model":"model-c","reason":"rate_limited","ok":false}
+{"v":1,"type":"turn.started","turn":2}
+{"v":1,"type":"user.message","content":"Now fix the vet error and undo nothing."}
+{"v":1,"type":"assistant.message","content":"working"}
+{"v":1,"type":"undo","seq":1,"ok":true}
+{"v":1,"type":"usage","input_tokens":1000,"output_tokens":250,"cache_read":0,"cache_write":0}
+{"v":1,"type":"usage","input_tokens":400,"output_tokens":100,"cache_read":0,"cache_write":0,"compaction":true}
+{"v":1,"type":"read_only","hook":"lint","event":"post_tool","reason":"hook lint failed"}
+{"v":1,"type":"assistant.message","content":"The vet error is fixed.\n\nSummary:\n- Greet added\n- vet clean"}
+{"v":1,"type":"turn.completed","status":"success"}

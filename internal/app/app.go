@@ -714,6 +714,15 @@ func modelToolContent(res tool.Result) string {
 	return res.Error.Error() + "\n\n" + res.Content
 }
 
+// ModelToolContent returns modelToolContent: the text the model receives for a
+// tool result. It exists for one caller, the session export's text test in
+// cmd/kirsch (TestExportToolTextsMatchTheTools), so that test reads the model-facing
+// shape from this one function instead of a copy that could drift. It changes
+// nothing and holds no state; production code calls modelToolContent.
+func ModelToolContent(res tool.Result) string {
+	return modelToolContent(res)
+}
+
 // approval tracks a pending approval request.
 type approval struct {
 	id         int64

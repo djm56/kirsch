@@ -99,6 +99,12 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "run" {
 		os.Exit(runCommand(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
 	}
+	// `kirsch session list` and `kirsch session export` have flags of their own
+	// after a second word, which run's shared flag set cannot parse, so session
+	// is dispatched here too (session.go) and never reaches run.
+	if len(os.Args) > 1 && os.Args[1] == "session" {
+		os.Exit(sessionCommand(os.Args[2:], os.Stdout, os.Stderr))
+	}
 	if err := run(os.Args[1:], os.Stdout, os.Stderr); err != nil {
 		// A failed doctor check has its report on stdout already, and a signal that
 		// ended the exit hooks is the shell's to report by its status: neither gets
@@ -148,9 +154,12 @@ const usageText = `Usage:
   kirsch usage
   kirsch trust [--yes]
   kirsch run [flags] "task"
+  kirsch session list [--workspace <path>] [--all]
+  kirsch session export --md [--workspace <path>] [--out <file>] [--no-output] <id>
 
 Commands:
   run       run one task without the TUI (kirsch run -h lists its flags and exit codes)
+  session   list this workspace's sessions, or export one as Markdown (kirsch session -h)
   resume    resume the most recent session for this workspace
   doctor    check the installation and report problems
   models    list the global config's endpoints, their models and roles

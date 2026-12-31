@@ -186,6 +186,39 @@ func TestHoldsReadersWithLineOver64KiB(t *testing.T) {
 	}
 }
 
+// TestExportReadsLineOver64KiB: entry point scanSession (the session export's
+// scan, which splits its own lines and has no line limit). A session whose
+// run_command result line is 200 KiB, with turns before and after it, is scanned
+// whole: both turns, the call paired with its result, and the result's content
+// kept in full. The fuzz target for this reader (FuzzExport, design test 42) is
+// added with the document in step 5c, next to the session fuzz target in
+// fuzz_test.go.
+func TestExportReadsLineOver64KiB(t *testing.T) {
+	p := writeLog(t,
+		logLine(t, map[string]any{"v": 1, "type": "turn.started", "turn": 1}),
+		logLine(t, map[string]any{"v": 1, "type": "user.message", "content": "run the big command"}),
+		logLine(t, map[string]any{
+			"v": 1, "type": "assistant.message", "content": "running",
+			"tool_calls": []map[string]any{{"id": "c1", "tool": "run_command", "input": map[string]any{}}},
+		}),
+		longToolCompleted(t, "c1"),
+		logLine(t, map[string]any{"v": 1, "type": "turn.completed", "status": "success"}),
+		logLine(t, map[string]any{"v": 1, "type": "turn.started", "turn": 2}),
+		logLine(t, map[string]any{"v": 1, "type": "user.message", "content": "thanks"}),
+		logLine(t, map[string]any{"v": 1, "type": "turn.completed", "status": "success"}),
+	)
+	sc, err := scanSession(p, ExportOptions{})
+	if err != nil {
+		t.Fatalf("scanSession: %v", err)
+	}
+	if len(sc.Turns) != 2 || !sc.Turns[1].Done || sc.Prompts != 2 {
+		t.Fatalf("turns = %+v, prompts = %d; want both turns and prompts after the long line", sc.Turns, sc.Prompts)
+	}
+	if len(sc.Calls) != 1 || sc.Calls[0].Result == nil || !sc.Calls[0].Result.ContentKept || len(sc.Calls[0].Result.Content) != longLineSize {
+		t.Errorf("call = %+v, want its 200 KiB result kept whole", sc.Calls)
+	}
+}
+
 // TestLineReaderShapes: entry point lineReader.Next. It returns lines without
 // their terminator (LF or CRLF), an unterminated last line, an empty line as an
 // empty slice, and io.EOF after the last.
