@@ -550,6 +550,13 @@ func (te *toolExecutor) Invoke(ctx context.Context, c agent.ToolCall) agent.Tool
 		outcome = &tool.CommandOutcome{}
 		ctx = tool.WithCommandOutcome(ctx, outcome)
 	}
+	// git_commit reports the commit it made here (m8-d9 design 5.6); the session line
+	// is built from it below, once the call has returned OK.
+	var commitOut *tool.CommitOutcome
+	if c.Name == "git_commit" {
+		commitOut = &tool.CommitOutcome{}
+		ctx = tool.WithCommitOutcome(ctx, commitOut)
+	}
 	start := time.Now()
 	var res tool.Result
 	if text, refused := te.app.refusal(c.Name); refused {
@@ -591,6 +598,19 @@ func (te *toolExecutor) Invoke(ctx context.Context, c agent.ToolCall) agent.Tool
 	// (m8-d8 section 1.3).
 	if outcome != nil && len(outcome.Argv) > 0 && outcome.ExitCode >= 0 {
 		te.app.verify.CommandRan()
+	}
+	// A commit that returned OK queues its session line. A failed or rejected call
+	// leaves the outcome empty (and is not OK), so it queues none. The line is written
+	// by the Agent's recorder after this call's tool.completed line, not here: the
+	// agent records the round's results only after every call has returned. A shadow
+	// run never reaches the real tool, so it queues nothing.
+	if commitOut != nil && res.OK && commitOut.ID != "" && !te.app.shadow.on.Load() {
+		te.app.storeMu.Lock()
+		store := te.app.store
+		te.app.storeMu.Unlock()
+		if store != nil {
+			te.app.commits.add(store, int(te.app.turnCount.Load()), *commitOut)
+		}
 	}
 	// The tool-side hooks run here, on this goroutine, under the hook session the
 	// turn started in and never under the turn's own context, so the result goes
@@ -1148,6 +1168,12 @@ type App struct {
 	// resume opens only on an App with no session, so its set is empty already) and a
 	// successful Undo forgets the undone paths. It has its own lock.
 	touches *tool.TouchSet
+
+	// commits holds the commits git_commit made whose session line is not written
+	// yet (m8-d9 step 4d). toolExecutor.Invoke adds to it; the Agent's recorder
+	// writes the lines once the round's tool results are recorded (commit_record.go).
+	// It has its own lock.
+	commits commitQueue
 }
 
 // providerBuilder constructs a provider.Provider from an endpoint configuration.
@@ -2255,6 +2281,9 @@ func (a *App) installSession(store *session.Store, layout *session.Layout, sessi
 // sends a SessionUsageMsg after the transcript. On a load error the totals stay
 // zero and the zero-total message is still sent. When the main endpoint has a
 // quota, a QuotaGaugeMsg follows, read from the quota ledger.
+//
+// It resets the state a resumed log cannot rebuild: the verify nudge's tracker
+// (m8-d8) and the commit set of git_commit (m8-d9) both start empty.
 //
 // If the workspace has no recorded session, it returns session.ErrNoSession so
 // the caller can fall back to a fresh session. After Close it returns
@@ -3425,7 +3454,7 @@ func (a *App) Submit(userText string, getenv func(string) string) {
 		MaxTokens:     info.MaxOutput,
 		System:        sysStatic,
 		SystemDynamic: sysDynamic,
-		Recorder:      store,
+		Recorder:      &commitRecorder{store: store, queue: &a.commits},
 		Limits:        a.turnLimits(),
 		Verify:        a.verify,
 	}

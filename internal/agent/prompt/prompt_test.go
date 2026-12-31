@@ -322,7 +322,7 @@ func TestSystemPromptGitCommit(t *testing.T) {
 	for _, want := range []string{
 		"Your only git write tool is `git_commit`",
 		"commits the files your approved patches changed that have not changed since, with a message you write.",
-		"The user approves the commit or, in a headless run, the approval file does.",
+		"The user approves the commit or, in a headless run, the approval file decides.",
 		"You have no other git write tool: none for staging, branches, merges, pushes, tags, stashes, resets, amends or force operations.",
 		"Do not use `run_command` to commit or push in its place.",
 		"Commit only when the user asked you to.",

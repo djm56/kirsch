@@ -22,6 +22,7 @@ import (
 	"github.com/djm56/kirsch/internal/config"
 	"github.com/djm56/kirsch/internal/hook"
 	"github.com/djm56/kirsch/internal/patch"
+	"github.com/djm56/kirsch/internal/provider"
 	"github.com/djm56/kirsch/internal/tool"
 	"github.com/djm56/kirsch/internal/tui"
 )
@@ -245,13 +246,16 @@ func TestCommitSetLifecycle(t *testing.T) {
 		}
 	})
 
-	// The three cases below reach the Forget guard in App.Undo (it runs only when the
-	// restore returned no Refusal) with a real seq and session, so the refusal comes
-	// from buildUndoPlan or restorePlan and not from the session check. Each patches
-	// a.txt and b.txt together, then after the failed undo commits: a path still in
-	// the set is offered (or named as left out), an empty set refuses with
-	// nothingToCommit. The swapHook seam is the one the undo tests use to make the
-	// swap fail at a chosen step.
+	// The three cases below are refused undos, each with a real seq and session, so
+	// the refusal comes from buildUndoPlan or restorePlan and not from the session
+	// check. Two of them exercise the Forget guard in App.Undo (it runs only when the
+	// restore returned no Refusal): the restore-refused case and the part-failed case,
+	// which fail inside restorePlan. The plan-refused case returns earlier, at
+	// buildUndoPlan, before restorePlan and before the guard, so it is a regression
+	// check on that path and not a test of the guard. After the failed undo each case
+	// commits: a path still in the set is offered (or named as left out), an empty set
+	// refuses with nothingToCommit. The swapHook seam is the one the undo tests use to
+	// make the swap fail at a chosen step.
 	twoFiles := modifyDiff("a.txt", "a\n", "A\n") + modifyDiff("b.txt", "b\n", "B\n")
 
 	t.Run("an /undo refused by its plan keeps the paths", func(t *testing.T) {
@@ -330,9 +334,12 @@ func TestCommitSetLifecycle(t *testing.T) {
 		// b.txt is still in the set and unchanged since its patch, so it is committed;
 		// a.txt is in the set too (it is left out, as it changed). Had Forget run,
 		// git_commit would refuse with nothingToCommit.
-		mustCommit(t, e.a, "after part-failed undo")
+		res := mustCommit(t, e.a, "after part-failed undo")
 		if got := committedFiles(t, e.repo); !slices.Equal(got, []string{"b.txt"}) {
 			t.Errorf("committed %v, want [b.txt]", got)
+		}
+		if !strings.Contains(res.Content, "a.txt: changed after the last patch") {
+			t.Errorf("result does not name a.txt as left out: %q", res.Content)
 		}
 	})
 
@@ -591,6 +598,69 @@ func TestGitCommitInWorktree(t *testing.T) {
 	}
 	if got := committedFiles(t, wt); !slices.Equal(got, []string{"a.txt"}) {
 		t.Errorf("the worktree commit holds %v, want [a.txt]", got)
+	}
+}
+
+// TestGitCommitWritesItsSessionLine (m8-d9 step 4d, the App half of test 39): a real
+// Submit whose model applies a patch, commits, and ends with text. The session file
+// holds one commit line with the full id of the new HEAD, the subject and the
+// committed file, and it comes after the tool.completed line of the git_commit call
+// (the agent records the result after Invoke returns, so a line written from Invoke
+// would come before it). Control: a call that commits nothing (no patch in the
+// session, so the tool refuses) leaves no commit line.
+func TestGitCommitWritesItsSessionLine(t *testing.T) {
+	commitInput := []byte(`{"message":"change a\n\nbody text"}`)
+
+	e := newNudgeEnv(t)
+	setCommitIdentity(t, e.repo)
+	useFake(e,
+		provider.Turn{ToolCalls: []provider.ToolCall{patchCall(t, "p1", modifyA)}},
+		provider.Turn{ToolCalls: []provider.ToolCall{{ID: "c1", Name: "git_commit", Input: commitInput}}},
+		provider.Turn{Text: "committed"},
+	)
+	nudgeTurn(t, e, "fix it and commit")
+
+	lines := sessionLinesOf(t, e)
+	completedAt, commitAt := -1, -1
+	for i, l := range lines {
+		switch {
+		case l["type"] == "tool.completed" && l["id"] == "c1":
+			completedAt = i
+		case l["type"] == "commit":
+			if commitAt >= 0 {
+				t.Fatalf("a second commit line at %d: %v", i, l)
+			}
+			commitAt = i
+		}
+	}
+	if completedAt < 0 || commitAt < 0 || commitAt < completedAt {
+		t.Fatalf("tool.completed of the commit call at %d, commit line at %d; want the commit line after it", completedAt, commitAt)
+	}
+	head := strings.TrimSpace(repoGit(t, e.repo, "rev-parse", "HEAD"))
+	l := lines[commitAt]
+	files, _ := l["files"].([]any)
+	if l["turn"] != float64(1) || l["id"] != head || l["subject"] != "change a" || len(files) != 1 || files[0] != "a.go" {
+		t.Errorf("commit line = %v, want turn 1, id %s, subject %q and files [a.go]", l, head, "change a")
+	}
+	if body := strings.TrimSpace(repoGit(t, e.repo, "log", "-1", "--format=%B")); !strings.Contains(body, "body text") {
+		t.Fatalf("the commit has no body, so the test would not show the line leaves it out:\n%s", body)
+	}
+	for _, v := range l {
+		if s, ok := v.(string); ok && (strings.Contains(s, "body text") || strings.Contains(s, "Kirsch-")) {
+			t.Errorf("the commit line carries message text beyond the subject: %v", l)
+		}
+	}
+
+	// Control: git_commit with nothing patched is refused and writes no line.
+	c := newNudgeEnv(t)
+	setCommitIdentity(t, c.repo)
+	useFake(c,
+		provider.Turn{ToolCalls: []provider.ToolCall{{ID: "c1", Name: "git_commit", Input: commitInput}}},
+		provider.Turn{Text: "nothing to commit"},
+	)
+	nudgeTurn(t, c, "commit")
+	if got := len(sessionLinesOfType(sessionLinesOf(t, c), "commit")); got != 0 {
+		t.Errorf("control: %d commit lines for a refused commit, want none", got)
 	}
 }
 

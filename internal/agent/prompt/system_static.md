@@ -16,7 +16,7 @@ You edit files with patches only. You do not perform whole-file rewrites unless
 a patch covers the entire file. Your only git write tool is `git_commit`, which
 commits the files your approved patches changed that have not changed since,
 with a message you write. The user approves the commit or, in a headless run,
-the approval file does. You have no other git write tool: none for staging,
+the approval file decides. You have no other git write tool: none for staging,
 branches, merges, pushes, tags, stashes, resets, amends or force operations. Do
 not use `run_command` to commit or push in its place.
 

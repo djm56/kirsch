@@ -398,6 +398,28 @@ func (s *Store) RecordNudge(turn, patches int, command []string) {
 	s.postLine(line)
 }
 
+// RecordCommit writes a commit event (m8-d9): one commit the git_commit tool made.
+//
+// turn is the turn number, id the full object id of the commit as the tool reports
+// it (written as given), subject the first line of the commit message and files the
+// committed paths. The subject is cut at its first newline, cleaned and cut to 200
+// runes; at most 200 names are kept, each cleaned and cut to 512 bytes; both go
+// through cleanText, the helper the nudge line's command elements use. The line has
+// no body, trailer, author or diff.
+//
+// Like RecordNudge the line is queued for the writer goroutine, not flushed, and
+// nothing is returned: a marshal or queue failure goes to the report channel. The
+// caller records it after the call's tool result, so the line follows that call's
+// tool.completed line in the file. Resume and repair ignore the line.
+func (s *Store) RecordCommit(turn int, id string, subject string, files []string) {
+	line, err := marshalCommit(turn, id, subject, files)
+	if err != nil {
+		s.report(err)
+		return
+	}
+	s.postLine(line)
+}
+
 // postLine enqueues a single JSONL line for the writer goroutine.
 func (s *Store) postLine(line []byte) {
 	if len(line) == 0 {
