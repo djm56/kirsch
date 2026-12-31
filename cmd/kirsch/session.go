@@ -207,9 +207,12 @@ type sessionTarget struct {
 	workspaces []string
 }
 
-// resolveSessionTarget loads the global config alone (never a project file, so
-// a project's storage_dir cannot move the data root; design 1.1), validates it,
-// takes the data root from it and detects the workspace from flagWorkspace. It
+// resolveSessionTarget loads the global config alone: it passes no project path
+// to config.Load, so no project file is read (test 33 pins this with a project
+// file that does not parse). The data root comes from the global storage_dir, as
+// the App's does (design 1.1); the project merge ignores session.storage_dir in
+// any case. It validates the config, takes the data root from it and detects the
+// workspace from flagWorkspace. It
 // adds the data root, the workspace roots and the session folder to env.hide as
 // it learns them. A config, validation or detection error is returned.
 func resolveSessionTarget(env *sessionEnv, flagWorkspace string) (sessionTarget, error) {
@@ -418,12 +421,31 @@ type pathLabel struct {
 // refusals carry the paths they were given (a session file, the lock file, the
 // session folder), and an error line is the kind of text a user pastes into a
 // report, so the command prints none of the paths it learnt, as the document
-// prints none (design 3.5). A path is replaced only where it stands whole: at
-// the start of the text or after a character that cannot be part of a path, and
-// followed by the end, a separator or a character that cannot continue a name.
-// Longer paths are replaced first, so the session folder wins over the data root
-// it lies in and the data root over the home directory. This hides only the
-// paths the command knows; a path it was never told stays as it is.
+// prints none (design 3.5).
+//
+// A path is replaced only where it stands whole (review 4d W1):
+//
+//   - Start: at the start of the text, or where the byte before it in the
+//     original text is not a path byte (isPathByte). The text is scanned once,
+//     left to right, and every check reads the original bytes, so a path that
+//     directly follows another occurrence (whose last byte is always a path
+//     byte) is the tail of a longer path and is left alone.
+//   - End: at the end of the text; at a separator; at a delimiter a name in an
+//     error line does not end with (':', ';', a quote or backquote, ')', ']',
+//     '}', '>', a tab or a line break); at '.' or ',' followed by the end or
+//     whitespace (sentence punctuation); or at a space, unless the word after
+//     the space holds a separator after its first byte ("/Users/al copy/x.md"
+//     is one path, not the home folder followed by text). Any other byte, such
+//     as a letter, '+', '@', '~', '(' or a '.' inside a name, continues the
+//     name, so the path is not replaced there.
+//
+// The one case the rule cannot tell apart is a name that ends in a space and a
+// word with no separator: "/Users/al copy" reads like the home folder followed by
+// the word "copy", and is shown as "~ copy". That hides more, never less. At each
+// position the longest registered path is tried first, so the session folder
+// wins over the data root it lies in and the data root over the home directory.
+// This hides only the paths the command knows; a path it was never told stays as
+// it is.
 type pathHider struct {
 	pairs []pathLabel
 }
@@ -441,39 +463,89 @@ func (h *pathHider) add(path, label string) {
 	h.pairs = append(h.pairs, pathLabel{path: path, label: label})
 }
 
-// apply returns s with every registered path, where it stands whole, replaced
-// by its label, the longest paths first.
+// apply returns s with every registered path, where it stands whole (see
+// pathHider), replaced by its label. It makes one pass over s; at each position
+// that may start a path the registered paths are tried longest first, and the
+// first that stands whole there is replaced. Labels are never scanned again, and
+// the start and end checks read only the original bytes of s.
 func (h *pathHider) apply(s string) string {
 	pairs := append([]pathLabel(nil), h.pairs...)
 	sort.SliceStable(pairs, func(i, j int) bool { return len(pairs[i].path) > len(pairs[j].path) })
-	for _, p := range pairs {
-		s = replaceWholePath(s, p.path, p.label)
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		if i == 0 || !isPathByte(s[i-1]) {
+			if p, ok := wholePathAt(s, i, pairs); ok {
+				b.WriteString(p.label)
+				i += len(p.path)
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+		i++
 	}
-	return s
+	return b.String()
 }
 
-// replaceWholePath replaces each occurrence of path in s that stands whole (see
-// pathHider) with label.
-func replaceWholePath(s, path, label string) string {
-	var b strings.Builder
-	rest := s
-	for {
-		i := strings.Index(rest, path)
-		if i < 0 {
-			b.WriteString(rest)
-			return b.String()
+// wholePathAt returns the first of pairs (ordered longest first) whose path
+// starts at s[i] and ends whole there (pathEndsAt), and true; or false when none
+// does. The caller has already checked that a path may start at i.
+func wholePathAt(s string, i int, pairs []pathLabel) (pathLabel, bool) {
+	for _, p := range pairs {
+		if strings.HasPrefix(s[i:], p.path) && pathEndsAt(s, i+len(p.path)) {
+			return p, true
 		}
-		end := i + len(path)
-		startOK := i == 0 || !isPathByte(rest[i-1])
-		endOK := end == len(rest) || rest[end] == '/' || rest[end] == filepath.Separator || !isNameByte(rest[end])
-		if startOK && endOK {
-			b.WriteString(rest[:i])
-			b.WriteString(label)
-		} else {
-			b.WriteString(rest[:end])
-		}
-		rest = rest[end:]
 	}
+	return pathLabel{}, false
+}
+
+// pathEndsAt reports whether a path that runs up to s[end] (exclusive) ends
+// there, by the end rule of pathHider: the end of the text, a separator, a
+// delimiter, '.' or ',' before the end or whitespace, or a space not followed by
+// a word that continues the path (continuesPath).
+func pathEndsAt(s string, end int) bool {
+	if end == len(s) {
+		return true
+	}
+	c := s[end]
+	if isSeparator(c) {
+		return true
+	}
+	switch c {
+	case ':', ';', '"', '\'', '`', ')', ']', '}', '>', '\t', '\n', '\r':
+		return true
+	case '.', ',':
+		return end+1 == len(s) || isSpaceByte(s[end+1])
+	case ' ':
+		return !continuesPath(s[end+1:])
+	}
+	return false
+}
+
+// continuesPath reports whether the word at the start of rest (up to the next
+// whitespace or the end) holds a separator after its first byte, which makes the
+// space before it part of a longer path ("al copy/x.md"). A word that starts
+// with a separator is a new path, and a word with no separator is plain text.
+func continuesPath(rest string) bool {
+	if rest == "" || isSpaceByte(rest[0]) || isSeparator(rest[0]) {
+		return false
+	}
+	for j := 1; j < len(rest) && !isSpaceByte(rest[j]); j++ {
+		if isSeparator(rest[j]) {
+			return true
+		}
+	}
+	return false
+}
+
+// isSeparator reports whether c is a path separator: '/' or the platform's own.
+func isSeparator(c byte) bool {
+	return c == '/' || c == filepath.Separator
+}
+
+// isSpaceByte reports whether c is ASCII whitespace: a space, a tab or a line
+// break.
+func isSpaceByte(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
 }
 
 // isNameByte reports whether c can be part of a file name in the paths the
@@ -488,5 +560,5 @@ func isNameByte(c byte) bool {
 // separator. A known path preceded by one is the tail of a longer path and is
 // left alone.
 func isPathByte(c byte) bool {
-	return isNameByte(c) || c == '/' || c == filepath.Separator
+	return isNameByte(c) || isSeparator(c)
 }

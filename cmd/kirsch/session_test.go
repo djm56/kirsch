@@ -31,7 +31,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/djm56/kirsch/internal/config"
 	"github.com/djm56/kirsch/internal/session"
+	"github.com/djm56/kirsch/internal/workspace"
 )
 
 // sessionFix is one test's data root and workspace.
@@ -142,25 +144,33 @@ func (fx *sessionFix) exportArgs(extra ...string) []string {
 const livePassed = "Liveness check: the workspace lock was free and the file had not changed for 2 minutes; this does not show that the session ended"
 
 // TestSessionExportCommand is test 33. The global config's storage_dir puts the
-// data root in a temp folder; a project config in the workspace names another
-// storage_dir, holding a decoy session, which must be ignored (design 1.1). list
-// and export write to stdout only, with an empty stderr and exit 0. The document
-// names the version buildVersion returns, says the liveness gate ran and passed
-// (the CLI passes a LiveCheck: review 4b S3), hides both forms of the workspace
-// root (the CLI passes Root and CanonicalRoot), and prices a call through the
-// model catalog the CLI loads. Controls: the session is found only through the
-// global storage_dir (the default data root holds nothing), and a catalog that
-// does not load gives the catalog reason, not a price.
+// data root in a temp folder, and the session is found there, as the App finds
+// it (design 1.1). The workspace's project config file names another storage_dir
+// holding a decoy session, and then a line that does not parse: config.Load
+// fails on that file whenever it is read, so the list and export rows, which
+// need exit 0 and an empty stderr, show that the command reads no project file
+// (review 4d W2). A parse error is used because it does not depend on which keys
+// the project merge applies; the project merge ignores session.storage_dir in
+// any case, so the decoy alone could not show this. list and export write to
+// stdout only. The document names the version buildVersion returns, says the
+// liveness gate ran and passed (the CLI passes a LiveCheck: review 4b S3), hides
+// both forms of the workspace root (the CLI passes Root and CanonicalRoot), and
+// prices a call through the model catalog the CLI loads. Controls: the project
+// file does fail config.Load when it is read; without the global storage_dir the
+// same list does not show the session and the export does not find it; and a
+// catalog that does not load gives the catalog reason, not a price.
 func TestSessionExportCommand(t *testing.T) {
 	fx := newSessionFix(t)
 
-	// The project's storage_dir points at a second root with a decoy session.
+	// The project's storage_dir points at a second root with a decoy session; the
+	// last line of the file does not parse, so reading the file is an error.
 	decoyRoot := filepath.Join(t.TempDir(), "decoy")
-	projectCfg := filepath.Join(fx.wsGiven, ".kirsch", "config.toml")
+	projectCfg := config.ProjectPath(fx.wsGiven)
 	if err := os.MkdirAll(filepath.Dir(projectCfg), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(projectCfg, []byte("[session]\nstorage_dir = "+strconv.Quote(filepath.Join(decoyRoot, "sessions"))+"\n"), 0o600); err != nil {
+	projectBody := "[session]\nstorage_dir = " + strconv.Quote(filepath.Join(decoyRoot, "sessions")) + "\nthis line is not toml [\n"
+	if err := os.WriteFile(projectCfg, []byte(projectBody), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	decoyID := sessionTestID(9)
@@ -242,13 +252,27 @@ cache_write_per_mtok = 1.0
 		}
 	})
 
-	t.Run("control: the default data root holds nothing", func(t *testing.T) {
-		def, err := session.DefaultStateRoot()
-		if err != nil {
-			t.Fatal(err)
+	t.Run("control: the project file fails when it is read", func(t *testing.T) {
+		_, _, err := config.Load(config.Options{ProjectPath: projectCfg})
+		if err == nil || !strings.Contains(err.Error(), "parse ") {
+			t.Fatalf("config.Load of the project file: err %v; want a parse error, or the list and export rows prove nothing", err)
 		}
-		if _, err := os.Stat(session.SessionPath(def, fx.canonical, id)); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("the session is also under the default root (err %v), so finding it proves nothing", err)
+	})
+
+	t.Run("control: without the global storage_dir the session is not found", func(t *testing.T) {
+		globalBody := "[session]\nstorage_dir = " + strconv.Quote(filepath.Join(fx.root, "sessions")) + "\n"
+		writeUserConfig(t, fx.cfgHome, "# no storage_dir\n")
+		defer writeUserConfig(t, fx.cfgHome, globalBody)
+		stdout, stderr, code := runSessionCmd("list", "--workspace", fx.wsGiven)
+		if code != 0 || stderr != "" {
+			t.Fatalf("list: exit %d, stderr %q", code, stderr)
+		}
+		if strings.Contains(stdout, id) {
+			t.Errorf("list shows the session without the global storage_dir, so finding it above proves nothing:\n%s", stdout)
+		}
+		_, stderr, code = runSessionCmd(fx.exportArgs(id)...)
+		if code != 1 || !strings.Contains(stderr, "no session matches") {
+			t.Errorf("export without the global storage_dir: exit %d, stderr %q; want no such session", code, stderr)
 		}
 	})
 
@@ -522,8 +546,13 @@ func skipIfRoot(t *testing.T) {
 
 // TestSessionPathHider pins the rule of pathHider: a known path is replaced
 // only where it stands whole, the longest first, and the root of the filesystem
-// is never a path to hide. Control: a path that is only the start of a longer
-// name, or the tail of a longer path, is left alone.
+// is never a path to hide. The start is judged on the original text, so an
+// occurrence directly after another is a tail and is left alone; the end is a
+// separator, a delimiter, sentence punctuation, or a space not followed by a
+// word that continues the path (review 4d W1). Controls: a path that is only
+// the start of a longer name, or the tail of a longer path, is left alone; and
+// the paths in real library errors (os.Open, workspace.Detect) are still hidden,
+// one of them a path with a space in it.
 func TestSessionPathHider(t *testing.T) {
 	var h pathHider
 	h.add("/home/al", "~")
@@ -532,13 +561,41 @@ func TestSessionPathHider(t *testing.T) {
 	h.add("/", "<never>")
 	h.add("", "<never>")
 	cases := []struct{ in, want string }{
+		// Hidden where it stands whole.
 		{"open /home/al/.local/share/kirsch/sessions/abc/x.jsonl: denied", "open <session folder>/x.jsonl: denied"},
 		{"open /home/al/.local/share/kirsch/sessions/abd/.lock: denied", "open <data root>/sessions/abd/.lock: denied"},
 		{"read /home/al/notes", "read ~/notes"},
 		{"/home/al", "~"},
 		{`"/home/al/x"`, `"~/x"`},
-		{"/home/alice/x", "/home/alice/x"},
+		{"'/home/al'", "'~'"},
+		{"(/home/al)", "(~)"},
+		{"/home/al:3:1: bad", "~:3:1: bad"},
+		{"--workspace /home/al/x is not a directory", "--workspace ~/x is not a directory"},
+		{"/home/al does not exist", "~ does not exist"},
+		{"/home/al /home/al", "~ ~"},
+		{"/home/al  copy/x", "~  copy/x"},
+		{"/home/al\tx", "~\tx"},
+		{"held by /home/al, pid 3", "held by ~, pid 3"},
+		{"not found: /home/al.", "not found: ~."},
+		// Flaw (a): an occurrence directly after another is the tail of a
+		// longer path.
+		{"/x/home/al/home/al", "/x/home/al/home/al"},
+		{"/home/al/home/al", "~/home/al"},
+		{"/home/al/.local/share/kirsch/sessions/abc/home/al", "<session folder>/home/al"},
+		// Flaw (b): a byte that can continue a name does not end the path.
+		{"/home/al copy/x.md", "/home/al copy/x.md"},
+		{"/home/al+x", "/home/al+x"},
+		{"/home/al@x", "/home/al@x"},
+		{"/home/al~", "/home/al~"},
+		{"/home/al,x", "/home/al,x"},
+		{"/home/al(1)/x", "/home/al(1)/x"},
 		{"/home/al.bak/x", "/home/al.bak/x"},
+		// The one ambiguous form: a name ending in a space and a word with no
+		// separator reads as the path followed by text, and hides more.
+		{"/home/al copy", "~ copy"},
+		// Controls: the start of a longer name, the tail of a longer path, and a
+		// path that was never registered.
+		{"/home/alice/x", "/home/alice/x"},
 		{"/mnt/home/al/x", "/mnt/home/al/x"},
 		{"/usr/bin/go", "/usr/bin/go"},
 	}
@@ -547,6 +604,26 @@ func TestSessionPathHider(t *testing.T) {
 			t.Errorf("apply(%q) = %q, want %q", c.in, got, c.want)
 		}
 	}
+
+	t.Run("control: library errors are still hidden", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "my folder")
+		var lh pathHider
+		lh.add(dir, "<dir>")
+		missing := filepath.Join(dir, "missing")
+		_, openErr := os.Open(missing)
+		_, detectErr := workspace.Detect(missing)
+		// The messages hold the temp folder's path, so a failure names only which
+		// error failed.
+		for k, err := range []error{openErr, detectErr} {
+			if err == nil {
+				t.Fatalf("error %d: the missing path opened", k)
+			}
+			got := lh.apply(err.Error())
+			if strings.Contains(got, dir) || !strings.Contains(got, "<dir>/missing") {
+				t.Errorf("error %d (0 os.Open, 1 workspace.Detect): the folder is not shown as <dir> everywhere", k)
+			}
+		}
+	})
 }
 
 // TestSessionNoTerminalLogic is test 35: the output is the same byte for byte
