@@ -116,7 +116,9 @@ func newSmokeEnv(t *testing.T, getenv func(string) string, providerSetup func(a 
 		}
 	}
 
-	// Initialize as a git repo.
+	// Initialize as a git repo, with the machine's git configuration kept out of
+	// this helper's git calls and the App's.
+	isolateGitConfig(t)
 	gitIn(t, dir, "init")
 	gitIn(t, dir, "add", ".")
 	gitIn(t, dir, "commit", "-m", "Initial commit")

@@ -60,6 +60,61 @@ func lfsCleanSeen(t *testing.T, dir string) bool {
 	return false
 }
 
+// identityUsable reports whether git, run in dir under the environment git_commit
+// gives its own calls (workspace.GitCallEnv), has an author and a committer identity
+// it does not refuse: the check git_commit makes (design 3.4 step 6). Any failure is
+// "no". git's output is never printed, since a guessed identity holds the machine's
+// user and host name.
+func identityUsable(t *testing.T, dir string) bool {
+	t.Helper()
+	for _, v := range []string{"GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"} {
+		cmd := exec.Command("git", "var", v) // #nosec G204 -- a test, literal arguments
+		cmd.Dir = dir
+		cmd.Env = workspace.GitCallEnv(os.Environ())
+		if err := cmd.Run(); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// TestNewGitRepoGivesTheRepositoryItsOwnIdentity: entry points newGitRepo (through
+// newNudgeEnv) and toolExecutor.Invoke for apply_patch and git_commit. A Linux CI
+// runner has no identity git accepts once the machine's config files are out of the
+// way (its user has no name and its host no domain, so git's guess is refused), and
+// TestShadowRefusesGitCommit met git_commit's identity refusal there (CI run
+// 52988776759) where a macOS machine's guess passed. user.useConfigOnly in the
+// global file makes git refuse to guess on any machine, so this reproduces the
+// runner. With it, git under git_commit's own environment has an identity in the
+// repository newGitRepo made, and the App commits an approved patch as the fixed
+// test identity. Control: a repository with no identity of its own has none, so the
+// test would fail if newGitRepo did not set one.
+func TestNewGitRepoGivesTheRepositoryItsOwnIdentity(t *testing.T) {
+	needGit(t)
+	e := newNudgeEnv(t)
+	t.Setenv("GIT_CONFIG_GLOBAL", writeGitConfigFile(t, "[user]\n\tuseConfigOnly = true\n"))
+
+	bare := t.TempDir()
+	gitIn(t, bare, "init")
+	if identityUsable(t, bare) {
+		t.Fatal("control: git has an identity in a repository with none of its own, so the test shows nothing")
+	}
+
+	if !identityUsable(t, e.repo) {
+		t.Fatal("git has no identity it accepts in the repository newGitRepo made")
+	}
+	if res := applyPatchCall(t, e.App, modifyA); !res.OK {
+		t.Fatalf("apply_patch failed: %s", res.Content)
+	}
+	res := invokeTool(context.Background(), e.App, "git_commit", map[string]any{"message": "change a"})
+	if !res.OK {
+		t.Fatalf("git_commit = kind %s, %q; want a commit", res.ErrorKind, res.Content)
+	}
+	if got := strings.TrimSpace(repoGit(t, e.repo, "log", "-1", "--format=%an <%ae>")); got != "t <t@example.com>" {
+		t.Error("the commit's author is not the fixed test identity newGitRepo sets")
+	}
+}
+
 // TestNewGitRepoIgnoresTheMachinesGitConfig: entry points newGitRepo (through
 // newNudgeEnv) and toolExecutor.Invoke for apply_patch and git_commit. With the
 // git-lfs filters planted in the global file, and separately in the system file,
