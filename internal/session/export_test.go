@@ -611,12 +611,21 @@ func TestSelectSession(t *testing.T) {
 	}
 
 	// A swap between the selection and the scan: the scan judges the file at the
-	// path when it opens it.
-	if err := os.WriteFile(want, []byte(strings.Join(exTurn(t, 1, "swapped"), "")), 0o600); err != nil {
+	// path when it opens it. The swap is a real one: another regular file is
+	// renamed over the path, so the path names a different inode.
+	before, err := os.Stat(want)
+	if err != nil {
 		t.Fatal(err)
 	}
+	swapped := exWrite(t, dir, exID(99), strings.Join(exTurn(t, 1, "swapped"), ""))
+	if err := os.Rename(swapped, want); err != nil {
+		t.Fatal(err)
+	}
+	if after, err := os.Stat(want); err != nil || os.SameFile(before, after) {
+		t.Fatalf("control: the path still names the same file after the rename (%v)", err)
+	}
 	if sc, err := scanSession(want, ExportOptions{}); err != nil || sc.FirstPrompt != "swapped" {
-		t.Errorf("scan after a swap = %+v, %v; want the swapped file's content", sc, err)
+		t.Errorf("scan after a swap = %v, %v; want the swapped file's content", sc, err)
 	}
 	other := filepath.Join(t.TempDir(), "other.jsonl")
 	if err := os.WriteFile(other, []byte(strings.Join(exTurn(t, 1, "other"), "")), 0o600); err != nil {
@@ -889,5 +898,105 @@ func TestScanFacts(t *testing.T) {
 		if strings.Contains(string(b), s) {
 			t.Errorf("the scan kept %q, which the document never shows", s)
 		}
+	}
+}
+
+// TestExportFirstPromptIsBounded (W1 of review 4b): a first turn of very many
+// short user messages is scanned in bounded time, the scan keeps no more than
+// maxFirstPromptBytes of the prompt, and says the prompt was longer. The test
+// needs no sleep: a scan that built the prompt by repeated string concatenation,
+// or kept it whole, would need seconds to minutes for this log or fail the checks.
+func TestExportFirstPromptIsBounded(t *testing.T) {
+	const lines, each = 100_000, 40
+	var b strings.Builder
+	b.WriteString(exRec(t, "turn.started", "turn", 1))
+	msg := exRec(t, "user.message", "content", strings.Repeat("p", each))
+	for i := 0; i < lines; i++ {
+		b.WriteString(msg)
+	}
+	b.WriteString(exRec(t, "turn.completed", "status", "success"))
+	data := []byte(b.String())
+
+	type result struct {
+		sc  *sessionScan
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		sc, err := scanBytes(data)
+		done <- result{sc, err}
+	}()
+	var sc *sessionScan
+	select {
+	case r := <-done:
+		if r.err != nil {
+			t.Fatal(r.err)
+		}
+		sc = r.sc
+	case <-time.After(30 * time.Second):
+		t.Fatal("the scan of 100000 short user messages in one turn did not finish in 30 s")
+	}
+
+	total := lines * each
+	if sc.Prompts != 1 || sc.FirstPromptBytes != total || !sc.FirstPromptCut {
+		t.Errorf("prompts %d, first prompt bytes %d, cut %v; want 1, %d, true", sc.Prompts, sc.FirstPromptBytes, sc.FirstPromptCut, total)
+	}
+	if len(sc.FirstPrompt) != maxFirstPromptBytes || strings.Trim(sc.FirstPrompt, "p") != "" {
+		t.Errorf("kept %d bytes of the prompt, want exactly %d bytes of it", len(sc.FirstPrompt), maxFirstPromptBytes)
+	}
+	// What the document and the list read: the notice with the true length, no text.
+	text, info := sc.firstPromptText(redactOptions{}, nil)
+	if want := fmt.Sprintf("[... value of %d bytes not shown ...]", total); text != want || !info.TooLarge {
+		t.Errorf("firstPromptText = %q (too large %v), want %q", text, info.TooLarge, want)
+	}
+
+	// The boundary: a prompt of maxRedactBytes is shown, one byte more is not (the
+	// scan keeps it whole and prepareText refuses it), and one byte more than that
+	// is cut and flagged. The prompt is two messages, so the join is exercised too.
+	for _, tc := range []struct {
+		size    int
+		cut     bool
+		tooBig  bool
+		wantLen int
+	}{
+		{maxRedactBytes, false, false, maxRedactBytes},
+		{maxRedactBytes + 1, false, true, maxRedactBytes + 1},
+		{maxRedactBytes + 2, true, true, maxRedactBytes + 1},
+	} {
+		sc, err := scanBytes([]byte(exRec(t, "turn.started", "turn", 1) +
+			exRec(t, "user.message", "content", "0123456789") +
+			exRec(t, "user.message", "content", strings.Repeat("a", tc.size-10))))
+		if err != nil {
+			t.Fatal(err)
+		}
+		text, info := sc.firstPromptText(redactOptions{}, nil)
+		if sc.FirstPromptCut != tc.cut || len(sc.FirstPrompt) != tc.wantLen || sc.FirstPromptBytes != tc.size || info.TooLarge != tc.tooBig ||
+			(tc.tooBig && text != fmt.Sprintf("[... value of %d bytes not shown ...]", tc.size)) || (!tc.tooBig && !strings.HasPrefix(text, "0123456789a")) {
+			t.Errorf("size %d: cut %v, kept %d bytes, true length %d, too large %v, text of %d bytes; want cut %v, kept %d, too large %v",
+				tc.size, sc.FirstPromptCut, len(sc.FirstPrompt), sc.FirstPromptBytes, info.TooLarge, len(text), tc.cut, tc.wantLen, tc.tooBig)
+		}
+	}
+}
+
+// TestListShowsACutPromptAsTooLarge (W1 of review 4b): a first prompt over the
+// bound is listed as the notice of a value too large, with its true length, and
+// none of its text.
+func TestListShowsACutPromptAsTooLarge(t *testing.T) {
+	root, ws, dir := exSessionFolder(t)
+	var b strings.Builder
+	b.WriteString(exRec(t, "turn.started", "turn", 1))
+	msg := exRec(t, "user.message", "content", strings.Repeat("SECRETWORDS ", 5))
+	const lines = 20_000 // 1.2 MB of prompt
+	for i := 0; i < lines; i++ {
+		b.WriteString(msg)
+	}
+	b.WriteString(exRec(t, "turn.completed", "status", "success"))
+	exWrite(t, dir, exID(1), b.String())
+	res, err := ListSessions(root, ws, ListOptions{})
+	if err != nil || len(res.Rows) != 1 {
+		t.Fatalf("list: %d rows, %v", len(res.Rows), err)
+	}
+	if want := fmt.Sprintf("[... value of %d bytes not shown ...]", lines*60); res.Rows[0].Task != want {
+		t.Errorf("task = %q, want %q", res.Rows[0].Task, want)
 	}
 }

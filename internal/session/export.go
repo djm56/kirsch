@@ -36,6 +36,12 @@ import (
 // memory, and no single line can pass the cap (the lineReader has no limit of its
 // own). It is a variable only so a test can lower it, as syncDirFunc is; no
 // production code assigns it.
+//
+// Peak memory is more than the cap: the file's bytes (one buffer of at most 512
+// MiB) plus what the scan decodes from them. A line is decoded into its own
+// fields, so a file that is mostly one enormous line is held once as bytes and
+// again, at least once, as that line's decoded text; a file that size can need
+// about twice the cap or a little more, not the cap alone.
 var maxExportFileBytes int64 = 512 << 20
 
 // quietPeriod is how long a session file must have gone unmodified before the
@@ -44,6 +50,14 @@ var maxExportFileBytes int64 = 512 << 20
 // a writer that wrote lately, not one that is idle. It is a variable only so a
 // test can change it; no production code assigns it.
 var quietPeriod = 120 * time.Second
+
+// maxFirstPromptBytes is how much of the first prompt the scan keeps: one byte
+// more than maxRedactBytes. A value over maxRedactBytes is replaced by a notice
+// of its length and never shown (design 2.3), so nothing past this point can
+// reach a document, and a hostile log of many short user messages cannot make the
+// scan copy or hold more. One byte over, not exactly the cap, so that the text
+// kept is itself refused if a reader forgets the FirstPromptCut flag.
+const maxFirstPromptBytes = maxRedactBytes + 1
 
 // maxTrackedTypeNames bounds how many distinct unknown line types the scan keeps
 // a count for. A hostile file could hold a different type name on every line;
@@ -93,8 +107,14 @@ var (
 	// the workspace is shown to be closed.
 	ErrExportLockHeld = errors.New("a Kirsch holds this workspace's lock, so no session here can be shown to be closed; end it and export again")
 	// ErrExportLockUnknown is the kind of the refusal for a lock that could not be
-	// read, a probe that failed, or a platform with no probe.
+	// read, a probe that failed, a probe that answered an unknown state, or a
+	// platform with no probe. A LiveCheck with no probe or no clock is not this:
+	// it is ErrLiveCheckIncomplete.
 	ErrExportLockUnknown = errors.New("cannot tell whether a Kirsch is running in this workspace")
+	// ErrLiveCheckIncomplete is returned, before the file is opened, for a
+	// LiveCheck that lacks its probe or its clock. It is a mistake of the caller,
+	// not a state of the lock, and the gate does not run: nothing is exported.
+	ErrLiveCheckIncomplete = errors.New("the liveness check is incomplete")
 	// ErrExportRecentWrite is the kind of the refusal for a file modified within
 	// quietPeriod of the clock reading.
 	ErrExportRecentWrite = errors.New("session was written to recently")
@@ -150,7 +170,8 @@ func lineErr(n int, wrapped error, format string, args ...any) *LineError {
 // LiveCheck is what the liveness gate needs from its caller: the probe of the
 // workspace lock and the clock (design 1.5). The caller does not Stat the session
 // file; the scan makes both Stats itself, on its own descriptor. Both fields are
-// required: a LiveCheck with either nil refuses the export, since a gate that
+// required: a LiveCheck with either nil refuses the export with
+// ErrLiveCheckIncomplete before anything is probed or opened, since a gate that
 // cannot run must not pass.
 type LiveCheck struct {
 	// Probe reports whether the workspace's lock is held, without taking it. The
@@ -167,11 +188,13 @@ type ExportOptions struct {
 	// runs either way, because it protects the one open, not only the gate.
 	LiveCheck *LiveCheck
 
-	// afterOpen and afterScan are test seams: afterOpen runs once the file is
-	// open and its first Stat is taken, afterScan between the scan and the second
-	// Stat. Production code leaves them nil.
-	afterOpen func()
-	afterScan func()
+	// afterLstat, afterOpen and afterScan are test seams: afterLstat runs between
+	// the Lstat and the open, afterOpen once the file is open and its first Stat is
+	// taken, afterScan between the scan and the second Stat. Production code
+	// leaves them nil.
+	afterLstat func()
+	afterOpen  func()
+	afterScan  func()
 }
 
 // SessionRef names one session chosen by ResolveSession.
@@ -247,12 +270,17 @@ func ResolveSession(root, workspace, arg string) (SessionRef, error) {
 }
 
 // openRegular opens the session file at path for reading, once, and returns it
-// with its first Stat. It Lstats the path first, opens it with O_NONBLOCK (so a
-// FIFO swapped in after the Lstat cannot block the open), Stats the open file and
-// requires it to be a regular file and the same file the Lstat saw, the pattern of
-// OpenCheckpointCopy. Anything else returns ErrNotSessionFile. The caller closes
-// the file.
-func openRegular(path string) (*os.File, os.FileInfo, error) {
+// with its first Stat. It Lstats the path first, opens it with exportOpenFlags
+// (O_NONBLOCK, so a FIFO swapped in after the Lstat cannot block the open, and
+// O_NOFOLLOW where the platform has it, so a symlink swapped in after the Lstat is
+// refused by the open itself), Stats the open file and requires it to be a regular
+// file and the same file the Lstat saw, the pattern of OpenCheckpointCopy. Anything
+// else returns an error that matches ErrNotSessionFile; one caused by a failed Stat
+// or a refused link also wraps that cause. The caller closes the file.
+//
+// afterLstat is a test seam: when not nil it runs between the Lstat and the open,
+// the window a swap of the path would use. Production callers pass nil.
+func openRegular(path string, afterLstat func()) (*os.File, os.FileInfo, error) {
 	before, err := os.Lstat(path)
 	if err != nil {
 		return nil, nil, err
@@ -260,15 +288,28 @@ func openRegular(path string) (*os.File, os.FileInfo, error) {
 	if !before.Mode().IsRegular() {
 		return nil, nil, ErrNotSessionFile
 	}
+	if afterLstat != nil {
+		afterLstat()
+	}
 	// #nosec G304 -- path is a name taken from the session folder's own listing
-	// (ResolveSession and ListSessions) or a test's temp folder; the Lstat above
-	// and the SameFile check below refuse anything but the regular file listed.
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	// (ResolveSession and ListSessions) or a test's temp folder; the Lstat above,
+	// O_NOFOLLOW and the SameFile check below refuse anything but the regular file
+	// listed.
+	f, err := os.OpenFile(path, exportOpenFlags, 0)
 	if err != nil {
+		// A link at the path makes an O_NOFOLLOW open fail with ELOOP (EMLINK on
+		// FreeBSD): it is a refusal of the kind of file, not an I/O failure.
+		if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.EMLINK) {
+			return nil, nil, fmt.Errorf("%w: %w", ErrNotSessionFile, err)
+		}
 		return nil, nil, err
 	}
 	after, err := f.Stat()
-	if err != nil || !after.Mode().IsRegular() || !os.SameFile(before, after) {
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("%w: stat of the open file: %w", ErrNotSessionFile, err)
+	}
+	if !after.Mode().IsRegular() || !os.SameFile(before, after) {
 		_ = f.Close()
 		return nil, nil, ErrNotSessionFile
 	}
@@ -289,6 +330,18 @@ func readExactly(f *os.File, size int64) ([]byte, error) {
 	return data, nil
 }
 
+// validate returns ErrLiveCheckIncomplete, naming the missing field, for a
+// LiveCheck with no probe or no clock, and nil otherwise.
+func (lc *LiveCheck) validate() error {
+	switch {
+	case lc.Probe == nil:
+		return fmt.Errorf("%w: no lock probe was given", ErrLiveCheckIncomplete)
+	case lc.Now == nil:
+		return fmt.Errorf("%w: no clock was given", ErrLiveCheckIncomplete)
+	}
+	return nil
+}
+
 // probeLock runs the lock probe of the gate and turns its answer into a refusal:
 // nil only for LockFree with no error. A held lock refuses every session of the
 // workspace, and a lock that cannot be read refuses too (design 1.5): the
@@ -297,10 +350,7 @@ func (lc *LiveCheck) probeLock() error {
 	unknown := func(reason string) error {
 		return &refusal{kind: ErrExportLockUnknown, msg: fmt.Sprintf("%s (%s)", ErrExportLockUnknown.Error(), reason)}
 	}
-	if lc.Probe == nil {
-		return unknown("no lock probe was given")
-	}
-	state, err := lc.Probe()
+	state, err := lc.Probe() // never nil: scanSession checks the LiveCheck first
 	if err != nil {
 		return unknown(err.Error())
 	}
@@ -334,7 +384,8 @@ func durationText(d time.Duration) string {
 // log, after the state table of design 1.4 and, when opts.LiveCheck is set, the
 // liveness gate of 1.5. It is the one place a session file is read for export.
 //
-// In order: the gate's first lock probe (a held lock refuses every session of the
+// In order: the check of the LiveCheck's own fields (ErrLiveCheckIncomplete); the
+// gate's first lock probe (a held lock refuses every session of the
 // workspace, an unreadable one refuses too); Lstat, open and Stat (ErrNotSessionFile);
 // the size cap (ErrExportTooLarge); one read of at most the first Stat's size and
 // one scan of those bytes; the "holds a turn" check (ErrNoTurns); the quiet
@@ -351,12 +402,17 @@ func scanSession(path string, opts ExportOptions) (*sessionScan, error) {
 	id := strings.TrimSuffix(filepath.Base(path), sessionFileExt)
 	lc := opts.LiveCheck
 	if lc != nil {
+		// Before anything is probed or opened: a gate that cannot run is the
+		// caller's mistake, and it is named as one.
+		if err := lc.validate(); err != nil {
+			return nil, err
+		}
 		if err := lc.probeLock(); err != nil {
 			return nil, err
 		}
 	}
 
-	f, first, err := openRegular(path)
+	f, first, err := openRegular(path, opts.afterLstat)
 	if err != nil {
 		return nil, err
 	}
@@ -369,9 +425,6 @@ func scanSession(path string, opts ExportOptions) (*sessionScan, error) {
 	}
 	var now time.Time
 	if lc != nil {
-		if lc.Now == nil {
-			return nil, &refusal{kind: ErrExportLockUnknown, msg: fmt.Sprintf("%s (no clock was given)", ErrExportLockUnknown.Error())}
-		}
 		now = lc.Now()
 	}
 
@@ -399,7 +452,10 @@ func scanSession(path string, opts ExportOptions) (*sessionScan, error) {
 		}
 	}
 	second, err := f.Stat()
-	if err != nil || second.Size() != first.Size() || !second.ModTime().Equal(first.ModTime()) {
+	if err != nil {
+		return nil, fmt.Errorf("%w: stat of the open file: %w", ErrExportChanged, err)
+	}
+	if second.Size() != first.Size() || !second.ModTime().Equal(first.ModTime()) {
 		return nil, ErrExportChanged
 	}
 	if lc != nil {
@@ -446,8 +502,16 @@ type sessionScan struct {
 	// last turn.started (or the first of the file) starts one, and the messages
 	// after it in the same turn are merged into it. FirstPrompt is the text of the
 	// first prompt, its messages joined with no separator, as encodeUserAppend does.
-	Prompts     int
-	FirstPrompt string
+	//
+	// FirstPrompt holds at most maxFirstPromptBytes of that text: a value over
+	// maxRedactBytes is never shown (design 2.3), so the scan stops collecting one
+	// byte past it. FirstPromptBytes is the true length of the prompt, and
+	// FirstPromptCut is true when FirstPrompt holds less than that. Read the text
+	// through firstPromptText, which says "too large" for a cut prompt.
+	Prompts          int
+	FirstPrompt      string
+	FirstPromptBytes int
+	FirstPromptCut   bool
 
 	// Calls holds every tool call, in file order, each with its result when the
 	// log has one.
@@ -486,6 +550,17 @@ type sessionScan struct {
 	UnknownOverflow int
 }
 
+// String summarises the scan as counts, so a test that prints a scan on failure
+// (with %v or %+v) prints a line, not every prompt, call and 200 KiB result it
+// holds. It names no content.
+func (sc *sessionScan) String() string {
+	if sc == nil {
+		return "<nil scan>"
+	}
+	return fmt.Sprintf("scan{size %d, lines %d, turns %d, prompts %d (first %d bytes), calls %d, torn %t}",
+		sc.Size, sc.Lines, len(sc.Turns), sc.Prompts, sc.FirstPromptBytes, len(sc.Calls), sc.Torn)
+}
+
 // scanTurn is one turn.started line and what closed it.
 type scanTurn struct {
 	// Number is the turn number the line recorded.
@@ -510,6 +585,16 @@ type scanCall struct {
 	Line int
 	// Result is the call's tool.completed, nil when the log ends before one.
 	Result *scanResult
+}
+
+// String summarises the call without its input or its result's content, for the
+// same reason as sessionScan.String.
+func (c scanCall) String() string {
+	res := "no result"
+	if c.Result != nil {
+		res = fmt.Sprintf("result ok %t, %d content bytes, kept %t", c.Result.OK, c.Result.ContentBytes, c.Result.ContentKept)
+	}
+	return fmt.Sprintf("call{seq %d, tool %q, turn %d, line %d, %d input bytes, %s}", c.Seq, c.Tool, c.Turn, c.Line, len(c.Input), res)
 }
 
 // scanResult is the tool.completed paired with a call.
@@ -628,6 +713,9 @@ type scanState struct {
 	// compaction.applied range as Resume does.
 	convLen  int
 	lastUser bool
+	// prompt collects the first prompt, up to maxFirstPromptBytes; scanBytes
+	// turns it into sessionScan.FirstPrompt at the end.
+	prompt []byte
 }
 
 // scanBytes scans the bytes of a session log once, in order, and returns its
@@ -674,7 +762,23 @@ func scanBytes(data []byte) (*sessionScan, error) {
 			return nil, err
 		}
 	}
+	sc.FirstPrompt = string(st.prompt)
 	return sc, nil
+}
+
+// firstPromptText returns the first prompt as the document and the listing show
+// it: cleaned and redacted by prepareText, or, when the prompt was cut by the
+// scan, the notice of a value too large to show with the prompt's true length. It
+// never returns text of a prompt over maxRedactBytes. notes (nil is allowed) gets
+// the totals, as for prepareText.
+func (sc *sessionScan) firstPromptText(opts redactOptions, notes *exportNotes) (string, textInfo) {
+	if sc.FirstPromptCut {
+		if notes != nil {
+			notes.valuesTooLarge++
+		}
+		return valueTooLargeNotice(sc.FirstPromptBytes), textInfo{TooLarge: true}
+	}
+	return prepareText(sc.FirstPrompt, opts, notes)
 }
 
 // noteHoldsTurn applies the rule of HoldsNoTurns to one line (its "\n" and "\r"
@@ -743,7 +847,14 @@ func (st *scanState) apply(line []byte) error {
 			sc.Prompts++
 		}
 		if sc.Prompts == 1 {
-			sc.FirstPrompt += e.Content
+			// Appended to a buffer and only up to the bound: a string built by +=
+			// copies everything so far at every message, which is quadratic in the
+			// size of a hostile first turn.
+			sc.FirstPromptBytes += len(e.Content)
+			if room := maxFirstPromptBytes - len(st.prompt); room > 0 {
+				st.prompt = append(st.prompt, e.Content[:min(room, len(e.Content))]...)
+			}
+			sc.FirstPromptCut = sc.FirstPromptBytes > maxFirstPromptBytes
 		}
 		if !st.lastUser {
 			st.convLen++

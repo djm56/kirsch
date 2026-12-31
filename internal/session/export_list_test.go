@@ -242,6 +242,66 @@ func TestListSessions(t *testing.T) {
 		}
 	})
 
+	// W3 of review 4b: the limit is counted in shown rows. Hidden files are opened
+	// and counted but do not use up a place.
+	t.Run("files with no turn do not use up the limit", func(t *testing.T) {
+		root, ws, dir := exSessionFolder(t)
+		for i := 1; i <= 25; i++ {
+			exWrite(t, dir, exID(i), exModelTurn(t, "m", fmt.Sprintf("task %d", i)))
+		}
+		for i := 26; i <= 40; i++ { // the newest 15 hold no turn
+			exWrite(t, dir, exID(i), exRec(t, "model_changed", "endpoint", "e", "model", "m"))
+		}
+		res, err := ListSessions(root, ws, ListOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res.Rows) != listDefaultLimit || res.NoTurnHidden != 15 || res.Examined != 35 || res.Older != 5 || res.CapReached {
+			t.Fatalf("rows %d, hidden %d, examined %d, older %d, cap reached %v; want 20, 15, 35, 5, false",
+				len(res.Rows), res.NoTurnHidden, res.Examined, res.Older, res.CapReached)
+		}
+		if res.Rows[0].ID != exID(25) || res.Rows[19].ID != exID(6) {
+			t.Errorf("rows run from %s to %s, want %s to %s", res.Rows[0].ID, res.Rows[19].ID, exID(25), exID(6))
+		}
+	})
+
+	// W3 of review 4b: the cap on opens bounds the work, and a listing that shows
+	// nothing because of it does not say that no session exists.
+	t.Run("the cap on files opened", func(t *testing.T) {
+		root, ws, dir := exSessionFolder(t)
+		for i := 1; i <= 3; i++ { // older sessions with a turn, beyond the cap
+			exWrite(t, dir, exID(i), exModelTurn(t, "m", "task"))
+		}
+		for i := 4; i <= 45; i++ { // the newest 42 hold no turn
+			exWrite(t, dir, exID(i), exRec(t, "model_changed", "endpoint", "e", "model", "m"))
+		}
+		res, err := ListSessions(root, ws, ListOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		maxOpened := listDefaultLimit * listExamineFactor
+		if len(res.Rows) != 0 || res.Examined != maxOpened || res.NoTurnHidden != maxOpened || res.Older != 45-maxOpened || !res.CapReached {
+			t.Fatalf("rows %d, examined %d, hidden %d, older %d, cap reached %v; want 0, %d, %d, %d, true",
+				len(res.Rows), res.Examined, res.NoTurnHidden, res.Older, res.CapReached, maxOpened, maxOpened, 45-maxOpened)
+		}
+		var out bytes.Buffer
+		if err := WriteSessionList(&out, res); err != nil {
+			t.Fatal(err)
+		}
+		want := "No session with a turn was found in the newest 40 files examined.\n" +
+			"5 older sessions not shown\n" +
+			"list stopped after opening 40 files; older files were not opened\n" +
+			"40 sessions with no turn hidden\n"
+		if out.String() != want {
+			t.Errorf("report:\n%s\nwant:\n%s", out.String(), want)
+		}
+		// Control: --all lifts the cap to 400, reaches the older sessions and shows them.
+		all, err := ListSessions(root, ws, ListOptions{All: true})
+		if err != nil || len(all.Rows) != 3 || all.CapReached || all.Older != 0 {
+			t.Errorf("--all: %d rows, cap reached %v, older %d, %v; want 3 rows and no cap", len(all.Rows), all.CapReached, all.Older, err)
+		}
+	})
+
 	t.Run("an empty or missing folder", func(t *testing.T) {
 		root, ws, _ := exSessionFolder(t)
 		for name, r := range map[string]string{"empty": root, "missing": filepath.Join(root, "nowhere")} {

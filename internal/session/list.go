@@ -20,9 +20,9 @@ import (
 
 // maxListFileBytes is the most of one file ListSessions reads, 16 MiB. A larger
 // file is listed with the status "not scanned" and its size is not guessed at.
-// The export's 512 MiB cap is too large for a table that may read 200 files: the
-// worst case is 20 x 16 MiB by default and 200 x 16 MiB with All, each read once
-// and never kept. It is a variable only so a test can lower it; no production code
+// The export's 512 MiB cap is too large for a table that may read hundreds of
+// files: the worst case is 40 x 16 MiB by default and 400 x 16 MiB with All (see
+// listExamineFactor), each read once and never kept. It is a variable only so a test can lower it; no production code
 // assigns it.
 var maxListFileBytes int64 = 16 << 20
 
@@ -31,6 +31,13 @@ const (
 	listDefaultLimit = 20
 	listAllLimit     = 200
 )
+
+// listExamineFactor sets the hard cap on the files one listing opens: this many
+// times the limit of rows (40 by default, 400 with All). Hidden and skipped files
+// do not use up the limit of rows, so without a cap a folder of files that hold no
+// turn would be read to its end; with it the worst case is 40 x 16 MiB by default
+// and 400 x 16 MiB (6.25 GiB, each read once and never kept) with All.
+const listExamineFactor = 2
 
 // listCellRunes cuts the Task and Model cells of a row.
 const listCellRunes = 60
@@ -92,8 +99,14 @@ type ListRow struct {
 type ListResult struct {
 	// Rows are the shown sessions, newest first.
 	Rows []ListRow
-	// Older is the number of sessions past the limit that were not examined.
-	Older int
+	// Examined is the number of files ListSessions opened. Older is the number of
+	// candidate files it did not open, because the limit of rows was reached or the
+	// cap on opens was (CapReached).
+	Examined int
+	Older    int
+	// CapReached is true when the listing stopped at the cap on files examined
+	// (listExamineFactor times the limit) with fewer rows than the limit.
+	CapReached bool
 	// NoTurnHidden is the number of examined files that hold no turn.
 	NoTurnHidden int
 	// Skipped is the number of entries that are not sessions: directories (the
@@ -108,8 +121,11 @@ type ListResult struct {
 // The folder's listing gives the candidates: entries whose names fit the id
 // pattern and that are regular files by their directory entry (a symlink is not
 // one and is skipped, never followed). Ids sort chronologically, so the newest
-// are the greatest. The first 20 (200 with All) are examined, and the rest are
-// counted in Older. Each examined file is opened once with the checks of the
+// are the greatest. Files are examined newest first until 20 rows (200 with All)
+// are shown: a file that is hidden or skipped does not use up a place. At most
+// twice that many files are opened (listExamineFactor); a listing that reaches
+// that cap with fewer rows says so (CapReached). The files not opened are counted
+// in Older. Each examined file is opened once with the checks of the
 // export's open, read up to maxListFileBytes and scanned by the export's own
 // scan, so "unreadable" means the export's state table refuses the bytes. A file
 // that holds no turn (HoldsNoTurns's rule, a torn tail counting as a turn) is
@@ -143,13 +159,22 @@ func ListSessions(root, workspace string, opts ListOptions) (ListResult, error) 
 	if opts.All {
 		limit = listAllLimit
 	}
-	if len(names) > limit {
-		res.Older = len(names) - limit
-		names = names[:limit]
-	}
+	maxExamined := limit * listExamineFactor
 
+	// Files are opened newest first until limit rows are shown, so a file that is
+	// hidden or skipped does not use up a place. maxExamined is the hard cap on
+	// opens: a folder of many files that hold no turn cannot make the listing read
+	// without bound.
 	ro := redactOptions{Home: opts.Home, Workspaces: opts.Workspaces}
 	for _, name := range names {
+		if len(res.Rows) >= limit {
+			break
+		}
+		if res.Examined >= maxExamined {
+			res.CapReached = true
+			break
+		}
+		res.Examined++
 		id := strings.TrimSuffix(name, sessionFileExt)
 		row, state := describeSession(filepath.Join(dir, name), id, ro)
 		switch state {
@@ -161,6 +186,7 @@ func ListSessions(root, workspace string, opts ListOptions) (ListResult, error) 
 			res.Rows = append(res.Rows, row)
 		}
 	}
+	res.Older = len(names) - res.Examined
 	return res, nil
 }
 
@@ -185,7 +211,7 @@ func describeSession(path, id string, ro redactOptions) (ListRow, describeState)
 		row.Started = t.UTC().Format(listStartedLayout)
 	}
 
-	f, info, err := openRegular(path)
+	f, info, err := openRegular(path, nil)
 	if errors.Is(err, ErrNotSessionFile) {
 		return row, describeSkipped
 	}
@@ -219,7 +245,9 @@ func describeSession(path, id string, ro redactOptions) (ListRow, describeState)
 		row.Model = listCell(sc.Models[n-1].Model, ro)
 	}
 	if sc.Prompts > 0 {
-		row.Task = listCell(sc.FirstPrompt, ro)
+		// A prompt over maxRedactBytes shows as the notice of a value too large.
+		prompt, _ := sc.firstPromptText(ro, nil)
+		row.Task = firstLineCell(prompt)
 	}
 	return row, describeShown
 }
@@ -252,6 +280,12 @@ func (sc *sessionScan) listStatus() string {
 // "".
 func listCell(s string, ro redactOptions) string {
 	s, _ = prepareText(s, ro, nil)
+	return firstLineCell(s)
+}
+
+// firstLineCell makes a cell from text that is already cleaned and redacted: its
+// first line, tabs as spaces, cut to 60 runes with "...".
+func firstLineCell(s string) string {
 	first, _, _ := strings.Cut(s, "\n")
 	first = strings.TrimSpace(strings.ReplaceAll(first, "\t", " "))
 	first, _ = cutLineRunes(first, listCellRunes)
@@ -260,11 +294,14 @@ func listCell(s string, ro redactOptions) string {
 
 // WriteSessionList writes res as the terminal report of "session list": a table
 // with the columns ID, STARTED (UTC), TURNS, STATUS, MODEL and TASK (a cell with
-// nothing reads "-"), then the lines for the sessions past the limit, the ones
-// hidden for holding no turn and the entries skipped, each only when above zero,
-// and last, for a table with at least one row, "A listed session may still be
-// open; export checks that.". With no row it writes "No sessions recorded for
-// this workspace." before those lines. The rows' strings are already cleaned and
+// nothing reads "-"), then the lines for the sessions not opened (and, when the
+// cap on opens stopped the listing, a line saying so), the ones hidden for
+// holding no turn and the entries skipped, each only when above zero, and last,
+// for a table with at least one row, "A listed session may still be open; export
+// checks that.". With no row it writes "No sessions recorded for this workspace."
+// before those lines, or, when older files were not opened, "No session with a
+// turn was found in the newest N files examined.", which does not claim there is
+// none. The rows' strings are already cleaned and
 // hold no tab or newline, so the table has no escape character.
 func WriteSessionList(w io.Writer, res ListResult) error {
 	var err error
@@ -281,7 +318,13 @@ func WriteSessionList(w io.Writer, res ListResult) error {
 	}
 
 	if len(res.Rows) == 0 {
-		printf("No sessions recorded for this workspace.\n")
+		if res.Older > 0 {
+			// Only reachable when the cap on opens stopped the listing: older files
+			// exist and were not opened, so "none recorded" would be false.
+			printf("No session with a turn was found in the newest %d files examined.\n", res.Examined)
+		} else {
+			printf("No sessions recorded for this workspace.\n")
+		}
 	} else {
 		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 		_, _ = fmt.Fprintln(tw, "ID\tSTARTED (UTC)\tTURNS\tSTATUS\tMODEL\tTASK")
@@ -298,6 +341,9 @@ func WriteSessionList(w io.Writer, res ListResult) error {
 	}
 	if res.Older > 0 {
 		printf("%d older sessions not shown\n", res.Older)
+	}
+	if res.CapReached {
+		printf("list stopped after opening %d files; older files were not opened\n", res.Examined)
 	}
 	if res.NoTurnHidden > 0 {
 		printf("%d sessions with no turn hidden\n", res.NoTurnHidden)

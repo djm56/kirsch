@@ -84,6 +84,98 @@ func TestListDoesNotBlockOnAFifo(t *testing.T) {
 	}
 }
 
+// TestExportOpenRefusesASwapAfterTheLstat (W2 of review 4b, design 2-f S8): the
+// path is swapped in the window between the Lstat and the open, which the other
+// tests cannot reach because they put the FIFO, link or other file in place before
+// the call and the Lstat refuses it first. Each swap is refused with
+// ErrNotSessionFile, and the FIFO one does not block. Each row is the only test of
+// one check: O_NONBLOCK (a FIFO), SameFile (another regular file) and O_NOFOLLOW
+// (a link to the very file the Lstat saw, which SameFile alone would accept).
+// Control: with a seam that changes nothing, the file is scanned.
+func TestExportOpenRefusesASwapAfterTheLstat(t *testing.T) {
+	scan := func(t *testing.T, p string, swap func()) (*sessionScan, error) {
+		t.Helper()
+		type result struct {
+			sc  *sessionScan
+			err error
+		}
+		done := make(chan result, 1)
+		go func() {
+			sc, err := scanSession(p, ExportOptions{afterLstat: swap})
+			done <- result{sc, err}
+		}()
+		select {
+		case r := <-done:
+			return r.sc, r.err
+		case <-time.After(10 * time.Second):
+			// Let a scan blocked in the open of a FIFO go, so no goroutine is left
+			// behind: a non-blocking open of the write end succeeds once a reader waits.
+			if w, err := os.OpenFile(p, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
+				_ = w.Close()
+			}
+			t.Fatal("the scan blocked after the swap")
+			return nil, nil
+		}
+	}
+	newSession := func(t *testing.T) (dir, path string) {
+		t.Helper()
+		dir = t.TempDir()
+		return dir, exWrite(t, dir, exID(1), strings.Join(exTurn(t, 1, "original"), ""))
+	}
+
+	t.Run("control: a seam that changes nothing", func(t *testing.T) {
+		_, p := newSession(t)
+		called := false
+		sc, err := scan(t, p, func() { called = true })
+		if err != nil || sc.FirstPrompt != "original" || !called {
+			t.Errorf("scan = %v, %v (seam called %v); want the file scanned after the seam ran", sc, err, called)
+		}
+	})
+	t.Run("a FIFO swapped in does not block the open", func(t *testing.T) {
+		_, p := newSession(t)
+		sc, err := scan(t, p, func() {
+			if err := os.Remove(p); err != nil {
+				t.Error(err)
+			}
+			if err := syscall.Mkfifo(p, 0o600); err != nil {
+				t.Error(err)
+			}
+		})
+		if !errors.Is(err, ErrNotSessionFile) || sc != nil {
+			t.Errorf("scan = %v, %v; want ErrNotSessionFile", sc, err)
+		}
+	})
+	t.Run("another regular file swapped in is not the file listed", func(t *testing.T) {
+		dir, p := newSession(t)
+		other := exWrite(t, dir, "swap", strings.Join(exTurn(t, 1, "intruder"), ""))
+		sc, err := scan(t, p, func() {
+			if err := os.Rename(other, p); err != nil {
+				t.Error(err)
+			}
+		})
+		if !errors.Is(err, ErrNotSessionFile) || sc != nil {
+			t.Errorf("scan = %v, %v; want ErrNotSessionFile", sc, err)
+		}
+	})
+	t.Run("a link swapped in is refused by the open itself", func(t *testing.T) {
+		_, p := newSession(t)
+		moved := p + ".moved"
+		sc, err := scan(t, p, func() {
+			// The path becomes a link to the very file the Lstat saw: a followed link
+			// would open that file and pass the SameFile check.
+			if err := os.Rename(p, moved); err != nil {
+				t.Error(err)
+			}
+			if err := os.Symlink(moved, p); err != nil {
+				t.Error(err)
+			}
+		})
+		if !errors.Is(err, ErrNotSessionFile) || sc != nil {
+			t.Errorf("scan = %v, %v; want ErrNotSessionFile", sc, err)
+		}
+	})
+}
+
 // exStoreSession writes session number n of the workspace with the real Store: one
 // turn with the given prompt, flushed. The store is closed when the test ends. It
 // returns the session's path.
@@ -222,7 +314,6 @@ func TestExportLivenessGate(t *testing.T) {
 			"unknown":      func() (LockState, error) { return LockUnknown, nil },
 			"error":        func() (LockState, error) { return LockFree, errors.New("boom") },
 			"bad state":    func() (LockState, error) { return LockState(99), nil },
-			"nil probe":    nil,
 			"error + held": func() (LockState, error) { return LockHeld, errors.New("boom") },
 		} {
 			lc := &LiveCheck{Probe: probe, Now: time.Now}
@@ -230,9 +321,34 @@ func TestExportLivenessGate(t *testing.T) {
 				t.Errorf("%s = %v, %v; want ErrExportLockUnknown", name, sc, err)
 			}
 		}
-		lc := &LiveCheck{Probe: func() (LockState, error) { return LockFree, nil }}
-		if sc, err := scanSession(s1, ExportOptions{LiveCheck: lc}); !errors.Is(err, ErrExportLockUnknown) || sc != nil {
-			t.Errorf("nil clock = %v, %v; want a refusal", sc, err)
+		// S1 of review 4b: a LiveCheck with no probe or no clock is a mistake of the
+		// caller, not a lock state. It has its own error and wording, and it is
+		// refused before the probe is called and before the file is touched.
+		for name, tc := range map[string]struct {
+			noProbe, noClock bool
+			wording          string
+		}{
+			"nil clock": {noClock: true, wording: "no clock was given"},
+			"nil probe": {noProbe: true, wording: "no lock probe was given"},
+		} {
+			probes, touched := 0, false
+			lc := &LiveCheck{
+				Probe: func() (LockState, error) { probes++; return LockFree, nil },
+				Now:   time.Now,
+			}
+			if tc.noProbe {
+				lc.Probe = nil
+			}
+			if tc.noClock {
+				lc.Now = nil
+			}
+			sc, err := scanSession(s1, ExportOptions{LiveCheck: lc, afterLstat: func() { touched = true }})
+			if !errors.Is(err, ErrLiveCheckIncomplete) || errors.Is(err, ErrExportLockUnknown) || sc != nil || !strings.Contains(err.Error(), tc.wording) {
+				t.Errorf("%s = %v, %v; want ErrLiveCheckIncomplete saying %q and not a lock-unknown refusal", name, sc, err, tc.wording)
+			}
+			if probes != 0 || touched {
+				t.Errorf("%s: %d probes, file opened %v; want neither before the refusal", name, probes, touched)
+			}
 		}
 	})
 
