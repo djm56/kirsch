@@ -3151,9 +3151,19 @@ func gitIn(t *testing.T, dir string, args ...string) {
 	}
 }
 
-// newGitRepo makes a repo whose first commit holds the given files.
+// newGitRepo makes a repo whose first commit holds the given files. Like newTempRepo,
+// it first points GIT_CONFIG_GLOBAL and GIT_CONFIG_SYSTEM at the null device and sets
+// GIT_CONFIG_NOSYSTEM for the rest of the test, so neither this helper's git calls
+// nor the App's (workspace.GitCallEnv keeps exactly these three variables) read the
+// machine's git configuration: a runner's system-wide git-lfs filters made
+// git_commit refuse every commit (CI run 52982669689). HOME is left alone, since
+// some callers set it themselves before building a repository. It must not be
+// called from a parallel test (t.Setenv).
 func newGitRepo(t *testing.T, files map[string]string) string {
 	t.Helper()
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	repo := t.TempDir()
 	gitIn(t, repo, "init")
 	for name, content := range files {
