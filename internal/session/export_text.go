@@ -237,9 +237,18 @@ var (
 
 	// Rule 3: a name holding one of the keywords (the key names also in their
 	// hyphen form, as scripts/secret-scan.sh reads api[_-]?key), an = or :, and a
-	// value up to the next space or end of line (or a quoted value, for the JSON
-	// form). Group 2 is the value.
-	reAssignment = regexp.MustCompile(`(?i)((?:TOKEN|SECRET|PASSWORD|PASSWD|API[_-]?KEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY|CREDENTIAL)[A-Za-z0-9_.-]*["']?[ \t]*[=:][ \t]*)("[^"\n]*"|'[^'\n]*'|[^\s"']+)`)
+	// value. The name may be followed by a quote, escaped or not ("password\":").
+	// Group 2 is the value, the first alternative that fits:
+	//   - an escaped-quote value, \"...\", to the next \" or to the end of the line
+	//     (a JSON string inside a JSON string, so a value with spaces is whole);
+	//   - a double- or single-quoted value, to its closing quote or, when there is
+	//     none, to the end of the line, so an unclosed quote hides the rest of the
+	//     line and does not leave a tail;
+	//   - an unquoted value, to the next space or the end of the line, whatever
+	//     quote characters it holds (password=ab'cd is one value).
+	// A value that starts with a quote is never read as an unquoted one, so the
+	// quoted forms are what the rows above are for (review 4a-p WA).
+	reAssignment = regexp.MustCompile(`(?i)((?:TOKEN|SECRET|PASSWORD|PASSWD|API[_-]?KEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY|CREDENTIAL)[A-Za-z0-9_.-]*(?:\\?["'])?[ \t]*[=:][ \t]*)(\\"(?:[^\n]*?\\"|[^\n]*)|"[^"\n]*"?|'[^'\n]*'?|[^\s"'][^\s]*)`)
 
 	// Rule 4: known token shapes. \b keeps "task-..." from reading as "sk-...".
 	reTokenShape = regexp.MustCompile(`\b(?:sk-ant-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9_-]{20,}|gh[pos]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[bp]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)`)
@@ -255,6 +264,17 @@ var (
 	reUnixHome    = regexp.MustCompile(`(^|[^A-Za-z0-9_./~-]|://|(?:^|[^A-Za-z0-9_./~-])-[A-Za-z])/(?:Users|home)/` + homeName)
 	reWSLHome     = regexp.MustCompile(`(^|[^A-Za-z0-9_./~-])/mnt/[A-Za-z]/Users/` + homeName)
 	reWindowsHome = regexp.MustCompile(`(^|[^A-Za-z0-9])[A-Za-z]:[\\/]+Users[\\/]+` + homeName)
+
+	// Rule 6 for a user name that holds spaces ("Jane Doe"): two to four words
+	// that are followed at once by a separator or a quote, so the name is known to
+	// end there. A name of one word, or a run of prose words that is not followed
+	// by a separator (/Users/alice and then /x), is the plain rule's. Group 1 is
+	// the same prefix as the plain forms, group 2 the terminator, which is kept.
+	// These run before the plain forms so the plain rule never sees half a name
+	// (review 4a-p WB).
+	reUnixHomeSpaced    = regexp.MustCompile(`(^|[^A-Za-z0-9_./~-]|://|(?:^|[^A-Za-z0-9_./~-])-[A-Za-z])/(?:Users|home)/` + homeNameSpaced)
+	reWSLHomeSpaced     = regexp.MustCompile(`(^|[^A-Za-z0-9_./~-])/mnt/[A-Za-z]/Users/` + homeNameSpaced)
+	reWindowsHomeSpaced = regexp.MustCompile(`(^|[^A-Za-z0-9])[A-Za-z]:[\\/]+Users[\\/]+` + homeNameSpaced)
 )
 
 // homeName is the regexp for a user name after /Users/, /home/ or Users\: at
@@ -262,6 +282,10 @@ var (
 // separator, a quote, an angle or round or square or curly bracket, a comma, a
 // pipe or an equals sign. "/Users/<name>/" in prose therefore does not match.
 const homeName = "[^\\s/\\\\:;\"'`<>|,()\\[\\]{}=]+"
+
+// homeNameSpaced is a user name of two to four homeName words, each pair
+// separated by one space, and the separator or quote that ends it (group 2).
+const homeNameSpaced = homeName + "(?: " + homeName + "){1,3}([/\\\\\"'])"
 
 // redactText applies the six rules of design 3.3 to s, in order, and returns the
 // result. Each replaced value is counted in notes (nil is allowed). s should
@@ -289,26 +313,53 @@ func redactCounted(s string, opts redactOptions) (string, ruleHits) {
 	return s, n
 }
 
+// maxOrphanKeyBodyBytes bounds what one orphan END line removes: the text before
+// it, up to this many bytes (never past the end of the previous removal). A PEM
+// body is a few KiB (a 4096-bit RSA key is about 3 KiB, a 16384-bit one about 13
+// KiB), so 16 KiB reaches the start of any real key, and text further back is not
+// the body. Without a bound one stray END line in a long output, such as a test
+// that quotes the footer, would remove everything before it (review 4a-p WC).
+const maxOrphanKeyBodyBytes = 16 << 10
+
 // redactPrivateKeys is rule 1: each BEGIN...END block, or BEGIN...end of value,
 // becomes the private key placeholder. An END line with no BEGIN before it is
-// what is left of a block whose start was cut upstream, so everything from the
-// start of the value to the last such END line is replaced as one block.
+// what is left of a block whose start was cut upstream (the tool keeps a head and
+// a tail of a long output), so the text before it, from the start of the value or
+// from maxOrphanKeyBodyBytes back when that is nearer, up to and including the
+// END line, is replaced by a placeholder that says how many bytes it removed.
+// Several orphan END lines each remove their own stretch, none reaching back into
+// what the one before removed.
 func redactPrivateKeys(s string, count *int) string {
 	s = replaceGroup(rePrivateKey, s, 0, placeholderPrivateKey, count)
 	ends := reOrphanKeyEnd.FindAllStringIndex(s, -1)
 	if len(ends) == 0 {
 		return s
 	}
-	*count++
-	return placeholderPrivateKey + s[ends[len(ends)-1][1]:]
+	var b strings.Builder
+	written := 0
+	for _, e := range ends {
+		start := max(written, e[0]-maxOrphanKeyBodyBytes)
+		for start > written && !utf8.RuneStart(s[start]) {
+			start-- // never start inside a UTF-8 sequence; removing a little more is safe
+		}
+		b.WriteString(s[written:start])
+		fmt.Fprintf(&b, "[redacted: private key, %d bytes removed]", e[1]-start)
+		written = e[1]
+		*count++
+	}
+	b.WriteString(s[written:])
+	return b.String()
 }
 
 // isPlaceholderValue reports whether s[start:end], a rule's value group, is only
 // a placeholder written by an earlier rule (so it must not be replaced or counted
 // again). The value may be one quote on each side, and its end may fall inside
 // the placeholder when the rule's own pattern stops at a space ("[redacted:" of
-// "[redacted: private key]"). A value with any other text next to a placeholder,
-// such as password=x[redacted], is not one: it is replaced whole.
+// "[redacted: private key]"). A placeholder is "[redacted]" or "[redacted: private
+// key]" or the orphan form "[redacted: private key, N bytes removed]": it starts
+// with "[redacted" and the value ends no later than its closing bracket. A value
+// with any other text next to a placeholder, such as password=x[redacted] or
+// password=[redacted]x, is not one: it is replaced whole.
 func isPlaceholderValue(s string, start, end int) bool {
 	if start < end && (s[start] == '"' || s[start] == '\'') {
 		quote := s[start]
@@ -317,12 +368,15 @@ func isPlaceholderValue(s string, start, end int) bool {
 			end--
 		}
 	}
-	for _, p := range [...]string{placeholderRedacted, placeholderPrivateKey} {
-		if strings.HasPrefix(s[start:], p) && start < end && end <= start+len(p) {
-			return true
-		}
+	rest := s[start:]
+	known := strings.HasPrefix(rest, placeholderRedacted) ||
+		strings.HasPrefix(rest, "[redacted: private key]") ||
+		strings.HasPrefix(rest, "[redacted: private key, ")
+	if start >= end || !known {
+		return false
 	}
-	return false
+	closing := strings.IndexByte(rest, ']')
+	return closing >= 0 && end <= start+closing+1
 }
 
 // replaceGroup replaces capture group `group` of every match of re in s with
@@ -372,6 +426,12 @@ func hideLocalPaths(s string, opts redactOptions, count *int) string {
 	s = replacePathRoot(s, opts.Home, "~", count)
 	// The Windows form goes first: "C:/Users/x" would otherwise read as a Unix
 	// path after the colon.
+	// The spaced forms first, each keeping its terminator (group 2), then the plain
+	// ones.
+	for _, re := range [...]*regexp.Regexp{reWindowsHomeSpaced, reWSLHomeSpaced, reUnixHomeSpaced} {
+		*count += len(re.FindAllStringIndex(s, -1))
+		s = re.ReplaceAllString(s, "${1}~${2}")
+	}
 	for _, re := range [...]*regexp.Regexp{reWindowsHome, reWSLHome, reUnixHome} {
 		*count += len(re.FindAllStringIndex(s, -1))
 		s = re.ReplaceAllString(s, "${1}~")
@@ -656,9 +716,14 @@ type diffBudget struct {
 	remaining int
 }
 
+// diffBudgetLimit is the budget a new document starts with. It is a variable only
+// so test 32 can remove the budget to show the document cap is what then refuses
+// the export; no production code assigns it.
+var diffBudgetLimit = diffBudgetBytes
+
 // newDiffBudget returns a full budget.
 func newDiffBudget() *diffBudget {
-	return &diffBudget{remaining: diffBudgetBytes}
+	return &diffBudget{remaining: diffBudgetLimit}
 }
 
 // diffTrim is a proposal's diff after the line, byte and budget caps.

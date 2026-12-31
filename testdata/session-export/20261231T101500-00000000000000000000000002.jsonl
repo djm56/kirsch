@@ -1,0 +1,13 @@
+{"v":1,"type":"model_changed","endpoint":"main","model":"model-a"}
+{"v":1,"type":"turn.started","turn":1}
+{"v":1,"type":"user.message","content":"Rename old.go to new.go and add a README."}
+{"v":1,"type":"assistant.message","content":"","tool_calls":[{"id":"p1","tool":"apply_patch","input":{"description":"rename old.go to new.go","diff":"diff --git a/old.go b/new.go\nsimilarity index 90%\nrename from old.go\nrename to new.go\n--- a/old.go\n+++ b/new.go\n@@ -1 +1 @@\n-package old\n+package new\n"}}]}
+{"v":1,"type":"patch_proposed","n":1,"call":"p1","description":"rename old.go to new.go","paths":["new.go"],"ops":["rename"],"old_paths":["old.go"],"after_sha256":["9aa2a5429d52a7a95cb3a251ec76ea471e944ed7b25cccf08f5f3f405c0b16c8"],"added":1,"removed":1,"diff":"diff --git a/old.go b/new.go\nsimilarity index 90%\nrename from old.go\nrename to new.go\n--- a/old.go\n+++ b/new.go\n@@ -1 +1 @@\n-package old\n+package new\n","diff_bytes":150,"diff_sha256":"baefba68f3196ba1eec408ae662f258b067baca17e5adf76499ed7ba7ad5b733"}
+{"v":1,"type":"tool.completed","id":"p1","ok":true,"content":"patch proposed (#1, not applied): 1 file, +1 -1","truncated":false}
+{"v":1,"type":"assistant.message","content":"","tool_calls":[{"id":"p2","tool":"apply_patch","input":{"description":"add a README","diff":"diff --git a/README.md b/README.md\nnew file mode 100644\n--- /dev/null\n+++ b/README.md\n@@ -0,0 +1,2 @@\n+# Project\n+A short description.\n"}}]}
+{"v":1,"type":"patch_proposed","n":2,"call":"p2","description":"add a README","paths":["README.md"],"ops":["create"],"old_paths":[""],"after_sha256":["caf0bea0770ff4f5a8021ebc21b051be2f16286c3c34de71b22ad17b57ec0e85"],"added":2,"removed":0,"diff":"diff --git a/README.md b/README.md\nnew file mode 100644\n--- /dev/null\n+++ b/README.md\n@@ -0,0 +1,2 @@\n+# Project\n+A short description.\n","diff_bytes":135,"diff_sha256":"f2ae2e2be41049256554b3297e2802c16d2f5e779e86cef26f548a4bfd69a77c"}
+{"v":1,"type":"tool.completed","id":"p2","ok":true,"content":"patch proposed (#2, not applied): 1 file, +2 -0","truncated":false}
+{"v":1,"type":"assistant.message","content":"","tool_calls":[{"id":"p3","tool":"apply_patch","input":{"description":"comment in c.go","diff":"diff --git a/c.go b/c.go\n--- a/c.go\n+++ b/c.go\n@@ -1 +1,2 @@\n package c\n+// rejected\n"}}]}
+{"v":1,"type":"tool.completed","id":"p3","ok":false,"content":"policy_denied: patch rejected","truncated":false}
+{"v":1,"type":"assistant.message","content":"Two patches are proposed; none was applied."}
+{"v":1,"type":"turn.completed","status":"success"}

@@ -55,7 +55,9 @@ const TextCommandRunFailedPrefix = "command_failed: failed to run command"
 // TextCommandTimeoutPrefix begins the content of a run_command result for a
 // command that ran past its timeout. Source: RunCommand.Invoke,
 // internal/tool/run_command.go (KindCommandTimeout, "command timeout after %d
-// seconds").
+// seconds"). Unlike the other prefixes it has no trailing space: a reader tests
+// for exactly these characters and must not assume a space or any text follows
+// the colon.
 const TextCommandTimeoutPrefix = "command_timeout:"
 
 // TextCommandRejected is the whole content of a run_command call the user (or the
@@ -68,10 +70,20 @@ const TextCommandRejected = "policy_denied: command rejected"
 // internal/tool/run_command.go ("command denied by policy: %s").
 const TextCommandDeniedPrefix = "policy_denied: command denied by policy"
 
-// ToolErrorKinds returns the fourteen error kinds of internal/tool/tool.go (the
-// Kind constants, plan section 3.3), in the order the file declares them. It
-// returns a new slice on every call, so a caller cannot change the list for the
-// next one.
+// TextCommandCancelled is the whole model-facing content of a run_command call
+// that was cancelled while it ran (the turn was cancelled, or the command's own
+// timeout context ended with the call's context). Source: RunCommand.Invoke,
+// internal/tool/run_command.go (tool.Fail(tool.KindCancelled, "cancelled during
+// command execution")). The export reads a command result that begins with it as
+// cancelled; the agent's own result for a call it cancelled is the whole content
+// agent.CancelledContent, read apart.
+const TextCommandCancelled = "cancelled: cancelled during command execution"
+
+// ToolErrorKinds returns the error kinds of internal/tool/tool.go (the Kind
+// constants, plan section 3.3), in the order the file declares them. It returns a
+// new slice on every call, so a caller cannot change the list for the next one.
+// TestExportToolTextsMatchTheTools compares it with the source, so the list and
+// the constants cannot differ unseen.
 func ToolErrorKinds() []string {
 	return []string{
 		"workspace_violation",

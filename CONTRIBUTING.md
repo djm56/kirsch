@@ -35,6 +35,10 @@ directory with their latest releases, and downloads the pinned version of
 
 ## Golden screens
 
+The session export has its own goldens in `testdata/session-export/`; CI fails
+when one of them moved or is not committed, and
+`KIRSCH_REGEN=1 go test ./internal/session -run TestExportRegen` rewrites them.
+
 The golden screens are character grids in `plan/spec/kirsch-ui-screens.md`. A
 test compares the renderer's output with each grid. Nothing in CI regenerates
 them, and nothing in the repository updates them automatically.

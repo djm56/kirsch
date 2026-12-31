@@ -210,8 +210,8 @@ func TestRedact(t *testing.T) {
 		{"public key is not a private key", redactPrivateKey, "-----" + "BEGIN PUBLIC KEY-----\nAAAA\n-----" + "END PUBLIC KEY-----", "-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----", 0},
 		{"certificate is not a private key", redactPrivateKey, "-----" + "BEGIN CERTIFICATE-----", "-----BEGIN CERTIFICATE-----", 0},
 		{"pgp private key block", redactPrivateKey, "before\n" + pgpBegin + "\nAAAA\n" + pgpEnd + "\nafter", "before\n[redacted: private key]\nafter", 1},
-		{"end line with no begin takes the value before it", redactPrivateKey, "AAAA\nBBBB\n" + pkEnd + "\nafter", "[redacted: private key]\nafter", 1},
-		{"end line with no begin, behind a diff plus", redactPrivateKey, "+AAAA\n+BBBB\n+" + pkEnd + "\n+next", "[redacted: private key]\n+next", 1},
+		{"end line with no begin takes the value before it", redactPrivateKey, "AAAA\nBBBB\n" + pkEnd + "\nafter", fmt.Sprintf("[redacted: private key, %d bytes removed]\nafter", len("AAAA\nBBBB\n"+pkEnd)), 1},
+		{"end line with no begin, behind a diff plus", redactPrivateKey, "+AAAA\n+BBBB\n+" + pkEnd + "\n+next", fmt.Sprintf("[redacted: private key, %d bytes removed]\n+next", len("+AAAA\n+BBBB\n+"+pkEnd)), 1},
 		{"orphan public key end is not a private key", redactPrivateKey, "AAAA\n-----" + "END PUBLIC KEY-----", "AAAA\n-----END PUBLIC KEY-----", 0},
 
 		// Rule 2: authorization values.
@@ -666,7 +666,145 @@ func TestHideLocalPaths(t *testing.T) {
 	})
 }
 
-// TestFenceBlock pins design 3.4 step 2.
+// TestRedactAssignmentQuotedForms is review 4a-p WA: a secret assignment whose
+// value starts with an escaped quote or a single quote, or holds a quote, is
+// redacted whole, with no tail left behind. The control rows show the rule still
+// leaves prose alone and still redacts the plain form.
+func TestRedactAssignmentQuotedForms(t *testing.T) {
+	tail := keyBody(20, 3) // stands for the rest of a value; it must never show
+	cases := []struct {
+		name, in, want string
+	}{
+		{"escaped double quotes with spaces", `password=\"abc ` + tail + `\" next`, `password=[redacted] next`},
+		{"escaped quotes in a doubly encoded json value", `{\"password\":\"abc ` + tail + `\",\"x\":1}`, `{\"password\":[redacted],\"x\":1}`},
+		{"escaped quote with no closing one runs to the line end", `password=\"abc ` + tail + "\nnext line", "password=[redacted]\nnext line"},
+		{"single quotes with spaces", `password='abc ` + tail + `' next`, `password=[redacted] next`},
+		{"single quote that is never closed", `password='abc ` + tail + "\nnext line", "password=[redacted]\nnext line"},
+		{"double quote that is never closed", `password="abc ` + tail + "\nnext line", "password=[redacted]\nnext line"},
+		{"a quote inside an unquoted value", `password=ab'` + tail + ` next`, `password=[redacted] next`},
+		{"an escaped quote inside an unquoted value", `password=ab\"` + tail + ` next`, `password=[redacted] next`},
+		// Controls: what the rule did before, and what it leaves alone.
+		{"plain value is still redacted", `password=` + tail + ` next`, `password=[redacted] next`},
+		{"closed double quotes are still one value", `password="abc ` + tail + `" next`, `password=[redacted] next`},
+		{"prose with the word is untouched", `the password was changed yesterday`, `the password was changed yesterday`},
+		{"no value is untouched", "password=\nnext", "password=\nnext"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := redactText(tc.in, redactOptions{}, nil)
+			if got != tc.want {
+				t.Fatalf("redactText:\n got  %q\n want %q", got, tc.want)
+			}
+			if strings.Contains(tc.in, tail) && fragmentLeaked(got, tail, 8) {
+				t.Fatalf("a tail of the value leaked: %q", got)
+			}
+		})
+	}
+}
+
+// TestHideLocalPathsSpacedUserName is review 4a-p WB: a home path whose user name
+// holds a space is hidden whole, the second word included. The control rows show a
+// one-word name is still the plain rule's and that prose after a name is not
+// swallowed.
+func TestHideLocalPathsSpacedUserName(t *testing.T) {
+	cases := []struct {
+		name, in, want string
+		hits           int
+	}{
+		{"mac home with two words", "/Users/Jane Doe/proj/a.go", "~/proj/a.go", 1},
+		{"linux home with three words", "/home/Jane Q Doe/x", "~/x", 1},
+		{"in quotes with no trailing slash", `cd "/home/Jane Doe"`, `cd "~"`, 1},
+		{"windows home", `C:\Users\Jane Doe\proj`, `~\proj`, 1},
+		{"windows json escaped", `C:\\Users\\Jane Doe\\proj`, `~\\proj`, 1},
+		{"wsl home", "/mnt/c/Users/Jane Doe/x", "~/x", 1},
+		{"after a file url", "file:///Users/Jane Doe/x", "file://~/x", 1},
+		// Controls.
+		{"one word name is still the plain rule", "/Users/alice/x", "~/x", 1},
+		{"prose after a one word name is kept", "/Users/alice and then /x", "~ and then /x", 1},
+		{"a bare users folder in prose is no path", "the /Users/ and /home/ folders", "the /Users/ and /home/ folders", 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var n int
+			if got := hideLocalPaths(tc.in, redactOptions{}, &n); got != tc.want || n != tc.hits {
+				t.Fatalf("hideLocalPaths(%q) = (%q, %d), want (%q, %d)", tc.in, got, n, tc.want, tc.hits)
+			}
+			if strings.Contains(tc.in, "Doe") && strings.Contains(tc.want, "Doe") {
+				t.Fatalf("test setup: the want holds the second word")
+			}
+		})
+	}
+}
+
+// TestRedactOrphanKeyEndIsBounded is review 4a-p WC: an END line with no BEGIN
+// removes at most maxOrphanKeyBodyBytes before it, the placeholder says how many
+// bytes went, and a second orphan does not reach into what the first removed. The
+// control is the short value, where the whole text before the END line goes, as
+// the design's rule intends.
+func TestRedactOrphanKeyEndIsBounded(t *testing.T) {
+	end := pemFooter("RSA ")
+	placeholder := func(n int) string { return fmt.Sprintf("[redacted: private key, %d bytes removed]", n) }
+	// The bound is pinned here as a number, so a change to it is a change to this
+	// test too (the design says 16 KiB).
+	const bound = 16 << 10
+	if maxOrphanKeyBodyBytes != bound {
+		t.Fatalf("maxOrphanKeyBodyBytes = %d, the design says %d", maxOrphanKeyBodyBytes, bound)
+	}
+
+	t.Run("a long value keeps what is out of reach", func(t *testing.T) {
+		head := strings.Repeat("ordinary log line\n", 3000) // 54000 bytes
+		in := head + end + "\nafter"
+		var n int
+		got := redactPrivateKeys(in, &n)
+		removed := bound + len(end)
+		want := head[:len(head)-bound] + placeholder(removed) + "\nafter"
+		if got != want || n != 1 {
+			t.Fatalf("got %d bytes with %d hits, want %d bytes (the head kept, %d removed)", len(got), n, len(want), removed)
+		}
+	})
+
+	t.Run("a short value is removed from its start", func(t *testing.T) {
+		in := "AAAA\nBBBB\n" + end + "\nafter"
+		var n int
+		got := redactPrivateKeys(in, &n)
+		if want := placeholder(len("AAAA\nBBBB\n"+end)) + "\nafter"; got != want || n != 1 {
+			t.Fatalf("got %q with %d hits, want %q", got, n, want)
+		}
+	})
+
+	t.Run("two orphan end lines remove two stretches", func(t *testing.T) {
+		gap := strings.Repeat("x", 30000)
+		in := "start\n" + end + "\n" + gap + "\n" + end + "\ntail"
+		var n int
+		got := redactPrivateKeys(in, &n)
+		first := placeholder(len("start\n" + end))
+		if n != 2 || !strings.HasPrefix(got, first) || !strings.HasSuffix(got, "\ntail") {
+			t.Fatalf("got %d hits and %q...", n, got[:min(len(got), 80)])
+		}
+		// The second removal starts at most 16 KiB back, so most of the gap is kept.
+		if kept := strings.Count(got, "x"); kept != 30000-(maxOrphanKeyBodyBytes-len("\n")) {
+			t.Fatalf("kept %d of the gap's 30000 bytes", kept)
+		}
+	})
+
+	t.Run("the bound never splits a multi-byte character", func(t *testing.T) {
+		in := strings.Repeat("é", maxOrphanKeyBodyBytes) + end // 2 bytes each: the bound falls inside or between
+		got := redactPrivateKeys(in, new(int))
+		if !utf8.ValidString(got) {
+			t.Fatalf("the result is not valid UTF-8")
+		}
+	})
+
+	t.Run("the placeholder is not read as a value by the next rule", func(t *testing.T) {
+		var notes exportNotes
+		in := "PRIVATE_KEY=" + placeholder(40) + " tail"
+		if got := redactText(in, redactOptions{}, &notes); got != in || notes.redactions[redactAssignment] != 0 {
+			t.Fatalf("got %q with %v hits, want the placeholder left alone", got, notes.redactions)
+		}
+	})
+}
+
+// TestFenceBlockpins design 3.4 step 2.
 func TestFenceBlock(t *testing.T) {
 	cases := []struct {
 		name, info, content, want string
@@ -1090,6 +1228,15 @@ func maskSpans(line string) (string, bool) {
 // code; no byte below 0x20 other than a newline (and a tab inside a fence, which
 // the writer keeps as it was); and no bidi, format, separator or control rune.
 func checkExportMarkdown(doc string, wantFences int) []string {
+	return checkMarkdownWith(doc, wantFences, func(masked string) bool {
+		return masked == "" || mdHeading.MatchString(masked) || mdBullet.MatchString(masked)
+	})
+}
+
+// checkMarkdownWith is checkExportMarkdown with the skeleton given: skeleton
+// reports whether a line, with its code spans masked, is one of the writer's fixed
+// lines. A negative wantFences does not check the number of fences found.
+func checkMarkdownWith(doc string, wantFences int, skeleton func(masked string) bool) []string {
 	var bad []string
 	add := func(line int, format string, args ...any) {
 		bad = append(bad, fmt.Sprintf("line %d: ", line)+fmt.Sprintf(format, args...))
@@ -1133,9 +1280,7 @@ func checkExportMarkdown(doc string, wantFences int) []string {
 			add(n, "backtick run outside a span or fence")
 			continue
 		}
-		switch {
-		case masked == "", mdHeading.MatchString(masked), mdBullet.MatchString(masked):
-		default:
+		if !skeleton(masked) {
 			add(n, "line is not the fixed skeleton: %.60q", masked)
 		}
 		if strings.Contains(masked, "![") || strings.Contains(masked, "](") {
@@ -1148,7 +1293,7 @@ func checkExportMarkdown(doc string, wantFences int) []string {
 	if inFence {
 		bad = append(bad, "a fence is never closed")
 	}
-	if fences != wantFences {
+	if wantFences >= 0 && fences != wantFences {
 		bad = append(bad, fmt.Sprintf("found %d fences, the writer wrote %d", fences, wantFences))
 	}
 	return bad

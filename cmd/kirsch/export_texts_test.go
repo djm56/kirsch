@@ -14,7 +14,6 @@ import (
 	"strings"
 	"syscall"
 	"testing"
-	"time"
 
 	"github.com/djm56/kirsch/internal/app"
 	"github.com/djm56/kirsch/internal/config"
@@ -138,12 +137,16 @@ func exportTextsToolKinds(t *testing.T) []string {
 }
 
 // exportTextsKillBackground ends the background child of the "failed to run"
-// subtest. It reads the pid the test's own shell wrote to pidFile, SIGKILLs that
-// pid if it is still alive (the pattern of startGroupProbe in internal/tool), and
-// fails the test if the process is still there afterwards, so a child left behind
-// is reported, not silently orphaned. It signals only that recorded pid, never a
-// process found by name. The child sleeps 60 seconds and the kill runs as the
-// test ends, so the pid cannot have been reused in between in practice.
+// subtest. It reads the pid the test's own shell wrote to pidFile and SIGKILLs
+// that pid if it is still alive (the pattern of startGroupProbe in internal/tool).
+// It does not check afterwards that the process is gone: the child is orphaned
+// when its shell exits, and where no process reaps orphans (a container whose
+// PID 1 does not) a killed child stays a zombie that kill(pid, 0) still finds, so
+// such a check would fail with no leak behind it (review 4c-1p W-B). SIGKILL
+// cannot be ignored, and the child is a plain sleep. It signals only that
+// recorded pid, never a process found by name. The child sleeps 60 seconds and the
+// kill runs as the test ends, so the pid cannot have been reused in between in
+// practice.
 func exportTextsKillBackground(t *testing.T, pidFile string) {
 	t.Helper()
 	data, err := os.ReadFile(pidFile)
@@ -158,15 +161,6 @@ func exportTextsKillBackground(t *testing.T, pidFile string) {
 		return // already gone
 	}
 	_ = syscall.Kill(pid, syscall.SIGKILL)
-	// A killed process can linger as a zombie for a moment before init reaps it.
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if syscall.Kill(pid, 0) != nil {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Errorf("background child %d is still alive after SIGKILL", pid)
 }
 
 // exportTextsPatchInput is the input of an apply_patch call that changes a.go.
@@ -342,6 +336,36 @@ func TestExportToolTextsMatchTheTools(t *testing.T) {
 		got, res := exportTextsRunCommandIn(t, ws, policy.DecisionAllow, policy.DecisionAllow, []string{"sh", "-c", script}, 0)
 		if res.OK || !strings.HasPrefix(got, session.TextCommandRunFailedPrefix) {
 			t.Errorf("failed-to-run content = %q, want it to begin %q", got, session.TextCommandRunFailedPrefix)
+		}
+	})
+
+	t.Run("run_command cancelled", func(t *testing.T) {
+		// The call's context is cancelled once the command has produced output, so
+		// the process is certainly running and the tool answers with its own cancel
+		// text (run_command.go, "cancelled during command execution"). The sink
+		// runs on the tool's output writer, so no timer is involved.
+		ws := exportTextsWorkspace(t)
+		conf := config.Defaults()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		rc := &tool.RunCommand{
+			WS:           ws,
+			Config:       &conf,
+			Policy:       exportTextsCommandPolicy{decision: policy.DecisionAllow},
+			Approver:     exportTextsApprover{decision: policy.DecisionAllow},
+			ProgressSink: func(string) { cancel() },
+		}
+		raw, err := json.Marshal(map[string]any{"argv": []string{"sh", "-c", "echo ready; sleep 30"}, "cwd": "."})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res := rc.Invoke(ctx, raw)
+		got := exportTextsModelContent(res)
+		if res.OK || got != session.TextCommandCancelled {
+			t.Errorf("cancelled content = %q, want exactly %q", got, session.TextCommandCancelled)
+		}
+		if got := tool.Fail(tool.KindCancelled, "cancelled during command execution"); exportTextsModelContent(got) != session.TextCommandCancelled {
+			t.Errorf("tool.Fail content = %q, want %q", exportTextsModelContent(got), session.TextCommandCancelled)
 		}
 	})
 

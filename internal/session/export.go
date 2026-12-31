@@ -181,12 +181,36 @@ type LiveCheck struct {
 	Now func() time.Time
 }
 
-// ExportOptions are the inputs of the scan that are not the file.
+// PriceFunc prices one model's token counts at the catalog's rates: the cost in
+// US dollars and true, or false for a model with no per-token price (a flat-rate
+// or unknown one). The CLI passes a function over model.ModelInfo.Cost.
+type PriceFunc func(model string, input, output, cacheRead, cacheWrite int64) (usd float64, ok bool)
+
+// ExportOptions are the inputs of Export that are not the file. The document is a
+// function of the file's bytes and these (design section 5): Version, Home,
+// Workspaces, Price and CatalogFailed, OmitOutput, and whether LiveCheck is set.
 type ExportOptions struct {
 	// LiveCheck is the liveness gate (design 1.5). Nil means the gate is not run:
 	// no probe is called and no clock is read. The comparison of the two Stats
 	// runs either way, because it protects the one open, not only the gate.
 	LiveCheck *LiveCheck
+
+	// Version is the kirsch version the Summary names. The golden test passes
+	// "0.0.0-test".
+	Version string
+	// Home and Workspaces are the exporting user's home directory and the workspace
+	// roots (the CLI passes both the Root and the CanonicalRoot) that the path
+	// hiding replaces with "~" and "<workspace>". Empty means skipped.
+	Home       string
+	Workspaces []string
+	// Price prices a model's tokens for the Cost section. Nil means no price list
+	// was given and money is not computed. CatalogFailed says the list was not
+	// given because the model catalog did not load, which changes the reason the
+	// document gives.
+	Price         PriceFunc
+	CatalogFailed bool
+	// OmitOutput leaves every command's output out (--no-output).
+	OmitOutput bool
 
 	// afterLstat, afterOpen and afterScan are test seams: afterLstat runs between
 	// the Lstat and the open, afterOpen once the file is open and its first Stat is
@@ -517,7 +541,10 @@ type sessionScan struct {
 	// log has one.
 	Calls []scanCall
 	// LastAssistant is the last assistant.message of the file, nil when none.
-	LastAssistant *scanAssistant
+	// UserAfterReply is true when a user.message follows it: the log then ends
+	// before the reply to that prompt, and LastAssistant is an earlier turn's.
+	LastAssistant  *scanAssistant
+	UserAfterReply bool
 
 	// Models are the model_changed lines in order; Fallbacks the fallback_used
 	// lines; Agent the last agent_changed line, nil when none; Worktree the last
@@ -842,6 +869,7 @@ func (st *scanState) apply(line []byte) error {
 		if err := st.decodeLine(line, base.Type, &e); err != nil {
 			return err
 		}
+		sc.UserAfterReply = true
 		if !st.inPrompt {
 			st.inPrompt = true
 			sc.Prompts++
@@ -885,6 +913,7 @@ func (st *scanState) apply(line []byte) error {
 			st.pending[tc.ID] = len(sc.Calls) - 1
 		}
 		sc.LastAssistant = &scanAssistant{Text: e.Content, Calls: len(e.ToolCalls), Line: st.line}
+		sc.UserAfterReply = false
 		st.convLen++
 		st.lastUser = false
 
