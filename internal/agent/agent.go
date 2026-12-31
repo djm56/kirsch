@@ -49,10 +49,42 @@ const (
 // pins the two equal.
 const StopMaxTokens = "max_tokens"
 
+// The exported texts below are the starts of the results this package makes
+// itself for a tool call, as opposed to results a tool made. The session export
+// (internal/session, export_texts.go) reads a patch's or a command's fate from the
+// start of such a result, so the starts are exported constants that the export
+// and the agent share; the rest of each text stays private. A test in this
+// package pins that every agent-made result begins with them.
+const (
+	// NotRunPrefix begins the content of every result for a call that was not run
+	// (cut-off reply, repeated call stopped by the user, earlier call failed).
+	NotRunPrefix = "not run: "
+
+	// CancelledContent is the whole content of the result for a call that was
+	// cancelled.
+	CancelledContent = "cancelled"
+
+	// UnknownToolPrefix begins the content of the result for a call to a tool
+	// name that is not in the registry; the quoted name follows.
+	UnknownToolPrefix = "unknown tool "
+
+	// NotRunCutOffReason is the reason stem that follows NotRunPrefix when the
+	// reply was cut off at the output limit.
+	NotRunCutOffReason = "the reply was cut off"
+
+	// NotRunRepeatedReason is the reason stem that follows NotRunPrefix when the
+	// user stopped the turn after the same call was repeated.
+	NotRunRepeatedReason = "the user stopped this turn after the same call was repeated"
+
+	// NotRunEarlierFailedReason is the reason stem that follows NotRunPrefix when
+	// an earlier call in the same message failed.
+	NotRunEarlierFailedReason = "an earlier call in this message failed"
+)
+
 // cutOffResultContent is the content of the error result given to every tool
 // call of a message that stopped at the output limit. It is fixed text so the
 // session log and the model both see the same words.
-const cutOffResultContent = "not run: the reply was cut off at the output limit before this call was complete; send it again with smaller input, or split the work into smaller steps"
+const cutOffResultContent = NotRunPrefix + NotRunCutOffReason + " at the output limit before this call was complete; send it again with smaller input, or split the work into smaller steps"
 
 // defaultMaxToolRounds is the default number of tool rounds a Turn is allowed
 // before the max-turn guard trips (config key agent.max_tool_rounds).
@@ -986,7 +1018,7 @@ func (a *Agent) toolNamesList() []string {
 func cancelledResult(callID string) ResultBlock {
 	return ResultBlock{
 		CallID:    callID,
-		Content:   "cancelled",
+		Content:   CancelledContent,
 		IsError:   true,
 		ErrorKind: toolErrCancelled,
 	}
@@ -1020,7 +1052,7 @@ func shortCircuitResult(callID string, failedKind string) ResultBlock {
 	}
 	return ResultBlock{
 		CallID:    callID,
-		Content:   fmt.Sprintf("not run: an earlier call in this message failed (%s)", failedKind),
+		Content:   fmt.Sprintf(NotRunPrefix+NotRunEarlierFailedReason+" (%s)", failedKind),
 		IsError:   true,
 		ErrorKind: toolErrCancelled,
 	}
@@ -1030,7 +1062,7 @@ func shortCircuitResult(callID string, failedKind string) ResultBlock {
 // not in the registry. The content lists the real tool names so the model can
 // self-correct.
 func unknownToolResult(callID, name string, available []string) ResultBlock {
-	content := fmt.Sprintf("unknown tool %q; available tools are: %s", name, joinToolNames(available))
+	content := fmt.Sprintf(UnknownToolPrefix+"%q; available tools are: %s", name, joinToolNames(available))
 	return ResultBlock{
 		CallID:    callID,
 		Content:   content,
