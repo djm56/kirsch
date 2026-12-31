@@ -1014,7 +1014,9 @@ Flags come before the id.
 first: the id, the time it started (UTC, from the id), the number of turns, the
 status of the last turn (`success`, `cancelled`, `error`, `incomplete` when the
 last turn has no end, `torn` when the file ends in a cut line, `unreadable` when
-the export would refuse it), the last model the session switched to, and the
+the export would refuse it or the file could not be read, `unrecognised` when the
+last turn ended with a status other than the first three, `-` when no turn
+started), the last model the session switched to, and the
 first line of the first prompt, cleaned and checked for secrets like the export.
 It shows the newest 20; `--all` shows up to 200. It opens at most twice that many
 files and reads at most 16 MiB of each; a larger file is listed as `not scanned`.
@@ -1024,7 +1026,7 @@ still be open; the export is where that is checked.
 
 **Choosing a session.** `kirsch session export --md` needs an id: the whole id
 from the list, or a part from its start of at least 8 characters that fits one
-session only. It never picks a session for you, not even the newest. The id is
+session only; letters match in either case. It never picks a session for you, not even the newest. The id is
 matched against the names in this workspace's session folder and is never used
 as a path, so the export cannot be pointed at another file. `--md` is required;
 Markdown is the only format. A session that ran in a worktree (`--worktree`) is
@@ -1048,16 +1050,20 @@ compaction summaries, and anything else the model said before its final report.
 Later prompts are counted, not shown. A diff is shown only for a proposed patch
 from a `kirsch run --shadow` run; an applied, rejected or failed patch is shown as
 its description, paths and line counts. Cost is in dollars only when the log
-names the model of every call (it names one only after `--model`, `/model` or an
-agent switch), and is then an estimate at today's catalog rates; otherwise only
-tokens are shown and the line says why.
+names the model of every call (it names one only after `--model` or `/model`, an
+override), the model catalog loaded, no fallback endpoint answered a call, and
+every model named has a per-token price; it is then an estimate at today's
+catalog rates. Otherwise only tokens are shown and the line says why.
 
 **Limits.** A command's output is cut to its first 20 and last 20 lines, each
-line to 240 characters and the whole to 8 KiB. The output of a command that
-prints the environment (`env`, `printenv`, `set`, `export`, `declare`,
-`compgen`) or names a credential file (`.env`, `.netrc`, `.npmrc`,
-`.git-credentials`, an SSH key, a `.pem` or `.key` file and the like) is left out
-whole, and `--no-output` leaves out every command's output. A proposed patch's
+line to 240 characters and the whole to 8 KiB. The output of a command whose
+program, the first argument, is `env`, `printenv`, `set`, `export`, `declare` or
+`compgen` (compared by its base name), or that names a credential file (`.env`,
+`.netrc`, `.npmrc`, `.git-credentials`, an SSH key, a `.pem` or `.key` file and
+the like) is left out whole, and `--no-output` leaves out every command's output.
+The rule reads the command line only: a shell or another program that prints the
+environment, such as `sh -c env` or `cat /proc/self/environ`, is not caught, and
+its output is shown, redacted like any other. A proposed patch's
 diff is cut at 4000 lines or 256 KiB, and the diffs of one export share 6 MiB.
 At most 100 commits are listed, with at most 200 file names each and 500 in all.
 Every list has a cap and says when it is reached. A session file over 512 MiB is
