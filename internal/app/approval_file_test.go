@@ -15,6 +15,7 @@ import (
 	"github.com/djm56/kirsch/internal/patch"
 	"github.com/djm56/kirsch/internal/policy"
 	"github.com/djm56/kirsch/internal/telemetry"
+	"github.com/djm56/kirsch/internal/tool"
 	"github.com/djm56/kirsch/internal/tui"
 	"github.com/djm56/kirsch/internal/workspace"
 )
@@ -347,7 +348,8 @@ func TestEveryOperationHasAnAnswer(t *testing.T) {
 			t.Fatalf("operation %d: answer = %+v, want a policy-file denial with a reason", op, ans)
 		}
 	}
-	// The control: the two known operations are answered by the file.
+	// The control: a command, one of the operations the loop skipped, is answered by
+	// the file with an approval, so the loop's denials are not a blanket denial.
 	if ans := e.fileAnswer(context.Background(), &approval{operation: policy.OperationCommand, argv: []string{"ls"}, cwd: "."}); ans.Verdict != event.ApprovalOnce {
 		t.Errorf("control command answer = %+v, want an approval", ans)
 	}
@@ -899,5 +901,44 @@ func TestFilePatchBounds(t *testing.T) {
 	}
 	if described != 2 {
 		t.Errorf("a patch of exactly %d files: describePatch called %d times in all, want 2", filePatchMaxFiles, described)
+	}
+}
+
+// TestFileCommitBounds (m8-d9 review 5b W2, design 5.3): a commit with a nil
+// payload, with more files than filePatchMaxFiles, or with a path longer than
+// filePatchMaxPathBytes is denied by fileCommit with its fixed reason, before the
+// decider reads any of it; a commit exactly at both caps is not capped and reaches
+// the decider (which denies it here for another reason, as this run made no
+// worktree), so each cap is pinned at its edge.
+func TestFileCommitBounds(t *testing.T) {
+	e := newFileEnv(t, nil)
+	f := parseFile(t, "commit = \"allow\"\n"+allowAll)
+	proposal := func(paths ...string) *tool.CommitProposal {
+		c := &tool.CommitProposal{Branch: "kirsch/x"}
+		for _, p := range paths {
+			c.Files = append(c.Files, tool.CommitFile{Path: p, Status: "M"})
+		}
+		return c
+	}
+
+	if ans := e.fileCommit(f, nil); ans.Allow || !strings.Contains(ans.Reason, "carries no commit") {
+		t.Errorf("a nil payload = %+v, want the no-commit denial", ans)
+	}
+	many := make([]string, filePatchMaxFiles+1)
+	for i := range many {
+		many[i] = "a.go"
+	}
+	if ans := e.fileCommit(f, proposal(many...)); ans.Allow || !strings.Contains(ans.Reason, "more than 256 files") {
+		t.Errorf("a commit of %d files = %+v, want the file cap", len(many), ans)
+	}
+	if ans := e.fileCommit(f, proposal(many[:filePatchMaxFiles]...)); strings.Contains(ans.Reason, "more than") {
+		t.Errorf("a commit of exactly %d files was capped: %+v", filePatchMaxFiles, ans)
+	}
+	long := strings.Repeat("a", filePatchMaxPathBytes+1)
+	if ans := e.fileCommit(f, proposal("a.go", long)); ans.Allow || !strings.Contains(ans.Reason, "longer than 4096 bytes") {
+		t.Errorf("a long path = %+v, want the length cap", ans)
+	}
+	if ans := e.fileCommit(f, proposal(long[:filePatchMaxPathBytes])); strings.Contains(ans.Reason, "longer than") {
+		t.Errorf("a path of exactly %d bytes was capped: %+v", filePatchMaxPathBytes, ans)
 	}
 }

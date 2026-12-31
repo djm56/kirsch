@@ -56,11 +56,17 @@ type approvalFile struct {
 	SHA256 string
 }
 
-// Notice is the one start notice a loaded file produces: counts, the patch level
-// and the first 12 hex digits of the digest. It names no entry and no path.
+// Notice is the one start notice a loaded file produces: counts, the patch level,
+// `commit allow` when the file carries commit = "allow" (m8-d9, design 5.3; the
+// text is absent otherwise, so a file without the key reads as before) and the
+// first 12 hex digits of the digest. It names no entry and no path.
 func (a *approvalFile) Notice() string {
 	s := a.File.Summary()
-	return fmt.Sprintf("approval file loaded: %d allow, %d deny, patches %s, sha256 %s", s.Allow, s.Deny, s.PatchLevel, a.SHA256[:12])
+	commit := ""
+	if s.Commit {
+		commit = ", commit allow"
+	}
+	return fmt.Sprintf("approval file loaded: %d allow, %d deny, patches %s%s, sha256 %s", s.Allow, s.Deny, s.PatchLevel, commit, a.SHA256[:12])
 }
 
 // approveSeams are the test seams of the loader: each runs at one point between

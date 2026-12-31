@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -146,10 +147,10 @@ func TestCommitCardText(t *testing.T) {
 	title, subject, detail := formatCommitDisplay(commitProposal("kirsch/t1"))
 	want := []string{
 		"message:",
-		"  Fix the thing",
+		"  | Fix the thing",
 		"",
-		"  Kirsch-Session: sess-1",
-		"  Kirsch-Model: ep/model-x",
+		"  | Kirsch-Session: sess-1",
+		"  | Kirsch-Model: ep/model-x",
 		"files:",
 		"  M a.go",
 		"not committed:",
@@ -162,6 +163,32 @@ func TestCommitCardText(t *testing.T) {
 	}
 	if strings.Join(detail, "\n") != strings.Join(want, "\n") {
 		t.Errorf("detail =\n%s\nwant\n%s", strings.Join(detail, "\n"), strings.Join(want, "\n"))
+	}
+
+	// A message line that looks like a file row ("M secrets.env") is shown under the
+	// message prefix, so no message line can be mistaken for a row of the files list:
+	// every line between "message:" and "files:" starts with "  | " or is blank, and
+	// no file row starts with "  | ".
+	_, _, detail = formatCommitDisplay(&tool.CommitProposal{
+		Message: "subject\n\nM secrets.env\n  M secrets.env\n",
+		Branch:  "kirsch/t1",
+		Files:   []tool.CommitFile{{Path: "a.go", Status: "M"}},
+	})
+	inMessage := false
+	for _, line := range detail {
+		switch {
+		case line == "message:":
+			inMessage = true
+		case line == "files:":
+			inMessage = false
+		case inMessage && line != "" && !strings.HasPrefix(line, "  | "):
+			t.Errorf("a message line lacks the message prefix: %q", line)
+		case !inMessage && strings.HasPrefix(line, "  | "):
+			t.Errorf("a line outside the message carries the message prefix: %q", line)
+		}
+	}
+	if !slices.Contains(detail, "  | M secrets.env") || !slices.Contains(detail, "  |   M secrets.env") {
+		t.Errorf("a lookalike message line is not shown under the prefix: %q", detail)
 	}
 
 	hostile := &tool.CommitProposal{

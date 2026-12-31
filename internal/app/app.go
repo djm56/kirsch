@@ -134,9 +134,11 @@ func formatCommitDisplay(c *tool.CommitProposal) (title, subject string, detail 
 
 	detail = append(detail, "message:")
 	// The message ends with a newline (the trailers' last line), which is not a line of its own.
+	// Each line carries the prefix "  | ", which a file row ("  M path") never has, so a
+	// message line such as "M secrets.env" cannot pass for a row of the files list.
 	for _, line := range strings.Split(strings.TrimSuffix(c.Message, "\n"), "\n") {
 		if clean := textsafe.SanitizeSingleLine(line); clean != "" {
-			detail = append(detail, "  "+clean)
+			detail = append(detail, "  | "+clean)
 		} else {
 			detail = append(detail, "")
 		}

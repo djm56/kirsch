@@ -870,10 +870,14 @@ func (t *GitCommit) Invoke(ctx context.Context, raw json.RawMessage) Result {
 		LeftOut: slices.Clone(first.offer.Left),
 		Notes:   []string{"git hooks: not run", "signing: not configured"},
 	}
+	noun := "files"
+	if len(prop.Files) == 1 {
+		noun = "file"
+	}
 	decision := t.Approver.Request(ctx, ApprovalRequest{
 		ID:          ToolIDFrom(ctx),
 		Operation:   policy.OperationCommit,
-		Description: fmt.Sprintf("commit %d files to %s", len(prop.Files), textsafe.SanitizeSingleLine(prop.Branch)),
+		Description: fmt.Sprintf("commit %d %s to %s", len(prop.Files), noun, textsafe.SanitizeSingleLine(prop.Branch)),
 		Commit:      prop,
 	})
 	// A commit asks every time and is never granted for a session, so only a plain

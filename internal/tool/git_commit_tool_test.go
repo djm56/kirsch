@@ -1613,6 +1613,19 @@ func TestGitCommitApprovalRequest(t *testing.T) {
 	}
 }
 
+// TestGitCommitApprovalDescriptionSingular (m8-d9 review 5b S4): a request for one
+// file reads "commit 1 file to <branch>", not "1 files". The plural row is
+// TestGitCommitApprovalRequest's.
+func TestGitCommitApprovalDescriptionSingular(t *testing.T) {
+	root, ws := newRepo(t)
+	fx := newCfxOn(t, root, ws)
+	fx.apply(diffModify("a.txt", "one", "two"))
+	fx.mustCommit("subject")
+	if got, want := fx.request().Description, "commit 1 file to "+fx.branch(); got != want {
+		t.Errorf("description = %q, want %q", got, want)
+	}
+}
+
 // TestGitCommitPostCheck (design test 15): the commit counts as made only when it has
 // exactly one parent, head0, the approved message and the approved file list.
 // (a) a seam makes the commit hold an extra file: internal_error with the short hash and
