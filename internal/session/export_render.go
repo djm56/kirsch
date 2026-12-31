@@ -56,7 +56,8 @@ const (
 
 // maxDocumentBytes is the largest document Export returns, 16 MiB; a document
 // over it is refused, not cut (design 2.3). It is a variable only so test 32 can
-// lower it; no production code assigns it.
+// lower it (to refuse a small document) and raise it (to measure a document that
+// passes 16 MiB when the diff budget is removed); no production code assigns it.
 var maxDocumentBytes = 16 << 20
 
 // ErrDocumentTooLarge is returned by Export when the document would pass
@@ -139,7 +140,9 @@ func Export(path string, opts ExportOptions) (string, error) {
 }
 
 // renderExport builds the document for a scan. It is Export without the file, so
-// a test or the fuzz target can render bytes through scanBytes alone.
+// a test or the fuzz target can render bytes through scanBytes alone. The scan
+// must have been made with the redaction options opts gives (Home and
+// Workspaces), because the unknown type names it lists were prepared by the scan.
 func renderExport(id string, sc *sessionScan, opts ExportOptions) (string, error) {
 	w := &docWriter{
 		ro:     redactOptions{Home: opts.Home, Workspaces: opts.Workspaces},
@@ -290,15 +293,23 @@ func (w *docWriter) capNote(what string, shown, total int) {
 // The calls of a scan, grouped by what the document does with them
 // ---------------------------------------------------------------------------
 
-// toolCount is a tool's calls by outcome.
+// toolCount is the calls of one unlisted tool name, by outcome, and what preparing
+// that name did.
 type toolCount struct {
 	ok, failed, none int
-	// short is the number of backtick runs the cleaning shortened in the tool's
-	// name, and hits the values each redaction rule replaced in it. They are
-	// counted once per name, when the name is first seen, and added to the notes
-	// and to the entry's own marker where the entry is written (review 4c-2 W3).
-	short int
-	hits  ruleHits
+	// short is the number of backtick runs the cleaning shortened, tooLarge the
+	// number of names over maxRedactBytes shown as the notice, and hits the values
+	// each redaction rule replaced, summed over every distinct raw name that came
+	// to this entry's text, each raw name once (the rule unknownTypes follows,
+	// review 4c-2f W-a). They are added to the notes and to the entry's own marker
+	// where the entry is written (review 4c-2 W3).
+	short    int
+	tooLarge int
+	hits     ruleHits
+	// cut reports that the entry's text was cut at maxSpanBytes and carries the
+	// span cut marker. A cut text is longer than maxSpanBytes and an uncut one is
+	// not, so all the raw names of one entry agree on it.
+	cut bool
 }
 
 // callGroups is the scan's tool calls split by tool, in file order.
@@ -312,21 +323,16 @@ type callGroups struct {
 }
 
 // groupCalls splits sc.Calls by tool name. A call to a tool the document has no
-// section for is counted by its name after the fixed order of design 3.3: cleaned,
-// redacted whole, then cut at maxSpanBytes, so a cut never falls inside a secret
-// (review 4c-2 C1). Nothing else is kept of such a call. A name over
-// maxRedactBytes is kept as it is, because the writer's own check then shows the
-// fixed notice for it and counts it. ro is the redaction's options.
+// section for is counted under its name as the document writes it
+// (otherToolName): prepared once, here, and written as it is, never prepared a
+// second time. Raw names that come to the same text share one entry, and what
+// preparing each of them did is summed into it. Nothing else is kept of such a
+// call. ro is the redaction's options.
 func groupCalls(sc *sessionScan, ro redactOptions) callGroups {
 	g := callGroups{other: make(map[string]*toolCount)}
-	// prepared remembers the key of a raw name, so a tool called many times is
-	// cleaned and redacted once.
-	type preparedName struct {
-		key   string
-		short int
-		hits  ruleHits
-	}
-	prepared := make(map[string]preparedName)
+	// prepared maps a raw name to its entry's text, so a tool called many times is
+	// prepared once and its counts are added to the entry once.
+	prepared := make(map[string]string)
 	for i := range sc.Calls {
 		c := &sc.Calls[i]
 		switch c.Tool {
@@ -339,20 +345,26 @@ func groupCalls(sc *sessionScan, ro redactOptions) callGroups {
 		case "run_command":
 			g.commands = append(g.commands, c)
 		default:
-			p, seen := prepared[c.Tool]
-			if !seen {
-				text, info := prepareText(c.Tool, ro, nil)
-				if info.TooLarge {
-					p = preparedName{key: c.Tool}
-				} else {
-					p = preparedName{key: cutAtRune(text, maxSpanBytes), short: info.Shortened, hits: info.Hits}
+			key, seen := prepared[c.Tool]
+			var n *toolCount
+			if seen {
+				n = g.other[key]
+			} else {
+				name := otherToolName(c.Tool, ro)
+				key = name.text
+				prepared[c.Tool] = key
+				n = g.other[key]
+				if n == nil {
+					n = &toolCount{cut: name.cut}
+					g.other[key] = n
 				}
-				prepared[c.Tool] = p
-			}
-			n := g.other[p.key]
-			if n == nil {
-				n = &toolCount{short: p.short, hits: p.hits}
-				g.other[p.key] = n
+				n.short += name.info.Shortened
+				if name.info.TooLarge {
+					n.tooLarge++
+				}
+				for r := range name.info.Hits {
+					n.hits[r] += name.info.Hits[r]
+				}
 			}
 			switch {
 			case c.Result == nil:
@@ -365,6 +377,30 @@ func groupCalls(sc *sessionScan, ro redactOptions) callGroups {
 		}
 	}
 	return g
+}
+
+// preparedToolName is an unlisted tool's name as the document writes it.
+type preparedToolName struct {
+	// text is the name cleaned, redacted whole and then cut, with the span cut
+	// marker when cut is true; or the fixed notice for a name over maxRedactBytes.
+	text string
+	cut  bool
+	// info is what prepareText reported for the whole name.
+	info textInfo
+}
+
+// otherToolName prepares the raw name of an unlisted tool in the fixed order of
+// design 3.3, in one pass: clean it, redact the whole untrimmed name, and only
+// then cut it at maxSpanBytes with the " [... cut ...]" marker (cutSpan), so the
+// cut is marked and counted where the entry is written (design 2.3, review 4c-2f
+// W-a). The result is written as it is: preparing it again could misread a
+// placeholder the cut split ("[re") as a new value. A name over maxRedactBytes
+// becomes the fixed notice, which is shorter than the cap. ro is the redaction's
+// options. It counts nothing itself.
+func otherToolName(raw string, ro redactOptions) preparedToolName {
+	text, info := prepareText(raw, ro, nil)
+	sp := cutSpan(text)
+	return preparedToolName{text: sp.Text, cut: sp.Cut, info: info}
 }
 
 // turnPrefix is "turn N" for an entry made inside a turn, and empty otherwise.
@@ -669,11 +705,15 @@ func (w *docWriter) searches(g callGroups) {
 		if i >= maxOtherTools {
 			continue
 		}
-		// The name was cleaned and redacted when the calls were grouped; what that
-		// did is counted here, once, for the entry that shows it.
+		// The name was cleaned, redacted and cut when the calls were grouped, and is
+		// written as it is; what that did is counted here, once, for the entry that
+		// shows it.
+		w.notes.addPrepared(n.short, n.tooLarge, n.hits)
+		if n.cut {
+			w.rn.spansCut++
+		}
 		s := n.short
-		w.notes.addPrepared(n.short, n.hits)
-		nameSpan := w.span(name, &s)
+		nameSpan := codeSpan(name)
 		text := "Other tool " + nameSpan + fmt.Sprintf(": ok %d, failed %d", n.ok, n.failed)
 		if n.none > 0 {
 			text += fmt.Sprintf(", no result recorded %d", n.none)
@@ -1553,9 +1593,9 @@ func (w *docWriter) exportNotes(sc *sessionScan, g callGroups) {
 	// The unknown record types are prepared first (cleaned, redacted, cut), and
 	// what that did is added to the totals before they are written below, so the
 	// totals include them.
-	listed, moreNames, moreLines := sc.unknownTypes(w.ro)
+	listed, moreNames, moreLines := sc.unknownTypes()
 	for _, u := range listed {
-		n.addPrepared(u.Shortened, u.Hits)
+		n.addPrepared(u.Shortened, u.TooLarge, u.Hits)
 	}
 
 	total := 0

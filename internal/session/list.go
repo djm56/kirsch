@@ -229,7 +229,7 @@ func describeSession(path, id string, ro redactOptions) (ListRow, describeState)
 		row.Status = StatusUnreadable
 		return row, describeShown
 	}
-	sc, err := scanBytes(data)
+	sc, err := scanBytes(data, ro)
 	if err != nil {
 		row.Status = StatusUnreadable
 		return row, describeShown

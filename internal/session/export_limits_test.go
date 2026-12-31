@@ -106,10 +106,15 @@ func exCapLog(t *testing.T, kind string, n int) string {
 
 // TestExportSizeLimits (test 32): each cap acts with its marker and is quiet one
 // under; the document limit refuses with no text; the diff budget is spent with a
-// note; the sum of the caps leaves at least 1 MiB under the limit; and a hostile log
-// that reaches every cap exports under 16 MiB with no refusal. Controls: the same
-// hostile log is refused when the limit is lowered; the diff budget at its default
-// gives no spent note for a small diff.
+// note; the sum of the caps leaves at least 1 MiB under the limit; a hostile log
+// that reaches every cap, the Final report's included, exports under 16 MiB with no
+// refusal; and a second log that passes 16 MiB only because the diff budget was
+// removed through its seam is refused with no text (design 2.3, test 32). Controls:
+// a small document is refused when the limit is lowered and not at the default;
+// the second log exports at the default caps; with the budget removed and the
+// limit raised too, the second log exports and its document is over 16 MiB, so the
+// refusal was the document limit's; the diff budget at its default gives no spent
+// note for a small diff.
 func TestExportSizeLimits(t *testing.T) {
 	// The caps of design 2.3, pinned as numbers: the tests below read the constants,
 	// so a changed cap must be a changed number here too.
@@ -299,6 +304,11 @@ func TestExportSizeLimits(t *testing.T) {
 			}
 			lines = append(lines, exRec(t, "tool.completed", "id", c["id"], "ok", true, "content", content, "truncated", false))
 		}
+		// The last assistant message has text and no tool call, and no user message
+		// follows it, so the Final report is written: made of the longest backtick
+		// runs the cleaning leaves, and over its 32 KiB cap once cleaned (review
+		// 4c-2f W-b).
+		lines = append(lines, exRec(t, "assistant.message", "content", strings.Repeat(strings.Repeat("`", 12)+"r", 6000)))
 		lines = append(lines, proposalLines...)
 		for i := 0; i < maxEvents+5; i++ {
 			lines = append(lines, exRec(t, "hook_ran", "name", kib("n", i), "event", kib("e", i), "source", kib("s", i), "exit_code", 1, "duration_ms", 1, "error", kib("x", i)))
@@ -338,9 +348,66 @@ func TestExportSizeLimits(t *testing.T) {
 	// record types, the worktree and the agent profile are in it.
 	exMustContain(t, hdoc, "[diff not shown: the 6 MiB diff budget of this export is spent;",
 		"Proposal diffs not shown because the diff budget was spent: ", "- Unknown record type `", "- Worktree: `")
-	// The control for the document limit is the lowered-limit refusal above: the
-	// same check that let this document through refuses a small one at 100 bytes.
+	// The Final report is written and cut, and so is the Task.
+	exMustContain(t, hdoc, "- Final report: [longer fence: 9 backticks]", "- Final report cut to 32 KiB: 1\n", "- Task cut to 8 KiB: 1\n")
+	exMustNotContain(t, hdoc, "No final report:")
 	t.Logf("worst-case document: %d bytes", len(hdoc))
+
+	// The refusal itself, on a log that passes 16 MiB only because a cap was changed
+	// through a seam (design 2.3, test 32): 72 proposals of about 250 KiB each. At
+	// the default caps the diff budget holds the shown diffs to 6 MiB; with the
+	// budget removed every diff is shown in full, about 17.6 MiB of them.
+	seamLog := func() string {
+		lines := []string{exRec(t, "turn.started", "turn", 1), exRec(t, "user.message", "content", "go")}
+		for i := 1; i <= 72; i++ {
+			var b strings.Builder
+			b.WriteString("diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -1 +1,999 @@\n one\n")
+			for j := 0; b.Len() < 250<<10; j++ {
+				fmt.Fprintf(&b, "+line %d of proposal %d padded %s\n", j, i, strings.Repeat("p", 250))
+			}
+			id := fmt.Sprintf("s%d", i)
+			lines = append(lines, exApplyPatchCall(t, id, exPatchDiff("x"), "d"), exProposalLine(t, i, id, "d", b.String(), "a.go"),
+				exResult(t, id, true, fmt.Sprintf("patch proposed (#%d, not applied): 1 file", i)))
+		}
+		lines = append(lines, exRec(t, "turn.completed", "status", "success"))
+		return strings.Join(lines, "")
+	}()
+	sp := exWrite(t, t.TempDir(), exID(1), seamLog)
+	// exportWith exports the second log with the diff budget and the document limit
+	// set through their seams, and puts both back before it returns.
+	exportWith := func(budget, limit int) (string, error) {
+		oldBudget, oldLimit := diffBudgetLimit, maxDocumentBytes
+		diffBudgetLimit, maxDocumentBytes = budget, limit
+		defer func() { diffBudgetLimit, maxDocumentBytes = oldBudget, oldLimit }()
+		return Export(sp, ExportOptions{})
+	}
+	const noBudget = 1 << 40
+	// Control: at the default caps the log exports under the limit, with the budget
+	// marker on the later diffs.
+	sdoc, err := exportWith(diffBudgetBytes, 16<<20)
+	if err != nil {
+		t.Fatalf("the second log was refused at the default caps: %v", err)
+	}
+	if len(sdoc) >= 16<<20 {
+		t.Errorf("the second log's document is %d bytes at the default caps, want under 16 MiB", len(sdoc))
+	}
+	exMustContain(t, sdoc, "[diff not shown: the 6 MiB diff budget of this export is spent;")
+	// With the budget removed, the document would pass 16 MiB: refused, no text.
+	if doc, err := exportWith(noBudget, 16<<20); !errors.Is(err, ErrDocumentTooLarge) || doc != "" {
+		t.Errorf("with the diff budget removed, the second log gave %d bytes and error %v, want ErrDocumentTooLarge and no text", len(doc), err)
+	}
+	// Control: with the budget removed and the limit raised, the same log exports, and
+	// its document is over 16 MiB with no budget marker, so it was the document limit
+	// that refused it above.
+	odoc, err := exportWith(noBudget, 64<<20)
+	if err != nil {
+		t.Fatalf("with the budget removed and the limit raised, the second log was refused: %v", err)
+	}
+	if len(odoc) <= 16<<20 {
+		t.Errorf("with the budget removed, the second log's document is %d bytes, want over 16 MiB", len(odoc))
+	}
+	exMustNotContain(t, odoc, "diff budget of this export is spent")
+	t.Logf("second log: %d bytes at the default caps, %d with the diff budget removed", len(sdoc), len(odoc))
 }
 
 // TestExportDeterministic (test 39): the document is a function of the file and the
@@ -407,7 +474,7 @@ func FuzzExport(f *testing.F) {
 	f.Add([]byte("{\"v\":1,\"type\":\"user.message\",\"content\":\"x\"}\n"))
 	f.Add([]byte("{\"v\":1,\"type\":\"user.message\",\"content\":\"q\"}\n{\"v\":1,\"type\":\"assistant.message\",\"content\":\"x\"}\n"))
 	f.Fuzz(func(t *testing.T, data []byte) {
-		sc, err := scanBytes(data)
+		sc, err := scanBytes(data, redactOptions{})
 		if err != nil {
 			return
 		}

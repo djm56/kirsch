@@ -18,6 +18,7 @@ package session
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -65,9 +66,11 @@ const maxFirstPromptBytes = maxRedactBytes + 1
 // (sessionScan.UnknownOverflow) and their names are dropped.
 const maxTrackedTypeNames = 1024
 
-// maxTypeNameKeyBytes cuts an unknown type name before it is kept as a map key,
-// so one enormous name cannot be held several times over. The name is cleaned and
-// cut again, to 64 bytes, when it is listed (unknownTypes).
+// maxTypeNameKeyBytes is the longest unknown type name the scan keeps as its own
+// map key. A longer name is told apart from others by its sha256 (unknownKey) and
+// is not kept, so one enormous name cannot be held several times over. No name is
+// ever cut before it is redacted: the scan prepares the whole name once, when it
+// is first seen (scanState.countUnknown).
 const maxTypeNameKeyBytes = 1 << 10
 
 // maxUnknownTypesListed is how many distinct unknown type names the document
@@ -456,7 +459,7 @@ func scanSession(path string, opts ExportOptions) (*sessionScan, error) {
 	if err != nil {
 		return nil, err
 	}
-	sc, err := scanBytes(data)
+	sc, err := scanBytes(data, redactOptions{Home: opts.Home, Workspaces: opts.Workspaces})
 	if err != nil {
 		return nil, err
 	}
@@ -493,8 +496,11 @@ func scanSession(path string, opts ExportOptions) (*sessionScan, error) {
 }
 
 // sessionScan is the facts of one session log, derived from one pass over its
-// bytes. It holds no Markdown and nothing cleaned or redacted: every string is
-// what the log held, and whatever shows one cleans, redacts and fences it first.
+// bytes. It holds no Markdown, and every string but one is what the log held:
+// whatever shows one cleans, redacts and fences it first. The exception is the
+// unknown type names (Unknown), which the scan prepares itself, because a name can
+// be far longer than what the scan may keep and must be redacted whole before it
+// is cut (design 3.3, review 4c-2f C-1).
 // Content that the document never shows is not kept (a thinking block, a
 // compaction summary); a tool result's content is kept only for the tools whose
 // results the document reads (keepsResult).
@@ -570,11 +576,46 @@ type sessionScan struct {
 	Usage    UsageTotals
 	Segments []usageSegment
 
-	// Unknown counts the lines of each unknown type by raw name (cut at
-	// maxTypeNameKeyBytes); UnknownOverflow counts the unknown lines whose name was
-	// not tracked because maxTrackedTypeNames names were. unknownTypes lists them.
-	Unknown         map[string]int
+	// Unknown holds one entry per distinct raw unknown type name (unknownKey): the
+	// name as it will be listed, already cleaned, redacted whole with the options
+	// the scan was given and only then cut at maxUnknownTypeNameBytes, its line
+	// count, and what preparing it did. UnknownOverflow counts the unknown lines
+	// whose name was not tracked because maxTrackedTypeNames names were.
+	// unknownTypes merges and lists them. The scan is never serialised; the tag
+	// only keeps encoding/json, which cannot write a map with struct keys, from
+	// failing on a scan a test marshals to look for kept text.
+	Unknown         map[unknownKey]*unknownType `json:"-"`
 	UnknownOverflow int
+}
+
+// unknownKey identifies one distinct raw unknown type name. A name of at most
+// maxTypeNameKeyBytes is its own key (long false, sum zero). A longer name is
+// keyed by the sha256 of the whole name (long true, name empty), so it is not
+// kept, yet two different long names are not merged and one name on many lines
+// is prepared once. The flag keeps a short name from ever equalling a digest key.
+type unknownKey struct {
+	name string
+	long bool
+	sum  [sha256.Size]byte
+}
+
+// newUnknownKey returns the key of the raw name raw. The digest of a long name is
+// taken in fixed-size pieces through a stack buffer, so a name of hundreds of MiB
+// is not copied whole to be hashed.
+func newUnknownKey(raw string) unknownKey {
+	if len(raw) <= maxTypeNameKeyBytes {
+		return unknownKey{name: raw}
+	}
+	h := sha256.New()
+	var buf [4096]byte
+	for i := 0; i < len(raw); {
+		n := copy(buf[:], raw[i:])
+		_, _ = h.Write(buf[:n]) // a hash.Hash's Write never fails
+		i += n
+	}
+	k := unknownKey{long: true}
+	h.Sum(k.sum[:0])
+	return k
 }
 
 // String summarises the scan as counts, so a test that prints a scan on failure
@@ -686,33 +727,41 @@ type unknownType struct {
 	Name  string
 	Count int
 	// Shortened is the number of backtick runs the cleaning shortened in the raw
-	// names that merged into this one, and Hits the values each redaction rule
-	// replaced in them; the caller adds them to the notes when it lists the name.
+	// names that merged into this one, TooLarge how many of them were over
+	// maxRedactBytes and are shown as the notice, and Hits the values each
+	// redaction rule replaced in them. Each raw name counts once, however many
+	// lines held it; the caller adds them to the notes when it lists the name.
 	Shortened int
+	TooLarge  int
 	Hits      ruleHits
 }
 
-// unknownTypes returns the unknown line types for the document: each name
-// cleaned, redacted whole and only then cut at 64 bytes (the fixed order of design
-// 3.3; names that come to the same text are merged), sorted, and the first 32
-// listed. ro is the redaction's options. moreNames is how many further distinct
-// names there were and moreLines how many lines they and the untracked overflow
-// held.
-func (sc *sessionScan) unknownTypes(ro redactOptions) (listed []unknownType, moreNames, moreLines int) {
+// add folds the counts of o, another raw name that came to the same listed text,
+// into u.
+func (u *unknownType) add(o *unknownType) {
+	u.Count += o.Count
+	u.Shortened += o.Shortened
+	u.TooLarge += o.TooLarge
+	for i := range o.Hits {
+		u.Hits[i] += o.Hits[i]
+	}
+}
+
+// unknownTypes returns the unknown line types for the document: the names the
+// scan prepared (cleaned, redacted whole and only then cut at 64 bytes, the fixed
+// order of design 3.3), with the raw names that came to the same text merged and
+// their counts summed, sorted, and the first 32 listed. moreNames is how many
+// further distinct names there were and moreLines how many lines they and the
+// untracked overflow held. It prepares nothing itself.
+func (sc *sessionScan) unknownTypes() (listed []unknownType, moreNames, moreLines int) {
 	merged := make(map[string]*unknownType, len(sc.Unknown))
-	for raw, n := range sc.Unknown {
-		text, info := prepareText(raw, ro, nil)
-		name := cutAtRune(text, maxUnknownTypeNameBytes)
-		u := merged[name]
+	for _, raw := range sc.Unknown {
+		u := merged[raw.Name]
 		if u == nil {
-			u = &unknownType{Name: name}
-			merged[name] = u
+			u = &unknownType{Name: raw.Name}
+			merged[raw.Name] = u
 		}
-		u.Count += n
-		u.Shortened += info.Shortened
-		for i := range info.Hits {
-			u.Hits[i] += info.Hits[i]
-		}
+		u.add(raw)
 	}
 	names := make([]string, 0, len(merged))
 	for name := range merged {
@@ -761,6 +810,9 @@ type scanState struct {
 	// prompt collects the first prompt, up to maxFirstPromptBytes; scanBytes
 	// turns it into sessionScan.FirstPrompt at the end.
 	prompt []byte
+	// ro is the redaction's options, for the unknown type names the scan
+	// prepares (countUnknown).
+	ro redactOptions
 }
 
 // scanBytes scans the bytes of a session log once, in order, and returns its
@@ -772,11 +824,16 @@ type scanState struct {
 // unknown type is counted and skipped; assistant.delta, a UI replay line, is
 // skipped without a count.
 //
+// ro is the redaction's options. The scan uses them only to prepare the unknown
+// type names it lists (countUnknown), so a caller that renders the scan must pass
+// the same options to the render (Export passes opts.Home and opts.Workspaces to
+// both).
+//
 // It does not check the size, the file or the gate; scanSession and ListSessions
 // do, and the file's bytes are all it reads.
-func scanBytes(data []byte) (*sessionScan, error) {
-	sc := &sessionScan{Size: int64(len(data)), Unknown: make(map[string]int)}
-	st := &scanState{sc: sc, curModel: -1, cpIndex: make(map[int]int)}
+func scanBytes(data []byte, ro redactOptions) (*sessionScan, error) {
+	sc := &sessionScan{Size: int64(len(data)), Unknown: make(map[unknownKey]*unknownType)}
+	st := &scanState{sc: sc, curModel: -1, cpIndex: make(map[int]int), ro: ro}
 
 	for pos := 0; pos < len(data); {
 		start := pos
@@ -1084,14 +1141,41 @@ func (st *scanState) apply(line []byte) error {
 		sc.Proposals = append(sc.Proposals, e.Proposal)
 
 	default:
-		name := cutAtRune(base.Type, maxTypeNameKeyBytes)
-		if _, seen := sc.Unknown[name]; !seen && len(sc.Unknown) >= maxTrackedTypeNames {
-			sc.UnknownOverflow++
-		} else {
-			sc.Unknown[name]++
-		}
+		st.countUnknown(base.Type)
 	}
 	return nil
+}
+
+// countUnknown counts one line of an unknown type whose raw name is raw. The first
+// time a name is seen it is prepared from the whole raw name, in the fixed order
+// of design 3.3: cleaned, redacted whole and only then cut at
+// maxUnknownTypeNameBytes. Nothing is cut before the redaction, so a secret that a
+// cut would have shortened below a rule's minimum, or whose end a cut would have
+// removed, is already gone (review 4c-2f C-1). A name over maxRedactBytes becomes
+// the fixed notice, as every value does. Once maxTrackedTypeNames distinct names
+// are tracked, a new name is only counted in UnknownOverflow, never prepared.
+//
+// The cost is one preparation per distinct tracked name, linear in that name, and
+// for a name over maxTypeNameKeyBytes one sha256 per line, linear in bytes the
+// scan already holds; the memory kept is at most maxTrackedTypeNames keys of 1 KiB
+// and prepared names of 64 bytes.
+func (st *scanState) countUnknown(raw string) {
+	sc := st.sc
+	key := newUnknownKey(raw)
+	if u := sc.Unknown[key]; u != nil {
+		u.Count++
+		return
+	}
+	if len(sc.Unknown) >= maxTrackedTypeNames {
+		sc.UnknownOverflow++
+		return
+	}
+	text, info := prepareText(raw, st.ro, nil)
+	u := &unknownType{Name: cutAtRune(text, maxUnknownTypeNameBytes), Count: 1, Shortened: info.Shortened, Hits: info.Hits}
+	if info.TooLarge {
+		u.TooLarge = 1
+	}
+	sc.Unknown[key] = u
 }
 
 // applyToolCompleted pairs a tool.completed line with a call by Resume's rule:

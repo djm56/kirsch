@@ -199,9 +199,11 @@ type ruleHits [redactRuleCount]int
 
 // addPrepared adds the counts of a value that was cleaned and redacted earlier
 // than the place that writes it (a tool name or an unknown record type name, which
-// are grouped by their redacted text), so the totals still count it once.
-func (n *exportNotes) addPrepared(shortened int, hits ruleHits) {
+// are grouped by their redacted text), so the totals still count it once:
+// shortened backtick runs, tooLarge values shown as the notice, and hits per rule.
+func (n *exportNotes) addPrepared(shortened, tooLarge int, hits ruleHits) {
 	n.backtickRunsShortened += shortened
+	n.valuesTooLarge += tooLarge
 	for i := range hits {
 		n.redactions[i] += hits[i]
 	}
@@ -789,8 +791,9 @@ type diffBudget struct {
 }
 
 // diffBudgetLimit is the budget a new document starts with. It is a variable only
-// so test 32 can remove the budget to show the document cap is what then refuses
-// the export; no production code assigns it.
+// so tests can change it: test 32 lowers it to spend the budget on a small log,
+// and removes it to show that a log whose diffs then pass 16 MiB is refused by the
+// document cap. No production code assigns it.
 var diffBudgetLimit = diffBudgetBytes
 
 // newDiffBudget returns a full budget.

@@ -261,7 +261,7 @@ func TestExportRefusesUndecodableRecognisedLine(t *testing.T) {
 			sc, err := exScan(t, append(append([]string{}, good...), line+"\n", exRec(t, "turn.started", "turn", 2))...)
 			if name == "no type" {
 				// A line with no type is an unknown type, counted; it is not refused.
-				if err != nil || sc.Unknown[""] != 1 {
+				if err != nil || sc.Unknown[newUnknownKey("")] == nil || sc.Unknown[newUnknownKey("")].Count != 1 {
 					t.Errorf("no type = %+v, %v; want it counted as an unknown type", sc, err)
 				}
 				return
@@ -324,7 +324,7 @@ func TestExportUnknownTypesCounted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	listed, moreNames, moreLines := sc.unknownTypes(redactOptions{})
+	listed, moreNames, moreLines := sc.unknownTypes()
 	if len(listed) != 32 || moreNames != 12 || moreLines != 12+1 {
 		t.Fatalf("listed %d, more names %d, more lines %d; want 32, 12, 13", len(listed), moreNames, moreLines)
 	}
@@ -396,7 +396,7 @@ func TestExportNoTurnsRefused(t *testing.T) {
 			if tc.refused != errors.Is(err, ErrNoTurns) || (err != nil && !tc.refused) {
 				t.Errorf("scan = %v, %v; want refused=%v with ErrNoTurns", sc, err, tc.refused)
 			}
-			scanned, serr := scanBytes([]byte(tc.content))
+			scanned, serr := scanBytes([]byte(tc.content), redactOptions{})
 			if serr != nil {
 				t.Fatalf("scanBytes: %v", serr)
 			}
@@ -661,7 +661,7 @@ func TestScanAgreesWithReaders(t *testing.T) {
 	user := exRec(t, "user.message", "content", "go")
 	scanFile := func(t *testing.T, lines ...string) (*sessionScan, string, error) {
 		t.Helper()
-		sc, err := scanBytes([]byte(strings.Join(lines, "")))
+		sc, err := scanBytes([]byte(strings.Join(lines, "")), redactOptions{})
 		return sc, writeLog(t, lines...), err
 	}
 
@@ -893,8 +893,14 @@ func TestScanFacts(t *testing.T) {
 	if len(sc.Unknown) != 0 {
 		t.Errorf("assistant.delta was counted as unknown: %v", sc.Unknown)
 	}
+	// The map of unknown names is not marshalled (it has struct keys and is tagged
+	// out); it is empty here, as checked above. A failed marshal fails the test, so
+	// the check cannot pass vacuously.
+	b, err := json.Marshal(sc)
+	if err != nil {
+		t.Fatalf("marshal the scan: %v", err)
+	}
 	for _, s := range []string{"SECRET-THOUGHT", "SUMMARY-TEXT", "FILE-CONTENT"} {
-		b, _ := json.Marshal(sc)
 		if strings.Contains(string(b), s) {
 			t.Errorf("the scan kept %q, which the document never shows", s)
 		}
@@ -923,7 +929,7 @@ func TestExportFirstPromptIsBounded(t *testing.T) {
 	}
 	done := make(chan result, 1)
 	go func() {
-		sc, err := scanBytes(data)
+		sc, err := scanBytes(data, redactOptions{})
 		done <- result{sc, err}
 	}()
 	var sc *sessionScan
@@ -963,9 +969,10 @@ func TestExportFirstPromptIsBounded(t *testing.T) {
 		{maxRedactBytes + 1, false, true, maxRedactBytes + 1},
 		{maxRedactBytes + 2, true, true, maxRedactBytes + 1},
 	} {
-		sc, err := scanBytes([]byte(exRec(t, "turn.started", "turn", 1) +
+		log := exRec(t, "turn.started", "turn", 1) +
 			exRec(t, "user.message", "content", "0123456789") +
-			exRec(t, "user.message", "content", strings.Repeat("a", tc.size-10))))
+			exRec(t, "user.message", "content", strings.Repeat("a", tc.size-10))
+		sc, err := scanBytes([]byte(log), redactOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}

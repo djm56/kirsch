@@ -431,6 +431,105 @@ func TestExportRedactBeforeCutC1(t *testing.T) {
 	exMustContain(t, doc, "Unknown record type `"+strings.Repeat("v", 64)+"` skipped")
 }
 
+// TestExportLongUnknownNameRedactedWholeC1 (review 4c-2f C-1): an unknown record
+// type's name over 1 KiB, the most the scan keeps of a name, is redacted whole
+// before anything is cut. In each row a long rule-3 value collapses to
+// "[redacted]", so whatever stood after byte 1024 would land inside the 64 listed
+// bytes. Rule 4: a token that crosses byte 1024 (a cut there leaves fewer than the
+// 20 characters the rule needs). Rule 5: a URL credential whose "@" falls past
+// byte 1024 (a cut there leaves the start of the password and no "@"). Controls:
+// the same names with a short filler, under every cut, list the same text; one
+// long name on two lines is one entry of two lines whose redactions count once; a
+// long plain name is listed cut at 64 bytes.
+func TestExportLongUnknownNameRedactedWholeC1(t *testing.T) {
+	unknown := func(names ...string) string {
+		var recs []string
+		for _, n := range names {
+			recs = append(recs, exRec(t, n))
+		}
+		return exDoc(t, nil, strings.Join(exTurnWith(t, 1, "go", recs...), ""))
+	}
+	// Built in code, never a literal: a rule-3 name, a token and a password.
+	assign := "pass" + "word="
+	token := "ghp_" + strings.Repeat("b", 36)
+	password := "zq" + strings.Repeat("7", 30)
+	for _, tc := range []struct {
+		name, tail, gone, listed, counts string
+	}{
+		{"rule 4", " " + token, "ghp_", assign + "[redacted] [redacted]", "Values redacted: 2 (secret assignment 1, token shape 1)"},
+		{"rule 5", " db://u:" + password + "@h", "zq7", assign + "[redacted] db://u:[redacted]@h", "Values redacted: 2 (secret assignment 1, URL credential 1)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// 9 + 1000 bytes before the tail: the token starts at byte 1010 and the
+			// password at byte 1017, so each crosses byte 1024.
+			long := assign + strings.Repeat("a", 1000) + tc.tail
+			if len(long) <= maxTypeNameKeyBytes || strings.Index(long, tc.gone) >= maxTypeNameKeyBytes {
+				t.Fatalf("the row does not place its secret across byte %d", maxTypeNameKeyBytes)
+			}
+			doc := unknown(long)
+			exMustNotContain(t, doc, tc.gone)
+			exMustContain(t, doc, "Unknown record type `"+tc.listed+"` skipped: 1 lines", tc.counts)
+			// Control: the same name with a short filler lists the same text.
+			doc = unknown(assign + strings.Repeat("a", 10) + tc.tail)
+			exMustNotContain(t, doc, tc.gone)
+			exMustContain(t, doc, "Unknown record type `"+tc.listed+"` skipped: 1 lines", tc.counts)
+			// Control: one long name on two lines is one entry of two lines, prepared
+			// once, so its redactions are counted once.
+			doc = unknown(long, long)
+			exMustContain(t, doc, "Unknown record type `"+tc.listed+"` skipped: 2 lines", tc.counts)
+		})
+	}
+	// Control: a long plain name is listed cut at 64 bytes, and two long names that
+	// differ only past byte 1024 are told apart and then merge into one listed name.
+	plain := strings.Repeat("v", 2000)
+	doc := unknown(plain, plain+"w")
+	exMustContain(t, doc, "Unknown record type `"+strings.Repeat("v", 64)+"` skipped: 2 lines")
+}
+
+// TestExportOtherToolNameCutWa (review 4c-2f W-a): an unlisted tool's name is
+// prepared once (cleaned, redacted whole, then cut at 1 KiB) and written as it is.
+// A name whose redacted form is over 1 KiB carries the span cut marker and is
+// counted under Spans cut; a cut that falls inside a placeholder ("[re") is not
+// read as a new value, so the redaction counts once; and raw names that redact to
+// the same text share an entry whose redactions are summed. Controls: a name of
+// exactly 1 KiB, and a plain name, carry no marker and no count.
+func TestExportOtherToolNameCutWa(t *testing.T) {
+	tools := func(names ...string) string {
+		var body []string
+		for i, n := range names {
+			id := fmt.Sprintf("x%d", i)
+			body = append(body, exCall(t, id, n, map[string]any{}), exResult(t, id, true, "ok"))
+		}
+		return exDoc(t, nil, strings.Join(exTurnWith(t, 1, "go", body...), ""))
+	}
+	token := func(c string) string { return "ghp_" + strings.Repeat(c, 36) } // built in code
+
+	// The redacted form is 1030 + 11 bytes: cut at 1024, marked and counted.
+	doc := tools(strings.Repeat("t", 1030) + "-" + token("a"))
+	exMustNotContain(t, doc, "ghp_")
+	exMustContain(t, doc, "Other tool `"+strings.Repeat("t", 1024)+" [... cut ...]`: ok 1",
+		"- Spans cut at their size limit: 1\n", "Values redacted: 1 (token shape 1)")
+
+	// The cut falls three bytes into "[redacted]": 1011 + 1 + 9 + 3 = 1024.
+	doc = tools(strings.Repeat("t", 1011) + " " + exSecretAssignment())
+	exMustContain(t, doc, "Other tool `"+strings.Repeat("t", 1011)+" pass"+"word=[re [... cut ...]`: ok 1",
+		"- Spans cut at their size limit: 1\n", "Values redacted: 1 (secret assignment 1)")
+	exMustNotContain(t, doc, "Zq9")
+
+	// Two raw names that redact to the same text: one entry, both redactions.
+	doc = tools("tool-"+token("a"), "tool-"+token("b"))
+	exMustNotContain(t, doc, "ghp_")
+	exMustContain(t, doc, "Other tool `tool-[redacted]`: ok 2", "Values redacted: 2 (token shape 2)")
+
+	// Controls: exactly 1 KiB is not cut; a plain name has no marker and no count.
+	doc = tools(strings.Repeat("t", maxSpanBytes))
+	exMustContain(t, doc, "Other tool `"+strings.Repeat("t", maxSpanBytes)+"`: ok 1")
+	exMustNotContain(t, doc, "[... cut ...]", "Spans cut at their size limit")
+	doc = tools("plain_tool")
+	exMustContain(t, doc, "Other tool `plain_tool`: ok 1", "Values redacted: none")
+	exMustNotContain(t, doc, "[... cut ...]", "Spans cut at their size limit")
+}
+
 // TestExportPreparedNameMarkersW3 (review 4c-2 W3): an unlisted tool's name and an
 // unknown record type's name carry the per-entry backtick marker, and their runs
 // and redactions are in Export notes. Control: a plain name carries neither.
