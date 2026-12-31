@@ -931,14 +931,17 @@ func TestFileCommitBounds(t *testing.T) {
 	if ans := e.fileCommit(f, proposal(many...)); ans.Allow || !strings.Contains(ans.Reason, "more than 256 files") {
 		t.Errorf("a commit of %d files = %+v, want the file cap", len(many), ans)
 	}
-	if ans := e.fileCommit(f, proposal(many[:filePatchMaxFiles]...)); strings.Contains(ans.Reason, "more than") {
-		t.Errorf("a commit of exactly %d files was capped: %+v", filePatchMaxFiles, ans)
+	// At the cap the decider is reached, and it denies for the worktree reason, which
+	// pins that the answer is the decider's and not a cap's (review 5b-p S-1).
+	const worktreeReason = "applies only to a run that created its own --worktree"
+	if ans := e.fileCommit(f, proposal(many[:filePatchMaxFiles]...)); ans.Allow || strings.Contains(ans.Reason, "more than") || !strings.Contains(ans.Reason, worktreeReason) {
+		t.Errorf("a commit of exactly %d files = %+v, want the worktree denial and no cap", filePatchMaxFiles, ans)
 	}
 	long := strings.Repeat("a", filePatchMaxPathBytes+1)
 	if ans := e.fileCommit(f, proposal("a.go", long)); ans.Allow || !strings.Contains(ans.Reason, "longer than 4096 bytes") {
 		t.Errorf("a long path = %+v, want the length cap", ans)
 	}
-	if ans := e.fileCommit(f, proposal(long[:filePatchMaxPathBytes])); strings.Contains(ans.Reason, "longer than") {
-		t.Errorf("a path of exactly %d bytes was capped: %+v", filePatchMaxPathBytes, ans)
+	if ans := e.fileCommit(f, proposal(long[:filePatchMaxPathBytes])); ans.Allow || strings.Contains(ans.Reason, "longer than") || !strings.Contains(ans.Reason, worktreeReason) {
+		t.Errorf("a path of exactly %d bytes = %+v, want the worktree denial and no cap", filePatchMaxPathBytes, ans)
 	}
 }

@@ -592,6 +592,13 @@ func shadowGuaranteeWith(t *testing.T, mode string, viaHooksPath bool) {
 	if git := res.toolsByName("git_diff"); len(git) != 1 || git[0].Data["ok"] != false || !strings.HasPrefix(fmt.Sprint(git[0].Data["error_msg"]), "shadow mode: ") {
 		t.Errorf("git_diff = %+v, want the shadow refusal", git)
 	}
+	// git_commit is a registered tool since m8-d9 step 4c, so its call meets the shadow
+	// refusal like git_diff and is counted toward exit 4, where before it was an unknown
+	// tool. No commit is made: the repository snapshot above is identical.
+	if gc := res.toolsByName("git_commit"); len(gc) != 1 || gc[0].Data["ok"] != false || gc[0].Data["error_kind"] != "policy_denied" ||
+		!strings.HasPrefix(fmt.Sprint(gc[0].Data["error_msg"]), "shadow mode: ") {
+		t.Errorf("git_commit = %+v, want the shadow refusal", gc)
+	}
 	for _, name := range []string{"read_file", "list_files", "search_code"} {
 		if r := res.toolsByName(name); len(r) != 1 || r[0].Data["ok"] != true {
 			t.Errorf("%s = %+v, want one success", name, r)

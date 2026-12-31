@@ -1141,6 +1141,13 @@ type App struct {
 	// installSession, ResumeLastSession and a successful Undo reset it. It has its
 	// own lock.
 	verify *agent.VerifyTracker
+
+	// touches records the files approved patches wrote in this session, for
+	// git_commit (m8-d9). It is set once, by New; the registered apply_patch and
+	// git_commit tools hold the same value. installSession empties it (/new; a
+	// resume opens only on an App with no session, so its set is empty already) and a
+	// successful Undo forgets the undone paths. It has its own lock.
+	touches *tool.TouchSet
 }
 
 // providerBuilder constructs a provider.Provider from an endpoint configuration.
@@ -1167,6 +1174,7 @@ func New(ws *workspace.Workspace, cfg config.Config, log *telemetry.Logger) *App
 		conv:             &agent.Conversation{},
 		touchedFilesSeen: make(map[string]bool),
 		verify:           &agent.VerifyTracker{},
+		touches:          tool.NewTouchSet(),
 	}
 	a.providerBuilder = a.defaultProviderBuilder
 	a.patchLevel.Store(a.configuredPatchLevel())
@@ -1179,14 +1187,33 @@ func New(ws *workspace.Workspace, cfg config.Config, log *telemetry.Logger) *App
 	a.reg.Register(&tool.GitStatus{WS: ws})
 	a.reg.Register(&tool.GitDiff{WS: ws})
 	a.checkpoints = newCheckpointer(a)
-	a.reg.Register(&tool.ApplyPatch{WS: ws, Approver: &approvalAdapter{app: a}, Checkpoints: a.checkpoints})
+	a.reg.Register(&tool.ApplyPatch{WS: ws, Approver: &approvalAdapter{app: a}, Checkpoints: a.checkpoints, Touches: a.touches})
 	a.reg.Register(&tool.RunCommand{WS: ws, Config: &a.cfg, Policy: appCommandPolicy{app: a}, Approver: &approvalAdapter{app: a}, ProgressSink: nil})
+	// git_commit is registered whether or not the workspace is a repository, like
+	// git_status: a non-repository gets the tool's own refusal. It never appears in a
+	// read-only profile (agent.readOnlyAllows) and a shadow run refuses it.
+	a.reg.Register(&tool.GitCommit{WS: ws, Approver: &approvalAdapter{app: a}, Set: a.touches, Identity: a.commitIdentity})
 	// The hook host exists only when a hook is configured; the list is the one the
 	// loader resolved (config.ResolveHooks), fixed for the run.
 	if len(cfg.Hooks) > 0 {
 		a.hooks = newHookHost(a, cfg.Hooks)
 	}
 	return a
+}
+
+// commitIdentity is GitCommit.Identity: the current session's id and the main
+// model as "endpoint/model", for the two trailers of a commit. ok is false when
+// either is empty, so the tool refuses and a trailer is never blank. The session id
+// and the endpoint are read under separate holds of their locks, never nested.
+func (a *App) commitIdentity() (sessionID, model string, ok bool) {
+	a.storeMu.Lock()
+	sessionID = a.currentSessionID
+	a.storeMu.Unlock()
+	epName, ep, found := a.mainEndpointConfig()
+	if !found || sessionID == "" || epName == "" || ep.Model == "" {
+		return "", "", false
+	}
+	return sessionID, epName + "/" + ep.Model, true
 }
 
 // limits returns the fifteen effective limits from the App's config, with any
@@ -2172,6 +2199,11 @@ func (a *App) installSession(store *session.Store, layout *session.Layout, sessi
 	a.conv = &agent.Conversation{}
 	// A new session has no patch pending for the verify nudge (m8-d8).
 	a.verify.Reset()
+	// A new session has no patched files to commit (m8-d9); the old session's set
+	// belonged to it.
+	if a.touches != nil {
+		a.touches.Reset()
+	}
 	a.sessionTokensIn = 0
 	a.sessionTokensOut = 0
 	a.sessionTokensRead = 0

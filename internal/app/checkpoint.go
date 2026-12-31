@@ -1198,6 +1198,12 @@ func (a *App) Undo(seq int, session string) UndoOutcome {
 	// file or failed part way (m8-d8 section 1.6), so the state stays as it was.
 	if out.Refusal == "" {
 		a.verify.Reset()
+		// The undone files are no longer what the patches wrote, so git_commit must not
+		// offer them (m8-d9 section 2.5). A refused or part-failed undo keeps them: the
+		// commit-time fingerprint then leaves out any file that changed.
+		if a.touches != nil {
+			a.touches.Forget(plan.paths())
+		}
 	}
 	return out
 }

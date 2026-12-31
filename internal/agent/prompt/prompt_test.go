@@ -308,3 +308,48 @@ func TestAssembleFinalReportEnforcement(t *testing.T) {
 		}
 	}
 }
+
+// TestSystemPromptGitCommit pins the git_commit wording of the static prompt
+// (m8-d9 section 1.3, test 38): git_commit is the only git write tool, no other
+// git write tool is listed, the model commits only when asked and is told not to
+// commit or push through run_command, the trailer values are not in the text, and
+// the text is byte-stable. The old sentence that denied every git write is the
+// control that the rewrite happened. The prompt wraps lines, so each check reads
+// the text with its whitespace collapsed to single spaces.
+func TestSystemPromptGitCommit(t *testing.T) {
+	text := strings.Join(strings.Fields(Static()), " ")
+
+	for _, want := range []string{
+		"Your only git write tool is `git_commit`",
+		"with a message you write and the user approves",
+		"You have no other git write tool: none for staging, branches, merges, pushes, tags, stashes, resets, amends or force operations.",
+		"Do not use `run_command` to commit or push in its place.",
+		"Commit only when the user asked you to.",
+		"Do not write `Kirsch-Session` or `Kirsch-Model` lines; Kirsch adds them.",
+		"If the commit is rejected, do not retry it with the same message; ask what to change.",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("static prompt missing %q", want)
+		}
+	}
+
+	// The prompt names the trailer keys to forbid them, and never holds a value for
+	// one: a key followed by a colon would be a trailer line.
+	for _, trailer := range []string{"Kirsch-Session:", "Kirsch-Model:"} {
+		if strings.Contains(text, trailer) {
+			t.Errorf("static prompt holds a trailer line %q", trailer)
+		}
+	}
+
+	// Control: the sentence that denied every git write operation is gone.
+	for _, old := range []string{"You do not have any git write operations", "no commits,"} {
+		if strings.Contains(text, old) {
+			t.Errorf("static prompt still holds the old sentence %q", old)
+		}
+	}
+
+	first, second := Static(), Static()
+	if first != second {
+		t.Error("static prompt differs between two calls")
+	}
+}
