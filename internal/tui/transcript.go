@@ -148,6 +148,10 @@ const (
 	// ApprovalLoop asks whether a repeated tool call may run again. It has no
 	// session grant and no detail view.
 	ApprovalLoop
+	// ApprovalCommit asks whether git_commit may make one commit. It has no session
+	// grant (every commit asks) and no diff view: the detail is the message, the
+	// files and what is left out.
+	ApprovalCommit
 )
 
 // ApprovalOutcome is how the user resolved an approval.

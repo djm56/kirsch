@@ -364,7 +364,9 @@ func stubGit(t *testing.T, script string) string {
 // variables are dropped like RunGit drops them; GIT_INDEX_FILE is passed only
 // when IndexFile is set, and a relative IndexFile is refused without running git.
 func TestRunGitWithStreamsAndScrubsEnv(t *testing.T) {
-	stubGit(t, "echo \"ARGS:$*\"\nenv | grep '^GIT_' | sort\n")
+	// The stub prints only the four variables this test set itself, by exact name,
+	// so a failure message never holds any other value of the environment.
+	stubGit(t, "echo \"ARGS:$*\"\nenv | grep -e '^GIT_DIR=' -e '^GIT_WORK_TREE=' -e '^GIT_INDEX_FILE=' -e '^GIT_LITERAL_PATHSPECS=' | sort\n")
 	t.Setenv("GIT_DIR", "/nonexistent/dir")
 	t.Setenv("GIT_WORK_TREE", "/nonexistent/tree")
 	t.Setenv("GIT_INDEX_FILE", "/nonexistent/index")
@@ -376,15 +378,15 @@ func TestRunGitWithStreamsAndScrubsEnv(t *testing.T) {
 		t.Fatalf("RunGitWith: %v", err)
 	}
 	if out != "" {
-		t.Errorf("returned %q with Stdout set, want empty", out)
+		t.Errorf("returned %d bytes with Stdout set, want none", len(out))
 	}
 	got := buf.String()
 	if !strings.HasPrefix(got, "ARGS:-C /work status\n") {
-		t.Errorf("output %q does not start with the -C form", got)
+		t.Errorf("output does not start with the -C form")
 	}
 	for _, name := range []string{"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_LITERAL_PATHSPECS"} {
 		if strings.Contains(got, name+"=") {
-			t.Errorf("%s reached git: %q", name, got)
+			t.Errorf("%s reached git", name)
 		}
 	}
 
@@ -394,14 +396,97 @@ func TestRunGitWithStreamsAndScrubsEnv(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !strings.Contains(out, "GIT_INDEX_FILE="+idx+"\n") {
-		t.Errorf("output %q lacks the requested GIT_INDEX_FILE", out)
+		t.Errorf("the requested GIT_INDEX_FILE did not reach git")
 	}
 	if strings.Contains(out, "GIT_DIR=") {
-		t.Errorf("GIT_DIR reached git with IndexFile set: %q", out)
+		t.Errorf("GIT_DIR reached git with IndexFile set")
 	}
 
 	if _, err := RunGitWith(context.Background(), "/work", GitOptions{IndexFile: "relative/index"}, "status"); err == nil {
 		t.Error("a relative IndexFile was accepted")
+	}
+}
+
+// TestRunGitWithEnv (m8-d9 test 27): entry point RunGitWith. With GitOptions.Env
+// set, the child sees exactly that environment: a GIT_ variable gitEnv would
+// keep or drop is there because the caller put it there, and no variable of the
+// parent process leaks in. IndexFile is still appended, and the caller's slice is
+// not changed. With Env nil, gitEnv() applies as before (the control): it keeps
+// the parent's other variables and a GIT_ variable like GIT_CONFIG_COUNT, and
+// removes GIT_DIR.
+func TestRunGitWithEnv(t *testing.T) {
+	// The stub prints only four variables by exact name, and the test sets every
+	// one of them to a fixed literal in the parent, so a value that shows up is
+	// never one the developer's environment holds. Failure messages name
+	// variables and print no output. The closing true keeps the stub's exit status
+	// 0 when grep finds nothing, as it does for an empty Env. The first line is a
+	// fixed marker, so a test that expects "no variable leaked" can first check that
+	// the stub ran at all: an empty output must not pass for a stub that never ran.
+	stubGit(t, "echo STUB_RAN\nenv | grep -e '^GIT_DIR=' -e '^GIT_CONFIG_COUNT=' -e '^GIT_INDEX_FILE=' -e '^KIRSCH_PARENT_ONLY='\ntrue\n")
+	t.Setenv("GIT_DIR", "/nonexistent/dir")
+	t.Setenv("GIT_CONFIG_COUNT", "7")
+	t.Setenv("GIT_INDEX_FILE", "/nonexistent/parent-index")
+	t.Setenv("KIRSCH_PARENT_ONLY", "1")
+
+	lines := func(out string) map[string]bool {
+		set := make(map[string]bool)
+		for _, l := range strings.Split(out, "\n") {
+			set[l] = true
+		}
+		return set
+	}
+
+	// Control: Env nil keeps today's behaviour.
+	out, err := RunGitWith(context.Background(), "/work", GitOptions{}, "status")
+	if err != nil {
+		t.Fatalf("RunGitWith with nil Env: %v", err)
+	}
+	got := lines(out)
+	if !got["KIRSCH_PARENT_ONLY=1"] || !got["GIT_CONFIG_COUNT=7"] {
+		t.Errorf("nil Env: gitEnv dropped KIRSCH_PARENT_ONLY or GIT_CONFIG_COUNT, which it keeps")
+	}
+	if got["GIT_DIR=/nonexistent/dir"] {
+		t.Errorf("nil Env: GIT_DIR reached git")
+	}
+
+	// Env set: exactly that environment.
+	env := []string{
+		"PATH=" + os.Getenv("PATH"),
+		"GIT_CONFIG_COUNT=1",
+		"GIT_DIR=/caller/dir",
+	}
+	idx := filepath.Join(t.TempDir(), "index")
+	out, err = RunGitWith(context.Background(), "/work", GitOptions{Env: env, IndexFile: idx}, "status")
+	if err != nil {
+		t.Fatalf("RunGitWith with Env: %v", err)
+	}
+	got = lines(out)
+	for _, want := range []string{"GIT_CONFIG_COUNT=1", "GIT_DIR=/caller/dir", "GIT_INDEX_FILE=" + idx} {
+		if !got[want] {
+			t.Errorf("Env set: %q missing from the child's environment", want)
+		}
+	}
+	if got["KIRSCH_PARENT_ONLY=1"] || got["GIT_CONFIG_COUNT=7"] {
+		t.Errorf("Env set: KIRSCH_PARENT_ONLY or GIT_CONFIG_COUNT of the parent process leaked in")
+	}
+	if len(env) != 3 {
+		t.Errorf("RunGitWith changed the caller's Env slice: it has %d entries, want 3", len(env))
+	}
+
+	// Env empty but non-nil: the child gets no variable of the parent, not the
+	// parent's whole environment (an append-based copy turns this into nil).
+	out, err = RunGitWith(context.Background(), "/work", GitOptions{Env: []string{}}, "status")
+	if err != nil {
+		t.Fatalf("RunGitWith with an empty Env: %v", err)
+	}
+	got = lines(out)
+	if !got["STUB_RAN"] {
+		t.Fatalf("empty Env: the stub did not run (no STUB_RAN marker), so the absence of leaked variables proves nothing")
+	}
+	for _, leaked := range []string{"KIRSCH_PARENT_ONLY=1", "GIT_CONFIG_COUNT=7", "GIT_DIR=/nonexistent/dir", "GIT_INDEX_FILE=/nonexistent/parent-index"} {
+		if got[leaked] {
+			t.Errorf("empty Env: %s of the parent process leaked in", strings.SplitN(leaked, "=", 2)[0])
+		}
 	}
 }
 

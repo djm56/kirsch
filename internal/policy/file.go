@@ -48,7 +48,7 @@ const (
 // knows. A key outside them, in any case other than the one written here, refuses
 // the file.
 var (
-	fileTopKeys     = []string{"commands", "patches", "paths_deny"}
+	fileTopKeys     = []string{"commands", "commit", "patches", "paths_deny"}
 	filePatchKeys   = []string{"level", "max_lines", "paths"}
 	fileCommandKeys = []string{"allow", "deny"}
 )
@@ -71,10 +71,11 @@ type File struct {
 	level      PatchLevel
 	paths      []string
 	maxLines   int
+	commit     bool // the top-level key commit = "allow" was present
 }
 
-// FileSummary is what the start notice says about a file: counts and the patch
-// level, never an entry.
+// FileSummary is what the start notice says about a file: counts, the patch
+// level and whether commits are allowed, never an entry.
 type FileSummary struct {
 	Allow      int        // commands.allow entries
 	Deny       int        // commands.deny entries
@@ -82,6 +83,7 @@ type FileSummary struct {
 	PatchLevel PatchLevel // patches.level, PatchAsk when [patches] is absent
 	PatchPaths int        // patches.paths entries
 	MaxLines   int        // patches.max_lines, or the default
+	Commit     bool       // commit = "allow" (m8-d9)
 }
 
 // Summary returns the counts and the patch level of f. A nil file summarises as
@@ -97,6 +99,7 @@ func (f *File) Summary() FileSummary {
 		PatchLevel: f.level,
 		PatchPaths: len(f.paths),
 		MaxLines:   f.maxLines,
+		Commit:     f.commit,
 	}
 }
 
@@ -117,6 +120,8 @@ func (f *File) Summary() FileSummary {
 //   - patches.level other than "ask", "edits", "files" or "all" exactly as
 //     written, a level above "ask" with no patches.paths, and patches.max_lines
 //     outside FileMaxLinesMin to FileMaxLinesMax;
+//   - a top-level commit that is not the string "allow" exactly as written (any
+//     other string, another case, or any other type);
 //   - a list over FileMaxEntries, an entry over FileMaxEntryBytes, an entry with
 //     a control character or invalid UTF-8, and any entry that ParseAllow,
 //     ParseDeny or validateGlob (the glob check ParsePatchGlobs makes) refuses,
@@ -167,6 +172,17 @@ func ParseFile(data []byte) (*File, error) {
 			return nil, err
 		}
 	}
+	if v, ok := doc["commit"]; ok {
+		// Only the exact string "allow" turns commits on; the refusal is fixed text,
+		// so it never repeats the value (as patches.level's does not).
+		if s, isString := v.(string); !isString || s != "allow" {
+			return nil, errors.New(`commit: must be the string "allow" exactly as written, in lower case`)
+		}
+		f.commit = true
+	}
+	// commit = "allow" does not count: a file that only allows commits approves no
+	// command and no patch, so there could never be anything to commit (design
+	// m8-d9, Q9).
 	if len(f.allow) == 0 && (!f.hasPatches || f.level <= PatchAsk) {
 		return nil, errFileApprovesNothing
 	}
@@ -193,7 +209,7 @@ func rejectUnknownKeys(table string, m map[string]any, known []string) error {
 	for k := range m {
 		if !slices.Contains(known, k) {
 			if table == "" {
-				return errors.New("unknown key at the top level (the known keys are commands, patches and paths_deny, in lower case)")
+				return errors.New("unknown key at the top level (the known keys are commands, commit, patches and paths_deny, in lower case)")
 			}
 			return fmt.Errorf("unknown key in [%s] (the known keys are %s, in lower case)", table, strings.Join(known, ", "))
 		}
@@ -508,6 +524,7 @@ type FileDecider struct {
 	globBytes int64 // the sum over globs of bytes plus one (pathsMaxMatchBytes)
 	roots     []absRoot
 	spell     func(cwd, word string) ([]string, bool)
+	commit    bool // the file has commit = "allow"
 }
 
 // absRoot is one absolute workspace root, cleaned, with its segments as written
@@ -552,6 +569,7 @@ func (f *File) Decider(env FileEnv) *FileDecider {
 	deny := append(append([]DenyEntry(nil), env.ExtraDeny...), f.deny...)
 	d.cmd = newPolicy(allowlist, false, true, true).WithDeny(deny...).WithPathCheck(env.PathCheck)
 
+	d.commit = f.commit
 	d.level = f.level
 	switch {
 	case !f.hasPatches:
@@ -1804,4 +1822,68 @@ func (d *FileDecider) patchFileReason(f PatchFile) string {
 		}
 	}
 	return ""
+}
+
+// ── Commits ─────────────────────────────────────────────────────────────────
+
+// The fixed reasons of a commit answer (design m8-d9, section 5.3). None quotes
+// the branch.
+const (
+	commitAllowReason   = `allowed by commit = "allow"`
+	commitNoKeyReason   = `not approved by the approval file: commit is not allowed (the file has no commit = "allow")`
+	commitWorktreeWhy   = `not approved by the approval file: commit = "allow" applies only to a run that created its own --worktree, on its own branch`
+	commitProtectedWhy  = "not approved by the approval file: the branch is a protected name"
+	commitNoFilesReason = "not approved by the approval file: the commit lists no files"
+)
+
+// protectedBranches are the five branch names the project never commits on
+// headless, compared case-insensitively (m8-d5 design, the branch names).
+var protectedBranches = []string{"main", "master", "staging", "development", "develop"}
+
+// Commit answers a commit request: files are the paths the commit holds (as the
+// tool lists them, workspace-relative), branch is the branch it lands on, and
+// kirschWorktree says whether the run created its own --worktree and branch is
+// the branch Kirsch made for it (the App works that out; see fileAnswer). It
+// approves only when every one of these holds, and the first failure is the
+// denial:
+//
+//   - the file has commit = "allow";
+//   - kirschWorktree is true (the main checkout, a branch the user made, a
+//     worktree the user made by hand or one this run reused are all false, whatever
+//     the branch is called);
+//   - the branch is not main, master, staging, development or develop in any case;
+//   - the commit holds at least one file, and none matches paths_deny.
+//
+// The zero decider denies. A panic is a denial.
+func (d *FileDecider) Commit(files []string, branch string, kirschWorktree bool) (ans FileAnswer) {
+	defer func() {
+		if recover() != nil {
+			ans = denyAnswer("not approved by the approval file: the decision failed")
+		}
+	}()
+	return d.decideCommit(files, branch, kirschWorktree)
+}
+
+// decideCommit is Commit without the recover (see decideCommand).
+func (d *FileDecider) decideCommit(files []string, branch string, kirschWorktree bool) FileAnswer {
+	if d == nil || !d.commit {
+		return denyAnswer(commitNoKeyReason)
+	}
+	if !kirschWorktree || branch == "" {
+		return denyAnswer(commitWorktreeWhy)
+	}
+	for _, p := range protectedBranches {
+		if strings.EqualFold(branch, p) {
+			return denyAnswer(commitProtectedWhy)
+		}
+	}
+	if len(files) == 0 {
+		return denyAnswer(commitNoFilesReason)
+	}
+	for _, f := range files {
+		if reason := d.patchFileReason(PatchFile{Path: f}); reason != "" {
+			return denyAnswer("denied by the approval file: " + reason)
+		}
+	}
+	return FileAnswer{Allow: true, Reason: commitAllowReason}
 }

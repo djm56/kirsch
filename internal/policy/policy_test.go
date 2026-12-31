@@ -1130,6 +1130,32 @@ func TestGrantRefusesPatchAtEnforcementPoint(t *testing.T) {
 	}
 }
 
+// TestOperationCommitIsNeverGrantable (m8-d9 test 20): a commit can never be
+// approved for a session, even with grants enabled, and Grant refuses it by name
+// with ErrCommitGrantForbidden, not by falling through to ErrOperationUnspecified.
+// The control is a command grant, which works under the same policy.
+func TestOperationCommitIsNeverGrantable(t *testing.T) {
+	p := New(true, true, true)
+
+	if p.CanApproveForSession(OperationCommit) {
+		t.Error("CanApproveForSession(OperationCommit) = true, want false (every commit asks)")
+	}
+	if err := p.Grant(OperationCommit, []string{"git", "commit"}); err != ErrCommitGrantForbidden {
+		t.Errorf("Grant(OperationCommit, [git commit]) = %v, want ErrCommitGrantForbidden", err)
+	}
+	if grants := p.Grants(); len(grants) != 0 {
+		t.Errorf("after the refused Grant, Grants() = %v, want empty", grants)
+	}
+
+	// Control: a command grant works under the same policy.
+	if err := p.Grant(OperationCommand, []string{"go", "test"}); err != nil {
+		t.Errorf("control Grant(OperationCommand, [go test]) = %v, want nil", err)
+	}
+	if !p.CanApproveForSession(OperationCommand) {
+		t.Error("control CanApproveForSession(OperationCommand) = false, want true")
+	}
+}
+
 // TestZeroValueOperationRefused verifies that a zero-valued Operation (created by
 // var op Operation or left unset in a struct) is refused by both CanApproveForSession
 // and Grant, making the zero value a denying default rather than a permissive one.

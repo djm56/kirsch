@@ -91,6 +91,14 @@ const (
 	// so the default branch of HoldsNoTurns and HoldsOnlyChoices counts it as a
 	// turn, as for any type they do not list.
 	eventTypeNudge = "nudge"
+	// eventTypeCommit is the JSONL type recording one commit the git_commit tool made
+	// (m8-d9). It is written once per commit, in the turn of the call, after the
+	// call's tool.completed line and before the turn's turn.completed line, a
+	// cancelled turn included. It carries the full object id, the subject and the
+	// committed paths, and no body, trailer or author. Resume and repair ignore it.
+	// It can follow only a turn, so the default branch of HoldsNoTurns and
+	// HoldsOnlyChoices counts it as a turn, as for any type they do not list.
+	eventTypeCommit = "commit"
 )
 
 // maxHookTextBytes is the longest error or reason text a hook line carries,
@@ -104,6 +112,15 @@ const maxHookTextBytes = 200
 const (
 	maxNudgeElements     = 32
 	maxNudgeElementBytes = 256
+)
+
+// maxCommitSubjectRunes, maxCommitFiles and maxCommitFileBytes bound a commit line
+// (m8-d9 design 5.6): the subject is cut to 200 runes, at most 200 file names are
+// kept, and each name is cut to 512 bytes.
+const (
+	maxCommitSubjectRunes = 200
+	maxCommitFiles        = 200
+	maxCommitFileBytes    = 512
 )
 
 // baseEvent carries fields present on every JSONL line.
@@ -230,6 +247,18 @@ type nudgeEvent struct {
 	Turn    int      `json:"turn"`
 	Patches int      `json:"patches"`
 	Command []string `json:"command,omitempty"`
+}
+
+// commitEvent records one commit made by git_commit: the turn, the full object id,
+// the subject and the committed paths. It has no field for the message body, the
+// trailers, the author or a diff, so none can be written. Files is always a list,
+// empty rather than null.
+type commitEvent struct {
+	baseEvent
+	Turn    int      `json:"turn"`
+	ID      string   `json:"id"`
+	Subject string   `json:"subject"`
+	Files   []string `json:"files"`
 }
 
 // toolCompletedEvent records the result of a tool call.
@@ -582,6 +611,36 @@ func marshalNudge(turn, patches int, command []string) ([]byte, error) {
 		Turn:      turn,
 		Patches:   patches,
 		Command:   cleaned,
+	})
+}
+
+// marshalCommit returns a JSONL line for a commit event. The subject is cut at its
+// first newline, cleaned with cleanText (so a control, format or line-separator
+// character becomes a space) and cut to maxCommitSubjectRunes runes. Only the first
+// maxCommitFiles names are kept, each cleaned with cleanText and cut to
+// maxCommitFileBytes bytes on a character boundary. id is written as given.
+func marshalCommit(turn int, id, subject string, files []string) ([]byte, error) {
+	first, _, _ := strings.Cut(subject, "\n")
+	// No byte cut here: the rune cut below is the subject's limit. cleanText turns
+	// each invalid byte into U+FFFD, three bytes, so the cap is set past anything
+	// the mapping can produce rather than at len(first).
+	first = cleanText(first, utf8.UTFMax*len(first))
+	if r := []rune(first); len(r) > maxCommitSubjectRunes {
+		first = string(r[:maxCommitSubjectRunes])
+	}
+	cleaned := make([]string, 0, min(len(files), maxCommitFiles))
+	for i, f := range files {
+		if i >= maxCommitFiles {
+			break
+		}
+		cleaned = append(cleaned, cleanText(f, maxCommitFileBytes))
+	}
+	return marshalLine(commitEvent{
+		baseEvent: baseEvent{Version: eventVersion, Type: eventTypeCommit},
+		Turn:      turn,
+		ID:        id,
+		Subject:   first,
+		Files:     cleaned,
 	})
 }
 

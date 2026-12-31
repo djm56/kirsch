@@ -95,13 +95,21 @@ type Notice struct {
 // repeated tool call may run again. It is never offered a session grant.
 const ApprovalKindLoop = "loop"
 
+// ApprovalKindCommit is the Kind of an ApprovalRequested that asks whether the
+// git_commit tool may make one commit. It is never offered a session grant: every
+// commit asks.
+const ApprovalKindCommit = "commit"
+
 // ApprovalRequested says the app needs an answer before it goes on: a tool
-// wants to run a command or apply a patch, or the agent is repeating a call.
-// ID identifies the request and is what the answer refers to. ToolID is the
-// run it belongs to when it belongs to one, and zero otherwise. Kind is
-// "command", "patch" or ApprovalKindLoop. Description is a short description
-// of what is asked (a command's may span more than one line), and Subject a
-// short form of what is asked (for example "2 files changed", or the start of
+// wants to run a command, apply a patch or make a commit, or the agent is
+// repeating a call. ID identifies the request and is what the answer refers to.
+// ToolID is the run it belongs to when it belongs to one, and zero otherwise.
+// Kind is "command", "patch", ApprovalKindCommit or ApprovalKindLoop. For a
+// commit, Description is the title ("Commit N files to <branch>"), Subject is
+// "N files to <branch>" and Detail holds the message, the files, the files left
+// out and the fixed notes, as the card shows them. In general Description is a
+// short description of what is asked (a command's may span more than one line),
+// and Subject a short form of what is asked (for example "2 files changed", or the start of
 // a command line).
 //
 // Detail is further lines the app worked out for a person to read when they

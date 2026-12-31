@@ -248,6 +248,25 @@ func TestShadowToolSetIsClosed(t *testing.T) {
 	}
 }
 
+// TestShadowSwapsTheRealGitCommit (m8-d9 test 35, layer 1): in a default shadow
+// App, with no stand-in tool registered, the git_commit that New registers is
+// replaced by a *tool.RefusingTool. TestShadowToolSetIsClosed registers a stand-in
+// under that name, so it never meets the real type; TestShadowRefusesGitCommit
+// passes whichever of the two layers (this swap, and the check made at call time)
+// is intact. This test fails if the real *tool.GitCommit is exempted from the swap.
+func TestShadowSwapsTheRealGitCommit(t *testing.T) {
+	// Control: a normal App holds the real tool.
+	c := newCommitEnv(t, map[string]string{"a.go": "package main\n"})
+	if _, ok := mustTool(t, c.a, "git_commit").(*tool.GitCommit); !ok {
+		t.Fatalf("a normal App holds %T for git_commit, want *tool.GitCommit", mustTool(t, c.a, "git_commit"))
+	}
+
+	e := newShadowEnv(t, shadowOpts{})
+	if _, ok := mustTool(t, e.App, "git_commit").(*tool.RefusingTool); !ok {
+		t.Errorf("a shadow App holds %T for git_commit, want *tool.RefusingTool", mustTool(t, e.App, "git_commit"))
+	}
+}
+
 // mustTool returns the registered tool called name.
 func mustTool(t *testing.T, a *App, name string) tool.Tool {
 	t.Helper()

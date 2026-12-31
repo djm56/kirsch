@@ -40,6 +40,18 @@ type fakeModel struct {
 
 	mu     sync.Mutex
 	bodies []string // the body of each request, in order (m85-d9: the canary control)
+	// onRequest, when set, runs with the request's number (from 1) before the
+	// answer is written, so a test can change the disk between two model calls
+	// (m8-d9 step 4e). Set it through setOnRequest, never directly.
+	onRequest func(n int)
+}
+
+// setOnRequest installs fn as the hook the endpoint runs before it answers each
+// request. It takes the mutex, so the server goroutine's read is ordered after it.
+func (m *fakeModel) setOnRequest(fn func(n int)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.onRequest = fn
 }
 
 // requestBodies returns a copy of the bodies of the requests received so far.
@@ -67,8 +79,12 @@ func newFakeModel(t *testing.T, script ...modelTurn) *fakeModel {
 		body, _ := io.ReadAll(r.Body)
 		m.mu.Lock()
 		m.bodies = append(m.bodies, string(body))
+		hook := m.onRequest
 		m.mu.Unlock()
 		n := int(m.requests.Add(1))
+		if hook != nil {
+			hook(n)
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
 		if n > len(script) || len(script[n-1].calls) == 0 {

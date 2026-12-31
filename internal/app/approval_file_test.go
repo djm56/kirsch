@@ -15,6 +15,7 @@ import (
 	"github.com/djm56/kirsch/internal/patch"
 	"github.com/djm56/kirsch/internal/policy"
 	"github.com/djm56/kirsch/internal/telemetry"
+	"github.com/djm56/kirsch/internal/tool"
 	"github.com/djm56/kirsch/internal/tui"
 	"github.com/djm56/kirsch/internal/workspace"
 )
@@ -321,9 +322,12 @@ func TestLoopUnderAFileIsRecordedAsPolicyFile(t *testing.T) {
 	}
 }
 
-// TestEveryOperationHasAnAnswer (10.2): every Operation value from 0 to 255 other
-// than command and patch is denied by the file, with the policy-file source,
-// including OperationUnspecified, whose kind string reads "patch".
+// TestEveryOperationHasAnAnswer (10.2; m8-d9 test 30, the first half): every
+// Operation value from 0 to 255 other than command, patch and commit is denied by
+// the file, with the policy-file source, including OperationUnspecified, whose kind
+// string reads "patch". OperationCommit has its own answer (the commit branch of
+// fileAnswer, tested by TestFileAnswerCommit), so it is skipped here and its own
+// rows are the control that the loop skips only what is answered.
 func TestEveryOperationHasAnAnswer(t *testing.T) {
 	e := newFileEnv(t, nil)
 	setAllowFile(t, e.App, allowAll)
@@ -332,7 +336,7 @@ func TestEveryOperationHasAnAnswer(t *testing.T) {
 	}
 	for op := 0; op < 256; op++ {
 		o := policy.Operation(op)
-		if o == policy.OperationCommand || o == policy.OperationPatch {
+		if o == policy.OperationCommand || o == policy.OperationPatch || o == policy.OperationCommit {
 			continue
 		}
 		ans := e.fileAnswer(context.Background(), &approval{
@@ -344,7 +348,8 @@ func TestEveryOperationHasAnAnswer(t *testing.T) {
 			t.Fatalf("operation %d: answer = %+v, want a policy-file denial with a reason", op, ans)
 		}
 	}
-	// The control: the two known operations are answered by the file.
+	// The control: a command, one of the operations the loop skipped, is answered by
+	// the file with an approval, so the loop's denials are not a blanket denial.
 	if ans := e.fileAnswer(context.Background(), &approval{operation: policy.OperationCommand, argv: []string{"ls"}, cwd: "."}); ans.Verdict != event.ApprovalOnce {
 		t.Errorf("control command answer = %+v, want an approval", ans)
 	}
@@ -896,5 +901,47 @@ func TestFilePatchBounds(t *testing.T) {
 	}
 	if described != 2 {
 		t.Errorf("a patch of exactly %d files: describePatch called %d times in all, want 2", filePatchMaxFiles, described)
+	}
+}
+
+// TestFileCommitBounds (m8-d9 review 5b W2, design 5.3): a commit with a nil
+// payload, with more files than filePatchMaxFiles, or with a path longer than
+// filePatchMaxPathBytes is denied by fileCommit with its fixed reason, before the
+// decider reads any of it; a commit exactly at both caps is not capped and reaches
+// the decider (which denies it here for another reason, as this run made no
+// worktree), so each cap is pinned at its edge.
+func TestFileCommitBounds(t *testing.T) {
+	e := newFileEnv(t, nil)
+	f := parseFile(t, "commit = \"allow\"\n"+allowAll)
+	proposal := func(paths ...string) *tool.CommitProposal {
+		c := &tool.CommitProposal{Branch: "kirsch/x"}
+		for _, p := range paths {
+			c.Files = append(c.Files, tool.CommitFile{Path: p, Status: "M"})
+		}
+		return c
+	}
+
+	if ans := e.fileCommit(f, nil); ans.Allow || !strings.Contains(ans.Reason, "carries no commit") {
+		t.Errorf("a nil payload = %+v, want the no-commit denial", ans)
+	}
+	many := make([]string, filePatchMaxFiles+1)
+	for i := range many {
+		many[i] = "a.go"
+	}
+	if ans := e.fileCommit(f, proposal(many...)); ans.Allow || !strings.Contains(ans.Reason, "more than 256 files") {
+		t.Errorf("a commit of %d files = %+v, want the file cap", len(many), ans)
+	}
+	// At the cap the decider is reached, and it denies for the worktree reason, which
+	// pins that the answer is the decider's and not a cap's (review 5b-p S-1).
+	const worktreeReason = "applies only to a run that created its own --worktree"
+	if ans := e.fileCommit(f, proposal(many[:filePatchMaxFiles]...)); ans.Allow || strings.Contains(ans.Reason, "more than") || !strings.Contains(ans.Reason, worktreeReason) {
+		t.Errorf("a commit of exactly %d files = %+v, want the worktree denial and no cap", filePatchMaxFiles, ans)
+	}
+	long := strings.Repeat("a", filePatchMaxPathBytes+1)
+	if ans := e.fileCommit(f, proposal("a.go", long)); ans.Allow || !strings.Contains(ans.Reason, "longer than 4096 bytes") {
+		t.Errorf("a long path = %+v, want the length cap", ans)
+	}
+	if ans := e.fileCommit(f, proposal(long[:filePatchMaxPathBytes])); ans.Allow || strings.Contains(ans.Reason, "longer than") || !strings.Contains(ans.Reason, worktreeReason) {
+		t.Errorf("a path of exactly %d bytes = %+v, want the worktree denial and no cap", filePatchMaxPathBytes, ans)
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"github.com/djm56/kirsch/internal/event"
 	"github.com/djm56/kirsch/internal/patch"
 	"github.com/djm56/kirsch/internal/policy"
+	"github.com/djm56/kirsch/internal/tool"
 )
 
 // This file is the App's side of the approval policy file (m8-d3, design
@@ -129,15 +130,16 @@ func fileDeny(reason string) event.ApprovalDecision {
 // always returns an answer, a request of a kind the file does not answer
 // included, with the source "policy-file". It decides on the typed operation, not
 // on the kind string (kindString says why). A command goes to the file's command
-// rules, a patch to its patch rules; every other operation, the repeated-call
-// request among them, is denied. In order:
+// rules, a patch to its patch rules, a commit to its commit rule (fileCommit);
+// every other operation, the repeated-call request among them, is denied. In
+// order:
 //
-//  1. an operation other than a command or a patch is denied;
+//  1. an operation other than a command, a patch or a commit is denied;
 //  2. the file approves nothing while this Kirsch does not hold the workspace
 //     lock (lockForcesAsk), while a stricter agent profile is in use, and when
 //     the turn or the App is done, checked first and again after the decision,
 //     since the decision reads the disk;
-//  3. the decision itself (fileCommand, filePatch).
+//  3. the decision itself (fileCommand, filePatch, fileCommit).
 //
 // It never returns ApprovalSession, and a panic anywhere is a denial: it runs on
 // a tool goroutine, which must not crash the run.
@@ -152,7 +154,7 @@ func (a *App) fileAnswer(ctx context.Context, ap *approval) (ans event.ApprovalD
 		}
 	}()
 	switch ap.operation {
-	case policy.OperationCommand, policy.OperationPatch:
+	case policy.OperationCommand, policy.OperationPatch, policy.OperationCommit:
 	default:
 		what := "an unknown kind of request"
 		if ap.loop {
@@ -164,9 +166,12 @@ func (a *App) fileAnswer(ctx context.Context, ap *approval) (ans event.ApprovalD
 		return fileDeny("not approved by the approval file: " + why)
 	}
 	var out policy.FileAnswer
-	if ap.operation == policy.OperationCommand {
+	switch ap.operation {
+	case policy.OperationCommand:
 		out = a.fileDecider(file).Command(ap.cwd, ap.argv)
-	} else {
+	case policy.OperationCommit:
+		out = a.fileCommit(file, ap.commit)
+	default:
 		out = a.filePatch(file, ap.changes)
 	}
 	// The decision read the disk. A lock that was lost, a profile that changed or
@@ -248,6 +253,35 @@ func (a *App) filePatch(file *policy.File, changes []patch.FileChange) policy.Fi
 		return policy.FileAnswer{Reason: "not approved by the approval file: two changes of the patch name the same file"}
 	}
 	return a.fileDecider(file).Patch(desc)
+}
+
+// fileCommit decides one commit request (design m8-d9, 5.3). It reads the run's
+// worktree record (WorktreeInfo) and tells the decider that this is a Kirsch worktree
+// only when all of these hold: a worktree was set, this run created it
+// (info.Created, which a reused worktree and one the user made by hand do not
+// have), the commit's branch is the record's branch, and the branch starts
+// "kirsch/". Anything else, the main checkout and a branch the user made
+// included, is false, whatever the branch is called. The files are the commit's
+// own paths, bounded as a patch's are: a commit past filePatchMaxFiles files or a
+// path past filePatchMaxPathBytes is denied before the decider reads any of it. A
+// request with no commit payload is denied.
+func (a *App) fileCommit(file *policy.File, c *tool.CommitProposal) policy.FileAnswer {
+	if c == nil {
+		return policy.FileAnswer{Reason: "not approved by the approval file: the commit request carries no commit"}
+	}
+	if len(c.Files) > filePatchMaxFiles {
+		return policy.FileAnswer{Reason: fmt.Sprintf("denied by the approval file: the commit holds more than %d files, which the approval file does not read", filePatchMaxFiles)}
+	}
+	files := make([]string, 0, len(c.Files))
+	for _, f := range c.Files {
+		if len(f.Path) > filePatchMaxPathBytes {
+			return policy.FileAnswer{Reason: fmt.Sprintf("denied by the approval file: a path of the commit is longer than %d bytes, which the approval file does not read", filePatchMaxPathBytes)}
+		}
+		files = append(files, f.Path)
+	}
+	info, ok := a.WorktreeInfo()
+	kirschWorktree := ok && info.Created && info.Branch == c.Branch && strings.HasPrefix(c.Branch, "kirsch/")
+	return a.fileDecider(file).Commit(files, c.Branch, kirschWorktree)
 }
 
 // fileSpellings is the FileEnv.Spellings of the file decider, over

@@ -32,7 +32,9 @@ type headlessApp interface {
 	WaitTurns(ctx context.Context) error
 	SendEvent(msg any) error
 	CloseFrontend(ctx context.Context) error
-	Close()
+	// CloseHurry is App.Close whose extra wait for a settling git_commit call ends
+	// when hurry is done. The driver passes its second-signal context (hurryCtx).
+	CloseHurry(hurry context.Context)
 	// SetApprovalFile gives the App the approval policy file that answers the
 	// run's approval requests (design 8.2). The driver calls it, with a loaded
 	// file, right after SetHeadless and before AcquireLock, so no request can
@@ -86,6 +88,15 @@ type headlessApp interface {
 //     in-flight work adds its own 2s: at most 2s + 15s + 2s = 19s, or
 //     2s + 5s + 2s = 9s against a stopped consumer, counted from the end of the
 //     WaitTurns bound. That point is the end of the process.
+//   - One exception (m8-d9 step 4d-fp, review 5d-f W2): while a git_commit call
+//     is still settling when App.Close's 2s run out, Close waits up to
+//     commitCloseGrace (20s) more, so the session line of a commit that was made
+//     is written. The process then exits at most 19s + 20s = 39s, or
+//     9s + 20s = 29s against a stopped consumer, after the WaitTurns bound. A
+//     second signal ends that extra wait at once (App.CloseHurry is given
+//     hurryCtx), and a second signal that came before Close skips it, so the
+//     figures above hold again; the commit stays in the history and only its
+//     session line is lost.
 //
 // A first signal that arrives during the normal end (the drain of the last
 // lines) shortens that drain to CloseBound counted from the signal, so the same
@@ -256,9 +267,14 @@ func drive(c driveConfig) driveResult {
 	if c.BarrierBound <= 0 {
 		c.BarrierBound = barrierBound
 	}
+	// hurryCtx ends on a second signal (the watcher below). It is made here, before
+	// closeApp, because App.Close is given it: a second signal ends Close's extra wait
+	// for a settling git_commit call (review 5d-f W2).
+	hurryCtx, hurry := context.WithCancel(context.Background())
+	defer hurry()
 	// App.Close is not safe to call twice for its own sake and the fallback calls
 	// it early, so every call goes through one Once.
-	closeApp := sync.OnceFunc(c.App.Close)
+	closeApp := sync.OnceFunc(func() { c.App.CloseHurry(hurryCtx) })
 
 	if err := c.App.SetHeadless(c.Obs); err != nil {
 		closeApp()
@@ -301,13 +317,11 @@ func drive(c driveConfig) driveResult {
 		}
 	}
 
-	// stopCtx ends on the first signal or an output failure; hurryCtx on a second
-	// signal. Neither is the App's root context, which the driver never cancels
-	// before the fallback.
+	// stopCtx ends on the first signal or an output failure; hurryCtx (made above) on
+	// a second signal. Neither is the App's root context, which the driver never
+	// cancels before the fallback.
 	stopCtx, stop := context.WithCancel(context.Background())
 	defer stop()
-	hurryCtx, hurry := context.WithCancel(context.Background())
-	defer hurry()
 	var sigCode atomic.Int32
 	var outFailed atomic.Bool
 	watchDone := make(chan struct{})

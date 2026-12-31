@@ -497,7 +497,10 @@ const DefaultGitWaitDelay = 5 * time.Second
 type GitOptions struct {
 	// IndexFile, when set, is an absolute path put in GIT_INDEX_FILE, so git
 	// reads and writes that file as the index instead of the repository's own.
-	// RunGit always removes GIT_INDEX_FILE; this is the one way to set it.
+	// RunGit always removes GIT_INDEX_FILE, and gitEnv does the same for the nil-Env
+	// path; this is the way to set it there. With Env set a caller may also put
+	// GIT_INDEX_FILE in Env, and then IndexFile wins: it is appended last, and of
+	// two duplicate variables the child reads the later one.
 	IndexFile string
 	// Stdout, when set, receives git's standard output as it is produced, and the
 	// returned string is empty. Use it to stream a large blob to a file without
@@ -506,18 +509,30 @@ type GitOptions struct {
 	// WaitDelay is how long git may run on after the interrupt before it is
 	// killed. Zero means DefaultGitWaitDelay. Tests shorten it.
 	WaitDelay time.Duration
+	// Env, when non-nil, is the child's whole environment and gitEnv is not
+	// applied (IndexFile, when also set, is still appended after it, so a
+	// GIT_INDEX_FILE in Env loses to IndexFile). git_commit passes
+	// workspace.GitCallEnv here. Nil keeps the gitEnv behaviour of git_status and
+	// git_diff.
+	Env []string
+	// Stderr, when set, receives git's standard error as it is produced, so a
+	// caller can cap it. The returned error then carries no stderr text: the caller
+	// owns it. Nil keeps the default, an unbounded buffer whose trimmed text is
+	// appended to the error.
+	Stderr io.Writer
 }
 
-// RunGitWith runs git like RunGit (same literal binary, same gitEnv, `git -C
-// dir` first) with the extras of opts, and returns its output, or "" when
-// opts.Stdout took it. It differs from RunGit in how it is cancelled: when ctx
+// RunGitWith runs git like RunGit (same literal binary, same gitEnv unless
+// opts.Env replaces it, `git -C dir` first) with the extras of opts, and
+// returns its output, or "" when opts.Stdout took it. It differs from RunGit in how it is cancelled: when ctx
 // is done git gets SIGINT (on Windows, where that cannot be sent, a kill), and
 // is killed only after opts.WaitDelay. Git's lock-file handlers remove their
 // locks and temporary files on SIGINT; a kill removes nothing. Process.Signal
 // reaches only the parent git, not a child it started, so the graceful cancel is
 // a courtesy and not what keeps a repository safe: a caller that must not leave
 // files behind gives git a private folder it removes whole (internal/app,
-// checkpoint.go). An error carries git's stderr, as RunGit's does.
+// checkpoint.go). An error carries git's stderr, as RunGit's does, unless
+// opts.Stderr took it.
 //
 // It returns an error for an IndexFile that is not an absolute path, without
 // running git. gosec G204.
@@ -526,7 +541,15 @@ func RunGitWith(ctx context.Context, dir string, opts GitOptions, args ...string
 		return "", fmt.Errorf("git index file %q is not an absolute path", opts.IndexFile)
 	}
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...) // #nosec G204 -- literal binary, resolved args
-	cmd.Env = gitEnv()
+	if opts.Env != nil {
+		// make+copy, not append([]string(nil), ...): append of an empty slice
+		// returns nil, and a nil cmd.Env makes os/exec pass the parent's whole
+		// environment, which an empty non-nil Env must never do.
+		cmd.Env = make([]string, len(opts.Env))
+		copy(cmd.Env, opts.Env)
+	} else {
+		cmd.Env = gitEnv()
+	}
 	if opts.IndexFile != "" {
 		cmd.Env = append(cmd.Env, "GIT_INDEX_FILE="+opts.IndexFile)
 	}
@@ -546,7 +569,11 @@ func RunGitWith(ctx context.Context, dir string, opts GitOptions, args ...string
 	} else {
 		cmd.Stdout = &stdout
 	}
-	cmd.Stderr = &stderr
+	if opts.Stderr != nil {
+		cmd.Stderr = opts.Stderr
+	} else {
+		cmd.Stderr = &stderr
+	}
 	err := cmd.Run()
 	if err != nil && stderr.Len() > 0 {
 		return stdout.String(), fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))

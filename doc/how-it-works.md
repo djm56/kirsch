@@ -67,7 +67,7 @@ Usage: [Providers and models](providers.md) and [Configuration](configuration.md
 
 ## Tools and the workspace boundary
 
-The model can call seven tools:
+The model can call eight tools:
 
 | Tool | What it does |
 |---|---|
@@ -78,18 +78,24 @@ The model can call seven tools:
 | `git_diff` | Shows the unstaged diff, or the staged diff, or the diff of one path |
 | `apply_patch` | Applies a unified diff, after approval |
 | `run_command` | Runs a command, after approval unless the policy allows it |
+| `git_commit` | Commits the files that approved patches changed in this session, after approval every time; it never pushes |
 
-The model has no tool to commit, push, or write a whole file. There is no dedicated
-git-write tool ([ADR 0005](../plan/adr/0005-patch-only-editing.md)). But `run_command`
-can run a git write, such as `git commit` or `git push`. It runs in one of four
-cases:
+The model has no tool to push or to write a whole file. Its one git write tool is
+`git_commit`, which commits only the files approved patches changed, with a message
+you approve on a card, and asks every time ([Committing](usage.md#committing);
+[ADR 0005](../plan/adr/0005-patch-only-editing.md) left room for it). There is no
+other git write tool. But `run_command` can run a git write, such as `git commit` or `git push`. It
+runs in one of four cases:
 
 - you approve it at the prompt;
 - an allow entry you added covers it;
 - a session grant (`a`) covers it, such as a `git commit` scope you granted earlier;
 - command approval is turned off.
 
-Outside those four cases it does not run.
+Outside those four cases it does not run. A `run_command` approval, allow entry or
+session grant that matches `git commit` approves that command with no commit card,
+no file list and none of `git_commit`'s checks, so "every commit asks" is a claim
+about `git_commit` only. The same holds when command approval is turned off.
 
 The workspace is the enclosing Git repository, or the folder you name with
 `--workspace`. Every path a tool touches passes through one check in

@@ -724,6 +724,17 @@ the wait in `App.Close` (closing the session store) is file work with no timer
 of its own, and is not in either figure; it is the same work the TUI's exit does
 today.
 
+**Amended by m8-d9 (step 4d-fp, review 5d-f W2).** When a `git_commit` call is
+still settling as `closeGrace` runs out, `App.Close` waits up to
+`commitCloseGrace` (20s) more, so the session line of a commit that was made is
+written (`m8-d9-git-commit-design.md` 5.6). The exit after a first signal is then
+at most `ctx` + 15s + 2s + 20s, and `ctx` + 5s + 2s + 20s against a stopped
+consumer: 39s and 29s with the 2s `ctx`. The driver closes the App with
+`App.CloseHurry(hurryCtx)`, so a second signal ends that extra wait at once, and
+one that came before `App.Close` skips it: the 19s and 9s figures then hold
+again, and the commit stays in the history without its session line. The
+figures are restated in `cmd/kirsch/run_driver.go` above `interruptWaitBound`.
+
 On this path the outbox discards what it holds, so `CloseFrontend` normally
 returns `ErrEventsDropped` (and `ErrDrainIncomplete` if `ctx` ran out). That is
 the loss being reported, as section 3.3 requires; it is not a second failure.

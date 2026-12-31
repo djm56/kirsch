@@ -14,7 +14,7 @@ import (
 // realTools are the names of the tools the app registers. internal/agent may
 // not import internal/tool, so the list is written out here, as the caller of
 // LoadProfiles would pass it.
-var realTools = []string{"read_file", "list_files", "search_code", "git_status", "git_diff", "apply_patch", "run_command"}
+var realTools = []string{"read_file", "list_files", "search_code", "git_status", "git_diff", "apply_patch", "run_command", "git_commit"}
 
 // allPolicies are the three presets a profile may name.
 var allPolicies = []string{PolicyDefault, PolicyCareful, PolicyReadOnly}
@@ -105,7 +105,7 @@ func TestAllowedToolsSubsetProperty(t *testing.T) {
 				if tools != nil && !contains(tools, name) {
 					t.Fatalf("%s tools=%v: %q is not in Tools", policy, tools, name)
 				}
-				if policy == PolicyReadOnly && (name == "apply_patch" || name == "run_command") {
+				if policy == PolicyReadOnly && (name == "apply_patch" || name == "run_command" || name == "git_commit") {
 					t.Fatalf("read-only tools=%v: result holds %q", tools, name)
 				}
 			}
@@ -138,6 +138,46 @@ func TestRefusalTextBothReasons(t *testing.T) {
 	// does not remove.
 	if got, want := ro.RefusalText("read_file"), "read_file is not available in agent review (not in its tools list)"; got != want {
 		t.Errorf("read-only profile, other tool: got %q, want %q", got, want)
+	}
+}
+
+// TestReadOnlyAllowlist pins the read-only policy as an allowlist (m8-d9 1.2,
+// Q27, test 34): over the real registry a read-only profile with no tools list is
+// offered exactly the five read tools, git_commit and every other write tool get
+// the reason "read-only", the allowlist names only registry tools (so a renamed
+// tool fails here), and a tool the policy has never heard of is withheld from a
+// read-only profile and offered to a default one.
+func TestReadOnlyAllowlist(t *testing.T) {
+	ro := Profile{Name: "ro", Policy: PolicyReadOnly}
+	want := []string{"read_file", "list_files", "search_code", "git_status", "git_diff"}
+	if got := ro.AllowedTools(realTools); !reflect.DeepEqual(got, want) {
+		t.Errorf("read-only AllowedTools = %v, want %v", got, want)
+	}
+	for _, name := range readOnlyAllowed {
+		if !contains(realTools, name) {
+			t.Errorf("readOnlyAllowed names %q, which the registry does not hold", name)
+		}
+	}
+	for _, name := range []string{"git_commit", "apply_patch", "run_command"} {
+		if ro.Allows(name) {
+			t.Errorf("read-only profile allows %q", name)
+		}
+		if got, want := ro.RefusalText(name), name+" is not available in agent ro (read-only)"; got != want {
+			t.Errorf("RefusalText(%q) = %q, want %q", name, got, want)
+		}
+	}
+	// A tool added later and not named in the allowlist is withheld from a
+	// read-only profile; a default profile offers it (the control).
+	const standIn = "future_write_tool"
+	if ro.Allows(standIn) {
+		t.Errorf("read-only profile allows the unnamed tool %q", standIn)
+	}
+	if !(Profile{Name: "d", Policy: PolicyDefault}).Allows(standIn) {
+		t.Errorf("default profile withholds the unnamed tool %q", standIn)
+	}
+	// Control: the default profile offers git_commit.
+	if !(Profile{Name: "d", Policy: PolicyDefault}).Allows("git_commit") {
+		t.Error("default profile withholds git_commit")
 	}
 }
 

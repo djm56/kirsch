@@ -1579,8 +1579,11 @@ grant covers it. A command joined to another with `&&`, `||`, `;`, `|` or a
 newline needs each part to qualify; see [Command splitting](#command-splitting).
 Every other command appears as a card and waits, unless
 `policy.require_approval_for_commands` is `false` in your configuration; shells
-and runners wait even then (see [`configuration.md`](configuration.md)). Check
-that setting when you expect a card and none appears:
+and runners wait even then (see [`configuration.md`](configuration.md)). A
+commit the model makes with `git_commit` always appears as a card and waits, at
+every patch level and whatever your allow entries and grants say; see
+[Committing](#committing). Check that setting when you expect a card and none
+appears:
 
 ```
 ┌─ approval required ─────────────────────────────┐
@@ -1616,8 +1619,9 @@ it, and no session grant is recorded for it.
 
 **`a` grants for the session, and only commands offer it.** A session grant
 means "stop asking me about this command for the rest of this session"; it is
-offered on `run_command` cards and never on `apply_patch` ones, because a patch
-is a different change every time and a blanket yes to it would mean nothing. The
+offered on `run_command` cards and never on `apply_patch` or `git_commit` ones,
+because a patch or a commit is a different change every time and a blanket yes to
+it would mean nothing. The
 status bar shows a count of active grants, `/approvals` lists them, and it
 offers to clear them.
 
@@ -1689,6 +1693,135 @@ read each applied patch on its tool card and in `/diff` afterwards.
 An old `require_approval_for_patches` key still works as an alias of
 `patch_approval = "ask"`; `false` gets a warning that names `policy.patch_approval`,
 because that key has never turned patch approval off.
+
+### Committing
+
+The model can commit with one tool, `git_commit`. It commits the files that patches
+you approved in this session changed, with a message the model writes, and nothing
+else: the model cannot name, add or narrow a path, and the tool cannot stage other
+files, amend, make an empty commit, create a branch or push.
+
+**When the model calls it.** Only when you asked it to commit; the system prompt
+tells it so. If you reject a commit, the model is told to ask what to change rather
+than send the same message again.
+
+**Every `git_commit` asks.** No patch level, allow entry or session grant approves
+a commit, and the card has no `a` key. The card reads `Commit N files to <branch>`
+and shows, in order:
+
+```
+message:
+  | Add input validation to divide
+
+  | Kirsch-Session: <session id>
+  | Kirsch-Model: <endpoint>/<model>
+files:
+  M calc/divide.go
+  A calc/divide_test.go
+not committed:
+  calc/notes.md: had uncommitted changes before the first patch
+git hooks: not run
+signing: not configured
+```
+
+The message is shown in full, each line after `  | ` and each blank line as an
+empty row, with the two trailers Kirsch adds; it is the exact text git records.
+`M`, `A` and `D` mark a modified, added or deleted file; a rename shows as a `D`
+and an `A`. The card shows no diff, because you approved each diff when its patch
+was applied. The keys are
+`[y] approve   [n] reject   [d] detail`; `d` opens the message and the lists in a
+modal you can scroll. You cannot edit the message on the card: reject it and tell
+the model what to change.
+
+**The trailers.** Kirsch adds `Kirsch-Session:` and `Kirsch-Model:` as the last
+paragraph of the message. `Kirsch-Session` carries the id of the session file the
+commit was made in (the session file's name without its extension). It is not
+the `session_id` of the `--json` stream's `session_started` event, which is a
+separate id. `Kirsch-Model`
+names the session's main endpoint and model, not a fallback that may have answered
+a turn. The model may not write either line itself: a message that holds one is
+refused. A subject line is at most 100 characters, and a message at most 4096 bytes
+and 100 lines.
+
+**What is left out, and why.** A file is committed whole, so a file that holds
+changes Kirsch did not make is left out, with its reason under `not committed:` and
+in the result the model reads. A file is left out when it:
+
+- had uncommitted changes before Kirsch's first patch to it, or Kirsch could not
+  tell;
+- was changed by someone else between two of Kirsch's patches, after the last one
+  (an editor save or a `patch_applied` hook of yours, say), or while a rename was
+  applied;
+- is the new name of a rename whose old file had changes Kirsch did not make;
+- has staged and unstaged changes that differ, or an intent-to-add entry of yours;
+- shares its name, apart from upper and lower case, with another changed file, or
+  git lists it under another spelling;
+- lies under a symbolic link or inside a submodule;
+- has no change left to commit (`no change to commit (unchanged or ignored)`), such
+  as a file `.gitignore` covers.
+
+A left-out file stays left out for the rest of the session, even after you undo
+your edit or commit it yourself; `/new` starts afresh. A successful `/undo` takes the
+files it restored out of the commit. A resumed session starts with nothing to commit,
+since Kirsch does not rebuild the list. Files you staged yourself and Kirsch never
+touched stay staged and are not part of the commit. A commit that leaves everything
+out is refused as `nothing to commit`.
+
+**Hooks, filters and signing.** No git hook runs for the commit: Kirsch switches the
+hooks folder off, switches off each hook event, and passes `--no-verify`. A
+`pre-commit` linter or `commit-msg` rule of your project therefore does not check a
+commit made this way; reject the card and commit by hand when you need them. The
+tool refuses, before showing a card, when git is set to run a program it cannot
+switch off: a configured hook command (`hook.<name>.command`), a clean, smudge or
+process filter (git-lfs sets these globally), any `include.path` or
+`includeIf.<condition>.path` in any of your git config files, or a partial clone.
+It refuses when commit signing is on (`commit.gpgsign`) or cannot be read, and does
+not turn signing off for you. It also refuses outside a git repository, below the
+top of one (`--workspace repo/sub`), on a detached or unborn `HEAD`, during a merge,
+rebase, cherry-pick, revert or bisect, when git has no `user.name` and `user.email`
+for the repository, and for more than 200 files. The author and committer are the
+ones in your git config: `GIT_AUTHOR_*` and `GIT_COMMITTER_*` in the environment are
+ignored. Each check runs again after you approve, and a change while the card was
+open (a new commit, another branch, an edited file) refuses the commit; nothing is
+committed.
+
+**It never pushes.** The tool runs only a fixed set of local git commands, and
+`push` is not one of them. The result the model reads ends with
+`not pushed: git_commit never pushes`.
+
+**Cancelling while a commit runs.** When you press `Esc` while `git_commit` is
+running, the turn cannot end until the commit has settled, because git may already
+have made it and Kirsch checks which. The screen stays busy, showing
+`finishing git commit`, with the notice
+`cancelling: waiting for git_commit to finish before the turn ends (up to about 35 seconds)`.
+That is the worst case, for a git that hangs: normally it ends at once, and when the
+check after the commit succeeds it takes at most about 20 seconds. Pressing `Esc`
+again does not shorten it, and a prompt you send meanwhile is refused with a message
+that says the previous turn is waiting for its `git_commit` call. The call shows as
+cancelled; when git did make the commit, the session file still records it with a
+`commit` line (below), so check `git log` after a cancel. Quitting while a commit
+settles waits up to 20 seconds more for it, so its record is written.
+
+**The session file.** Each commit writes one `commit` line, with the turn, the full
+commit id, the subject and the files; no body, no trailers and no author. A failed or
+rejected commit writes none. `git_commit` fires none of Kirsch's own hook events.
+
+**`kirsch run`.** A headless run has no card, so its approval file decides. A commit
+is approved only when the file given with `--approve <path>` has the top-level line
+`commit = "allow"` (exactly that lower-case value; any other value refuses the
+file), **and** the run was started with `--worktree` and created that worktree
+itself, on its own `kirsch/<name>` branch. A run in the main checkout, on a branch
+you checked out, or in a worktree it reused (one made by hand or by an earlier run)
+is denied with `commit = "allow" applies only to a run that created its own
+--worktree, on its own branch`, and the run exits 4. With no approval file, or a file
+without the key, every commit is denied. A file whose only key is `commit` approves
+nothing and is refused, as before. When the file has the key, the start notice reads
+`approval file loaded: ... patches <level>, commit allow, sha256 <12 hex>`. It says
+`commit allow` whenever the file has the key, also in a run without `--worktree`,
+where every commit is still denied: the notice describes the file, not the run. The
+`--json` stream carries a commit with the lines it already has
+(`approval_requested` with `kind` `"commit"`, then `approval_granted` or
+`approval_denied`, and the tool lines); there is no new event type.
 
 ### Command splitting
 

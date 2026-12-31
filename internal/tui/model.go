@@ -243,8 +243,13 @@ type Model struct {
 	// Callbacks into internal/app. Function fields rather than an interface
 	// so the TUI depends on behaviour it names itself and cannot be handed a
 	// package it is forbidden to import.
-	Submit          func(text string)
-	Cancel          func()
+	Submit func(text string)
+	Cancel func()
+	// CommitSettling reports whether a git_commit call is running, so a cancel will
+	// wait for it to settle before the turn ends. Esc reads it right after Cancel; when
+	// it is true the TUI stays busy with a notice until the turn's ending message
+	// (turnEnding). It reads App state without blocking. Nil means never.
+	CommitSettling  func() bool
 	ResolveApproval func(id int64, outcome ApprovalOutcome)
 	GetGrants       func() []string
 	GetGrantCount   func() int
@@ -416,6 +421,16 @@ type Model struct {
 	// not clear busy (an undo cannot be interrupted), so the session cannot change
 	// under a plan the user is looking at.
 	undoPending bool
+
+	// turnEnding is set when Esc cancels a turn while CommitSettling reports a
+	// git_commit call running, so the turn will not end until the call settles (up to
+	// about 35 seconds). It is set together with busy ("finishing git commit") and a
+	// notice, and cleared by the turn's ending message (TurnCancelledMsg,
+	// TurnCompleteMsg or TurnErrorMsg) or resetForNewSession. While it is set Update
+	// holds busy against every other message, as it does for /new and /undo, so no
+	// prompt is sent before the ending message has been handled and the late ending
+	// cannot be taken for a later turn's (m8-d9 step 4d-fp, review 5d-f W1).
+	turnEnding bool
 
 	// unknownModelNoticeShown is set when the unknown-model transcript notice
 	// has been appended in this session (ui-spec §7.5). resetForNewSession

@@ -38,6 +38,7 @@ import (
 	"github.com/djm56/kirsch/internal/provider"
 	"github.com/djm56/kirsch/internal/session"
 	"github.com/djm56/kirsch/internal/telemetry"
+	"github.com/djm56/kirsch/internal/textsafe"
 	"github.com/djm56/kirsch/internal/tool"
 	"github.com/djm56/kirsch/internal/tui"
 	"github.com/djm56/kirsch/internal/workspace"
@@ -77,31 +78,85 @@ type compactionParams struct {
 // exists only to be derived is not stored, so the invalid combination has
 // nowhere to live.
 type ApprovalRequest struct {
-	ID          int64              // Approval ID; non-zero when mapped from a tool invocation, zero to let App allocate
-	Description string             // Human-readable text for the approval card
-	Operation   policy.Operation   // The operation type; drives both policy enforcement and the TUI's rendering kind
-	Argv        []string           // Command argv for session grant; nil if not applicable
-	Changes     []patch.FileChange // File changes for patch operations; nil for commands
-	Cwd         string             // Cleaned working folder of a command, relative to the workspace root; empty for a patch
+	ID          int64                // Approval ID; non-zero when mapped from a tool invocation, zero to let App allocate
+	Description string               // Human-readable text for the approval card
+	Operation   policy.Operation     // The operation type; drives both policy enforcement and the TUI's rendering kind
+	Argv        []string             // Command argv for session grant; nil if not applicable
+	Changes     []patch.FileChange   // File changes for patch operations; nil for commands
+	Cwd         string               // Cleaned working folder of a command, relative to the workspace root; empty for a patch
+	Commit      *tool.CommitProposal // The commit git_commit asks to make; nil for a command and a patch
 }
 
-// kindString derives the "command"/"patch" string that
+// kindString derives the "command"/"patch"/"commit" string that
 // tui.ApprovalRequestedMsg.Kind expects, from the policy Operation that
 // governs the same request. It exists so that string is computed, never
-// supplied — see the ApprovalRequest doc comment. Anything other than
-// OperationCommand renders as "patch", the more restrictive kind, matching
-// Policy.CanApproveForSession, which also refuses everything but
-// OperationCommand.
+// supplied — see the ApprovalRequest doc comment. OperationCommit renders as
+// "commit"; anything other than OperationCommand and OperationCommit renders as
+// "patch", the more restrictive kind, matching Policy.CanApproveForSession, which
+// also refuses everything but OperationCommand.
 //
 // The string is for display and is not a key: it is "patch" for
 // policy.OperationUnspecified too, so a request that is neither a command nor a
 // patch reads as one. The approval policy file therefore decides on the typed
 // operation (fileAnswer), never on this string.
 func kindString(op policy.Operation) string {
-	if op == policy.OperationCommand {
+	switch op {
+	case policy.OperationCommand:
 		return "command"
+	case policy.OperationCommit:
+		return event.ApprovalKindCommit
+	case policy.OperationPatch, policy.OperationUnspecified:
+		return "patch"
 	}
 	return "patch"
+}
+
+// formatCommitDisplay computes the card title, the Subject and the Detail lines
+// of a commit approval (design m8-d9, 5.2). The title is "Commit N files to
+// <branch>" and the Subject the same without the verb, which the resolved line
+// shows after the tool name. The detail is, in order: the message with its
+// trailers, each line indented; the files with their statuses; the files left out
+// with the reason, when there are any; and the proposal's fixed notes ("git hooks:
+// not run", "signing: not configured"). Every piece of text goes through
+// textsafe.SanitizeSingleLine, so an escape sequence or a newline in the model's
+// message, a path or a branch name cannot reach a frontend. A nil proposal gives
+// a card that says so.
+func formatCommitDisplay(c *tool.CommitProposal) (title, subject string, detail []string) {
+	if c == nil {
+		return "Commit 0 files", "0 files", nil
+	}
+	noun := "files"
+	if len(c.Files) == 1 {
+		noun = "file"
+	}
+	subject = fmt.Sprintf("%d %s to %s", len(c.Files), noun, textsafe.SanitizeSingleLine(c.Branch))
+	title = "Commit " + subject
+
+	detail = append(detail, "message:")
+	// The message ends with a newline (the trailers' last line), which is not a line of its own.
+	// Each line carries the prefix "  | ", which a file row ("  M path") never has, so a
+	// message line such as "M secrets.env" cannot pass for a row of the files list.
+	for _, line := range strings.Split(strings.TrimSuffix(c.Message, "\n"), "\n") {
+		if clean := textsafe.SanitizeSingleLine(line); clean != "" {
+			detail = append(detail, "  | "+clean)
+		} else {
+			detail = append(detail, "")
+		}
+	}
+	detail = append(detail, "files:")
+	for _, f := range c.Files {
+		detail = append(detail, "  "+textsafe.SanitizeSingleLine(f.Status)+" "+textsafe.SanitizeSingleLine(f.Path))
+	}
+	if len(c.LeftOut) > 0 {
+		detail = append(detail, "not committed:")
+		for _, l := range c.LeftOut {
+			detail = append(detail, "  "+textsafe.SanitizeSingleLine(l.Path)+": "+textsafe.SanitizeSingleLine(l.Reason))
+		}
+	}
+	for _, n := range c.Notes {
+		detail = append(detail, textsafe.SanitizeSingleLine(n))
+	}
+	return title, subject, detail
 }
 
 // formatPatchDisplay computes the Subject and Detail lines for a patch approval.
@@ -454,6 +509,22 @@ func (te *toolExecutor) Invoke(ctx context.Context, c agent.ToolCall) agent.Tool
 	if hs != nil {
 		defer hs.finish(hookRun)
 	}
+	// A git_commit call registers with its turn before anything runs, so the turn's
+	// end waits for its outcome and writes its session line in the turn even when the
+	// turn was cancelled while it ran (commit_record.go, design 5.6). A call reached
+	// after its turn ended is refused here and runs nothing: the agent has already
+	// answered it as cancelled. Nothing between this and commits.end below returns.
+	var commits *turnCommits
+	if c.Name == "git_commit" {
+		commits = turnCommitsFrom(ctx)
+		if !commits.begin() {
+			return agent.ToolResult{
+				OK:        false,
+				Content:   "cancelled: the turn has ended",
+				ErrorKind: string(tool.KindCancelled),
+			}
+		}
+	}
 
 	target := describeToolCallInput(c.Input)
 
@@ -494,6 +565,13 @@ func (te *toolExecutor) Invoke(ctx context.Context, c agent.ToolCall) agent.Tool
 	if c.Name == "run_command" {
 		outcome = &tool.CommandOutcome{}
 		ctx = tool.WithCommandOutcome(ctx, outcome)
+	}
+	// git_commit reports the commit it made here (m8-d9 design 5.6); the session line
+	// is built from it below, once the call has returned OK.
+	var commitOut *tool.CommitOutcome
+	if c.Name == "git_commit" {
+		commitOut = &tool.CommitOutcome{}
+		ctx = tool.WithCommitOutcome(ctx, commitOut)
 	}
 	start := time.Now()
 	var res tool.Result
@@ -536,6 +614,20 @@ func (te *toolExecutor) Invoke(ctx context.Context, c agent.ToolCall) agent.Tool
 	// (m8-d8 section 1.3).
 	if outcome != nil && len(outcome.Argv) > 0 && outcome.ExitCode >= 0 {
 		te.app.verify.CommandRan()
+	}
+	// The call is settled with its turn. A commit that returned OK queues its session
+	// line, also when the turn was cancelled meanwhile and the commit still counts as
+	// made (design 3.6). A failed or rejected call leaves the outcome empty (and is not
+	// OK), so it queues none, and a shadow run never reaches the real tool. The line
+	// is written on the turn's goroutine after this call's tool.completed line, not
+	// here: the agent records the round's results only after every call has returned,
+	// or at once when the turn is cancelled (commit_record.go).
+	if c.Name == "git_commit" {
+		var made *tool.CommitOutcome
+		if res.OK && commitOut.ID != "" && !te.app.shadow.on.Load() {
+			made = commitOut
+		}
+		commits.end(made)
 	}
 	// The tool-side hooks run here, on this goroutine, under the hook session the
 	// turn started in and never under the turn's own context, so the result goes
@@ -633,9 +725,10 @@ type approval struct {
 	// What the approval policy file decides from (fileAnswer). Request fills
 	// them; ApproveLoop sets loop and leaves the rest empty, so a request that
 	// carries no data is denied, not approved.
-	cwd     string             // working folder of a command, cleaned, relative to the root
-	changes []patch.FileChange // every file change of a patch
-	loop    bool               // a repeated-call request (ApproveLoop)
+	cwd     string               // working folder of a command, cleaned, relative to the root
+	changes []patch.FileChange   // every file change of a patch
+	loop    bool                 // a repeated-call request (ApproveLoop)
+	commit  *tool.CommitProposal // the commit git_commit asks to make
 }
 
 // App owns the root context and the wiring between the TUI and the tools.
@@ -806,6 +899,15 @@ type App struct {
 	// compacting is set, so conv has one writer at a time.
 	turnsLive  int
 	compacting bool
+	// turnOpen is set by RunTurn when it starts a turn and cleared by the turn's
+	// goroutine once it has recorded turn.completed (or, on an early return of the
+	// compaction block, decided its end) and before it queues its ending messages.
+	// RunTurn and Submit refuse a new turn while it is set, so a turn can neither
+	// start while the previous one still settles a git_commit call nor interleave
+	// its session lines with that turn's (m8-d9 step 4d-fp, review 5d-f W1). It is
+	// cleared before the ending messages are queued, so a frontend that submits on
+	// receiving one is never refused by it. Under mu.
+	turnOpen bool
 	// mainOverride names the main endpoint this run uses in place of
 	// cfg.MainEndpoint(), or is empty for none. SetStartupMainEndpoint (--model),
 	// SetMainEndpoint and ResumeLastSession (from a model_changed event) set it;
@@ -1085,6 +1187,24 @@ type App struct {
 	// installSession, ResumeLastSession and a successful Undo reset it. It has its
 	// own lock.
 	verify *agent.VerifyTracker
+
+	// touches records the files approved patches wrote in this session, for
+	// git_commit (m8-d9). It is set once, by New; the registered apply_patch and
+	// git_commit tools hold the same value. installSession (/new) and
+	// ResumeLastSession empty it, and a successful Undo forgets the undone paths. It
+	// has its own lock.
+	touches *tool.TouchSet
+
+	// commitsLive counts the git_commit calls, over every turn, whose session line
+	// may still have to be written: a turn's calls are counted from the moment each
+	// starts until its turn's end has queued their lines (turnCommits, m8-d9 step
+	// 4d-f). Close reads it to wait longer for a turn that is still settling a
+	// commit.
+	commitsLive atomic.Int64
+	// commitsRunning counts the git_commit calls that have begun and not yet ended
+	// (turnCommits.begin and end). CommitSettling reads it: a cancel pressed while it
+	// is above zero makes the turn's end wait for the call.
+	commitsRunning atomic.Int64
 }
 
 // providerBuilder constructs a provider.Provider from an endpoint configuration.
@@ -1111,6 +1231,7 @@ func New(ws *workspace.Workspace, cfg config.Config, log *telemetry.Logger) *App
 		conv:             &agent.Conversation{},
 		touchedFilesSeen: make(map[string]bool),
 		verify:           &agent.VerifyTracker{},
+		touches:          tool.NewTouchSet(),
 	}
 	a.providerBuilder = a.defaultProviderBuilder
 	a.patchLevel.Store(a.configuredPatchLevel())
@@ -1123,14 +1244,33 @@ func New(ws *workspace.Workspace, cfg config.Config, log *telemetry.Logger) *App
 	a.reg.Register(&tool.GitStatus{WS: ws})
 	a.reg.Register(&tool.GitDiff{WS: ws})
 	a.checkpoints = newCheckpointer(a)
-	a.reg.Register(&tool.ApplyPatch{WS: ws, Approver: &approvalAdapter{app: a}, Checkpoints: a.checkpoints})
+	a.reg.Register(&tool.ApplyPatch{WS: ws, Approver: &approvalAdapter{app: a}, Checkpoints: a.checkpoints, Touches: a.touches})
 	a.reg.Register(&tool.RunCommand{WS: ws, Config: &a.cfg, Policy: appCommandPolicy{app: a}, Approver: &approvalAdapter{app: a}, ProgressSink: nil})
+	// git_commit is registered whether or not the workspace is a repository, like
+	// git_status: a non-repository gets the tool's own refusal. It never appears in a
+	// read-only profile (agent.readOnlyAllows) and a shadow run refuses it.
+	a.reg.Register(&tool.GitCommit{WS: ws, Approver: &approvalAdapter{app: a}, Set: a.touches, Identity: a.commitIdentity})
 	// The hook host exists only when a hook is configured; the list is the one the
 	// loader resolved (config.ResolveHooks), fixed for the run.
 	if len(cfg.Hooks) > 0 {
 		a.hooks = newHookHost(a, cfg.Hooks)
 	}
 	return a
+}
+
+// commitIdentity is GitCommit.Identity: the current session's id and the main
+// model as "endpoint/model", for the two trailers of a commit. ok is false when
+// either is empty, so the tool refuses and a trailer is never blank. The session id
+// and the endpoint are read under separate holds of their locks, never nested.
+func (a *App) commitIdentity() (sessionID, model string, ok bool) {
+	a.storeMu.Lock()
+	sessionID = a.currentSessionID
+	a.storeMu.Unlock()
+	epName, ep, found := a.mainEndpointConfig()
+	if !found || sessionID == "" || epName == "" || ep.Model == "" {
+		return "", "", false
+	}
+	return sessionID, epName + "/" + ep.Model, true
 }
 
 // limits returns the fifteen effective limits from the App's config, with any
@@ -1543,7 +1683,11 @@ func (a *App) AcquireLock() error {
 // to hold the quit. Shutdown paths must not be able to hang: a straggler
 // goroutine is a smaller problem than a program that will not exit. It would
 // not block in program.Send: once p.Run has returned, Program.Send returns at
-// once (it selects on the program's context).
+// once (it selects on the program's context). The one exception is a git_commit
+// call still settling when the 2 second grace runs out: Close then waits up to
+// commitCloseGrace more for the turns, so the session line of a commit that was
+// made is written before the store closes (m8-d9 step 4d-f). That wait is bounded
+// by the tool's own limits.
 //
 // After the wait Close calls WaitHookRuns(hookKillGrace), so a hook a straggler
 // goroutine started, which inFlight does not count, is dead and its record queued
@@ -1559,7 +1703,21 @@ func (a *App) AcquireLock() error {
 // Close logs a warning and sets the outbox's closing flag itself, so nothing
 // enqueued after the cancel is left blocked or added to the drain's WaitGroup. It
 // does not close the frontend: the flush would be of discarded lines.
+//
+// Close is CloseHurry with a context that is never done: the commit wait always
+// runs its course. The TUI's quit uses it.
 func (a *App) Close() {
+	a.CloseHurry(context.Background())
+}
+
+// CloseHurry is Close, with one difference: the extra wait for a settling git_commit
+// call (commitCloseGrace) ends as soon as hurry is done, and is skipped when hurry is
+// done already. The 2 second grace, the hook wait and every later step run as in
+// Close. `kirsch run` passes its second-signal context, so a second signal still cuts
+// the shutdown short (review 5d-f W2). What that costs: a commit made by the call
+// that was cut off is in the history, but its session line is not written. hurry
+// must not be nil.
+func (a *App) CloseHurry(hurry context.Context) {
 	// A restore under way finishes first: a restore cut partway leaves the tree
 	// half undone, which is worse than a wait bounded by undoTimeout. Done before
 	// anything below changes, so the restore still holds the workspace lock.
@@ -1581,6 +1739,18 @@ func (a *App) Close() {
 	select {
 	case <-done:
 	case <-time.After(closeGrace):
+		// A git_commit call that may have made a commit is still settling, and its
+		// session line is written by its turn's end (commit_record.go). Closing the
+		// store now would lose the record of a commit that is in the history, so wait
+		// for the turn a while longer; with no such call the grace stays 2 seconds.
+		// A hurry (a second signal in `kirsch run`) ends or skips that wait.
+		if a.commitsLive.Load() > 0 && hurry.Err() == nil {
+			select {
+			case <-done:
+			case <-time.After(commitCloseGrace):
+			case <-hurry.Done():
+			}
+		}
 	}
 	// The root is cancelled, so every hook is being killed. Wait for the runs and
 	// their records to be handed to the store before it is closed (a no-op with no
@@ -1646,6 +1816,13 @@ func (a *App) RootContext() context.Context {
 
 // closeGrace bounds how long Close waits for in-flight tools.
 const closeGrace = 2 * time.Second
+
+// commitCloseGrace is how much longer Close waits, after closeGrace, while a
+// git_commit call is still settling (m8-d9 step 4d-f). It covers a cancelled git
+// commit's kill delay (5 seconds), the post-check's shared budget (10 seconds) and
+// one more kill delay for a post-check read cut off at that budget. A call that
+// takes longer, which needs a git that hangs, loses its session line.
+const commitCloseGrace = 20 * time.Second
 
 // stateRoot returns the session layout root derived from cfg.Session.StorageDir
 // by session.StateRoot. The default StorageDir is ~/.local/share/kirsch/sessions
@@ -2116,6 +2293,11 @@ func (a *App) installSession(store *session.Store, layout *session.Layout, sessi
 	a.conv = &agent.Conversation{}
 	// A new session has no patch pending for the verify nudge (m8-d8).
 	a.verify.Reset()
+	// A new session has no patched files to commit (m8-d9); the old session's set
+	// belonged to it.
+	if a.touches != nil {
+		a.touches.Reset()
+	}
 	a.sessionTokensIn = 0
 	a.sessionTokensOut = 0
 	a.sessionTokensRead = 0
@@ -2167,6 +2349,9 @@ func (a *App) installSession(store *session.Store, layout *session.Layout, sessi
 // sends a SessionUsageMsg after the transcript. On a load error the totals stay
 // zero and the zero-total message is still sent. When the main endpoint has a
 // quota, a QuotaGaugeMsg follows, read from the quota ledger.
+//
+// It resets the state a resumed log cannot rebuild: the verify nudge's tracker
+// (m8-d8) and the commit set of git_commit (m8-d9) both start empty.
 //
 // If the workspace has no recorded session, it returns session.ErrNoSession so
 // the caller can fall back to a fresh session. After Close it returns
@@ -2242,6 +2427,13 @@ func (a *App) ResumeLastSession() error {
 	// cannot say whether a command ran after the last patch, so the state is reset,
 	// not rebuilt (m8-d8 section 1.6).
 	a.verify.Reset()
+	// The resumed session starts with no patched files to commit (m8-d9): the log does
+	// not say which files its patches wrote and which are still as they left them.
+	// Reset here, not left to the App being new, so the empty set does not depend on
+	// the order of calls.
+	if a.touches != nil {
+		a.touches.Reset()
+	}
 	a.store = store
 	a.layout = layout
 	a.currentSessionID = id
@@ -3273,6 +3465,14 @@ func (a *App) Submit(userText string, getenv func(string) string) {
 		}})
 		return
 	}
+	// The previous turn has not ended yet (a cancelled turn waiting for its git_commit
+	// call, say). Refused here, before the store, the provider and the budget message,
+	// so a refused prompt changes nothing; RunTurn checks again under its own lock and
+	// that check is the guarantee.
+	if a.turnIsOpen() {
+		a.sendTurnOpenRefusal(gen)
+		return
+	}
 
 	// ep.Model is the session's model override when one is set (mainEndpointConfig),
 	// and every later read of the model in this turn uses it.
@@ -3330,7 +3530,7 @@ func (a *App) Submit(userText string, getenv func(string) string) {
 		MaxTokens:     info.MaxOutput,
 		System:        sysStatic,
 		SystemDynamic: sysDynamic,
-		Recorder:      store,
+		Recorder:      store, // RunTurn wraps it in the turn's commitRecorder
 		Limits:        a.turnLimits(),
 		Verify:        a.verify,
 	}
@@ -3862,6 +4062,55 @@ func (a *App) CancelTurn() {
 	}
 }
 
+// CommitSettling reports whether a git_commit call is running now. A turn cancelled
+// while it is true does not end until the call has settled (turnCommits.finish), up
+// to about 35 seconds, so the TUI reads it when Esc cancels a turn and, if it is
+// true, stays busy and says why until the turn's ending message arrives. It reads an
+// atomic, takes no lock and is safe on the Bubble Tea goroutine.
+func (a *App) CommitSettling() bool {
+	return a.commitsRunning.Load() > 0
+}
+
+// openTurn marks a turn open and reports true, or reports false, changing nothing,
+// when one is open already. RunTurn calls it before BeginTurn; the turn's goroutine
+// clears the mark with closeTurn. See turnOpen.
+func (a *App) openTurn() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.turnOpen {
+		return false
+	}
+	a.turnOpen = true
+	return true
+}
+
+// closeTurn clears the mark openTurn set, so the next turn may start.
+func (a *App) closeTurn() {
+	a.mu.Lock()
+	a.turnOpen = false
+	a.mu.Unlock()
+}
+
+// turnIsOpen reports whether a turn is open (see turnOpen). Submit reads it to refuse
+// early; RunTurn's openTurn is the check that holds.
+func (a *App) turnIsOpen() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.turnOpen
+}
+
+// sendTurnOpenRefusal tells the frontend a prompt was refused because the previous
+// turn has not ended, fenced to gen. It is a turn error of kind "busy", which makes
+// the TUI idle again, and it says when the wait is for a git_commit call, so the user
+// knows why. It takes no lock, so it is safe with or without opMu or mu held.
+func (a *App) sendTurnOpenRefusal(gen uint64) {
+	text := "The previous turn is still ending. Try again in a moment."
+	if a.CommitSettling() {
+		text = "The previous turn is still ending: it is waiting for its git_commit call to finish, which can take up to about 35 seconds. Try again then."
+	}
+	a.sendAsyncSequenceFenced(gen, []tea.Msg{tui.TurnErrorMsg{Kind: "busy", Message: text}})
+}
+
 // RunTurn starts a real agent turn and streams the events it emits into TUI
 // messages. It returns immediately; the turn runs on a background goroutine.
 //
@@ -3874,11 +4123,30 @@ func (a *App) CancelTurn() {
 // id, and the key lookup. The summary request goes where resolveCompaction
 // sends it, which need not be the main model. Compaction runs on the turn's
 // goroutine, after BeginTurn, so CancelTurn/Esc cancels it.
+//
+// After the Agent's turn returns, the goroutine waits for every git_commit call of
+// the turn to settle and writes their session lines before turn.completed
+// (turnCommits.finish, m8-d9 step 4d-f). A turn cancelled while a commit runs
+// therefore sends its ending messages, and lets NewSession and WaitTurns go on,
+// only once the commit's outcome is known; the wait is bounded by the tool.
+//
+// While that turn, or any turn, has not yet recorded turn.completed, RunTurn starts
+// nothing: it sends a "busy" TurnErrorMsg (sendTurnOpenRefusal) and returns, without
+// cancelling the open turn (step 4d-fp, review 5d-f W1). Before this rule a second
+// RunTurn cancelled the running turn's context and started at once.
 func (a *App) RunTurn(ag *agent.Agent, conv *agent.Conversation, userText string, compParams compactionParams) {
 	// A refused app starts no turn, whoever calls this: before a turn context, a
 	// goroutine or a model call exists (D7).
 	if r := a.Refused(); r != nil {
 		a.sendRefusedTurn(r)
+		return
+	}
+	// One turn at a time, whoever calls this: a turn still ending (a cancelled turn
+	// waiting in turnCommits.finish for its git_commit call) is neither overlapped nor
+	// cancelled by a new one, and BeginTurn below is not reached. The check and the
+	// set are one step under mu.
+	if !a.openTurn() {
+		a.sendTurnOpenRefusal(a.currentGen())
 		return
 	}
 	ctx := a.BeginTurn()
@@ -3902,6 +4170,17 @@ func (a *App) RunTurn(ag *agent.Agent, conv *agent.Conversation, userText string
 			a.turnsLive--
 			a.mu.Unlock()
 		}()
+		// endTurn clears turnOpen once. Every exit calls it after the turn's last
+		// session line and before the ending messages are queued; the deferred call
+		// covers a path that forgot to.
+		turnEnded := false
+		endTurn := func() {
+			if !turnEnded {
+				turnEnded = true
+				a.closeTurn()
+			}
+		}
+		defer endTurn()
 
 		var textBlock, thinkingBlock int64
 		callIDs := make(map[string]int64)
@@ -3962,6 +4241,7 @@ func (a *App) RunTurn(ag *agent.Agent, conv *agent.Conversation, userText string
 			case errors.Is(err, context.Canceled):
 				// Cancelled: runCompaction returned before touching conv or
 				// the store. The turn is not started.
+				endTurn()
 				a.sendAsyncSequenceFenced(gen, []tea.Msg{tui.TurnCancelledMsg{}})
 				a.flushStore(gen, store)
 				return
@@ -3970,6 +4250,7 @@ func (a *App) RunTurn(ag *agent.Agent, conv *agent.Conversation, userText string
 					// Above the threshold but within budget: proceed.
 					break
 				}
+				endTurn()
 				a.sendAsyncSequenceFenced(gen, []tea.Msg{tui.TurnErrorMsg{
 					Kind:    "context_overflow",
 					Message: "The request exceeds the model's context window.",
@@ -3980,6 +4261,7 @@ func (a *App) RunTurn(ag *agent.Agent, conv *agent.Conversation, userText string
 				a.flushStore(gen, store)
 				return
 			case err != nil:
+				endTurn()
 				a.sendAsyncSequenceFenced(gen, []tea.Msg{tui.TurnErrorMsg{
 					Kind:    "context_overflow",
 					Message: "Compaction failed. The request exceeds the model's context window.",
@@ -3995,6 +4277,7 @@ func (a *App) RunTurn(ag *agent.Agent, conv *agent.Conversation, userText string
 				a.sendAsyncSequenceFenced(gen, []tea.Msg{tui.SessionCompactedMsg{}})
 				newEstimated := a.estimateRequest(userText, conv, ag.Tools)
 				if newEstimated > budget {
+					endTurn()
 					a.sendAsyncSequenceFenced(gen, []tea.Msg{tui.TurnErrorMsg{
 						Kind:    "context_overflow",
 						Message: "The compacted request still exceeds the model's context window.",
@@ -4020,6 +4303,16 @@ func (a *App) RunTurn(ag *agent.Agent, conv *agent.Conversation, userText string
 		turn := int(a.turnCount.Add(1))
 		if store != nil {
 			store.RecordTurnStarted(turn)
+		}
+		// The turn's git_commit calls and their session lines (commit_record.go):
+		// Invoke finds the turnCommits in ctx, the wrapped Recorder writes the lines
+		// of each round after its tool results, and finish below writes the rest
+		// once every call has settled. The turn number and the store are this turn's,
+		// fixed here, so a line can carry no other.
+		commits := newTurnCommits(store, turn, &a.commitsLive, &a.commitsRunning)
+		ctx = withTurnCommits(ctx, commits)
+		if ag.Recorder != nil {
+			ag.Recorder = &commitRecorder{next: ag.Recorder, commits: commits}
 		}
 
 		var cutOff cutOffTracker
@@ -4048,6 +4341,13 @@ func (a *App) RunTurn(ag *agent.Agent, conv *agent.Conversation, userText string
 		}
 
 		err := ag.Turn(ctx, conv, userText, emit)
+		// On every return of Turn, a cancel, a loop stop or any error included: wait
+		// for the turn's git_commit calls to settle and write the lines still queued,
+		// before turn.completed. A cancelled turn's commit can still be made (design
+		// 3.6), and the agent does not wait for the tool's goroutine, so this wait is
+		// what puts its line in this turn. It delays the turn's ending messages only
+		// while a git_commit call is still running.
+		commits.finish()
 
 		var status string
 		var final []tea.Msg
@@ -4075,6 +4375,9 @@ func (a *App) RunTurn(ag *agent.Agent, conv *agent.Conversation, userText string
 		if store != nil {
 			store.RecordTurnCompleted(status)
 		}
+		// After turn.completed, so the next turn's turn.started follows it, and before
+		// the ending message, so a frontend that submits on it is not refused.
+		endTurn()
 
 		a.sendAsyncSequenceFenced(gen, final)
 		a.flushStore(gen, store)
@@ -4551,6 +4854,7 @@ func (a *App) Request(ctx context.Context, req ApprovalRequest) (ApprovalOutcome
 		operation: req.Operation,
 		cwd:       req.Cwd,
 		changes:   req.Changes,
+		commit:    req.Commit,
 	}
 
 	// Calculate whether session approval is possible by consulting policy.
@@ -4561,6 +4865,7 @@ func (a *App) Request(ctx context.Context, req ApprovalRequest) (ApprovalOutcome
 
 	// Compute display strings for the card
 	var subject, grantScope string
+	description := req.Description
 	var detail []string
 	var diffFilename string
 	var diffLines []string
@@ -4573,13 +4878,17 @@ func (a *App) Request(ctx context.Context, req ApprovalRequest) (ApprovalOutcome
 	case policy.OperationCommand:
 		subject, grantScope = formatCommandDisplay(req.Argv)
 		detail = formatCommandDetail(req.Description, req.Argv)
+	case policy.OperationCommit:
+		// The card's title is the commit's own ("Commit N files to <branch>"); no grant
+		// scope and no diff, and canApproveForSession is false (policy refuses it).
+		description, subject, detail = formatCommitDisplay(req.Commit)
 	case policy.OperationUnspecified:
 		// Unspecified operation should not occur in practice.
 	}
 
 	return a.askApproval(ctx, app, tui.ApprovalRequestedMsg{
 		ToolID:               tool.ToolIDFrom(ctx),
-		Description:          req.Description,
+		Description:          description,
 		Kind:                 kindString(req.Operation),
 		CanApproveForSession: canApproveForSession,
 		Subject:              subject,
@@ -4777,6 +5086,7 @@ func (a *App) RequestToolApproval(ctx context.Context, req tool.ApprovalRequest)
 		Argv:        req.Argv,
 		Changes:     req.Changes,
 		Cwd:         req.Cwd,
+		Commit:      req.Commit,
 	}
 
 	// Get the approval outcome and any grant error (blocks until user responds or

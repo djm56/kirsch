@@ -629,6 +629,21 @@ func TestApproveFileReadOnce(t *testing.T) {
 	}
 }
 
+// TestApproveFileNoticeSaysCommitAllow (m8-d9, design 5.3): a file with
+// commit = "allow" gets `commit allow` in its notice, between the patch level and
+// the digest; a file without the key gets the notice it always had.
+func TestApproveFileNoticeSaysCommitAllow(t *testing.T) {
+	ws := literalWS(t, t.TempDir())
+	with := mustLoad(t, writeIn(t, plainFolder(t), "with.toml", "commit = \"allow\"\n[commands]\nallow = [\"ls\"]\n"), ws)
+	if want := "approval file loaded: 1 allow, 0 deny, patches " + with.File.Summary().PatchLevel.String() + ", commit allow, sha256 " + with.SHA256[:12]; with.Notice() != want {
+		t.Errorf("notice = %q, want %q", with.Notice(), want)
+	}
+	without := mustLoad(t, writeIn(t, plainFolder(t), "without.toml", "[commands]\nallow = [\"ls\"]\n"), ws)
+	if n := without.Notice(); strings.Contains(n, "commit") {
+		t.Errorf("notice = %q, want no mention of commit for a file without the key", n)
+	}
+}
+
 // TestApproveFileNoticeHasDigestNoPath: the notice names counts, the level and the
 // first 12 hex digits of the SHA-256 of the bytes that were parsed, and neither the
 // path nor an entry.

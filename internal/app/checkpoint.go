@@ -1155,7 +1155,10 @@ func (a *App) UndoPlan() UndoPlanInfo {
 // /undo would pick. It refuses, writing nothing, when the live session is not
 // that one: a checkpoint number alone does not say which session it is from. It
 // builds the plan again from scratch and never trusts an earlier UndoPlan: every
-// check of design note section 5 runs again. It holds opMu and the
+// check of design note section 5 runs again. After a restore that returned no
+// Refusal it makes the verify nudge forget the patch and tells the commit set to
+// Forget the undone paths, so git_commit does not offer them; a refused or
+// part-failed undo leaves the set as it was. It holds opMu and the
 // checkpointer's slot from the plan through the "undo" event, so no patch can be
 // checkpointed or sealed in between, and a session change (which holds opMu too)
 // cannot happen under it.
@@ -1198,6 +1201,12 @@ func (a *App) Undo(seq int, session string) UndoOutcome {
 	// file or failed part way (m8-d8 section 1.6), so the state stays as it was.
 	if out.Refusal == "" {
 		a.verify.Reset()
+		// The undone files are no longer what the patches wrote, so git_commit must not
+		// offer them (m8-d9 section 2.5). A refused or part-failed undo keeps them: the
+		// commit-time fingerprint then leaves out any file that changed.
+		if a.touches != nil {
+			a.touches.Forget(plan.paths())
+		}
 	}
 	return out
 }
