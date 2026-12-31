@@ -184,17 +184,32 @@ func newTouchSetForTest(seam *commitSeam) *TouchSet {
 }
 
 // callLog records every git call of a runner, safe for concurrent use.
+//
+// Calls is exported on purpose (review 5a-3f, W-B): fmt calls a String method only on a
+// value it can reach through exported fields, so with an unexported field a %v of a
+// callLog held by value, or inside a struct, would print each commitCall raw, Env
+// included. Through an exported field it reaches commitCall.String, which never shows
+// Env. The String and GoString below cover a *callLog as well.
 type callLog struct {
 	mu    sync.Mutex
-	calls []commitCall
+	Calls []commitCall
 }
+
+// String implements fmt.Stringer for a *callLog: the number of calls and each call as
+// commitCall.String words it, never the environment. It takes the lock.
+func (l *callLog) String() string {
+	return fmt.Sprintf("callLog%v", l.all())
+}
+
+// GoString implements fmt.GoStringer, so %#v of a *callLog is as safe as %v.
+func (l *callLog) GoString() string { return l.String() }
 
 // seam returns a commitSeam that records into the log.
 func (l *callLog) seam() *commitSeam {
 	return &commitSeam{record: func(c commitCall) {
 		l.mu.Lock()
 		defer l.mu.Unlock()
-		l.calls = append(l.calls, c)
+		l.Calls = append(l.Calls, c)
 	}}
 }
 
@@ -202,7 +217,7 @@ func (l *callLog) seam() *commitSeam {
 func (l *callLog) all() []commitCall {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return append([]commitCall(nil), l.calls...)
+	return append([]commitCall(nil), l.Calls...)
 }
 
 // subs returns the subcommand of each recorded call: the first argument after the

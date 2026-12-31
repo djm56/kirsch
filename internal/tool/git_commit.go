@@ -899,8 +899,8 @@ func (t *GitCommit) Invoke(ctx context.Context, raw json.RawMessage) Result {
 	// The branch is part of what the user approved: a switch to another branch at the
 	// same commit leaves head0 equal, so it is compared on its own.
 	if second.ref != first.ref {
-		return refusalResult("the branch changed from " + textsafe.SanitizeSingleLine(first.branch) +
-			" to " + textsafe.SanitizeSingleLine(second.branch) + " while the approval was open")
+		from, to := branchNames(first.ref, second.ref)
+		return refusalResult("the branch changed from " + from + " to " + to + " while the approval was open")
 	}
 	if d := offerDifference(first.offer, second.offer); d != "" {
 		return refusalResult(d + " while the approval was open")
@@ -957,6 +957,19 @@ func (t *GitCommit) commit(ctx context.Context, root string, look *commitLook, f
 		return t.abort(ctx, root, added, Fail(KindInternal,
 			"git commit may have been made but this tool could not verify it (%s); look at the history with git log; the tool changed nothing after that",
 			cleanGitText(err, root)))
+	case check.branchChanged:
+		// HEAD names another branch (or none), so what it points at says nothing about the
+		// approved branch. The call cannot say whether it made a commit or where, so it
+		// states only what it read. The commit is counted as not made: the set keeps its
+		// entries.
+		now, was := branchNames(check.branchNow, look.ref)
+		named := "HEAD is now detached"
+		if check.branchNow != "" {
+			named = "HEAD now names " + now
+		}
+		return t.abort(ctx, root, added, Fail(KindInternal,
+			"git commit ran, but %s and not the approved branch %s, so this tool cannot confirm where its commit landed; look with git log and git reflog on both branches; the tool did not change them",
+			named, was))
 	case check.made:
 		// Made by this call, even if git returned an error: a cancel can land after the
 		// commit completed (design 3.6).
@@ -997,6 +1010,18 @@ func lookResult(ctx context.Context, root string, err error, secondLook bool) Re
 		return refusalResult(ref.reason)
 	}
 	return Fail(KindInternal, "git commit failed: %s", cleanGitText(err, root))
+}
+
+// branchNames words two full refs for a message, each as the branch name without
+// "refs/heads/" and cleaned for one line. When the short names are equal (two refs that
+// differ only in their prefix) the full refs are given instead, so the message never
+// says that a name changed to itself.
+func branchNames(a, b string) (string, string) {
+	sa, sb := strings.TrimPrefix(a, "refs/heads/"), strings.TrimPrefix(b, "refs/heads/")
+	if sa == sb {
+		sa, sb = a, b
+	}
+	return textsafe.SanitizeSingleLine(sa), textsafe.SanitizeSingleLine(sb)
 }
 
 // shortOID is the first 12 characters of an object id.
@@ -1046,18 +1071,22 @@ func shellQuote(s string) string {
 
 // commitCheck is what the post-check found: the id HEAD now names, whether it is the
 // commit this call made, whether HEAD moved at all, and what differed when it did not
-// count.
+// count. When branchChanged is set HEAD no longer names the approved branch, branchNow
+// is the full ref it names ("" when detached), and nothing else was read: the call
+// cannot tell where its commit landed.
 type commitCheck struct {
-	oid      string
-	made     bool
-	moved    bool
-	problems []string
+	oid           string
+	made          bool
+	moved         bool
+	problems      []string
+	branchChanged bool
+	branchNow     string
 }
 
-// postCheck decides whether the commit counts as made by this call (design 3.6): the
-// commit at HEAD has exactly one parent, head0; HEAD still names the approved branch
-// (ref, the full symbolic ref); its message is byte-equal to the approved final message;
-// and its file list is exactly the approved one. All four
+// postCheck decides whether the commit counts as made by this call (design 3.6): HEAD
+// still names the approved branch (ref, the full symbolic ref), read first; the commit
+// at HEAD has exactly one parent, head0; its message is byte-equal to the approved final
+// message; and its file list is exactly the approved one. All four
 // reads run on a context a cancel does not stop, under one shared 10 second budget,
 // and cat-file and diff-tree name the id rev-parse printed, never the word HEAD, so a
 // commit another process lands between the reads cannot make them describe different
@@ -1066,6 +1095,25 @@ func (t *GitCommit) postCheck(ctx context.Context, root, head0, ref, final strin
 	r := t.Set.runner
 	bctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), commitCleanupTimeout)
 	defer cancel()
+
+	// HEAD must still name the approved branch: the commit counts as made on the
+	// branch the card showed. A detached HEAD (exit status 1) is a difference too. This
+	// is read before rev-parse, so a switch made after the commit is seen before HEAD's
+	// id is read through the new branch: once HEAD names another branch the id says
+	// nothing about the approved one, and the call cannot know where its commit landed.
+	// (A switch in the instant between the two reads is not covered: reading the
+	// approved ref by name would need another allow-list form.)
+	now, err := r.commitGit(bctx, root, "symbolic-ref", "-q", "HEAD")
+	if err != nil {
+		var exit *exec.ExitError
+		if bctx.Err() != nil || !errors.As(err, &exit) || exit.ExitCode() != 1 {
+			return commitCheck{}, err
+		}
+		now = "" // detached: it names no branch
+	}
+	if now = strings.TrimSpace(now); now != ref {
+		return commitCheck{branchChanged: true, branchNow: now}, nil
+	}
 
 	out, err := r.commitGit(bctx, root, "rev-parse", "HEAD")
 	if err != nil {
@@ -1079,20 +1127,6 @@ func (t *GitCommit) postCheck(ctx context.Context, root, head0, ref, final strin
 		return commitCheck{oid: oid}, nil
 	}
 	check := commitCheck{oid: oid, moved: true}
-
-	// HEAD must still name the approved branch: the commit counts as made on the
-	// branch the card showed. A detached HEAD (exit status 1) is a difference too.
-	now, err := r.commitGit(bctx, root, "symbolic-ref", "-q", "HEAD")
-	if err != nil {
-		var exit *exec.ExitError
-		if bctx.Err() != nil || !errors.As(err, &exit) || exit.ExitCode() != 1 {
-			return commitCheck{}, err
-		}
-		now = "" // detached: it names no branch
-	}
-	if strings.TrimSpace(now) != ref {
-		check.problems = append(check.problems, "HEAD no longer names the branch the card showed")
-	}
 
 	obj, err := r.commitGit(bctx, root, "cat-file", "commit", oid)
 	if err != nil {

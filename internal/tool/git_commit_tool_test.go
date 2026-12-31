@@ -391,6 +391,36 @@ func TestCommitCallFormatNeverShowsEnv(t *testing.T) {
 			t.Errorf("formatting with %s does not show the arguments", name)
 		}
 	}
+
+	// A callLog holds commitCalls too (review 5a-3f, W-B): by pointer, by value in a
+	// struct that is itself formatted by pointer (a callLog holds a mutex, so it is never
+	// formatted as a bare value), and a pointer held by a struct. The holders name the
+	// log in an exported field: fmt calls no method below an unexported one, a limit of
+	// fmt that no String can lift. Control: the log holds the call, and its arguments are
+	// shown.
+	var log callLog
+	log.seam().record(call)
+	if got := log.all(); len(got) != 1 || !slices.Contains(got[0].Env, "KIRSCH_TEST_ONLY="+marker) {
+		t.Fatal("control: the call is not in the log with the marker in its Env")
+	}
+	byValue := struct{ Log callLog }{}
+	byValue.Log.seam().record(call)
+	byPointer := struct{ Log *callLog }{&log}
+	for name, got := range map[string]string{
+		"callLog %v":          fmt.Sprintf("%v", &log),
+		"callLog %+v":         fmt.Sprintf("%+v", &log),
+		"callLog %#v":         fmt.Sprintf("%#v", &log),
+		"callLog Sprint":      fmt.Sprint(&log),
+		"holder of a value":   fmt.Sprintf("%+v", &byValue),
+		"holder of a pointer": fmt.Sprintf("%+v", byPointer),
+	} {
+		if strings.Contains(got, marker) {
+			t.Errorf("formatting a %s printed an Env value", name)
+		}
+		if !strings.Contains(got, "status") {
+			t.Errorf("formatting a %s does not show the arguments", name)
+		}
+	}
 }
 
 // TestGitCommitTwoPatches (design test 1): two patches, one modifying a.txt and one
@@ -1084,10 +1114,18 @@ func TestGitCommitApprovalDenied(t *testing.T) {
 // the card is open, and the second look refuses with `<what changed> while the
 // approval was open` and no commit: a set file edited; HEAD moved by a plain commit;
 // a set file staged and then edited again (staged and unstaged differ, so the offer
-// differs); a merge started; a hook command, a filter and an include added. (The
-// note's "stages another file" cannot refuse: an unrelated staged file is not part of
-// the offer, and the commit leaves it staged; it is the control.) Control: no change
-// commits, and so does staging an unrelated file.
+// differs); a merge started; a hook command, a filter and an include added; the branch
+// switched to another one at the same commit (git switch, git checkout -b), where
+// neither branch may have moved. (The note's "stages another file" cannot refuse: an
+// unrelated staged file is not part of the offer, and the commit leaves it staged; it
+// is the control.) The branch can also change after the second look, which only the
+// post-check sees: before the commit (it lands on the new branch) or after it (it
+// landed on the approved one), to a branch at the old head, at another commit, at the
+// new commit, or to a detached HEAD. The result then says what HEAD names and that the
+// call cannot confirm where its commit landed; it never says HEAD did not move, the set
+// keeps its entry, and the test checks the approved branch's tip. Controls: no change
+// commits; staging an unrelated file commits; a branch made but not switched to
+// commits, on the approved branch, in both the second-look and the post-check forms.
 func TestGitCommitStateChangesDuringApproval(t *testing.T) {
 	cases := []struct {
 		name, want string
@@ -1223,27 +1261,142 @@ func TestGitCommitStateChangesDuringApproval(t *testing.T) {
 		}
 	})
 
-	// The post-check reads the branch again: a switch after the second look, at the
-	// same commit, is the one case only it can see (a commit made on the wrong branch
-	// cannot be undone, so the result says so and the set keeps its entry).
-	t.Run("the branch changes after the second look", func(t *testing.T) {
+	// The post-check reads the branch again, first: a switch after the second look is
+	// something only it can see. The call cannot tell where its commit landed once HEAD
+	// names another branch, so the result says only what was read, never that HEAD did not
+	// move or that the commit is not this call's, and the set keeps its entry (review
+	// 5a-3f, W-A). Each case says where the commit really is, and the test checks that
+	// too: the approved branch must not have moved in a case that switched before the
+	// commit, and must hold the commit in the cases that switched after it.
+	lateCases := []struct {
+		name string
+		// stepName is the seam step the switch runs at: before-commit means the commit
+		// lands on the new branch, after-commit means it landed on the approved one.
+		stepName string
+		// want is the part of the message after "git commit ran, but "; target is the
+		// short name of the branch HEAD ends on ("" when detached).
+		want, target string
+		switchTo     func(t *testing.T, fx *cfx, head0 string)
+		// onApproved is whether the commit is on the approved branch afterwards.
+		onApproved bool
+	}{
+		{
+			"before the commit, to a new branch at the same commit", "before-commit", "HEAD now names late and not the approved branch ", "late",
+			func(t *testing.T, fx *cfx, head0 string) { gitIn(t, fx.root, "switch", "-q", "-c", "late") }, false,
+		},
+		{
+			"after the commit, to a branch at the old head (case 1)", "after-commit", "HEAD now names old and not the approved branch ", "old",
+			func(t *testing.T, fx *cfx, head0 string) {
+				gitIn(t, fx.root, "branch", "old", head0)
+				gitIn(t, fx.root, "switch", "-q", "old")
+			}, true,
+		},
+		{
+			"after the commit, to a branch at another commit (case 2)", "after-commit", "HEAD now names elsewhere and not the approved branch ", "elsewhere",
+			func(t *testing.T, fx *cfx, head0 string) {
+				gitIn(t, fx.root, "branch", "elsewhere", head0)
+				gitIn(t, fx.root, "switch", "-q", "elsewhere")
+				gitIn(t, fx.root, "commit", "-q", "--allow-empty", "-m", "elsewhere")
+			}, true,
+		},
+		{
+			"after the commit, to a new branch at the new commit (case 3)", "after-commit", "HEAD now names late and not the approved branch ", "late",
+			func(t *testing.T, fx *cfx, head0 string) { gitIn(t, fx.root, "switch", "-q", "-c", "late") }, true,
+		},
+		{
+			"after the commit, to a detached HEAD", "after-commit", "HEAD is now detached and not the approved branch ", "",
+			func(t *testing.T, fx *cfx, head0 string) { gitIn(t, fx.root, "switch", "-q", "--detach") }, true,
+		},
+	}
+	for _, c := range lateCases {
+		t.Run("the branch changes late: "+c.name, func(t *testing.T) {
+			fx := newCfx(t)
+			fx.apply(diffModify("a.txt", "one", "two"))
+			approved := fx.branch()
+			head0 := fx.head()
+			fx.seam.step = func(name string) error {
+				if name == c.stepName {
+					c.switchTo(t, fx, head0)
+				}
+				return nil
+			}
+			res := fx.commit("m")
+			if res.OK || res.Error == nil || res.Error.Kind != KindInternal ||
+				!strings.Contains(res.Error.Message, "git commit ran, but "+c.want+approved+",") {
+				t.Fatalf("result = %+v, want an internal_error that says HEAD names %q and not %s", res.Error, c.target, approved)
+			}
+			for _, bad := range []string{"did not move", "is not the commit this call made", "no longer names"} {
+				if strings.Contains(res.Error.Message, bad) {
+					t.Errorf("the message says %q, which the call cannot know: %q", bad, res.Error.Message)
+				}
+			}
+			if !hasEntry(fx.set, "a.txt") {
+				t.Errorf("the set dropped a.txt although the call cannot say where the commit is")
+			}
+			// Where the commit really is: on the approved branch when the switch came after
+			// it, and nowhere on it when the switch came before.
+			tipOf := strings.TrimSpace(gitRead(t, fx.root, "rev-parse", "refs/heads/"+approved))
+			if c.onApproved {
+				if tipOf == head0 || strings.TrimSpace(gitRead(t, fx.root, "rev-parse", tipOf+"~1")) != head0 {
+					t.Errorf("the approved branch is at %s, want the commit made on head0", shortOID(tipOf))
+				}
+				if body := commitBody(t, fx.root, "refs/heads/"+approved); !strings.Contains(body, "Kirsch-Session") {
+					t.Errorf("the approved branch's commit is not the one the tool made")
+				}
+			} else if tipOf != head0 {
+				t.Errorf("the approved branch moved to %s although the switch came before the commit", shortOID(tipOf))
+			}
+			if c.target != "" {
+				if got := fx.branch(); got != c.target {
+					t.Errorf("HEAD names %s, want %s", got, c.target)
+				}
+			}
+			// The tool wrote nothing after the commit: only the post-check's reads.
+			subs := fx.log.subs()
+			for i := len(subs) - 1; i >= 0 && subs[i] != "commit"; i-- {
+				if subs[i] != "rev-parse" && subs[i] != "symbolic-ref" {
+					t.Errorf("a %s call followed the commit", subs[i])
+				}
+			}
+		})
+	}
+
+	t.Run("control: the branch is not switched after the commit", func(t *testing.T) {
 		fx := newCfx(t)
 		fx.apply(diffModify("a.txt", "one", "two"))
+		approved := fx.branch()
+		head0 := fx.head()
 		fx.seam.step = func(name string) error {
-			if name == "before-commit" {
-				gitIn(t, fx.root, "switch", "-q", "-c", "late")
+			if name == "after-commit" {
+				gitIn(t, fx.root, "branch", "old", head0) // made, not switched to
 			}
 			return nil
 		}
-		res := fx.commit("m")
-		if res.OK || res.Error == nil || res.Error.Kind != KindInternal ||
-			!strings.Contains(res.Error.Message, "HEAD no longer names the branch the card showed") {
-			t.Fatalf("result = %+v, want an internal_error naming the branch", res.Error)
+		fx.mustCommit("m")
+		if got := fx.branch(); got != approved {
+			t.Errorf("HEAD names %s, want %s", got, approved)
 		}
-		if !hasEntry(fx.set, "a.txt") {
-			t.Errorf("the set dropped a.txt although the commit was not made on the approved branch")
+		if hasEntry(fx.set, "a.txt") {
+			t.Errorf("the set kept a.txt after a commit that was made")
 		}
 	})
+}
+
+// TestBranchNames (review 5a-3f, S-4): two refs are worded as their short names, and as
+// the full refs when the short names are equal, so a message never says a name changed
+// to itself. Control: different short names stay short.
+func TestBranchNames(t *testing.T) {
+	for _, c := range []struct{ a, b, wantA, wantB string }{
+		{"refs/heads/main", "refs/heads/other", "main", "other"},
+		{"main", "refs/heads/main", "main", "refs/heads/main"},
+		{"refs/heads/main", "refs/heads/main", "refs/heads/main", "refs/heads/main"},
+		{"refs/heads/main", "refs/remotes/main", "main", "refs/remotes/main"},
+		{"refs/heads/main", "", "main", ""},
+	} {
+		if gotA, gotB := branchNames(c.a, c.b); gotA != c.wantA || gotB != c.wantB {
+			t.Errorf("branchNames(%q, %q) = %q, %q; want %q, %q", c.a, c.b, gotA, gotB, c.wantA, c.wantB)
+		}
+	}
 }
 
 // TestGitCommitApprovalRequest (design test 13): the request carries OperationCommit,
