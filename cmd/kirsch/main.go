@@ -1,8 +1,11 @@
 // Command kirsch is a terminal-native coding agent.
 //
-// Milestone 1: the TUI drives real read-only tools against a real repository.
-// There is no model, no patching and no arbitrary command execution anywhere in
-// the binary — the only subprocesses are read-only git and ripgrep.
+// With no subcommand it starts the TUI, which runs model turns against one
+// workspace. The model reads through read-only tools, and its patches, commands
+// and commits (git_commit) each go through the approval policy. usageText
+// lists the subcommands: resume, doctor, models, usage, trust, run (one task
+// without the TUI, with its own exit codes, run.go) and session (list a
+// workspace's session logs or export one as Markdown, session.go).
 package main
 
 import (

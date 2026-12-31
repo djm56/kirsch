@@ -997,6 +997,120 @@ A quota is only shown. Kirsch never refuses a request because one is reached.
 
 ---
 
+## Exporting a session
+
+```bash
+kirsch session list [--workspace <path>] [--all]
+kirsch session export --md [--workspace <path>] [--out <file>] [--no-output] <id>
+```
+
+Every session is a file in the data folder, one folder for each workspace. The
+two `session` commands read those files and change none of them. They start no
+session, call no model and make no network request; the only process they start
+is the `git rev-parse` that finds the workspace, as every other command does.
+Flags come before the id.
+
+**Listing.** `kirsch session list` prints this workspace's sessions, newest
+first: the id, the time it started (UTC, from the id), the number of turns, the
+status of the last turn (`success`, `cancelled`, `error`, `incomplete` when the
+last turn has no end, `torn` when the file ends in a cut line, `unreadable` when
+the export would refuse it), the last model the session switched to, and the
+first line of the first prompt, cleaned and checked for secrets like the export.
+It shows the newest 20; `--all` shows up to 200. It opens at most twice that many
+files and reads at most 16 MiB of each; a larger file is listed as `not scanned`.
+A session with no turn in it is hidden, and lines at the end count what was
+hidden, skipped or not opened. The list takes no lock, so any session in it may
+still be open; the export is where that is checked.
+
+**Choosing a session.** `kirsch session export --md` needs an id: the whole id
+from the list, or a part from its start of at least 8 characters that fits one
+session only. It never picks a session for you, not even the newest. The id is
+matched against the names in this workspace's session folder and is never used
+as a path, so the export cannot be pointed at another file. `--md` is required;
+Markdown is the only format. A session that ran in a worktree (`--worktree`) is
+recorded under the worktree's own folder: give that folder with `--workspace`,
+for example `--workspace .kirsch/worktrees/t1`.
+
+**What the document holds.** A fixed note at the top, then, in this order: a
+summary (the id, when it started, the Kirsch version that exported it, the turns
+and their statuses, the number of prompts, the log state, the liveness check, the
+worktree and the agent profile), the task (the first prompt, up to 8 KiB), the
+models the log names, the files read (paths only), the searches (the query, never
+the results), the patches (applied, rejected, failed, proposed, and those whose
+outcome the log does not hold), the commands with their exit and trimmed output,
+the commits `git_commit` made (only when the session made one), session events
+such as hooks, undo and compaction, token counts and an estimated cost, the final
+report (the last reply that called no tool, up to 32 KiB), and export notes that
+count what was redacted, cut or left out.
+
+**What it does not show.** File contents, search results, the model's thinking,
+compaction summaries, and anything else the model said before its final report.
+Later prompts are counted, not shown. A diff is shown only for a proposed patch
+from a `kirsch run --shadow` run; an applied, rejected or failed patch is shown as
+its description, paths and line counts. Cost is in dollars only when the log
+names the model of every call (it names one only after `--model`, `/model` or an
+agent switch), and is then an estimate at today's catalog rates; otherwise only
+tokens are shown and the line says why.
+
+**Limits.** A command's output is cut to its first 20 and last 20 lines, each
+line to 240 characters and the whole to 8 KiB. The output of a command that
+prints the environment (`env`, `printenv`, `set`, `export`, `declare`,
+`compgen`) or names a credential file (`.env`, `.netrc`, `.npmrc`,
+`.git-credentials`, an SSH key, a `.pem` or `.key` file and the like) is left out
+whole, and `--no-output` leaves out every command's output. A proposed patch's
+diff is cut at 4000 lines or 256 KiB, and the diffs of one export share 6 MiB.
+At most 100 commits are listed, with at most 200 file names each and 500 in all.
+Every list has a cap and says when it is reached. A session file over 512 MiB is
+refused, and so is a document that would pass 16 MiB.
+
+**Read it before you share it.** Command output, patch text and every other
+string from the log are checked for common secret patterns (private key blocks,
+authorization headers, assignments to names such as `TOKEN` or `PASSWORD`, known
+token shapes, passwords in URLs) and for your home folder and the workspace path,
+which become `~` and `<workspace>`. That is not a guarantee: a secret in another
+shape passes, and the document **may still contain names, email addresses,
+repository and module names and paths** from the machine it came from, such as a
+`git log` author line or a mounted volume's path. Where redaction changed a diff,
+its digest is not printed. Everything from the log is shown inside a code span or
+a code block, so a viewer does not render it as Markdown or fetch an image from
+it.
+
+**When an export is refused.** The session log has no end record, so Kirsch can
+never prove a session is over. The export refuses:
+
+- while any Kirsch holds this workspace's lock. The lock is per workspace and
+  does not say which file is being written, so **while a Kirsch is open in a
+  workspace, none of that workspace's sessions can be exported**, however old.
+  End it and export again;
+- when the lock cannot be read;
+- for 2 minutes after the session file was last written;
+- when the file changed while it was read.
+
+These checks cannot show that a session has ended. A Kirsch that is idle and
+holds no lock (a second instance whose first one has exited) is not detected. So
+every export says `no end record` in its log state, and none says the session is
+complete. The export also refuses a file that is not a regular file, a file with
+a damaged line in the middle, a line of an unknown schema version, a record that
+breaks the log's rules, and a file with no turn. A file that ends in a cut line
+is exported up to the last whole line, and the summary says how many bytes were
+ignored.
+
+**Where it goes.** The document goes to standard output, and nothing is printed
+there until it is built whole, so a refusal leaves standard output empty.
+`--out <file>` writes it to a new file with mode 0600 instead. An existing file,
+or a link at that name, is never replaced: the export refuses and writes
+nothing. The folder must exist. The command behaves the same in a pipe as in a
+terminal: it never prompts and never colours.
+
+**Exit codes.** 0 for success, including a list with nothing in it and `-h`; 1
+for everything else, with `kirsch: <reason>` on standard error. In those lines
+the paths the command knows are replaced by labels: `<session folder>`, `<data
+root>`, `<workspace>` and `~`, so an error you paste into a report does not name
+them. A path the command was not told, such as an `--out` name outside your
+home, is shown as given.
+
+---
+
 ## Switching model mid-session
 
 How endpoints and roles fit together is in [Providers and models](providers.md#switching-model-during-a-session).

@@ -180,6 +180,17 @@ and month, against any quota you set; see
 [Checking your quota](doc/usage.md#checking-your-quota). It was added in v0.3.0
 and is listed under `[0.3.0]` in [`CHANGELOG.md`](CHANGELOG.md).
 
+`kirsch session list` lists this workspace's sessions, and
+`kirsch session export --md <id>` writes one as a Markdown document for a
+reviewer: the task, models, files read, searches, patches, commands with trimmed
+output, commits, cost and the final report. It never shows file contents, search
+results or the model's thinking, and it refuses while a Kirsch holds the
+workspace's lock, so close Kirsch in that workspace first. Output is checked for
+common secret patterns, which is not a guarantee: read the document before you
+share it. See [Exporting a session](doc/usage.md#exporting-a-session). It is not
+in a release yet and is listed under `[Unreleased]` in
+[`CHANGELOG.md`](CHANGELOG.md).
+
 ## Verifying it
 
 ```bash
