@@ -92,11 +92,12 @@ const (
 	// turn, as for any type they do not list.
 	eventTypeNudge = "nudge"
 	// eventTypeCommit is the JSONL type recording one commit the git_commit tool made
-	// (m8-d9). It is written once per commit, after the tool.completed line of the
-	// call. It carries the full object id, the subject and the committed paths, and
-	// no body, trailer or author. Resume and repair ignore it. It can follow only a
-	// turn, so the default branch of HoldsNoTurns and HoldsOnlyChoices counts it as a
-	// turn, as for any type they do not list.
+	// (m8-d9). It is written once per commit, in the turn of the call, after the
+	// call's tool.completed line and before the turn's turn.completed line, a
+	// cancelled turn included. It carries the full object id, the subject and the
+	// committed paths, and no body, trailer or author. Resume and repair ignore it.
+	// It can follow only a turn, so the default branch of HoldsNoTurns and
+	// HoldsOnlyChoices counts it as a turn, as for any type they do not list.
 	eventTypeCommit = "commit"
 )
 
@@ -620,7 +621,10 @@ func marshalNudge(turn, patches int, command []string) ([]byte, error) {
 // maxCommitFileBytes bytes on a character boundary. id is written as given.
 func marshalCommit(turn int, id, subject string, files []string) ([]byte, error) {
 	first, _, _ := strings.Cut(subject, "\n")
-	first = cleanText(first, len(first))
+	// No byte cut here: the rune cut below is the subject's limit. cleanText turns
+	// each invalid byte into U+FFFD, three bytes, so the cap is set past anything
+	// the mapping can produce rather than at len(first).
+	first = cleanText(first, utf8.UTFMax*len(first))
 	if r := []rune(first); len(r) > maxCommitSubjectRunes {
 		first = string(r[:maxCommitSubjectRunes])
 	}

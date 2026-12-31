@@ -1,81 +1,192 @@
 package app
 
-// The session line of a commit (m8-d9 design 5.6, step 4d).
+// The session line of a commit (m8-d9 design 5.6, steps 4d and 4d-f).
 //
 // toolExecutor.Invoke learns of a commit when git_commit returns, but the agent
 // writes the call's tool.completed line only after every call of the round has
-// returned, when it records the round's result message. A commit line queued from
-// Invoke would therefore sit before the tool.completed line of its own call. So
-// Invoke only queues the commit here, and the Recorder the Agent writes through
-// (commitRecorder) drains the queue right after it records a message that holds
-// tool results, which puts each commit line behind the tool.completed line of its
-// call.
+// returned, when it records the round's result message. A line written from Invoke
+// would therefore sit before the tool.completed line of its own call. So Invoke
+// only hands the commit to its turn's turnCommits, and the line is written on the
+// turn's goroutine at one of two points:
+//
+//   - the round point: commitRecorder, the Recorder the turn's Agent writes
+//     through, drains the turn's commits right after it records a message that
+//     holds tool results. This is the normal case: the line follows the
+//     tool.completed lines of its round.
+//   - the turn's end: RunTurn calls finish after Agent.Turn returns and before it
+//     records turn.completed. finish seals the turn, waits for every git_commit call
+//     of the turn to settle, and drains again.
+//
+// The turn's end is what closes the cancel case (review 5d, C1). When a turn is
+// cancelled while git_commit runs, the agent answers the call as cancelled and
+// records the round at once, without waiting for the tool's goroutine
+// (agent.invokeTools). The tool may still find that its commit was made (its
+// post-check runs on a context a cancel does not stop, design 3.6) and return OK
+// after that record. Only finish can write that line, and it does, because it
+// waits for the call. The queue is owned by one turn, so nothing can carry a commit
+// into another round, turn or session, and nothing holds a store after its turn.
 
 import (
+	"context"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/djm56/kirsch/internal/agent"
 	"github.com/djm56/kirsch/internal/session"
 	"github.com/djm56/kirsch/internal/tool"
 )
 
-// pendingCommit is a commit waiting for its session line: the store of the session
-// it was made in, the turn of the call, and what git_commit reported.
-type pendingCommit struct {
+// turnCommitsKey is the context key under which RunTurn puts a turn's turnCommits.
+type turnCommitsKey struct{}
+
+// turnCommits holds the git_commit calls of one turn and the commits whose session
+// line is not written yet.
+//
+// RunTurn makes one per turn, once the turn number is known, and puts it in the
+// turn's context and in the turn's commitRecorder. Invoke calls begin before a
+// git_commit call runs and end once its outcome is known. The lines are written only
+// by drain and finish, which run on the turn's goroutine, so every line is ordered
+// against the turn's other lines by that goroutine alone.
+//
+// Invariants: every line goes to store, the store of the session the turn ran in,
+// with turn as its turn number; a commit is written at most once; after finish
+// returns, no call of the turn is running that could still make a commit, and begin
+// refuses every new call. A nil *turnCommits is valid: begin reports true and the
+// rest do nothing, which is the case of a call made outside a turn (only tests make
+// one), and such a call writes no line.
+type turnCommits struct {
 	store *session.Store
 	turn  int
-	out   tool.CommitOutcome
-}
+	// live is the App's count of git_commit calls whose line may still have to be
+	// written; Close reads it to decide whether to wait longer for in-flight turns.
+	live *atomic.Int64
 
-// commitQueue holds the commits whose line is not written yet. It has its own lock:
-// Invoke adds to it from a tool goroutine and the Recorder drains it from the
-// turn's goroutine.
-type commitQueue struct {
 	mu      sync.Mutex
-	pending []pendingCommit
+	sealed  bool
+	begun   int64
+	calls   sync.WaitGroup
+	pending []tool.CommitOutcome
 }
 
-// add queues one commit. The outcome's file list is copied, so a later change by
-// the tool cannot reach the queue.
-func (q *commitQueue) add(store *session.Store, turn int, out tool.CommitOutcome) {
-	out.Files = slices.Clone(out.Files)
-	q.mu.Lock()
-	q.pending = append(q.pending, pendingCommit{store: store, turn: turn, out: out})
-	q.mu.Unlock()
+// newTurnCommits returns the turnCommits of turn number turn, whose lines go to
+// store (nil writes none), counting its calls in live.
+func newTurnCommits(store *session.Store, turn int, live *atomic.Int64) *turnCommits {
+	return &turnCommits{store: store, turn: turn, live: live}
 }
 
-// drain writes the line of every queued commit made in store's session, in the order
-// they were queued, and empties the queue. A commit queued for another store belongs
-// to a session that has ended (/new or a resume replaced the store), so it is
-// dropped, never written into the new session's file.
-func (q *commitQueue) drain(store *session.Store) {
-	q.mu.Lock()
-	pending := q.pending
-	q.pending = nil
-	q.mu.Unlock()
+// withTurnCommits returns ctx carrying tc, for toolExecutor.Invoke to find.
+func withTurnCommits(ctx context.Context, tc *turnCommits) context.Context {
+	return context.WithValue(ctx, turnCommitsKey{}, tc)
+}
+
+// turnCommitsFrom returns the turnCommits ctx carries, or nil when it carries none.
+func turnCommitsFrom(ctx context.Context) *turnCommits {
+	tc, _ := ctx.Value(turnCommitsKey{}).(*turnCommits)
+	return tc
+}
+
+// begin registers one git_commit call with the turn, before the call runs.
+//
+// It returns false, registering nothing, once finish has sealed the turn: the turn
+// has ended, so the caller must not run the call (its context is done by then,
+// since a call outlives its turn only when the turn was cancelled). Every call for
+// which begin returned true must be followed by exactly one end. The check and the
+// count share one lock with finish's seal, so no call can be registered while finish
+// waits. Side effect: adds one to the App's live count.
+func (tc *turnCommits) begin() bool {
+	if tc == nil {
+		return true
+	}
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	if tc.sealed {
+		return false
+	}
+	tc.calls.Add(1)
+	tc.begun++
+	tc.live.Add(1)
+	return true
+}
+
+// end settles a call begin registered. made is the commit the call made, or nil
+// when it made none (failed, refused, rejected, cancelled before the commit, or a
+// shadow run). The outcome's file list is copied, so a later change by the tool
+// cannot reach the queue. The line is not written here; drain or finish writes it.
+func (tc *turnCommits) end(made *tool.CommitOutcome) {
+	if tc == nil {
+		return
+	}
+	if made != nil {
+		out := *made
+		out.Files = slices.Clone(out.Files)
+		tc.mu.Lock()
+		tc.pending = append(tc.pending, out)
+		tc.mu.Unlock()
+	}
+	tc.calls.Done()
+}
+
+// drain writes the line of every commit queued so far, in the order the calls
+// ended, and empties the queue. It must run on the turn's goroutine (the round
+// point or finish). Lines go to the turn's store, and none is written when it is nil.
+func (tc *turnCommits) drain() {
+	if tc == nil {
+		return
+	}
+	tc.mu.Lock()
+	pending := tc.pending
+	tc.pending = nil
+	tc.mu.Unlock()
+	if tc.store == nil {
+		return
+	}
 	for _, p := range pending {
-		if p.store != store {
-			continue
-		}
-		store.RecordCommit(p.turn, p.out.ID, p.out.Subject, p.out.Files)
+		tc.store.RecordCommit(tc.turn, p.ID, p.Subject, p.Files)
 	}
 }
 
-// commitRecorder is the agent.Recorder an Agent of this App writes through. It
-// passes every record to the session store and, once a message that holds tool
-// results is recorded, writes the commit lines queued by the calls of that round.
-type commitRecorder struct {
-	store *session.Store
-	queue *commitQueue
+// finish ends the turn for git_commit: it seals the turn so begin refuses any later
+// call, waits for every call begin registered to end, and writes the lines still
+// queued. RunTurn calls it once, after Agent.Turn returns on every path and before
+// it records turn.completed, so each line lands after its call's tool.completed (the
+// round was recorded before Turn returned, or, on an error path that records no
+// result, there is no tool.completed to follow) and before turn.completed.
+//
+// The wait is bounded by the tool: a cancelled git_commit interrupts git, which is
+// killed 5 seconds later, and its post-check and rollback each have a 10 second
+// budget (design 3.6). Side effect: takes the turn's calls off the App's live count
+// once their lines are queued in the store.
+func (tc *turnCommits) finish() {
+	if tc == nil {
+		return
+	}
+	tc.mu.Lock()
+	tc.sealed = true
+	begun := tc.begun
+	tc.mu.Unlock()
+	tc.calls.Wait()
+	tc.drain()
+	tc.live.Add(-begun)
 }
 
-// Record implements agent.Recorder.
+// commitRecorder is the agent.Recorder a turn's Agent writes through. RunTurn wraps
+// the Agent's own Recorder (the session store) in it. It passes every record on
+// unchanged and, after a message that holds tool results has been recorded, writes
+// the commit lines queued by the calls of that round: the round point. The turn's
+// other drain point is turnCommits.finish.
+type commitRecorder struct {
+	next    agent.Recorder
+	commits *turnCommits
+}
+
+// Record implements agent.Recorder: it records m through the wrapped Recorder and,
+// when m holds a tool result, drains the turn's queued commits right after it.
 func (r *commitRecorder) Record(kind agent.RecordKind, m agent.Message) {
 	// Looked at before the store gets the message, which it may keep or change.
 	hasResult := slices.ContainsFunc(m.Content, func(b agent.Block) bool { return b.Kind == agent.BlockToolResult })
-	r.store.Record(kind, m)
+	r.next.Record(kind, m)
 	if hasResult {
-		r.queue.drain(r.store)
+		r.commits.drain()
 	}
 }

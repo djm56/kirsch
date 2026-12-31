@@ -19,15 +19,21 @@ const lineCommit = `{"v":1,"type":"commit","turn":1,"id":"` + commitTestID + `",
 // commitTestID is a full SHA-1 object id.
 const commitTestID = "0123456789abcdef0123456789abcdef01234567"
 
-// TestCommitSessionLine (test 39): entry points Store.RecordCommit, Resume, a reopen
-// of a torn file through New, HoldsNoTurns and HoldsOnlyChoices. A commit writes one
-// line with the turn, the full id, the subject and the files, after the
-// tool.completed line of its call; the subject is cut at its first line, cleaned and
-// held to 200 runes, and names are cleaned and held to 200 names of 512 bytes; the
-// line has no field for a body, a trailer or an author. A failed or rejected commit
-// writes none, because the caller never calls RecordCommit for it. Resume and repair
-// ignore the line, and a file that holds a turn and a commit line holds turns.
-// Control: a line of an unknown type, zzz, is treated the same way.
+// TestCommitSessionLine (test 39, the store half): entry points Store.RecordCommit,
+// Resume, a reopen of a torn file through New, HoldsNoTurns and HoldsOnlyChoices.
+// RecordCommit writes one line with the turn, the full id, the subject and the
+// files, at the place in the file where its caller called it (the store keeps call
+// order, so a line recorded after a tool result is after that result's
+// tool.completed line); the subject is cut at its first line, cleaned and held to
+// 200 runes, also when it holds invalid UTF-8, and names are cleaned and held to 200
+// names of 512 bytes; the line has no field for a body, a trailer or an author.
+// Resume and repair ignore the line, and a file that holds a turn and a commit line
+// holds turns. Control: a line of an unknown type, zzz, is treated the same way.
+//
+// Which calls get a line, and that the App records it after its call's result, are
+// the App's rules, not the store's: TestGitCommitWritesItsSessionLine (a refused
+// commit writes none, the line follows its tool.completed) and the cancel tests in
+// internal/app/commit_record_test.go cover them.
 func TestCommitSessionLine(t *testing.T) {
 	// Two bytes each: the subject cut is in runes, not bytes.
 	longSubject := strings.Repeat("\u00e9", 250)
@@ -48,15 +54,21 @@ func TestCommitSessionLine(t *testing.T) {
 		s.RecordCommit(5, commitTestID, longSubject, []string{longName})
 		s.RecordCommit(6, commitTestID, body, many)
 		s.RecordCommit(7, commitTestID, "no files", nil)
+		// Two invalid bytes: each becomes U+FFFD, three bytes, so the cleaned
+		// subject is longer than the raw one and must not be cut by bytes.
+		s.RecordCommit(8, commitTestID, "ab\xff\xfe", nil)
 	})
 	lines := readLines(t, path)
 	var gotTypes []string
 	for _, m := range lines {
 		gotTypes = append(gotTypes, m["type"].(string))
 	}
-	wantTypes := []string{"turn.started", "assistant.message", "tool.completed", "commit", "turn.completed", "commit", "commit", "commit"}
+	wantTypes := []string{"turn.started", "assistant.message", "tool.completed", "commit", "turn.completed", "commit", "commit", "commit", "commit"}
 	if !reflect.DeepEqual(gotTypes, wantTypes) {
-		t.Fatalf("line types = %v, want %v (the commit line after the call's tool.completed)", gotTypes, wantTypes)
+		t.Fatalf("line types = %v, want %v (each line where it was recorded, in call order)", gotTypes, wantTypes)
+	}
+	if got := lines[8]["subject"].(string); got != "ab\ufffd\ufffd" {
+		t.Errorf("subject with invalid UTF-8 = %q, want %q (nothing cut)", got, "ab\ufffd\ufffd")
 	}
 
 	wantFirst := map[string]any{
@@ -103,19 +115,6 @@ func TestCommitSessionLine(t *testing.T) {
 		}
 		if s := m["subject"].(string); strings.Contains(s, "Kirsch-") || strings.Contains(s, "Author") {
 			t.Errorf("subject %q holds a trailer or an author", s)
-		}
-	}
-
-	// A failed or rejected commit never reaches RecordCommit, so its turn has none.
-	failed := writeHookLog(t, func(s *Store) {
-		s.RecordTurnStarted(1)
-		s.Record(agent.RecordAppend, assistantToolCall("call-1", "git_commit", `{"message":"x"}`))
-		s.Record(agent.RecordAppend, userToolResult("call-1", "git_commit", false, "commit rejected"))
-		s.RecordTurnCompleted("success")
-	})
-	for _, m := range readLines(t, failed) {
-		if m["type"] == "commit" {
-			t.Errorf("a turn whose commit failed wrote a commit line: %v", m)
 		}
 	}
 

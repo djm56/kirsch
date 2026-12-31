@@ -409,8 +409,12 @@ func (s *Store) RecordNudge(turn, patches int, command []string) {
 //
 // Like RecordNudge the line is queued for the writer goroutine, not flushed, and
 // nothing is returned: a marshal or queue failure goes to the report channel. The
-// caller records it after the call's tool result, so the line follows that call's
-// tool.completed line in the file. Resume and repair ignore the line.
+// line lands where it is called, in call order. The App calls it after the call's
+// tool result is recorded, so the line follows that call's tool.completed line: right
+// after the round's results in the normal case, and at the end of the turn, before
+// turn.completed, when the turn was cancelled while the call ran and the commit
+// still counted as made (internal/app/commit_record.go). Resume and repair ignore
+// the line.
 func (s *Store) RecordCommit(turn int, id string, subject string, files []string) {
 	line, err := marshalCommit(turn, id, subject, files)
 	if err != nil {

@@ -509,6 +509,22 @@ func (te *toolExecutor) Invoke(ctx context.Context, c agent.ToolCall) agent.Tool
 	if hs != nil {
 		defer hs.finish(hookRun)
 	}
+	// A git_commit call registers with its turn before anything runs, so the turn's
+	// end waits for its outcome and writes its session line in the turn even when the
+	// turn was cancelled while it ran (commit_record.go, design 5.6). A call reached
+	// after its turn ended is refused here and runs nothing: the agent has already
+	// answered it as cancelled. Nothing between this and commits.end below returns.
+	var commits *turnCommits
+	if c.Name == "git_commit" {
+		commits = turnCommitsFrom(ctx)
+		if !commits.begin() {
+			return agent.ToolResult{
+				OK:        false,
+				Content:   "cancelled: the turn has ended",
+				ErrorKind: string(tool.KindCancelled),
+			}
+		}
+	}
 
 	target := describeToolCallInput(c.Input)
 
@@ -599,18 +615,19 @@ func (te *toolExecutor) Invoke(ctx context.Context, c agent.ToolCall) agent.Tool
 	if outcome != nil && len(outcome.Argv) > 0 && outcome.ExitCode >= 0 {
 		te.app.verify.CommandRan()
 	}
-	// A commit that returned OK queues its session line. A failed or rejected call
-	// leaves the outcome empty (and is not OK), so it queues none. The line is written
-	// by the Agent's recorder after this call's tool.completed line, not here: the
-	// agent records the round's results only after every call has returned. A shadow
-	// run never reaches the real tool, so it queues nothing.
-	if commitOut != nil && res.OK && commitOut.ID != "" && !te.app.shadow.on.Load() {
-		te.app.storeMu.Lock()
-		store := te.app.store
-		te.app.storeMu.Unlock()
-		if store != nil {
-			te.app.commits.add(store, int(te.app.turnCount.Load()), *commitOut)
+	// The call is settled with its turn. A commit that returned OK queues its session
+	// line, also when the turn was cancelled meanwhile and the commit still counts as
+	// made (design 3.6). A failed or rejected call leaves the outcome empty (and is not
+	// OK), so it queues none, and a shadow run never reaches the real tool. The line
+	// is written on the turn's goroutine after this call's tool.completed line, not
+	// here: the agent records the round's results only after every call has returned,
+	// or at once when the turn is cancelled (commit_record.go).
+	if c.Name == "git_commit" {
+		var made *tool.CommitOutcome
+		if res.OK && commitOut.ID != "" && !te.app.shadow.on.Load() {
+			made = commitOut
 		}
+		commits.end(made)
 	}
 	// The tool-side hooks run here, on this goroutine, under the hook session the
 	// turn started in and never under the turn's own context, so the result goes
@@ -1164,16 +1181,17 @@ type App struct {
 
 	// touches records the files approved patches wrote in this session, for
 	// git_commit (m8-d9). It is set once, by New; the registered apply_patch and
-	// git_commit tools hold the same value. installSession empties it (/new; a
-	// resume opens only on an App with no session, so its set is empty already) and a
-	// successful Undo forgets the undone paths. It has its own lock.
+	// git_commit tools hold the same value. installSession (/new) and
+	// ResumeLastSession empty it, and a successful Undo forgets the undone paths. It
+	// has its own lock.
 	touches *tool.TouchSet
 
-	// commits holds the commits git_commit made whose session line is not written
-	// yet (m8-d9 step 4d). toolExecutor.Invoke adds to it; the Agent's recorder
-	// writes the lines once the round's tool results are recorded (commit_record.go).
-	// It has its own lock.
-	commits commitQueue
+	// commitsLive counts the git_commit calls, over every turn, whose session line
+	// may still have to be written: a turn's calls are counted from the moment each
+	// starts until its turn's end has queued their lines (turnCommits, m8-d9 step
+	// 4d-f). Close reads it to wait longer for a turn that is still settling a
+	// commit.
+	commitsLive atomic.Int64
 }
 
 // providerBuilder constructs a provider.Provider from an endpoint configuration.
@@ -1652,7 +1670,11 @@ func (a *App) AcquireLock() error {
 // to hold the quit. Shutdown paths must not be able to hang: a straggler
 // goroutine is a smaller problem than a program that will not exit. It would
 // not block in program.Send: once p.Run has returned, Program.Send returns at
-// once (it selects on the program's context).
+// once (it selects on the program's context). The one exception is a git_commit
+// call still settling when the 2 second grace runs out: Close then waits up to
+// commitCloseGrace more for the turns, so the session line of a commit that was
+// made is written before the store closes (m8-d9 step 4d-f). That wait is bounded
+// by the tool's own limits.
 //
 // After the wait Close calls WaitHookRuns(hookKillGrace), so a hook a straggler
 // goroutine started, which inFlight does not count, is dead and its record queued
@@ -1690,6 +1712,16 @@ func (a *App) Close() {
 	select {
 	case <-done:
 	case <-time.After(closeGrace):
+		// A git_commit call that may have made a commit is still settling, and its
+		// session line is written by its turn's end (commit_record.go). Closing the
+		// store now would lose the record of a commit that is in the history, so wait
+		// for the turn a while longer; with no such call the grace stays 2 seconds.
+		if a.commitsLive.Load() > 0 {
+			select {
+			case <-done:
+			case <-time.After(commitCloseGrace):
+			}
+		}
 	}
 	// The root is cancelled, so every hook is being killed. Wait for the runs and
 	// their records to be handed to the store before it is closed (a no-op with no
@@ -1755,6 +1787,13 @@ func (a *App) RootContext() context.Context {
 
 // closeGrace bounds how long Close waits for in-flight tools.
 const closeGrace = 2 * time.Second
+
+// commitCloseGrace is how much longer Close waits, after closeGrace, while a
+// git_commit call is still settling (m8-d9 step 4d-f). It covers a cancelled git
+// commit's kill delay (5 seconds), the post-check's shared budget (10 seconds) and
+// one more kill delay for a post-check read cut off at that budget. A call that
+// takes longer, which needs a git that hangs, loses its session line.
+const commitCloseGrace = 20 * time.Second
 
 // stateRoot returns the session layout root derived from cfg.Session.StorageDir
 // by session.StateRoot. The default StorageDir is ~/.local/share/kirsch/sessions
@@ -3454,7 +3493,7 @@ func (a *App) Submit(userText string, getenv func(string) string) {
 		MaxTokens:     info.MaxOutput,
 		System:        sysStatic,
 		SystemDynamic: sysDynamic,
-		Recorder:      &commitRecorder{store: store, queue: &a.commits},
+		Recorder:      store, // RunTurn wraps it in the turn's commitRecorder
 		Limits:        a.turnLimits(),
 		Verify:        a.verify,
 	}
@@ -3998,6 +4037,12 @@ func (a *App) CancelTurn() {
 // id, and the key lookup. The summary request goes where resolveCompaction
 // sends it, which need not be the main model. Compaction runs on the turn's
 // goroutine, after BeginTurn, so CancelTurn/Esc cancels it.
+//
+// After the Agent's turn returns, the goroutine waits for every git_commit call of
+// the turn to settle and writes their session lines before turn.completed
+// (turnCommits.finish, m8-d9 step 4d-f). A turn cancelled while a commit runs
+// therefore sends its ending messages, and lets NewSession and WaitTurns go on,
+// only once the commit's outcome is known; the wait is bounded by the tool.
 func (a *App) RunTurn(ag *agent.Agent, conv *agent.Conversation, userText string, compParams compactionParams) {
 	// A refused app starts no turn, whoever calls this: before a turn context, a
 	// goroutine or a model call exists (D7).
@@ -4145,6 +4190,16 @@ func (a *App) RunTurn(ag *agent.Agent, conv *agent.Conversation, userText string
 		if store != nil {
 			store.RecordTurnStarted(turn)
 		}
+		// The turn's git_commit calls and their session lines (commit_record.go):
+		// Invoke finds the turnCommits in ctx, the wrapped Recorder writes the lines
+		// of each round after its tool results, and finish below writes the rest
+		// once every call has settled. The turn number and the store are this turn's,
+		// fixed here, so a line can carry no other.
+		commits := newTurnCommits(store, turn, &a.commitsLive)
+		ctx = withTurnCommits(ctx, commits)
+		if ag.Recorder != nil {
+			ag.Recorder = &commitRecorder{next: ag.Recorder, commits: commits}
+		}
 
 		var cutOff cutOffTracker
 		mainName := a.mainEndpoint()
@@ -4172,6 +4227,13 @@ func (a *App) RunTurn(ag *agent.Agent, conv *agent.Conversation, userText string
 		}
 
 		err := ag.Turn(ctx, conv, userText, emit)
+		// On every return of Turn, a cancel, a loop stop or any error included: wait
+		// for the turn's git_commit calls to settle and write the lines still queued,
+		// before turn.completed. A cancelled turn's commit can still be made (design
+		// 3.6), and the agent does not wait for the tool's goroutine, so this wait is
+		// what puts its line in this turn. It delays the turn's ending messages only
+		// while a git_commit call is still running.
+		commits.finish()
 
 		var status string
 		var final []tea.Msg
