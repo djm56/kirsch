@@ -376,23 +376,23 @@ func TestExportSizeLimits(t *testing.T) {
 	t.Logf("worst-case document: %d bytes", len(hdoc))
 
 	// The refusal itself, on a log that passes 16 MiB only because a cap was changed
-	// through a seam (design 2.3, test 32): 72 proposals of about 250 KiB each. At
+	// through a seam (design 2.3, test 32): 67 proposals of about 250 KiB each. At
 	// the default caps the diff budget holds the shown diffs to 6 MiB; with the
-	// budget removed every diff is shown in full, about 17.6 MiB of them.
+	// budget removed every diff is shown in full, about 16.4 MiB of them.
 	//
 	// Every export redacts each whole diff before the budget cuts it (design 3.3),
 	// so each export of this log costs the same whatever the budget is, and under
-	// -race that is tens of seconds for 72 diffs. The refusal at the real 16 MiB limit
+	// -race that is tens of seconds for 67 diffs. The refusal at the real 16 MiB limit
 	// therefore runs once at full size; the default-caps run and the control run
 	// use the same log scaled down, with the budget and the document limit
 	// lowered through the same seams, so the three checks keep their shape at a
 	// fraction of the cost (CI's `go test -race -timeout 5m` was at its limit).
-	seamLog := func(proposals int) string {
+	seamLog := func(proposals, diffBytes int) string {
 		lines := []string{exRec(t, "turn.started", "turn", 1), exRec(t, "user.message", "content", "go")}
 		for i := 1; i <= proposals; i++ {
 			var b strings.Builder
 			b.WriteString("diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -1 +1,999 @@\n one\n")
-			for j := 0; b.Len() < 250<<10; j++ {
+			for j := 0; b.Len() < diffBytes; j++ {
 				fmt.Fprintf(&b, "+line %d of proposal %d padded %s\n", j, i, strings.Repeat("p", 250))
 			}
 			id := fmt.Sprintf("s%d", i)
@@ -412,21 +412,24 @@ func TestExportSizeLimits(t *testing.T) {
 	}
 	const noBudget = 1 << 40
 
-	// Full size, once: with the budget removed, 72 diffs of about 250 KiB pass the
-	// real 16 MiB limit, so the export is refused with no text.
-	fp := exWrite(t, t.TempDir(), exID(1), seamLog(72))
+	// Full size, once: with the budget removed, 67 diffs of about 250 KiB (17.1 MB,
+	// over the 16 MiB = 16.8 MB limit by about 0.4 MB) pass the real limit, so the
+	// export is refused with no text.
+	fp := exWrite(t, t.TempDir(), exID(1), seamLog(67, 250<<10))
 	if doc, err := exportWith(fp, noBudget, 16<<20); !errors.Is(err, ErrDocumentTooLarge) || doc != "" {
 		t.Errorf("with the diff budget removed, the second log gave %d bytes and error %v, want ErrDocumentTooLarge and no text", len(doc), err)
 	}
 
-	// The same three checks on a log of 12 diffs (about 3 MiB), with the budget
-	// lowered to 1 MiB and the document limit to 2 MiB, so the control and the
-	// default-caps run need not redact 18 MiB twice more.
+	// The same three checks on a log of 6 diffs of about 64 KiB (about 384 KiB), with
+	// the budget lowered to 1 KiB (the first diff's first lines use it, the next
+	// diffs' first lines use up the remainder, and the last ones carry the marker)
+	// and the document limit to 256 KiB, so the control and the default-caps run
+	// need not redact 18 MiB twice more, nor 3 MiB as they did before.
 	const (
-		scaledBudget = 1 << 20
-		scaledLimit  = 2 << 20
+		scaledBudget = 1 << 10
+		scaledLimit  = 256 << 10
 	)
-	sp := exWrite(t, t.TempDir(), exID(1), seamLog(12))
+	sp := exWrite(t, t.TempDir(), exID(1), seamLog(6, 64<<10))
 	// At the (scaled) default caps the log exports under the limit, with the budget
 	// marker on the later diffs.
 	sdoc, err := exportWith(sp, scaledBudget, scaledLimit)

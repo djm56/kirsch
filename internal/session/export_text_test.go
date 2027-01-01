@@ -1415,7 +1415,24 @@ func TestMarkdownCheckerAcceptsNeutralisedText(t *testing.T) {
 			}
 		})
 	}
-	doc, fences := renderHostile(hostileStrings(), true, realRender)
+	// The one-megabyte line is written into five fences, and realRender treats the
+	// three text fences (Task, Prompt, Final report) the same way, so the same
+	// megabyte would be prepared, redaction included, three times. Each distinct
+	// (kind, value) is prepared once; every fence is still written and checked.
+	prepared := map[[2]string]string{}
+	memoRender := func(kind, label, value string) string {
+		if len(value) < 1<<20 {
+			return realRender(kind, label, value)
+		}
+		key := [2]string{kind, value}
+		out, ok := prepared[key]
+		if !ok {
+			out = realRender(kind, label, value)
+			prepared[key] = out
+		}
+		return out
+	}
+	doc, fences := renderHostile(hostileStrings(), true, memoRender)
 	if bad := checkExportMarkdown(doc, fences); len(bad) != 0 {
 		t.Fatalf("violations in the whole table: %q", bad[:min(5, len(bad))])
 	}
