@@ -221,6 +221,50 @@ func firstTable(lines []string) [][]string {
 	return rows
 }
 
+// TestPageTableReader is the control of the table reader (splitCells,
+// separatorCell and firstTable), the same cases as in each package that holds a
+// copy of it: a table inside a code fence is not read, the separator row is left
+// out, "\|" is a pipe inside a cell, cells are trimmed, a table ends at the first
+// line that is not a row, a table with no separator row keeps its second row,
+// and a page with no table gives no rows.
+func TestPageTableReader(t *testing.T) {
+	lines := strings.Split(strings.Join([]string{
+		"```",
+		"| in | fence |",
+		"| - | - |",
+		"```",
+		"text",
+		"|  A  | B \\| C |",
+		"| --- | :-: |",
+		"| 1 | 2 |",
+		"| 3 | 4 |",
+		"after",
+		"| later | table |",
+	}, "\n"), "\n")
+	if got, want := fmt.Sprintf("%q", firstTable(lines)), `[["A" "B | C"] ["1" "2"] ["3" "4"]]`; got != want {
+		t.Errorf("firstTable = %s, want %s", got, want)
+	}
+	if got, want := fmt.Sprintf("%q", firstTable([]string{"| a | b |", "| c | d |", "```"})), `[["a" "b"] ["c" "d"]]`; got != want {
+		t.Errorf("a table with no separator row, ended by a fence: firstTable = %s, want %s", got, want)
+	}
+	if rows := firstTable([]string{"no table here", "```", "| a |", "```"}); len(rows) != 0 {
+		t.Errorf("a page with no table gave rows %q", rows)
+	}
+	if got, want := fmt.Sprintf("%q", splitCells(" | x | y\\|z | ")), `["x" "y|z"]`; got != want {
+		t.Errorf("splitCells = %s, want %s", got, want)
+	}
+	for _, c := range []string{"---", ":-:", "-:", ":--"} {
+		if !separatorCell.MatchString(c) {
+			t.Errorf("separatorCell did not match %q", c)
+		}
+	}
+	for _, c := range []string{"", "a-", "--x", "::", "- -"} {
+		if separatorCell.MatchString(c) {
+			t.Errorf("separatorCell matched %q", c)
+		}
+	}
+}
+
 // mustChange returns s with the first old replaced by repl, and fails the test
 // when old is not in s, so a control cannot pass by changing nothing.
 func mustChange(t *testing.T, s, old, repl string) string {
