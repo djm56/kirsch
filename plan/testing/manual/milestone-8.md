@@ -877,10 +877,11 @@ timeout  = "30s"
 on_error = "block"
 EOF
 echo "$T/out/sleep-new.flag"
+: > "$T/out/pids-new.txt"
 cd "$T/repo" && "$KIRSCH_BIN" --new; echo "exit $?"
 ```
 
-The start succeeds at once (no flag). In this (test) Terminal, before starting Kirsch, empty the pid file: `: > "$T/out/pids-new.txt"`. In the second Terminal, `touch` the flag file (the path `echo` printed). In Kirsch, type `/new` and press Enter. While the status bar shows `hook "sleepstart": <N>s left`, press Ctrl+C twice, quickly (within the double-press window, `DoubleInterrupt`).
+The start succeeds at once (no flag). In the second Terminal, `touch` the flag file (the path `echo` printed). In Kirsch, type `/new` and press Enter. While the status bar shows `hook "sleepstart": <N>s left`, press Ctrl+C twice, quickly (within the double-press window, `DoubleInterrupt`).
 
 **What the keyboard can and cannot do here.** While `/new` waits, `/new` has set the composer busy (`internal/tui/update.go:1537-1541`) and Enter is swallowed (`:977-979`, and the comment at `:1527-1559`), so `/quit` cannot be typed and sent: the box's exact wording, "quit (`/quit`)", cannot be driven by hand. Esc does nothing (`cancelTurn` returns at once while `/new` is pending, `:1800-1831`). The one live key is a **double Ctrl+C** (`:936-942`): it quits with the reason `cancel` (`QuitCancel`) from any mode. The reason for `/quit` is `exit`, and the two differ only in the `reason` value a `session_end` hook would be given (`endReason`, `cmd/kirsch/main.go:620-638`). Both are quits, not a refusal, so the clause being tested, "Kirsch exits as a quit does, not with exit 1", is what step 15 checks with Ctrl+C twice.
 
