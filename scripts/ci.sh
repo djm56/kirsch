@@ -182,7 +182,7 @@ job_test() {
   # also fails on golden changes you have not staged yet (`git diff` compares
   # the working tree with the index), which is the same question CI asks of the
   # pushed tree.
-  git diff --exit-code -- internal/tui/testdata testdata/session-export
+  git diff --exit-code -- internal/tui/testdata testdata/session-export doc/headless.md
 
   # git diff does not see a file that git does not know. A session-export golden
   # that a test (or a person) wrote and nobody committed would pass the check
