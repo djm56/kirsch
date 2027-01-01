@@ -125,7 +125,7 @@ written:
 ```bash
 export XDG_CONFIG_HOME="$T/config" XDG_STATE_HOME="$T/state"
 m8_cfg() {
-  rm -f "$T"/out/*.jsonl
+  rm -f "$T/out/run-d12-1.jsonl" "$T/out/shadow.jsonl" "$T/out/patch-manual.jsonl" "$T/out/patch-auto.jsonl" "$T/out/cmd-cancel.jsonl" "$T/out/order-new.jsonl" "$T/out/proj.jsonl" "$T/out/doctor-ran.jsonl" "$T/out/run-blockstart.jsonl" "$T/out/run-patch.jsonl" "$T/out/run-blockpatch.jsonl" "$T/out/run-end.jsonl" "$T/out/run-sigint.jsonl"
   {
     printf '[session]\nstorage_dir = "%s/data"\n\n' "$T"
     cat
@@ -139,7 +139,7 @@ cat "$XDG_CONFIG_HOME/kirsch/config.toml"
 ```
 
 `m8_cfg` writes the whole config file again each time: the `[session]` table, then whatever you
-pipe in. It also deletes every `*.jsonl` file in `$T/out`, because the hook scripts append to their
+pipe in. It also removes, by fixed name (no glob, so it behaves the same in bash and zsh, and `rm -f` passes over a file that is not there), the 13 output files the steps write in `$T/out`, because the hook scripts append to their
 files and the steps count lines: the Set up of every step starts with `m8_cfg`, so a step run
 again (after a "run the step again" in the text) starts from empty output files. Read a step's
 output files before its Clean up (which also runs `m8_cfg`) and before the next step's Set up. `m8_cfg </dev/null` writes the base config with no hooks. `m8_sess N` prints the Nth
@@ -808,7 +808,8 @@ The automated tests that cover the clause, in `internal/app/hooks_new_test.go`:
 Do (from the Kirsch folder; no model, no key, none of the Setup state is used):
 
 ```bash
-go test ./internal/app -count=1 -run 'TestNewSessionWaitsForStragglerHook|TestNewSessionStragglerBlockFailsClosed|TestNewSessionStragglerCutAtBound|TestStragglerOutstandingAtSealIsRecorded'; echo "exit $?"
+cd <kirsch folder>
+env -u XDG_CONFIG_HOME -u XDG_STATE_HOME go test ./internal/app -count=1 -run 'TestNewSessionWaitsForStragglerHook|TestNewSessionStragglerBlockFailsClosed|TestNewSessionStragglerCutAtBound|TestStragglerOutstandingAtSealIsRecorded'; echo "exit $?"
 ```
 
 Expected: `ok` for the package and `exit 0`. `FAIL` or `exit 1` means the clause is broken and the
@@ -879,7 +880,7 @@ echo "$T/out/sleep-new.flag"
 cd "$T/repo" && "$KIRSCH_BIN" --new; echo "exit $?"
 ```
 
-The start succeeds at once (no flag). Empty the pid file from the second Terminal first: `: > "$T/out/pids-new.txt"`. In the second Terminal, `touch` the flag file. In Kirsch, type `/new` and press Enter. While the status bar shows `hook "sleepstart": <N>s left`, press Ctrl+C twice, quickly (within the double-press window, `DoubleInterrupt`).
+The start succeeds at once (no flag). In this (test) Terminal, before starting Kirsch, empty the pid file: `: > "$T/out/pids-new.txt"`. In the second Terminal, `touch` the flag file (the path `echo` printed). In Kirsch, type `/new` and press Enter. While the status bar shows `hook "sleepstart": <N>s left`, press Ctrl+C twice, quickly (within the double-press window, `DoubleInterrupt`).
 
 **What the keyboard can and cannot do here.** While `/new` waits, `/new` has set the composer busy (`internal/tui/update.go:1537-1541`) and Enter is swallowed (`:977-979`, and the comment at `:1527-1559`), so `/quit` cannot be typed and sent: the box's exact wording, "quit (`/quit`)", cannot be driven by hand. Esc does nothing (`cancelTurn` returns at once while `/new` is pending, `:1800-1831`). The one live key is a **double Ctrl+C** (`:936-942`): it quits with the reason `cancel` (`QuitCancel`) from any mode. The reason for `/quit` is `exit`, and the two differ only in the `reason` value a `session_end` hook would be given (`endReason`, `cmd/kirsch/main.go:620-638`). Both are quits, not a refusal, so the clause being tested, "Kirsch exits as a quit does, not with exit 1", is what step 15 checks with Ctrl+C twice.
 
@@ -888,7 +889,8 @@ Expected: Kirsch exits within a few seconds; the Terminal prints `exit 0` (`exit
 The `/quit` wording is covered by tests, which the operator runs:
 
 ```bash
-go test ./internal/app ./cmd/kirsch ./internal/tui -count=1 -run 'TestEndSessionDuringNewSessionStart|TestQuitDuringNewKeepsReadOnlyForExitTail|TestQuitDuringNewThenRefusedPrintsEveryLineOnce|TestQuitReasonFromQuitPaths'; echo "exit $?"
+cd <kirsch folder>
+env -u XDG_CONFIG_HOME -u XDG_STATE_HOME go test ./internal/app ./cmd/kirsch ./internal/tui -count=1 -run 'TestEndSessionDuringNewSessionStart|TestQuitDuringNewKeepsReadOnlyForExitTail|TestQuitDuringNewThenRefusedPrintsEveryLineOnce|TestQuitReasonFromQuitPaths'; echo "exit $?"
 ```
 
 Expected: `ok` for each of the three packages and `exit 0`. `TestEndSessionDuringNewSessionStart`
