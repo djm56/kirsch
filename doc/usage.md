@@ -1914,9 +1914,12 @@ have made it and Kirsch checks which. The screen stays busy, showing
 `cancelling: waiting for git_commit to finish before the turn ends (up to about 35 seconds)`.
 That is the worst case, for a git that hangs: normally it ends at once, and when the
 check after the commit succeeds it takes at most about 20 seconds. Pressing `Esc`
-again does not shorten it, and a prompt you send meanwhile is refused with a message
-that says the previous turn is waiting for its `git_commit` call. The call shows as
-cancelled; when git did make the commit, the session file still records it with a
+again does not shorten it. The composer stays disabled until the turn has ended, so
+Enter sends nothing meanwhile and there is no message to see; you can type again
+once the label goes. (The app itself refuses any prompt that arrives while the
+previous turn is still open, with a message that names the `git_commit` wait. The
+terminal interface never sends one then, and `kirsch run` sends a single prompt, so
+neither meets that refusal.) The call shows as cancelled; when git did make the commit, the session file still records it with a
 `commit` line (below), so check `git log` after a cancel. Quitting while a commit
 settles waits up to 20 seconds more for it, so its record is written.
 
