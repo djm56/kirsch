@@ -376,7 +376,9 @@ height. Past that maximum the composer scrolls up and down to keep the line you
 are typing on in view. A line wider than the terminal is cut at the edge with a
 `⋯` marker; the composer does not scroll sideways. While a turn is running it
 dims, refuses ordinary typing, and shows `(input disabled, Esc cancels)` at the
-right. Some keys still act during a turn, for example `Esc`, `Ctrl+J`, `Alt+Enter`,
+right. It stays disabled for the whole turn, including the pause between a tool
+result and the model's next message, and after `Esc` until the turn has ended, so a
+prompt cannot start a new turn before the cancelled one has finished. Some keys still act during a turn, for example `Esc`, `Ctrl+J`, `Alt+Enter`,
 `Tab`, `Ctrl+G` and `PgUp`/`PgDn`; the Composing table marks the ones it lists.
 
 **The frame keeps one blank column at each side**, and none at the top or
@@ -417,7 +419,7 @@ changes only by an explicit key.
 | `PgUp` / `PgDn` | Scroll the transcript one page. Your typed text, the mode and the selection stay as they are. Works while a turn is running |
 | `↑` / `↓` on the first / last row | Previous / next entry from this session's history (up to 100); past the newest, back to your unsent draft. Ignored while a turn is running |
 | `Shift+↑` | Move focus to the cards (→ Browsing). Works while a turn is running |
-| `Esc` / `Ctrl+C` | Cancel the running turn; if nothing is running, clear the composer |
+| `Esc` / `Ctrl+C` | Cancel the running turn, which keeps the composer disabled until the turn has ended (label `cancelling`); if nothing is running, clear the composer |
 | `Ctrl+C` twice within 1s | Force quit |
 
 `q` is an ordinary character here — there is no bare-key quit. `?` is an
@@ -473,7 +475,7 @@ that on the way in, so the pairs work; `g`/`G` are the belt to that braces.
 | `n` | Reject |
 | `d` | Open the detail or diff |
 | `?` | Help overlay |
-| `Esc` / `Ctrl+C` | Cancel the turn — recorded as cancelled, not rejected |
+| `Esc` / `Ctrl+C` | Deny the call — the card shows it as cancelled, not rejected, and the turn goes on. On the repeated-tool-call card, `Esc` ends the turn instead (see "A repeated tool call asks too") |
 | `Tab` / `Shift+↑` | Re-arm a card that a stray key released |
 
 Every other key is swallowed, and none reaches the composer. A key that is not one of the
@@ -1903,7 +1905,9 @@ committed.
 `push` is not one of them. The result the model reads ends with
 `not pushed: git_commit never pushes`.
 
-**Cancelling while a commit runs.** When you press `Esc` while `git_commit` is
+**Cancelling while a commit runs.** Any `Esc` on a turn keeps the screen busy until
+the turn has ended, with the label `cancelling`; this paragraph is the case where a
+`git_commit` call makes that wait long. When you press `Esc` while `git_commit` is
 running, the turn cannot end until the commit has settled, because git may already
 have made it and Kirsch checks which. The screen stays busy, showing
 `finishing git commit`, with the notice

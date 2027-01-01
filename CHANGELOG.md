@@ -40,6 +40,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`/new` runs hooks.** With hooks configured, `/new` runs `session_end` (reason `new`) for the old session and then `session_start` for the new one, and waits for the old session's running tool-side hooks. A `block` `session_start` hook that fails makes Kirsch refuse the new session and end the process with exit 1. With no hook configured, `/new` is unchanged. Milestone 8.5, m85-d6.
 - **A session file that holds only hook lines is kept.** With hooks configured, a session that has hook lines and no turns, such as one a `block` hook stopped at start, is kept, and `kirsch resume` still opens the last session that holds turns. Milestone 8.5, m85-d3.
 
+### Fixed
+
+- **A turn keeps the composer disabled from your prompt to its end.** After `Esc` the composer stays disabled, with the label `cancelling`, until the turn reports that it has ended, and it stays disabled between a tool result and the model's next message, where it used to come back and a prompt sent there was refused. A late message from a cancelled turn could clear the busy state of the next turn, leave it unstoppable with `Esc`, or mark its tool cards cancelled; v0.3.0 had this too, and there the late message cancelled the next turn outright. The terminal user interface only; `kirsch run` is unchanged. `Esc` now also works in the pause after a tool result. Milestone 8, m8-d9 review 5d-fp.
+
 ### Security
 
 - **Hooks get your environment, filtered by name only.** A hook receives the environment minus the key variable of every endpoint, the names ending `_TOKEN`, `_KEY`, `_SECRET`, `_APIKEY`, `_PASSWORD` or `_CREDENTIALS`, the names containing `_API_KEY`, and the names starting `AWS_` or `KIRSCH_`, compared without regard to case. A secret in a variable with any other name still reaches every hook, and a hook runs with your privileges and receives the diffs and command lines. See [`SECURITY.md`](SECURITY.md) and [`doc/hooks.md`](doc/hooks.md#security-notes). Milestone 8.5, m85-d2.
