@@ -739,6 +739,15 @@ func slug(text string) string {
 // exist. A link outside a code fence only; http, https and mailto links are not
 // checked.
 func linkProblems(page string, read func(rel string) (string, error)) []string {
+	return linkProblemsTo(page, read, nil)
+}
+
+// linkProblemsTo is linkProblems limited to the links whose file part is one of
+// files (a link that only names an anchor of its own page has the empty file part
+// and is not one of them). With files nil every link is checked. It is how a page
+// that this deliverable only edits, such as doc/usage.md, is held to its links to
+// the new pages and not to its other links, which another test owns.
+func linkProblemsTo(page string, read func(rel string) (string, error), files []string) []string {
 	var problems []string
 	lines := strings.Split(page, "\n")
 	inFence := false
@@ -756,6 +765,9 @@ func linkProblems(page string, read func(rel string) (string, error)) []string {
 				continue
 			}
 			file, anchor, _ := strings.Cut(target, "#")
+			if files != nil && !slices.Contains(files, file) {
+				continue
+			}
 			text := page
 			if file != "" {
 				var err error
@@ -782,9 +794,22 @@ func linkProblems(page string, read func(rel string) (string, error)) []string {
 	return problems
 }
 
-// hygienePages are the pages test 11 reads, relative to the module root. Build C
-// adds doc/sessions.md.
-var hygienePages = []string{pageRel}
+// hygienePages are the pages test 11 reads whole, relative to the module root,
+// with the fewest tables each must hold (so a page whose tables were all broken
+// into text cannot pass with none).
+var hygienePages = map[string]int{pageRel: 5, sessionsRel: 2}
+
+// sessionsRel is the sessions page, a page test 11 reads whole.
+const sessionsRel = "doc/sessions.md"
+
+// linkedPages are the pages that this deliverable edits to point at the new ones.
+// Test 11 checks only their links to linkTargets, so a link they hold to
+// anything else, which no test of this deliverable owns, is not its business.
+var linkedPages = []string{"doc/usage.md", "doc/configuration.md", "doc/README.md"}
+
+// linkTargets are the file names, relative to doc/, whose links test 11 follows
+// from linkedPages.
+var linkTargets = []string{"headless.md", "sessions.md"}
 
 // readRel returns the text of a path under root, with slashes.
 func readRel(t *testing.T, root, rel string) string {
@@ -826,7 +851,7 @@ func TestHeadlessDocHygiene(t *testing.T) {
 	}
 	_, wire := wireSchema(t)
 
-	for _, rel := range hygienePages {
+	for rel, minTables := range hygienePages {
 		page := readRel(t, root, rel)
 		problems, tables := hygieneProblems(rules, page)
 		problems = append(problems, sampleProblems(page, wire)...)
@@ -841,8 +866,24 @@ func TestHeadlessDocHygiene(t *testing.T) {
 		for _, p := range problems {
 			t.Errorf("%s: %s", rel, p)
 		}
-		if tables < 5 {
-			t.Errorf("%s: read %d tables, want at least 5", rel, tables)
+		if tables < minTables {
+			t.Errorf("%s: read %d tables, want at least %d", rel, tables, minTables)
+		}
+	}
+
+	// The pages this deliverable edits: their links to the new pages resolve.
+	for _, rel := range linkedPages {
+		page := readRel(t, root, rel)
+		dir := filepath.Dir(filepath.Join(root, filepath.FromSlash(rel)))
+		problems := linkProblemsTo(page, func(p string) (string, error) {
+			b, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(p))) // #nosec G304 -- a link of a documentation page, joined to the page's own folder
+			return string(b), err
+		}, linkTargets)
+		for _, p := range problems {
+			t.Errorf("%s: %s", rel, p)
+		}
+		if !strings.Contains(page, "](headless.md") && !strings.Contains(page, "](sessions.md") {
+			t.Errorf("%s: holds no link to %s, which this deliverable adds", rel, strings.Join(linkTargets, " or "))
 		}
 	}
 
@@ -977,6 +1018,21 @@ func TestHeadlessDocHygiene(t *testing.T) {
 		}
 		if p := linkProblems("```\n[a](gone.md)\n```\n", read); len(p) > 0 {
 			t.Errorf("a link inside a code fence was read: %q", p)
+		}
+
+		// The links of an edited page: only those to the named files are read.
+		pages["headless.md"] = "# Headless\n\n## The verify note in a run\n"
+		edited := "[a](headless.md#the-verify-note-in-a-run) [b](gone.md) [c](#nope) [d](other.md#nope)\n"
+		if p := linkProblemsTo(edited, read, []string{"headless.md"}); len(p) > 0 {
+			t.Errorf("a good link to the named file, and bad links to others, gave %q", p)
+		}
+		for name, page := range map[string]string{
+			"a link to the named file with a broken anchor": "[a](headless.md#nope)\n",
+			"a link to a named file that does not exist":    "[a](sessions.md)\n",
+		} {
+			if len(linkProblemsTo(page, read, []string{"headless.md", "sessions.md"})) == 0 {
+				t.Errorf("%s was not flagged", name)
+			}
 		}
 	})
 }

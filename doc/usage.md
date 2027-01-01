@@ -162,7 +162,8 @@ in one never finds a session of the other. The session file holds one `worktree`
 line (name, relative path, branch, base commit, and whether this start created it).
 With `kirsch run --json`, `session_started` carries a `worktree` object with the
 same keys and no absolute path; its `base` is the first 12 hex digits of the base
-commit, where the session line holds the full commit id. Without the flag the line
+commit, where the session line holds the full commit id (the object's fields are
+listed in [The event schema](headless.md#the-event-schema)). Without the flag the line
 has no `worktree` key.
 The absolute path goes to standard error only. A removed worktree made again under
 the same name has the same session key, so `kirsch resume --worktree <name>` finds
@@ -665,15 +666,8 @@ a tab, a double quote or a backslash, or an empty element, is shown in double qu
 `["go", "test", "-run", "A B"]` reads `go test -run "A B"`. The note is a
 description and not a line to paste into a shell.
 
-**With `kirsch run --json`.** The note is a `nudge` line, `{"type":"nudge","seq":N,"data":{...}}`
-(like every line of the stream, it carries a `seq`), whose `data` has `reason` (always `"unverified_patches"` today), `patches` (the
-applied patches since the last command that ran, 1 or more) and `command` (the
-configured test command as a list of strings, `[]` when none is set). It comes
-after the reply's last `text` line and its `usage` and `session_usage` lines, and
-before `turn_complete`. It changes no exit code, no `session_ended` field and no
-number of turns, and it starts no turn. Without `--json`, `kirsch run` prints
-nothing for it. The session file keeps a `nudge` line with the turn, the patch
-count and the command.
+In `kirsch run --json` the note is a `nudge` event; see
+[`headless.md`](headless.md#the-verify-note-in-a-run).
 
 ---
 
@@ -1249,7 +1243,7 @@ not complete either, because `/agent` and `/approvals` share it.
 | `/reload` | Read the global custom command folder and the global agent profile folder again, and report what it found. The project's folders are not read again; a project edit needs `kirsch trust` and a restart. See [Custom slash commands](#custom-slash-commands) and [Agent profiles](#agent-profiles) |
 | `/patches` | Show the session's patch approval level and the configured one |
 | `/patches LEVEL` | Set the patch approval level for this session only: `ask`, `edits`, `files` or `all`. See [Patches](#patches) |
-| `/undo` | Restore the files the last applied patch changed. It first checks that they are unchanged since the patch, then asks for a `y`. Refused while a turn is running, or while a tool call or its hook (`patch_applied`, `command_finished`) is still running (the text says `a tool call or its hook is still running`, also when the hook has not started yet). `/undo` fires no hook. A quit during the restore waits for it and says so on stderr; the wait can take a few minutes with hooks configured, a Ctrl+C does not shorten it, and a further Ctrl+C stops Kirsch at once, which may leave the undo half done |
+| `/undo` | Restore the files the last applied patch changed. It first checks that they are unchanged since the patch, then asks for a `y`. Refused while a turn is running, or while a tool call or its hook (`patch_applied`, `command_finished`) is still running (the text says `a tool call or its hook is still running`, also when the hook has not started yet). `/undo` fires no hook. A quit during the restore waits for it and says so on stderr; the wait can take a few minutes with hooks configured, a Ctrl+C does not shorten it, and a further Ctrl+C stops Kirsch at once, which may leave the undo half done. See [`sessions.md`](sessions.md#undoing-a-patch) |
 | `/hooks` | Show the configured hooks in the order they run, each as `name  event  source  taken` or `not taken: <reason>` (a project hook that is not trusted reads `not taken: not trusted`), the read-only line when a failed `block` hook has put the session in the read-only state, and the context that `session_start` hooks added to the system prompt, exactly as the model reads it. The command exists only when at least one hook is configured; with none, `/hooks` is an unknown command, and a custom command may use the name. It runs no hook. See [`hooks.md`](hooks.md#what-you-see) |
 
 An unknown command produces a dim hint under the composer, never an error card,
@@ -1926,22 +1920,9 @@ settles waits up to 20 seconds more for it, so its record is written.
 commit id, the subject and the files; no body, no trailers and no author. A failed or
 rejected commit writes none. `git_commit` fires none of Kirsch's own hook events.
 
-**`kirsch run`.** A headless run has no card, so its approval file decides. A commit
-is approved only when the file given with `--approve <path>` has the top-level line
-`commit = "allow"` (exactly that lower-case value; any other value refuses the
-file), **and** the run was started with `--worktree` and created that worktree
-itself, on its own `kirsch/<name>` branch. A run in the main checkout, on a branch
-you checked out, or in a worktree it reused (one made by hand or by an earlier run)
-is denied with `commit = "allow" applies only to a run that created its own
---worktree, on its own branch`, and the run exits 4. With no approval file, or a file
-without the key, every commit is denied. A file whose only key is `commit` approves
-nothing and is refused, as before. When the file has the key, the start notice reads
-`approval file loaded: ... patches <level>, commit allow, sha256 <12 hex>`. It says
-`commit allow` whenever the file has the key, also in a run without `--worktree`,
-where every commit is still denied: the notice describes the file, not the run. The
-`--json` stream carries a commit with the lines it already has
-(`approval_requested` with `kind` `"commit"`, then `approval_granted` or
-`approval_denied`, and the tool lines); there is no new event type.
+**`kirsch run`.** A headless run has no card. It approves a commit only through its
+approval file, and only for a run that created its own worktree; see
+[`headless.md`](headless.md#commit-in-full).
 
 ### Command splitting
 

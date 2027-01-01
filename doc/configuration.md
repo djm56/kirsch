@@ -918,6 +918,9 @@ works as the `[compaction]` rule above does.
 |---|---|---|---|---|
 | `verify.test_command` | none | A list of 1 to 32 strings, each 1 to 256 bytes with no control, format or line-separator character, such as `["go", "test", "./..."]`. An empty list means none. | Global only; a project file's value is ignored with a warning | The test command Kirsch will name when it reminds you to verify patches that were applied with no command run since. Kirsch only shows it and never runs it. A value that is not a list of valid strings is ignored with a start-up notice that names `verify.test_command`, no test command is set, and Kirsch still starts. |
 
+In `kirsch run --json` this command is the `command` of the `nudge` event; see
+[`headless.md`](headless.md#the-verify-note-in-a-run).
+
 An older Kirsch that reads a global file holding `[verify]` does not know the
 table. It starts, and warns about two unknown keys: `verify` and
 `verify.test_command`.
@@ -1187,7 +1190,8 @@ credential. A config file written for a newer Kirsch still starts an older one.
 
 `--worktree <name>` has no key in either config file; it is a flag of `kirsch`,
 `kirsch resume` and `kirsch run`. [Working in a worktree](usage.md#working-in-a-worktree)
-says what it does. The settings around it that you control are these.
+says what it does, and [Worktree runs](headless.md#worktree-runs) says what it
+means for `kirsch run`. The settings around it that you control are these.
 
 **The ignore line.** Creating a worktree is refused until git ignores
 `.kirsch/worktrees`. Add this line to the repository's `.gitignore`, or to its
