@@ -304,7 +304,7 @@ one subsection each, in that order.
 
 The box, as written:
 
-> `kirsch run --json --approve .kirsch/policy.toml --worktree t1 "add a test for X"` from a Bishop task; the harness parses the stream; exit 0.
+> `kirsch run --json --approve .kirsch/policy.toml --worktree t1 "add a test for X"` from a harness task; the harness parses the stream; exit 0.
 
 The approval path is the one refused above, so the step uses `$T/approve/policy.toml`. The step
 runs from a harness task, or with the driver example of `doc/headless.md` ("A driver"), which is
