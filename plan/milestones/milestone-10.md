@@ -34,9 +34,11 @@ Kirsch works while you are away and shows what it did: proposed patches queue in
 | m10-d4 | Session fork | O42 | `internal/session/fork.go` + tests; `/fork`, `/branches`; resume picks a branch; `fork` header | 2 | A child file names parent id and event index; pre-fork events read from the parent, never copied; compaction of a child never touches the parent |
 | m10-d5 | Skills folder | — | `internal/agent/prompt/skills.go` + tests; `.kirsch/skills/*/SKILL.md`, `~/.config/kirsch/skills/`; `system_dynamic.md` | 3 | Names and descriptions in a prompt section after the second (dynamic) block's cache breakpoint; bodies read with `read_file` on demand; frontmatter errors are warnings; a skill cannot change policy |
 | m10-d6 | `kirsch replay` | — | `internal/session/replay.go` + tests; fake provider plays recorded streams | 3 | Replays a session's provider events against real tools in a temp copy at the base commit with the session's policy; reports divergence in tool results or patches |
-| m10-d7 | Nightly task set | m10-d6, m8-d2 | `scripts/nightly.sh`, `testdata/tasks/*.toml` (8–10 tasks on a Go repo and a WordPress plugin) | 4 | Runs each task with `kirsch run --shadow --json`, exports sessions, writes a summary table (pass, patches, cost, duration) Bishop can read; operator-triggered first, then cron on the Mac Mini |
+| m10-d7 | Nightly task set | m10-d6, m8-d2 | `scripts/nightly.sh`, `testdata/tasks/*.toml` (8–10 tasks on a Go repo and a WordPress plugin) | 4 | Runs each task with `kirsch run --shadow --json`, exports sessions, writes a summary table (pass, patches, cost, duration) a harness can read; operator-triggered first, then cron on the Mac Mini |
 | m10-d8 | Docs | all | `doc/review.md`, `doc/sessions.md`, `doc/skills.md`, `doc/usage.md`, `CHANGELOG.md` | 4 | The overnight recipe run once end-to-end by the operator |
 | m10-d9 | Acceptance and tag | all | repository | gate | Overnight walkthrough passes; replay suite green in CI; tag `v0.6.0` |
+
+Note 2027-01-01 (m8-d12 prep): the harness name was replaced with neutral wording (m8-d11 design Q6: no product is named in the repository's docs, code or tests).
 
 ## Acceptance (operator)
 

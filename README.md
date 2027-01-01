@@ -63,7 +63,7 @@ go run ./cmd/kirsch
 |---|---|
 | Name | Kirsch |
 | Language | Go |
-| UI | Bubble Tea full-screen TUI (primary); non-interactive `kirsch run` later |
+| UI | Bubble Tea full-screen TUI (primary); non-interactive `kirsch run` ([`doc/headless.md`](doc/headless.md)) |
 | License | MIT |
 | Providers | One wire format for v0.1 (Anthropic Messages), with the built-in endpoints `opencode` (OpenCode Go, the default) and `anthropic` |
 | Storage | JSONL session events, local disk only |
