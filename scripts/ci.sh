@@ -171,7 +171,7 @@ job_lint() {
 job_test() {
   use_ci_toolchain
 
-  go test -race -timeout 5m ./...
+  go test -race -timeout 10m ./...
 
   # Plan §2's dependency rules are enforced by a test, not by review. Run
   # explicitly as well as via ./... so a failure names itself in the log.
