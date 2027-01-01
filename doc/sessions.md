@@ -20,7 +20,7 @@ This page is the reference for two things: the checkpoint Kirsch saves before ea
 
 A checkpoint is the state of every file a patch is about to change, saved just before the patch is applied and sealed just after. Each applied `apply_patch` call takes one, in the interface and in a `kirsch run` alike. A patch that is denied, cancelled, fails to parse, resolve or stage, or is only proposed by a `--shadow` run never reaches the point where a checkpoint is taken, so it has none.
 
-**What is saved.** For each file the patch touches, Kirsch records whether it existed, its permission bits and where its old content can be read back from. A rename touches two files, the old path and the new path. A created file has no old content, and a deleted one has no new state. The session file holds paths, permission bits, SHA-256 digests and git object ids, never file content. After the patch is applied, a second record holds the state the patch left. That second record is the only thing `/undo` compares the tree with.
+**What is saved.** For each file the patch touches, Kirsch records whether it existed, its permission bits and where its old content can be read back from. A rename touches two files, the old path and the new path. A created file has no old content, and a deleted one has no new state. The session file holds paths, permission bits, SHA-256 digests and git object ids, never file content. After the patch is applied, a second record holds the state the patch left. That second record is what `/undo` compares the tree with before it restores anything. The one other comparison is against the old state of a checkpoint that was never sealed, to decide whether to skip it ([Which checkpoint](#which-checkpoint)).
 
 **Where the old content comes from.** In a git workspace Kirsch asks git to save the working-tree content of the tracked files as objects (`git stash create`, run against a private copy of the index), and reads a file's old content back by its object id when git holds it exactly. A file git does not hold exactly, such as an untracked or an ignored file, is copied into a folder named `<session id>.checkpoints`, beside the session file and outside the workspace. Outside git every touched file is copied. The git calls write loose objects into the repository. They take no index lock, and they change neither the index, nor `HEAD`, nor a branch, nor the stash list. Git can still run what your own configuration names: a clean filter runs while git hashes a file and can write wherever it is set up to, and Kirsch cannot rule that out.
 
@@ -59,7 +59,7 @@ Before it shows anything, `/undo` checks every file of the checkpoint, and it ch
 - A file that existed before and is gone now is written again at its path. This covers a deletion and the old path of a rename.
 - A file that did not exist before and exists now is removed. This covers a creation and the new path of a rename.
 
-The files are staged beside their targets and swapped in, and each replaced file is checked once more against what the patch left. If a step fails, the swaps already made are undone. When that finishes, the refusal says `every file is as it was`. When it cannot finish, the reply is `undo failed part way; these files may be inconsistent:` with the list. A file that appears at a path the patch deleted since the check is never overwritten.
+The files are staged beside their targets and swapped in, and each replaced file is checked once more against what the patch left. If a step fails, the swaps already made are undone. When that finishes, the refusal says `every file is as it was`. When it cannot finish, the reply is `undo failed part way; these files may be inconsistent:` with the list. A file that appears at a path the patch deleted since the check is not overwritten where the file system supports hard links, because a hard link makes the path only if nothing is there. Where it does not, an existence check and a rename stand in, and a file that appears between the two can be overwritten.
 
 ### The confirm, and what you see
 
@@ -74,6 +74,9 @@ Each `/undo` undoes one checkpoint, so a second one undoes the patch before the 
 A refusal reads `cannot undo: <reason>. Nothing was changed.` The reasons are these.
 
 - `undo is not available in a headless run`.
+- `the session file could not be flushed: <error>`.
+- `git is not available to compare the files of the last patch`, said for a checkpoint that was never sealed.
+- `cannot stage <path>: <error>`, when a file's old content cannot be written beside its target before any swap.
 - `a turn or another operation is running`.
 - `another Kirsch is running in this workspace`, or `this Kirsch does not hold the workspace lock`. A second Kirsch could be patching the same tree.
 - `a patch is being applied`.
@@ -84,6 +87,7 @@ A refusal reads `cannot undo: <reason>. Nothing was changed.` The reasons are th
 - An earlier version that is gone: `git no longer holds the earlier version of <path>`, or `the saved copy of <path> is missing or damaged`.
 - The checkpoint records in the session file are inconsistent, or the last patch has no completion record.
 - The last patch renamed a file only by case, which `/undo` does not handle.
+- A step of the swap failed: `<path> changed while it was being restored`, or `cannot back up`, `cannot recreate` or `cannot restore` with the path. The swaps already made are undone and the reason ends `every file is as it was`. When they cannot all be undone, the reply is the `undo failed part way` one above instead.
 - The session or the last patch changed between the list and your `y`: run `/undo` again.
 
 One unreadable source refuses the whole undo; a checkpoint is never restored in part.
