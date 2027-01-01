@@ -379,9 +379,17 @@ func TestExportSizeLimits(t *testing.T) {
 	// through a seam (design 2.3, test 32): 72 proposals of about 250 KiB each. At
 	// the default caps the diff budget holds the shown diffs to 6 MiB; with the
 	// budget removed every diff is shown in full, about 17.6 MiB of them.
-	seamLog := func() string {
+	//
+	// Every export redacts each whole diff before the budget cuts it (design 3.3),
+	// so each export of this log costs the same whatever the budget is, and under
+	// -race that is tens of seconds for 72 diffs. The refusal at the real 16 MiB limit
+	// therefore runs once at full size; the default-caps run and the control run
+	// use the same log scaled down, with the budget and the document limit
+	// lowered through the same seams, so the three checks keep their shape at a
+	// fraction of the cost (CI's `go test -race -timeout 5m` was at its limit).
+	seamLog := func(proposals int) string {
 		lines := []string{exRec(t, "turn.started", "turn", 1), exRec(t, "user.message", "content", "go")}
-		for i := 1; i <= 72; i++ {
+		for i := 1; i <= proposals; i++ {
 			var b strings.Builder
 			b.WriteString("diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -1 +1,999 @@\n one\n")
 			for j := 0; b.Len() < 250<<10; j++ {
@@ -393,43 +401,58 @@ func TestExportSizeLimits(t *testing.T) {
 		}
 		lines = append(lines, exRec(t, "turn.completed", "status", "success"))
 		return strings.Join(lines, "")
-	}()
-	sp := exWrite(t, t.TempDir(), exID(1), seamLog)
-	// exportWith exports the second log with the diff budget and the document limit
+	}
+	// exportWith exports the log at path with the diff budget and the document limit
 	// set through their seams, and puts both back before it returns.
-	exportWith := func(budget, limit int) (string, error) {
+	exportWith := func(path string, budget, limit int) (string, error) {
 		oldBudget, oldLimit := diffBudgetLimit, maxDocumentBytes
 		diffBudgetLimit, maxDocumentBytes = budget, limit
 		defer func() { diffBudgetLimit, maxDocumentBytes = oldBudget, oldLimit }()
-		return Export(sp, ExportOptions{})
+		return Export(path, ExportOptions{})
 	}
 	const noBudget = 1 << 40
-	// Control: at the default caps the log exports under the limit, with the budget
-	// marker on the later diffs.
-	sdoc, err := exportWith(diffBudgetBytes, 16<<20)
-	if err != nil {
-		t.Fatalf("the second log was refused at the default caps: %v", err)
-	}
-	if len(sdoc) >= 16<<20 {
-		t.Errorf("the second log's document is %d bytes at the default caps, want under 16 MiB", len(sdoc))
-	}
-	exMustContain(t, sdoc, "[diff not shown: the 6 MiB diff budget of this export is spent;")
-	// With the budget removed, the document would pass 16 MiB: refused, no text.
-	if doc, err := exportWith(noBudget, 16<<20); !errors.Is(err, ErrDocumentTooLarge) || doc != "" {
+
+	// Full size, once: with the budget removed, 72 diffs of about 250 KiB pass the
+	// real 16 MiB limit, so the export is refused with no text.
+	fp := exWrite(t, t.TempDir(), exID(1), seamLog(72))
+	if doc, err := exportWith(fp, noBudget, 16<<20); !errors.Is(err, ErrDocumentTooLarge) || doc != "" {
 		t.Errorf("with the diff budget removed, the second log gave %d bytes and error %v, want ErrDocumentTooLarge and no text", len(doc), err)
 	}
-	// Control: with the budget removed and the limit raised, the same log exports, and
-	// its document is over 16 MiB with no budget marker, so it was the document limit
-	// that refused it above.
-	odoc, err := exportWith(noBudget, 64<<20)
+
+	// The same three checks on a log of 12 diffs (about 3 MiB), with the budget
+	// lowered to 1 MiB and the document limit to 2 MiB, so the control and the
+	// default-caps run need not redact 18 MiB twice more.
+	const (
+		scaledBudget = 1 << 20
+		scaledLimit  = 2 << 20
+	)
+	sp := exWrite(t, t.TempDir(), exID(1), seamLog(12))
+	// At the (scaled) default caps the log exports under the limit, with the budget
+	// marker on the later diffs.
+	sdoc, err := exportWith(sp, scaledBudget, scaledLimit)
 	if err != nil {
-		t.Fatalf("with the budget removed and the limit raised, the second log was refused: %v", err)
+		t.Fatalf("the scaled second log was refused at the default caps: %v", err)
 	}
-	if len(odoc) <= 16<<20 {
-		t.Errorf("with the budget removed, the second log's document is %d bytes, want over 16 MiB", len(odoc))
+	if len(sdoc) >= scaledLimit {
+		t.Errorf("the scaled second log's document is %d bytes at the default caps, want under %d", len(sdoc), scaledLimit)
+	}
+	exMustContain(t, sdoc, "diff budget of this export is spent;")
+	// With the budget removed, the document would pass the limit: refused, no text.
+	if doc, err := exportWith(sp, noBudget, scaledLimit); !errors.Is(err, ErrDocumentTooLarge) || doc != "" {
+		t.Errorf("with the diff budget removed, the scaled second log gave %d bytes and error %v, want ErrDocumentTooLarge and no text", len(doc), err)
+	}
+	// Control: with the budget removed and the limit raised, the same log exports, and
+	// its document is over the scaled limit with no budget marker, so it was the
+	// document limit that refused it above.
+	odoc, err := exportWith(sp, noBudget, 64<<20)
+	if err != nil {
+		t.Fatalf("with the budget removed and the limit raised, the scaled second log was refused: %v", err)
+	}
+	if len(odoc) <= scaledLimit {
+		t.Errorf("with the budget removed, the scaled second log's document is %d bytes, want over %d", len(odoc), scaledLimit)
 	}
 	exMustNotContain(t, odoc, "diff budget of this export is spent")
-	t.Logf("second log: %d bytes at the default caps, %d with the diff budget removed", len(sdoc), len(odoc))
+	t.Logf("scaled second log: %d bytes at the default caps, %d with the diff budget removed", len(sdoc), len(odoc))
 }
 
 // TestExportDeterministic (test 39): the document is a function of the file and the
