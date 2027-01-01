@@ -247,6 +247,27 @@ func fieldNote(docs eventDocs, typeName, field string) (string, error) {
 	return escapeMarkdown(note), nil
 }
 
+// checkCells refuses a row that would not survive as a table row. No cell may
+// hold "|", which ends a cell; the Field and Go field cells are written inside a
+// code span with no escaping, so neither may hold "<" (a tag name can hold
+// either, since encoding/json accepts them). The error names the type and the
+// field. The Notes cell holds escaped text, so its "<" is already safe.
+func checkCells(typeName, field string, r row) error {
+	for _, c := range []struct{ label, text string }{
+		{"Field", r.name}, {"Go field", r.goName}, {"Type", r.kind}, {"Present", r.present}, {"Notes", r.note},
+	} {
+		if strings.Contains(c.text, "|") {
+			return fmt.Errorf("%s.%s: the %s cell would hold a \"|\", which a table cell cannot", typeName, field, c.label)
+		}
+	}
+	for _, c := range []struct{ label, text string }{{"Field", r.name}, {"Go field", r.goName}} {
+		if strings.Contains(c.text, "<") {
+			return fmt.Errorf("%s.%s: the %s cell would hold a \"<\", which the page writes raw", typeName, field, c.label)
+		}
+	}
+	return nil
+}
+
 // collectRows lists the fields of struct type rt in struct order, with a row
 // for each member of a nested object after the object's own row. omit holds Go
 // field names the line never carries; it applies to rt only, and every name in
@@ -279,13 +300,17 @@ func collectRows(rt reflect.Type, docs eventDocs, omit map[string]bool, jsonPref
 		if sometimes {
 			present = "sometimes"
 		}
-		rows = append(rows, row{
+		r := row{
 			name:    jsonPrefix + name,
 			goName:  goPrefix + f.Name,
 			kind:    kind,
 			present: present,
 			note:    note,
-		})
+		}
+		if err := checkCells(rt.Name(), f.Name, r); err != nil {
+			return nil, err
+		}
+		rows = append(rows, r)
 		if nested != nil {
 			sub, err := collectRows(nested, docs, nil, jsonPrefix+name+".", goPrefix+f.Name+".")
 			if err != nil {
@@ -458,13 +483,58 @@ func spliceRegion(page, region string) (string, error) {
 	return page[:start] + region + page[end:], nil
 }
 
+// writeAtomic writes data to path with mode perm so that a reader sees either
+// the old file or the new one, never a truncated or half-written file. It writes
+// a temporary file in the same folder (a rename cannot cross file systems), sets
+// its mode, syncs it, and renames it over path. The temporary file is removed on
+// every error path. It returns an error, and leaves path as it was, when any
+// step fails.
+func writeAtomic(path string, data []byte, perm os.FileMode) (err error) {
+	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*.tmp")
+	if err != nil {
+		return fmt.Errorf("create a temporary file beside %s: %w", path, err)
+	}
+	tmpName := tmp.Name()
+	defer func() {
+		if err != nil {
+			// Close may be the second close; the error is of no use here.
+			_ = tmp.Close()
+			_ = os.Remove(tmpName) // #nosec G703 -- the temporary file this call created, beside the page
+		}
+	}()
+	// CreateTemp makes the file 0600; the page keeps the mode it had.
+	if err = tmp.Chmod(perm); err != nil {
+		return fmt.Errorf("set the mode of %s: %w", tmpName, err)
+	}
+	if _, err = tmp.Write(data); err != nil {
+		return fmt.Errorf("write %s: %w", tmpName, err)
+	}
+	if err = tmp.Sync(); err != nil {
+		return fmt.Errorf("sync %s: %w", tmpName, err)
+	}
+	if err = tmp.Close(); err != nil {
+		return fmt.Errorf("close %s: %w", tmpName, err)
+	}
+	// #nosec G703 -- path is the documentation page, built from the module root and a
+	// constant by run; tmpName is the file created above.
+	if err = os.Rename(tmpName, path); err != nil {
+		return fmt.Errorf("rename %s over %s: %w", tmpName, path, err)
+	}
+	return nil
+}
+
 // writeRegion replaces the region of the page file at path with region and
-// writes the page back with the mode it had. It changes nothing when the page
-// has no usable markers. It writes only that file.
+// writes the page back, atomically, with the mode it had. It changes nothing
+// when the page has no usable markers or is not a regular file (a symlink is
+// refused, so the rename never replaces one). It writes only that file, and
+// leaves no temporary file behind.
 func writeRegion(path, region string) error {
-	info, err := os.Stat(path)
+	info, err := os.Lstat(path)
 	if err != nil {
 		return fmt.Errorf("stat %s: %w", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", path)
 	}
 	page, err := os.ReadFile(path) // #nosec G304 -- the documentation page, named by the module root and a constant
 	if err != nil {
@@ -474,9 +544,7 @@ func writeRegion(path, region string) error {
 	if err != nil {
 		return fmt.Errorf("%s: %w", path, err)
 	}
-	// #nosec G703 -- path is the documentation page, built from the module root and a
-	// constant by run; the mode is the page's own, kept as found.
-	if err := os.WriteFile(path, []byte(out), info.Mode().Perm()); err != nil {
+	if err := writeAtomic(path, []byte(out), info.Mode().Perm()); err != nil {
 		return fmt.Errorf("write %s: %w", path, err)
 	}
 	return nil

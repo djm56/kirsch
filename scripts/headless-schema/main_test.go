@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -217,6 +218,89 @@ func TestRegionMarkers(t *testing.T) {
 		}
 		if b, _ := os.ReadFile(bad); string(b) != "no markers\n" { // #nosec G304 -- a file in the test's own temp dir
 			t.Fatalf("a refused page was changed: %q", b)
+		}
+	})
+
+	// entries lists the names in dir, to show that no temporary file is left.
+	entries := func(t *testing.T, dir string) []string {
+		t.Helper()
+		des, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var names []string
+		for _, de := range des {
+			names = append(names, de.Name())
+		}
+		return names
+	}
+
+	t.Run("writeRegion keeps a mode that is not the temporary file's", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "page.md")
+		if err := os.WriteFile(path, []byte(good), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// os.WriteFile applies the umask to a new file; set the mode under test.
+		if err := os.Chmod(path, 0o644); err != nil { // #nosec G302 -- a test page in the test's own temp dir
+			t.Fatal(err)
+		}
+		if err := writeRegion(path, "new\n"); err != nil {
+			t.Fatal(err)
+		}
+		// os.CreateTemp makes a 0600 file; the page must come out 0644 after the rename.
+		if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o644 {
+			t.Fatalf("mode = %v, %v; want 0644", info.Mode().Perm(), err)
+		}
+		if got := entries(t, dir); len(got) != 1 || got[0] != "page.md" {
+			t.Fatalf("folder holds %q; want only page.md", got)
+		}
+	})
+
+	t.Run("writeRegion leaves the page unchanged when the write fails", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("a read-only folder does not stop this user from creating a file")
+		}
+		dir := t.TempDir()
+		path := filepath.Join(dir, "page.md")
+		if err := os.WriteFile(path, []byte(good), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// With the folder read-only the temporary file cannot be created, so the
+		// write fails before the rename.
+		if err := os.Chmod(dir, 0o500); err != nil { // #nosec G302 -- the test's own temp dir
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o700) }) // #nosec G302 -- lets TempDir remove it
+		if err := writeRegion(path, "new\n"); err == nil {
+			t.Fatal("writeRegion reported success in a read-only folder")
+		}
+		if b, _ := os.ReadFile(path); string(b) != good { // #nosec G304 -- a file in the test's own temp dir
+			t.Fatalf("the page changed after a failed write: %q", b)
+		}
+		if got := entries(t, dir); len(got) != 1 || got[0] != "page.md" {
+			t.Fatalf("folder holds %q; want only page.md", got)
+		}
+	})
+
+	t.Run("writeRegion refuses a symlinked page", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "real.md")
+		if err := os.WriteFile(target, []byte(good), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(dir, "link.md")
+		if err := os.Symlink(target, link); err != nil {
+			t.Skipf("no symlinks here: %v", err)
+		}
+		if err := writeRegion(link, "new\n"); err == nil {
+			t.Fatal("writeRegion accepted a symlink")
+		}
+		if fi, err := os.Lstat(link); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("the symlink was replaced: %v, %v", fi, err)
+		}
+		if b, _ := os.ReadFile(target); string(b) != good { // #nosec G304 -- a file in the test's own temp dir
+			t.Fatalf("the target changed: %q", b)
 		}
 	})
 }
@@ -793,6 +877,18 @@ type (
 		A int `json:"-"`
 	}
 	noTagEvent struct{ A int }
+	// pipeTagEvent and ltTagEvent carry a tag name that encoding/json accepts and
+	// that a table row cannot hold.
+	pipeTagEvent struct {
+		A int `json:"a|b"`
+	}
+	ltTagEvent struct {
+		A int `json:"a<b"`
+	}
+	// pipeNestedEvent reaches the bad tag through a nested object.
+	pipeNestedEvent struct {
+		N pipeTagEvent `json:"n"`
+	}
 )
 
 // docsFor returns doc comments for the named test types: one line each, and no
@@ -823,6 +919,15 @@ func TestRenderRefusals(t *testing.T) {
 		d := docsFor("plainEvent")
 		d["plainEvent"].Fields["A"] = "a | b\n"
 		mustRefuse(t, entry(plainEvent{A: 1}), d, `holds a "|"`)
+	})
+	t.Run("pipe in a tag name", func(t *testing.T) {
+		mustRefuse(t, entry(pipeTagEvent{A: 1}), docsFor("pipeTagEvent"), "pipeTagEvent.A")
+		mustRefuse(t, entry(pipeTagEvent{A: 1}), docsFor("pipeTagEvent"), `the Field cell would hold a "|"`)
+		mustRefuse(t, entry(pipeNestedEvent{}), docsFor("pipeNestedEvent", "pipeTagEvent"), "pipeTagEvent.A")
+	})
+	t.Run("less-than in a tag name", func(t *testing.T) {
+		mustRefuse(t, entry(ltTagEvent{A: 1}), docsFor("ltTagEvent"), "ltTagEvent.A")
+		mustRefuse(t, entry(ltTagEvent{A: 1}), docsFor("ltTagEvent"), `the Field cell would hold a "<"`)
 	})
 	t.Run("tag with no name", func(t *testing.T) {
 		mustRefuse(t, entry(noNameEvent{A: 1}), docsFor("noNameEvent"), "no json name")
