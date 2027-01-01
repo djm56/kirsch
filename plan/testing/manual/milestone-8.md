@@ -46,10 +46,11 @@ Covers: m8-d12, m85-d11.
   which writes `bin/kirsch`).
 - Git 2.36 or later (`--worktree` needs it) and Go (the practice repository is a Go module, and
   the model may run `go test`).
-- `jq` for the driver example of m8-d12 step 1 (`command -v jq` prints a path). Without it, use
-  the second form of that step.
+- `jq`, for the driver example of m8-d12 step 1 and for the parse check of its second form
+  (`command -v jq` prints a path). Without it, m8-d12 step 1 cannot be ticked: its clause "the
+  harness parses the stream" needs a program that parses every line.
 - A model endpoint. These steps use the built-in default endpoint `opencode` (no `[models]`
-  table), which needs an OpenCode key. If you use another endpoint, add its `[provider.*]` and
+  table), which needs the key for that endpoint (the variable `OPENCODE_API_KEY`). If you use another endpoint, add its `[provider.*]` and
   `[models]` tables to every config block below (`m8_cfg` writes what you give it after the
   `[session]` table).
 - A second Terminal window for the steps that create or remove a flag file while Kirsch runs.
@@ -75,6 +76,10 @@ npm run build
 git --version
 go version
 export KIRSCH_BIN="$PWD/bin/kirsch"
+export PATH="$PWD/bin:$PATH"
+command -v kirsch
+"$KIRSCH_BIN" --version
+kirsch --version
 export T="$(mktemp -d "$HOME/kirsch-m8-test.XXXXXX")"
 echo "$T"
 mkdir "$T/config" "$T/config/kirsch" "$T/data" "$T/state" "$T/hooks" "$T/out" "$T/approve"
@@ -90,7 +95,15 @@ export M8_BASE="$(git -C "$T/repo" rev-parse HEAD)"
 git -C "$T/repo" status --short
 ```
 
-Expected: `git --version` prints 2.36 or later (write it here: ______). `echo "$T"` prints a
+Expected, for the build under test: `command -v kirsch` prints the same path as `$KIRSCH_BIN`
+(`<kirsch folder>/bin/kirsch`); if it prints any other path, a `kirsch` installed elsewhere would win
+over the build, so stop and fix `PATH` before going on. Both `--version` commands print the same line,
+`kirsch <version>` (`cmd/kirsch/main.go:270`). An unstamped build prints `kirsch 0.3.1-dev`
+(`devVersion`, `cmd/kirsch/main.go:49`; `resolveVersion`, `:68-77`, keeps it for a plain `go build` in a
+checkout). A line that reads `kirsch 0.3.0` (or any release number) is a different binary: stop. Every
+command below runs the build as `"$KIRSCH_BIN"`, and the one place a bare `kirsch` is run (the
+driver script of m8-d12 step 1, which `doc/headless.md` writes with a bare `kirsch`) finds the same
+file on `PATH`. `git --version` prints 2.36 or later (write it here: ______). `echo "$T"` prints a
 folder under your home folder. The last command prints nothing. The practice repository is
 `$T/repo`, on the branch `practice`, with one commit and the identity above set for it only.
 `.gitignore` holds `/.kirsch/worktrees/` because `--worktree` refuses to create a worktree until
@@ -112,6 +125,7 @@ written:
 ```bash
 export XDG_CONFIG_HOME="$T/config" XDG_STATE_HOME="$T/state"
 m8_cfg() {
+  rm -f "$T"/out/*.jsonl
   {
     printf '[session]\nstorage_dir = "%s/data"\n\n' "$T"
     cat
@@ -125,7 +139,10 @@ cat "$XDG_CONFIG_HOME/kirsch/config.toml"
 ```
 
 `m8_cfg` writes the whole config file again each time: the `[session]` table, then whatever you
-pipe in. `m8_cfg </dev/null` writes the base config with no hooks. `m8_sess N` prints the Nth
+pipe in. It also deletes every `*.jsonl` file in `$T/out`, because the hook scripts append to their
+files and the steps count lines: the Set up of every step starts with `m8_cfg`, so a step run
+again (after a "run the step again" in the text) starts from empty output files. Read a step's
+output files before its Clean up (which also runs `m8_cfg`) and before the next step's Set up. `m8_cfg </dev/null` writes the base config with no hooks. `m8_sess N` prints the Nth
 newest session file. `m8_reset` puts the practice repository's tracked files back and prints what
 is left (an untracked file shows as `??`; delete such a file by hand). `m8_gone FILE` checks that
 every process id written in FILE is gone. Every config block below is an unquoted here-document,
@@ -302,24 +319,28 @@ command -v jq
 ```
 
 Do, form A (the driver example). Copy the bash script in the section "A driver" of `doc/headless.md`
-byte for byte into `$T/driver.sh`, then:
+byte for byte into `$T/driver.sh` (it calls a bare `kirsch`, which Setup put first on `PATH` and
+checked), then:
 
 ```bash
 cd "$T/repo" && bash "$T/driver.sh" "add a test for Divide with a negative divisor in calc/divide_test.go, then run go test ./... and report the result" "$T/approve/policy.toml" t1; echo "exit $?"
 ```
 
-Do, form B (no `jq`; the stream goes to a file):
+Do, form B (instead of form A, not after it: the second run would find the worktree already there;
+the stream goes to a file and `jq` parses every line):
 
 ```bash
 cd "$T/repo" && "$KIRSCH_BIN" run --json --approve "$T/approve/policy.toml" --worktree t1 -- "add a test for Divide with a negative divisor in calc/divide_test.go, then run go test ./... and report the result" > "$T/out/run-d12-1.jsonl"; echo "exit $?"
+jq -c . "$T/out/run-d12-1.jsonl" > /dev/null; echo "parse exit $?"
+jq -s -e 'map(.seq) == [range(1; length + 1)] and (last | .type == "session_ended")' "$T/out/run-d12-1.jsonl"; echo "order exit $?"
 ```
 
 Expected:
 
 - Form A prints, among other lines, `session <32 hex digits>`, at least one `asked: patch ...` line (the request the file approves), an `ended: done after <N> turns` line, the model's final report, and `done`. It prints neither `lost lines` nor `no session_ended` (`doc/headless.md:559-589`, the script's own `echo`s). The last line of the Terminal is `exit 0`.
-- Form B: the last line is `exit 0`. In `$T/out/run-d12-1.jsonl` every line is one JSON object with `type`, `seq` and `data` (`doc/headless.md:66`); `grep -c '' "$T/out/run-d12-1.jsonl"` equals the largest `seq`; the first line's type is `session_started` with a `"worktree":{"name":"t1"` part and `"created":true`; the last line's type is `session_ended` with `"status":"done"`; a line with `"type":"approval_granted"` carries `"source":"policy-file"`.
+- Form B: the run line is `exit 0`; `parse exit 0` (every line parses as JSON, the harness-side check); then `true` from `jq -s -e` and `order exit 0` (`seq` runs 1, 2, 3, ... with no gap, and the last line is `session_ended`, the checks the driver example makes, `doc/headless.md:576-578`). Also, in `$T/out/run-d12-1.jsonl`: every line has `type`, `seq` and `data` (`doc/headless.md:66`); the first line's type is `session_started` with a `"worktree":{"name":"t1"` part and `"created":true`; the last line has `"status":"done"`; a line with `"type":"approval_granted"` carries `"source":"policy-file"`. Form B does not exercise the driver script; it ticks the same clauses with the same parser.
 - The approval file's path was accepted: no line starts `kirsch run: ` and none says `lies inside`.
-- If the model made no patch (no `approval_granted` line), the box is not shown; run the step again with the task worded more directly and write that in the Notes.
+- If the model made no patch (no `approval_granted` line), the box is not shown. Remove what the run left (`git -C "$T/repo" worktree remove --force .kirsch/worktrees/t1` and `git -C "$T/repo" branch -D kirsch/t1`), word the task more directly, and run the step again; write that in the Notes. A retry of form B rewrites its output file.
 
 - [ ] m8-d12 step 1: the run printed `exit 0`, the stream parsed (every line has `type`, `seq`, `data`; first `session_started` with a `worktree` of `t1`, last `session_ended` with `done`), and a patch was granted by `policy-file`.
 
@@ -379,12 +400,12 @@ Copy the id in the first column of the newest row. Then:
 
 ```bash
 cd "$T/repo" && "$KIRSCH_BIN" session export --md <id> > "$T/out/export.md"; echo "exit $?"
-grep -n -e '^## Patches' -e '^### Proposed' -e 'proposal 1' -e 'Diff of proposal 1' "$T/out/export.md"
+grep -n -e '^## Patches' -e '^### Proposed' -e 'proposal 1' "$T/out/export.md"
 ```
 
-Expected: `session list` prints the session (id, start time, turns, status, last model, first line of the prompt). The export exits 0 and `$T/out/export.md` holds, in this order, the headings `## Patches` and `### Proposed (not applied)` (`internal/session/export_render.go:971` and `:979`); under the second one a bullet that starts `Patch 1, proposal 1:` (`:1018-1021`) and names `calc/divide_test.go`; and a block labelled `Diff of proposal 1` (`:1162`) that holds the diff. If it prints `exit 1` with a line starting `kirsch: ` that names the 2-minute rule or the lock, wait and run again.
+Expected: `session list` prints the session (id, start time, turns, status, last model, first line of the prompt). The export exits 0 and `$T/out/export.md` holds, in this order, the headings `## Patches` and `### Proposed (not applied)` (`internal/session/export_render.go:971` and `:979`); under the second one a bullet that starts `Patch 1 (turn 1), proposal 1:` (`:1018-1021` and `turnPrefix`, `:422-427`; the golden `testdata/session-export/20261231T101500-00000000000000000000000002.md:54` has the same shape, and the plan box's shorter wording "shows the proposed diff" names no text) and names `calc/divide_test.go`; and a `Diff of proposal 1:` item (`:1162`, golden line 55) followed by the diff in a fenced block. The numbers after `Patch` and `turn` are the patch's and the turn's own, so a model that made another patch call first shows `Patch 2`; the `proposal 1` is the first proposal of the run. If it prints `exit 1` with a line starting `kirsch: ` that names the 2-minute rule or the lock, wait and run again.
 
-- [ ] m8-d12 step 4: `kirsch session export --md` exited 0 and `## Patches` / `### Proposed (not applied)` hold `Patch 1, proposal 1` with a `Diff of proposal 1` block showing the diff.
+- [ ] m8-d12 step 4: `kirsch session export --md` exited 0 and `## Patches` / `### Proposed (not applied)` hold a `Patch <n> (turn <t>), proposal 1:` bullet for `calc/divide_test.go` and a `Diff of proposal 1:` item followed by a fenced block showing the diff.
 
 Clean up: `m8_reset` (prints nothing: the shadow run wrote nothing). `rm -f "$T/out/export.md"` if you wish; it is in the throwaway folder.
 
@@ -761,62 +782,53 @@ Clean up: `rm -f "$T/out/block-new.flag"` and `m8_cfg </dev/null`.
 
 The box: `/new` while a `run_command` runs, with a `command_finished` hook that sleeps 1 s and a `session_end` hook, both appending to one file: the `command_finished` line carries the old session's id and comes before the old session's `session_end` line, and both `hook_ran` lines are in the old session's file; with a `block` `command_finished` hook that exits 1, the new session shows the read-only status segment and one read-only notice naming the hook, and the new session's file holds a `read_only` line.
 
-**m85-d11 step 12 — The straggler's hook comes first (spends tokens).** Set up:
+**m85-d11 step 12 — The straggler's hook comes first (not testable by hand; no tokens).**
+
+**This box cannot be driven from the keyboard.** The state it needs is a `/new` submitted while a
+`run_command` is still running. The composer takes no input while a turn is live: Enter does
+nothing (`internal/tui/update.go:977-979`), and every other key returns early
+(`:1086-1088`, "composer is input-disabled while a turn is live"). Only Esc and Ctrl+C act, and
+they cancel the turn (`:958-965`). Cancelling does not help: the turn then ends, `/new` finds
+nothing running, and whether the 1-second `command_finished` hook is still alive at that moment
+depends on timing you cannot control (a try in which the hook has already finished proves
+nothing, so it would not fail when the code is wrong). So the screen cannot tick any clause of
+this box: not the order of the hook lines, not the two `hook_ran` lines, and not (step 13) the
+read-only state that a failing straggler hook hands to the new session.
+
+The automated tests that cover the clause, in `internal/app/hooks_new_test.go`:
+
+- `TestNewSessionWaitsForStragglerHook` (`:151`): `/new` with a `command_finished` hook still
+  running waits for it; the order is `command_finished`, then the old session's `session_end`
+  (reason `new`), then the new `session_start`; the `command_finished` payload carries the old id
+  and its `hook_ran` line is in the old file.
+- `TestNewSessionStragglerBlockFailsClosed` (`:223`): a failing `block` straggler makes the new
+  session read-only (the clause of step 13).
+- `TestNewSessionStragglerCutAtBound` and `TestStragglerOutstandingAtSealIsRecorded`: the bounds.
+
+Do (from the Kirsch folder; no model, no key, none of the Setup state is used):
 
 ```bash
-m8_cfg <<EOF
-[[hooks]]
-name    = "cf"
-event   = "command_finished"
-run     = ["$T/hooks/slow-append.sh", "$T/out/order-cmd.jsonl"]
-timeout = "10s"
-
-[[hooks]]
-name  = "ender"
-event = "session_end"
-run   = ["$T/hooks/append.sh", "$T/out/order-cmd.jsonl"]
-EOF
-cd "$T/repo" && "$KIRSCH_BIN" --new
+go test ./internal/app -count=1 -run 'TestNewSessionWaitsForStragglerHook|TestNewSessionStragglerBlockFailsClosed|TestNewSessionStragglerCutAtBound|TestStragglerOutstandingAtSealIsRecorded'; echo "exit $?"
 ```
 
-Do: type P2 and press Enter; press `y`. While the command runs, type `/new` and press Enter (text not confirmed in code: whether the composer takes a slash command while a turn runs; the box assumes it does; if it does not, write that in the Notes and press `Esc` first). Wait for the new screen, then `/quit`. Then:
+Expected: `ok` for the package and `exit 0`. `FAIL` or `exit 1` means the clause is broken and the
+box does not pass.
 
-```bash
-grep -o -e '"event":"[a-z_]*"' -e '"session_id":"[^"]*"' -e '"reason":"[a-z]*"' "$T/out/order-cmd.jsonl"
-grep -c '"type":"hook_ran"' "$(m8_sess 2)"
-grep -o '"name":"[a-z]*"' "$(m8_sess 2)"
-```
+- [ ] m85-d11 step 12: the command above printed `ok` and `exit 0`. **Not testable by hand:** the screen cannot drive `/new` during a running command, so the clauses of this box (hook order, both `hook_ran` lines) are ticked on the named tests alone and were not seen on the screen.
 
-Expected: the first line of the file is the `command_finished` payload, with the id of the old session A; the second line is `session_end` with `"reason":"new"` and the same id A; a third line, `session_end` with `"reason":"exit"`, carries the new id. The second-newest session file (`m8_sess 2`, the old session) holds two `hook_ran` lines, named `cf` and `ender` in the file's order. The `command_finished` hook runs to its end (the 1-second sleep) before `/new` moves on (`milestone-8.5-hooks.md` D3a).
+**m85-d11 step 13 — A `block` hook makes the new session read-only (not testable by hand; no tokens).**
 
-- [ ] m85-d11 step 12: the `command_finished` line carried the old session's id and came before that session's `session_end` line, and the old session's file held both `hook_ran` lines.
+This is the second clause of box 8, and it needs the same state as step 12: a `/new` submitted
+while a command runs, with a failing `block` `command_finished` hook. The composer takes no
+input then (`internal/tui/update.go:977-979`, `:1086-1088`), so the clause cannot be driven by hand
+for the reason given in step 12, and the screen cannot show the `read-only` segment or the notice for it.
+The read-only state after a `block` hook fails on the first screen of the new session
+is shown by hand in box 9 (step 14), where a `patch_applied` hook sets it and `/new` is typed
+while the composer is idle. What only a running command gives, the straggler's own failure
+carried into the new session, is covered by `TestNewSessionStragglerBlockFailsClosed`
+(`internal/app/hooks_new_test.go:223`), which step 12's command runs.
 
-Clean up: `m8_cfg </dev/null`.
-
-**m85-d11 step 13 — A `block` hook makes the new session read-only (spends tokens).** Set up:
-
-```bash
-m8_cfg <<EOF
-[[hooks]]
-name     = "cf"
-event    = "command_finished"
-run      = ["$T/hooks/fail.sh"]
-on_error = "block"
-EOF
-cd "$T/repo" && "$KIRSCH_BIN" --new
-```
-
-Do: type P2, press `y`, and while the command runs type `/new` and press Enter. Expected: on the new session's first screen, the `read-only` segment in the status bar and one notice starting `read-only: hook "cf" (command_finished) failed: exit status 1` (shown once, even though the hook failed in the old session). `/quit`. Then:
-
-```bash
-grep -c '"type":"read_only"' "$(m8_sess 1)"
-```
-
-Expected: `1` or more: the new session's file holds a `read_only` line naming `cf` (`doc/hooks.md`, "The read-only state"). The newest file is the new session's.
-
-- [ ] m85-d11 step 13: the new session showed the `read-only` segment and one notice naming `cf`, and its file held a `read_only` line.
-
-Clean up: `m8_cfg </dev/null`.
+- [ ] m85-d11 step 13: step 12's `go test` command printed `ok` and `exit 0`, so that test passed. **Not testable by hand:** the screen cannot show the read-only state for a straggler's failure; the operator has not seen it.
 
 ### m85-d11 — Box 9: `/new` twice after read-only (`:53`)
 
@@ -867,9 +879,24 @@ echo "$T/out/sleep-new.flag"
 cd "$T/repo" && "$KIRSCH_BIN" --new; echo "exit $?"
 ```
 
-The start succeeds at once (no flag). In the second Terminal, `touch` the flag file. In Kirsch, type `/new` and press Enter. While the status bar shows `hook "sleepstart": <N>s left`, type `/quit` and press Enter (text not confirmed in code: whether the composer takes input while `/new` waits; if it does not, press Ctrl+C twice and write that in the Notes). Expected: Kirsch exits within a few seconds, and the Terminal prints `exit 0`, with no line `kirsch: new session refused by hook` (`doc/hooks.md`, "A quit that is already under way is never turned into this exit"). Then `m8_gone "$T/out/pids-new.txt"` prints `gone:` twice.
+The start succeeds at once (no flag). Empty the pid file from the second Terminal first: `: > "$T/out/pids-new.txt"`. In the second Terminal, `touch` the flag file. In Kirsch, type `/new` and press Enter. While the status bar shows `hook "sleepstart": <N>s left`, press Ctrl+C twice, quickly (within the double-press window, `DoubleInterrupt`).
 
-- [ ] m85-d11 step 15: `/quit` during the sleeping `/new` hook ended Kirsch with `exit 0`, no refusal line, and the hook's processes were gone.
+**What the keyboard can and cannot do here.** While `/new` waits, `/new` has set the composer busy (`internal/tui/update.go:1537-1541`) and Enter is swallowed (`:977-979`, and the comment at `:1527-1559`), so `/quit` cannot be typed and sent: the box's exact wording, "quit (`/quit`)", cannot be driven by hand. Esc does nothing (`cancelTurn` returns at once while `/new` is pending, `:1800-1831`). The one live key is a **double Ctrl+C** (`:936-942`): it quits with the reason `cancel` (`QuitCancel`) from any mode. The reason for `/quit` is `exit`, and the two differ only in the `reason` value a `session_end` hook would be given (`endReason`, `cmd/kirsch/main.go:620-638`). Both are quits, not a refusal, so the clause being tested, "Kirsch exits as a quit does, not with exit 1", is what step 15 checks with Ctrl+C twice.
+
+Expected: Kirsch exits within a few seconds; the Terminal prints `exit 0` (`exitStatus(nil)` is 0, `cmd/kirsch/main.go:140-143`, and `endTUI` returns nil for a quit with no `session_end` hook failure, `:680-752`; the exact status is not run in code here, which is why it is the tick) and prints no line `kirsch: new session refused by hook` (`doc/hooks.md`, "A quit that is already under way is never turned into this exit"). A printed `exit 1` with that line fails the step. Then `m8_gone "$T/out/pids-new.txt"` prints `gone:` twice.
+
+The `/quit` wording is covered by tests, which the operator runs:
+
+```bash
+go test ./internal/app ./cmd/kirsch ./internal/tui -count=1 -run 'TestEndSessionDuringNewSessionStart|TestQuitDuringNewKeepsReadOnlyForExitTail|TestQuitDuringNewThenRefusedPrintsEveryLineOnce|TestQuitReasonFromQuitPaths'; echo "exit $?"
+```
+
+Expected: `ok` for each of the three packages and `exit 0`. `TestEndSessionDuringNewSessionStart`
+(`internal/app/hooks_new_test.go:525`) is the quit during a sleeping `session_start` of a `/new`, for both
+`on_error` values, with no refusal latch; `TestQuitReasonFromQuitPaths` (`internal/tui/hookstatus_test.go:16`)
+pins `/quit` to `exit` and the double Ctrl+C to `cancel`.
+
+- [ ] m85-d11 step 15: a double Ctrl+C during the sleeping `/new` hook ended Kirsch with `exit 0`, no refusal line, and the hook's processes were gone; and the test command printed `ok` three times and `exit 0`. **`/quit` itself is not testable by hand** while `/new` waits (the composer is closed), so that part of the box is ticked on the tests alone.
 
 Clean up: `rm -f "$T/out/sleep-new.flag"` and `m8_cfg </dev/null`.
 
@@ -903,7 +930,7 @@ cd "$T/repo" && "$KIRSCH_BIN" resume
 Expected:
 
 - The newest file (the refused session) holds a `hook_ran` line (`1` or more) and no turn line (`0`; text not confirmed in code: the names of the turn line types, which this grep assumes start with `turn`). The file is still there.
-- `session list` shows one session, the conversation with the turn; the refused one is hidden because it has no turn (`doc/usage.md:1017`).
+- `session list` prints newest first (`doc/usage.md:1007-1008`), and earlier steps left other sessions in this workspace, so it shows several rows. The **first** row is the conversation with the turn: its turns column is `1`, its status `success` and its prompt column starts `Reply with the single word: ready`. The refused session has no row, because a session with no turn is hidden (`doc/usage.md:1017`); no row shows `-` for its turns at the top. (The list's wording was read from `doc/usage.md`, not from the code.)
 - `resume` opens the conversation: the transcript holds your message `Reply with the single word: ready` and the reply, not an empty screen. `/quit`.
 
 - [ ] m85-d11 step 16: the refused session's file was still there with a `hook_ran` line and no turn, and `kirsch resume` opened the conversation with the `ready` turn.
@@ -1126,8 +1153,12 @@ Covers: m8-d12 and m85-d11 (`milestone-8.5-hooks.md:61`: "M8's acceptance list p
 
 **m85-d11 step 24 — Both lists pass together.** Not a new test. In your copy, read the boxes of the M8 section (m8-d12 steps 1 to 6) and the M8.5 section (m85-d11 steps 1 to 23):
 
+Run it from the Kirsch folder (the script path is relative to it, and the copy lives in
+`plan/testing/manual/user-testing/`, as in the checklists of earlier milestones):
+
 ```bash
-bash scripts/plan-status.sh user-testing/milestone-8-YYYY-MM-DD.md
+cd <kirsch folder>
+bash scripts/plan-status.sh plan/testing/manual/user-testing/milestone-8-YYYY-MM-DD.md
 ```
 
 Expected: the lines for `M8 boxes (4)` and `M8.5 hooks boxes (17)` both read `open=0` and `failed=0`, with every box ticked by you, and the Notes of your copy hold every "if the model did not..." retry you made. (The `Gate` line still shows its own boxes open at this point.)
@@ -1136,9 +1167,12 @@ Expected: the lines for `M8 boxes (4)` and `M8.5 hooks boxes (17)` both read `op
 
 **The tag.**
 
-**ONE-WAY.** A `v*` tag pushed to GitHub publishes a public release through the release workflow. Agents cannot push tags or publish the wiki; both are the operator's. Do not push the tag until step 24 is ticked. `plan/PROGRESS.md` lists the release items still open at the time of writing (the git 2.55 CI job of m8-d9 Q28, the `## [Unreleased]` CHANGELOG heading, the wiki pages to re-publish, `README.md` line 66 and `milestone-8.md` line 48); read it first and settle them.
+**ONE-WAY.** A `v*` tag pushed to the remote publishes a public release through the release workflow. Agents cannot push tags or publish the wiki; both are the operator's. Do not push the tag until step 24 is ticked. `plan/PROGRESS.md` lists the release items still open at the time of writing (the git 2.55 CI job of m8-d9 Q28, the `## [Unreleased]` CHANGELOG heading, the wiki pages to re-publish, `README.md` line 66 and `milestone-8.md` line 48); read it first and settle them.
 
-**m85-d11 step 25 — The tag commit is on `main` and CI is green.** Run:
+**m85-d11 step 25 — The tag commit is on `main` and CI is green.** Run in a **new Terminal window**,
+not the test window: the test window has `XDG_CONFIG_HOME` pointing at the throwaway folder, so
+`gh` would not find its login there. (In the test window, `env -u XDG_CONFIG_HOME gh ...` does the
+same for one command.)
 
 ```bash
 cd <kirsch folder>
@@ -1151,7 +1185,7 @@ Expected: `origin/main` is the commit you tested, or a later commit that holds o
 
 - [ ] m85-d11 step 25: the tag commit is on `main` and its CI run is green.
 
-**m8-d12 step 7 and m85-d11 step 26 — Tag `v0.4.0`, once, for M8 and M8.5 together.** ONE-WAY. With the commit id of step 25:
+**m8-d12 step 7 and m85-d11 step 26 — Tag `v0.4.0`, once, for M8 and M8.5 together.** ONE-WAY. Use the new Terminal window of step 25 (the `gh` call needs your real `gh` login). With the commit id of step 25:
 
 ```bash
 cd <kirsch folder>
