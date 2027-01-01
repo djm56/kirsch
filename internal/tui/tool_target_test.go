@@ -394,7 +394,9 @@ func TestToolCardHeadIsSanitisedWhereItIsStored(t *testing.T) {
 			if s.isName {
 				raw, visible = hostileName, "rogue tool"
 			}
-			m := drive(newModel(), s.send(raw)...)
+			live := newModel()
+			live.busy = Busy{Active: true, Verb: "thinking"} // sendUser's busy: a tool start only relabels it
+			m := drive(live, s.send(raw)...)
 			got := s.field(onlyToolCard(t, m))
 			if leak := rawLeak(got); leak != "" || got != SanitizeSingleLine(raw) {
 				t.Errorf("the stored field is %q (holds %s), want %q", got, leak, SanitizeSingleLine(raw))

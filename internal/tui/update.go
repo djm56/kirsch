@@ -255,10 +255,10 @@ func (m *Model) clearApprovalRelease() {
 // While /new is pending, busy belongs to /new until update clears the pending
 // flag, which it does in its NewSessionDoneMsg case. The cancelled turn can
 // still send messages in that window, and many of their cases in update write
-// m.busy. For example, TurnCompleteMsg, TurnErrorMsg and a flush ErrorMsg
-// clear it, ToolCompletedMsg clears it in applyToolResult, and ToolStartedMsg,
-// CompactingMsg and an AssistantTextDeltaMsg that opens a new text block set a
-// different verb. This wrapper holds busy against all of them: if /new was
+// m.busy. For example, TurnCompleteMsg and TurnErrorMsg clear it, and
+// ToolCompletedMsg, ToolStartedMsg, CompactingMsg and an AssistantTextDeltaMsg
+// that opens a new text block set a different verb. This wrapper holds busy
+// against all of them: if /new was
 // pending when the message arrived and is still pending after update has
 // handled it, busy is put back to what it was on entry, whatever update wrote.
 // A message after which /new is no longer pending is not held, so
@@ -281,21 +281,21 @@ func (m *Model) clearApprovalRelease() {
 // is active, and /compact sets busy when it starts, so a /new during a
 // compaction needs busy cleared first. Esc does not clear it (cancelTurn
 // returns early while compacting is set), but a message whose case in update
-// clears busy can, if it is still in flight when /compact starts. One example
-// is ManualCompact's own flushStore: it reports a failed flush as an ErrorMsg
-// delivered by the app's outbox goroutine, independently of the Cmd that
-// returns the ManualCompactMsg, so it can reach update before the
-// ManualCompactMsg, and the ErrorMsg case clears busy. Another is a turn
-// cancelled with Esc just before /compact, whose late TurnCompleteMsg,
-// TurnErrorMsg, ToolCompletedMsg or flush ErrorMsg arrives after it. A /new
-// started in such a gap leaves the ManualCompactMsg arriving while it is
+// clears busy can, if it is still in flight when /compact starts. Since busy
+// belongs to the turn, the only such messages are the ending messages
+// TurnCompleteMsg and TurnErrorMsg of a turn that was cancelled with Esc just
+// before /compact, but Esc now keeps busy until that ending has arrived, so /compact
+// cannot be typed before it. The flush ErrorMsg of ManualCompact's own
+// flushStore (an ErrorMsg delivered by the app's outbox goroutine, independently
+// of the Cmd that returns the ManualCompactMsg) no longer writes busy at all. A
+// /new started in a gap leaves the ManualCompactMsg arriving while it is
 // pending. Holding busy is then what /new needs; the message's other effects
 // (compacting cleared, its notice) are kept.
 //
-// A turn cancelled while its git_commit call settles (turnEnding) gets the same
-// hold, until the turn's ending message clears the flag: the commit's own
-// ToolCompletedMsg, for one, would otherwise clear busy and let a prompt be sent
-// before the turn has ended.
+// A cancelled turn (turnEnding, set by every Esc on a turn) gets the same hold,
+// until the turn's ending message clears the flag: a late message of the
+// cancelled turn must not clear busy and let a prompt be sent before the turn has
+// ended (esc-stale-ending design).
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	next, cmd := m.update(msg)
 	if !m.newSessionPending && !m.undoPending && !m.turnEnding {
@@ -346,6 +346,14 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			Name: name, Target: SanitizeSingleLine(msg.Target), State: StateRunning,
 		}})
 		m.toolCards[msg.ID] = id
+		// Busy belongs to the turn, which sendUser made busy: a tool start only
+		// relabels it. Invoke's fallback sends its own ToolStartedMsg from a goroutine
+		// the agent does not wait for, so after a cancel it can arrive after the turn's
+		// ending; setting busy then would leave it on with nothing left to clear it.
+		if !m.busy.Active {
+			m.relayout(m.layout())
+			return m, nil
+		}
 		m.busy = Busy{Active: true, Verb: name}
 		m.relayout(m.layout())
 		return m, m.tickSpinnerOnce()
@@ -413,7 +421,10 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			Hint:    "Enter to expand",
 			Detail:  SanitizeLines(msg.Detail),
 		}})
-		m.busy = Busy{}
+		// busy is left alone. The message is a flush failure reported by the app's
+		// outbox after a turn's ending is queued, so it can reach a later turn, and
+		// nothing relies on it to end busy: a manual compaction ends with its own
+		// ManualCompactMsg and a turn with its ending message.
 		m.relayout(m.layout())
 		return m, nil
 
@@ -778,6 +789,12 @@ func (m Model) applyToolResult(msg ToolCompletedMsg) (tea.Model, tea.Cmd) {
 		}})
 	}
 	delete(m.toolCards, msg.ID)
+	// A result for a card the turn still had running relabels busy below; a late
+	// result for one that Esc or an ending already settled does not.
+	wasRunning := false
+	if it, _, ok := m.tr.Find(cardID); ok && it.Tool != nil {
+		wasRunning = it.Tool.State == StateRunning
+	}
 
 	m.tr.MutateTool(cardID, func(c *ToolCard) {
 		c.Elapsed = msg.Elapsed
@@ -812,7 +829,14 @@ func (m Model) applyToolResult(msg ToolCompletedMsg) (tea.Model, tea.Cmd) {
 	// A workspace violation is a tool error the model could handle, so it stays
 	// a tool card with ✗ rather than being promoted to a red error card.
 	// architecture.md §8; ui-spec §3.6.
-	m.busy = Busy{}
+	//
+	// Busy belongs to the turn, from sendUser to its ending message, so a tool
+	// result never clears it: the model is working again, hence "thinking". An
+	// idle model stays idle and a held one (turnEnding) keeps its label, so a late
+	// result from a cancelled turn cannot touch the next turn's busy state.
+	if wasRunning && m.busy.Active && !m.turnEnding {
+		m.busy = Busy{Active: true, Verb: "thinking"}
+	}
 	m.sel = cardID
 	m.relayout(m.layout())
 	return m, nil
@@ -1792,11 +1816,17 @@ const commitSettlingNotice = "cancelling: waiting for git_commit to finish befor
 // cancelTurn is Esc (or Ctrl+C) while busy: it asks the app to cancel the turn and
 // updates the transcript for it.
 //
+// Busy belongs to the turn until its ending message, so every Esc sets turnEnding
+// and keeps busy: the turn's late ending message, queued behind the outbox backlog,
+// must not be able to land on a turn the user started after Esc (esc-stale-ending
+// design, sections 1 and 4). Update holds busy while turnEnding is set, so Enter
+// sends nothing until TurnCancelledMsg, TurnCompleteMsg or TurnErrorMsg clears it.
+//
 // When CommitSettling reports a git_commit call running, the turn cannot end until
-// the call settles, so the TUI stays busy ("finishing git commit"), says why once,
-// and sets turnEnding; running tool cards are left running, since they are, and the
-// turn's ending message (turnCancelled) settles them. Otherwise busy is cleared at
-// once, as before.
+// the call settles, so the label is "finishing git commit", a notice says why once,
+// and running tool cards are left running, since they are; the turn's ending message
+// (turnCancelled) settles them. Otherwise the label is "cancelling" and the running
+// cards and the streaming reply are marked cancelled at once.
 func (m Model) cancelTurn() Model {
 	// A new session is already cancelling the turn itself, and its done
 	// message clears busy.
@@ -1817,17 +1847,20 @@ func (m Model) cancelTurn() Model {
 	if m.compacting {
 		return m
 	}
-	if m.turnEnding || (m.CommitSettling != nil && m.CommitSettling()) {
-		if !m.turnEnding {
-			m.notice(commitSettlingNotice)
-		}
-		m.turnEnding = true
+	if m.turnEnding {
+		// A second Esc: Cancel was called again above (harmless); nothing new to show.
+		return m
+	}
+	m.turnEnding = true
+	if m.CommitSettling != nil && m.CommitSettling() {
+		m.notice(commitSettlingNotice)
 		m.busy = Busy{Active: true, Verb: "finishing git commit"}
 		m.stopStreaming()
 		m.relayout(m.layout())
 		return m
 	}
-	return m.markTurnCancelled()
+	m.busy = Busy{Active: true, Verb: "cancelling"}
+	return m.markCardsCancelled()
 }
 
 // turnCancelled handles TurnCancelledMsg, the app's report that a turn ended
@@ -1855,10 +1888,17 @@ func (m *Model) stopStreaming() {
 	}
 }
 
-// markTurnCancelled clears busy, marks running tool cards cancelled and ends the
-// streaming reply, then rebuilds the transcript. It is the shared tail of an Esc
-// that need not wait and of the turn's TurnCancelledMsg.
+// markTurnCancelled clears busy and settles the turn's cards: see markCardsCancelled.
+// It is the tail of the turn's TurnCancelledMsg.
 func (m Model) markTurnCancelled() Model {
+	m.busy = Busy{}
+	return m.markCardsCancelled()
+}
+
+// markCardsCancelled marks running tool cards cancelled and ends the streaming
+// reply, then rebuilds the transcript. It leaves busy alone: cancelTurn keeps it
+// until the ending message, and markTurnCancelled clears it.
+func (m Model) markCardsCancelled() Model {
 	// When a turn is cancelled via Esc from the composer while the composer is
 	// busy, any pending approval must be resolved. However, that approval is
 	// already in ModeApprovalPending, so the keystroke that triggered the
@@ -1867,7 +1907,6 @@ func (m Model) markTurnCancelled() Model {
 	// runs. The turn context cancellation in app.Request will unblock the
 	// approval goroutine automatically (architecture.md §5).
 
-	m.busy = Busy{}
 	for _, it := range m.tr.Items() {
 		if it.Kind == KindTool && it.Tool.State == StateRunning {
 			it.Tool.State = StateCancelled

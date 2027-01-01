@@ -40,8 +40,9 @@ func errorCards(m Model) int {
 // message into the /new window: like every case here it starts /new from idle,
 // with no /compact run and compacting false, and delivers the message straight
 // after. It pins only that the busy hold covers ManualCompactMsg.
-// TestManualCompactMsgDuringNewAfterBusyClearedMidCompaction drives the
-// sequence itself.
+// The sequence that once brought it there (a flush ErrorMsg clearing busy
+// mid-compaction) is unreachable now; see
+// TestFlushErrorMsgDuringCompactionKeepsBusyAndBlocksNew.
 //
 // The app answers a Submit that arrives during /new with a TurnErrorMsg of
 // Kind "busy" (App.Submit, the opMu.TryLock refusal). The Submit stub below
@@ -116,8 +117,10 @@ func TestEnterWhileNewSessionPendingStaysSwallowedAfterLateTurnMessages(t *testi
 		m := readyModel(t)
 		var submitted int
 		m.Submit = func(string) { submitted++ }
-		// A tool message sets busy and a completion clears it, as in a turn that
+		// A turn in flight (sendUser made the model busy) and a tool start that
+		// relabels it; the turn's ending message ends busy, as in a turn that
 		// ends normally: with no /new pending, busy must really end here.
+		m.busy = Busy{Active: true, Verb: "thinking"}
 		m = drive(m, ToolStartedMsg{ID: 900, Name: "read_file", Target: "x.go"})
 		if !m.busy.Active {
 			t.Fatalf("setup: busy is not active after ToolStartedMsg")
@@ -183,25 +186,21 @@ func TestNewSessionDoneEndsBusyAfterLateTurnMessages(t *testing.T) {
 	}
 }
 
-// TestManualCompactMsgDuringNewAfterBusyClearedMidCompaction drives, through
-// Model.Update only, the sequence the Update docblock describes for a
-// ManualCompactMsg arriving while /new is pending: "/compact" and Enter, then
-// a session_store ErrorMsg (the message flushStore sends for a failed flush),
-// then "/new" and Enter, then the ManualCompactMsg, then NewSessionDoneMsg.
-// Neither the Cmd /compact returns nor the one /new returns is run, so
-// ManualCompact and NewSession never run; the test delivers their messages to
-// Update itself.
+// TestFlushErrorMsgDuringCompactionKeepsBusyAndBlocksNew replaces
+// TestManualCompactMsgDuringNewAfterBusyClearedMidCompaction (esc-stale-ending
+// design, section 5). That test needed the flush ErrorMsg to clear busy during
+// /compact, so that "/new" could then be typed and a ManualCompactMsg could arrive
+// while /new was pending. The ErrorMsg arm no longer writes busy (busy belongs to
+// the turn or the compaction until its own ending message), so that sequence
+// cannot be reached through Update: no message a cancelled turn still sends
+// clears busy, and Esc holds it until the ending. The ManualCompactMsg-during-/new
+// hold itself stays pinned by TestEnterWhileNewSessionPendingStaysSwallowedAfterLateTurnMessages.
 //
-// The ErrorMsg clearing busy mid-compaction is current behaviour, asserted as
-// a setup step so the test fails if the sequence stops reaching /new from
-// idle. After the ManualCompactMsg the test checks that /new is still pending
-// and busy is held at "new session" (the hold), and that the message's other
-// effects are kept: compacting cleared and its notice in the transcript. Enter
-// in that window must not reach Submit (an absence check; the positive
-// control in TestEnterWhileNewSessionPendingStaysSwallowedAfterLateTurnMessages
-// shows Enter can reach Submit once busy is cleared). NewSessionDoneMsg must
-// then end busy.
-func TestManualCompactMsgDuringNewAfterBusyClearedMidCompaction(t *testing.T) {
+// This test drives the new behaviour: "/compact" and Enter, then a session_store
+// ErrorMsg (the message flushStore sends for a failed flush). Busy and compacting
+// stay set, the error card is kept, "/new" typed in that window sends nothing and
+// starts nothing, and the ManualCompactMsg then ends busy with its notice.
+func TestFlushErrorMsgDuringCompactionKeepsBusyAndBlocksNew(t *testing.T) {
 	m := readyModel(t)
 	m.ManualCompact = func() ManualCompactMsg { return ManualCompactMsg{Outcome: ManualCompactApplied} }
 	m.NewSession = (&newSessionStub{release: make(chan struct{})}).fn
@@ -214,36 +213,29 @@ func TestManualCompactMsgDuringNewAfterBusyClearedMidCompaction(t *testing.T) {
 	}
 
 	m = drive(m, ErrorMsg{Kind: "session_store", Message: "Failed to flush session log: disk full"})
-	if m.busy.Active || !m.compacting {
-		t.Fatalf("setup: after the flush ErrorMsg busy=%v compacting=%v, want busy cleared and compacting still set", m.busy.Active, m.compacting)
+	if !m.busy.Active || m.busy.Verb != "compacting" || !m.compacting {
+		t.Fatalf("after the flush ErrorMsg busy={%v %q} compacting=%v, want busy kept at compacting and compacting still set", m.busy.Active, m.busy.Verb, m.compacting)
+	}
+	errCards := 0
+	for _, it := range m.tr.Items() {
+		if it.Kind == KindError {
+			errCards++
+		}
+	}
+	if errCards != 1 {
+		t.Errorf("after the flush ErrorMsg: %d error cards, want 1", errCards)
 	}
 
 	m, _ = submitSlash(t, m, "/new")
-	if !m.newSessionPending {
-		t.Fatalf("setup: newSessionPending is false after /new and Enter (mode %v)", m.mode())
+	if m.newSessionPending || submitted != 0 {
+		t.Errorf("/new typed during the compaction: pending=%v submits=%d, want neither", m.newSessionPending, submitted)
 	}
 
 	m = drive(m, ManualCompactMsg{Outcome: ManualCompactApplied})
-	if !m.newSessionPending {
-		t.Errorf("after ManualCompactMsg: newSessionPending is false, want /new still pending")
-	}
-	if !m.busy.Active || m.busy.Verb != "new session" {
-		t.Errorf("after ManualCompactMsg: busy = {%v %q}, want {true \"new session\"}", m.busy.Active, m.busy.Verb)
-	}
-	if m.compacting {
-		t.Errorf("after ManualCompactMsg: compacting is still set, want it cleared")
+	if m.busy.Active || m.compacting {
+		t.Errorf("after ManualCompactMsg: busy=%v compacting=%v, want both cleared", m.busy.Active, m.compacting)
 	}
 	if n := countNotices(m, "compaction complete"); n != 1 {
 		t.Errorf("after ManualCompactMsg: %d \"compaction complete\" notice(s), want 1", n)
-	}
-
-	m = drive(m, key('h'), key('i'), keyType(tea.KeyEnter))
-	if submitted != 0 {
-		t.Errorf("Enter after ManualCompactMsg during /new reached Submit %d time(s), want 0", submitted)
-	}
-
-	m = drive(m, NewSessionDoneMsg{})
-	if m.busy.Active || m.newSessionPending {
-		t.Errorf("after NewSessionDoneMsg: busy=%v pending=%v, want both false", m.busy.Active, m.newSessionPending)
 	}
 }

@@ -22,6 +22,9 @@ func settlingModel(t *testing.T, settling bool) (m Model, cancels, submits *atom
 	m.Cancel = func() { cancels.Add(1) }
 	m.Submit = func(string) { submits.Add(1) }
 	m.CommitSettling = func() bool { return settling }
+	// A turn in flight: sendUser made the model busy before the tool started. A tool
+	// start only relabels busy (busy belongs to the turn), so the fixture sets it.
+	m.busy = Busy{Active: true, Verb: "thinking"}
 	m = drive(m, ToolStartedMsg{ID: 7, Name: "git_commit", Target: "change a"})
 	if !m.busy.Active {
 		t.Fatal("setup: the tool start did not make the model busy")
@@ -55,8 +58,8 @@ func commitCardState(t *testing.T, m Model) CardState {
 // once, keeps busy ("finishing git commit"), shows the notice and leaves the commit
 // card running; the commit's own ToolCompletedMsg does not clear busy, so Enter sends
 // nothing; the turn's TurnCancelledMsg clears busy and does not call Cancel. Control:
-// with CommitSettling false, Esc clears busy at once and marks the card cancelled,
-// as before.
+// with CommitSettling false, Esc also holds busy (label "cancelling") until the
+// ending message, and marks the card cancelled at once.
 func TestEscWhileCommitSettlesStaysBusyUntilTheTurnEnds(t *testing.T) {
 	m, cancels, submits := settlingModel(t, true)
 	m = drive(m, keyType(tea.KeyEsc))
@@ -100,11 +103,19 @@ func TestEscWhileCommitSettlesStaysBusyUntilTheTurnEnds(t *testing.T) {
 		t.Errorf("TurnCancelledMsg called Cancel %d times, want none", cancels.Load()-cancelsBefore)
 	}
 
-	// Control: no commit settling, so Esc ends the wait at once.
+	// Control: no commit settling. Esc still holds busy until the ending message
+	// (label "cancelling", no commit notice), and the card is cancelled at once.
 	c, _, _ := settlingModel(t, false)
 	c = drive(c, keyType(tea.KeyEsc))
+	if !c.busy.Active || c.busy.Verb != "cancelling" || !c.turnEnding {
+		t.Errorf("control: busy = %+v, turnEnding = %v after Esc with no commit settling, want busy cancelling", c.busy, c.turnEnding)
+	}
+	if settlingNotices(c) != 0 {
+		t.Errorf("control: the commit notice was shown with no commit settling")
+	}
+	c = drive(c, TurnCancelledMsg{})
 	if c.busy.Active || c.turnEnding {
-		t.Errorf("control: busy = %+v, turnEnding = %v after Esc with no commit settling", c.busy, c.turnEnding)
+		t.Errorf("control: busy = %+v, turnEnding = %v after the ending message, want idle", c.busy, c.turnEnding)
 	}
 	if got := commitCardState(t, c); got != StateCancelled {
 		t.Errorf("control: card = %v after Esc, want cancelled", got)

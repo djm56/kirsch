@@ -100,7 +100,9 @@ func TestComposingPgUpLeavesHintAlone(t *testing.T) {
 // positive control is the same fixture's scroll when idle (the other composing
 // test), so a no-op here is the guard, not a clamp.
 func TestComposingPgUpPgDnWorkWhileBusy(t *testing.T) {
-	m := drive(composingUnpinned(t), ToolStartedMsg{ID: 42, Name: "run_command", Target: "go test ./..."})
+	live := composingUnpinned(t)
+	live.busy = Busy{Active: true, Verb: "thinking"} // sendUser's busy: a tool start only relabels it
+	m := drive(live, ToolStartedMsg{ID: 42, Name: "run_command", Target: "go test ./..."})
 	if !m.busy.Active || m.scroll.Pinned {
 		t.Fatalf("precondition: busy=%v pinned=%v; want a live turn and an unpinned transcript", m.busy.Active, m.scroll.Pinned)
 	}

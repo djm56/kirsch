@@ -28,7 +28,7 @@
  
  
  ──────────────────────────────────────────────────────────────────────────────
- claude-sonnet-5-5 · idle · 0 tok
+ claude-sonnet-5-5 · ⠋ thinking · 0 tok
  ──────────────────────────────────────────────────────────────────────────────
- > ▌
- ↑↓ history · ⇧↑/Tab cards · /help                                             
+ >                                                (input disabled, Esc cancels)
+ ⇧↑/Tab cards · Esc cancel turn                                                

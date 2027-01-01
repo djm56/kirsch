@@ -422,10 +422,12 @@ type Model struct {
 	// under a plan the user is looking at.
 	undoPending bool
 
-	// turnEnding is set when Esc cancels a turn while CommitSettling reports a
-	// git_commit call running, so the turn will not end until the call settles (up to
-	// about 35 seconds). It is set together with busy ("finishing git commit") and a
-	// notice, and cleared by the turn's ending message (TurnCancelledMsg,
+	// turnEnding is set by every Esc that cancels a turn: the turn's ending message
+	// is queued behind the app's outbox backlog, so busy is held until it arrives.
+	// With a git_commit call running it is set together with busy ("finishing git
+	// commit") and a notice, and the turn will not end until the call settles (up to
+	// about 35 seconds); otherwise the label is "cancelling". It is cleared by the
+	// turn's ending message (TurnCancelledMsg,
 	// TurnCompleteMsg or TurnErrorMsg) or resetForNewSession. While it is set Update
 	// holds busy against every other message, as it does for /new and /undo, so no
 	// prompt is sent before the ending message has been handled and the late ending
