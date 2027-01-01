@@ -376,9 +376,9 @@ func TestExportSizeLimits(t *testing.T) {
 	t.Logf("worst-case document: %d bytes", len(hdoc))
 
 	// The refusal itself, on a log that passes 16 MiB only because a cap was changed
-	// through a seam (design 2.3, test 32): 67 proposals of about 250 KiB each. At
-	// the default caps the diff budget holds the shown diffs to 6 MiB; with the
-	// budget removed every diff is shown in full, about 16.4 MiB of them.
+	// through a seam (design 2.3, test 32): proposals of 255 KiB each, enough to pass
+	// the limit by at least 3% (below). At the default caps the diff budget holds the
+	// shown diffs to 6 MiB; with the budget removed every diff is shown in full.
 	//
 	// Every export redacts each whole diff before the budget cuts it (design 3.3),
 	// so each export of this log costs the same whatever the budget is, and under
@@ -412,11 +412,31 @@ func TestExportSizeLimits(t *testing.T) {
 	}
 	const noBudget = 1 << 40
 
-	// Full size, once: with the budget removed, 67 diffs of about 250 KiB (17.1 MB,
-	// over the 16 MiB = 16.8 MB limit by about 0.4 MB) pass the real limit, so the
-	// export is refused with no text.
-	fp := exWrite(t, t.TempDir(), exID(1), seamLog(67, 250<<10))
-	if doc, err := exportWith(fp, noBudget, 16<<20); !errors.Is(err, ErrDocumentTooLarge) || doc != "" {
+	// Full size, once: with the budget removed, the diffs are shown in full and pass
+	// the real 16 MiB limit, so the export is refused with no text.
+	//
+	// Two things make the document as big as the raw diffs: each diff must stay under
+	// maxDiffBytes, or the per-diff cap cuts it and the shown text shrinks; and
+	// redaction must not shorten the padding (these lines hold nothing a rule
+	// matches). So each diff is sized a fixed 1 KiB under maxDiffBytes (the padded
+	// lines overshoot the size by under 300 bytes), and the count is the smallest
+	// that puts the raw total at least 3% over the limit. The check below fails
+	// loudly if that margin is not there, rather than leaving the refusal to
+	// depend on luck.
+	const (
+		fullLimit     = 16 << 20
+		fullMarginPct = 3
+		fullDiffBytes = maxDiffBytes - 1<<10
+		fullProposals = (fullLimit*(100+fullMarginPct)/100 + fullDiffBytes - 1) / fullDiffBytes
+	)
+	// A variable, so the comparison is a real check and not a constant condition.
+	rawTotal, wantTotal := fullProposals*fullDiffBytes, fullLimit/100*(100+fullMarginPct)
+	if rawTotal < wantTotal {
+		t.Fatalf("the full-size log holds %d bytes of raw diff, under the %d needed (%d%% over the %d byte limit); maxDiffBytes (%d) or redaction shortening the padding would leave the refusal unproven", rawTotal, wantTotal, fullMarginPct, fullLimit, maxDiffBytes)
+	}
+	t.Logf("full-size log: %d proposals of %d bytes, %d bytes of raw diff, %.1f%% over the limit", fullProposals, fullDiffBytes, rawTotal, float64(rawTotal-fullLimit)*100/fullLimit)
+	fp := exWrite(t, t.TempDir(), exID(1), seamLog(fullProposals, fullDiffBytes))
+	if doc, err := exportWith(fp, noBudget, fullLimit); !errors.Is(err, ErrDocumentTooLarge) || doc != "" {
 		t.Errorf("with the diff budget removed, the second log gave %d bytes and error %v, want ErrDocumentTooLarge and no text", len(doc), err)
 	}
 
