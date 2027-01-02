@@ -2,7 +2,7 @@
 
 A hook is a command you configure that Kirsch runs at four points of a session: when a session starts, after a patch is applied, after a command finishes, and when a session ends. The hook receives a JSON description of the event. It can keep a log, run a check, start a notifier, or, at the start of a session, add text to the model's instructions and refuse commands. This page is a short guide. The full reference is [`doc/hooks.md`](https://github.com/djm56/kirsch/blob/main/doc/hooks.md) in the repository, and the keys are in [`doc/configuration.md`](https://github.com/djm56/kirsch/blob/main/doc/configuration.md#key-reference).
 
-> **Version note.** Hooks are new in the 0.4 line and are not in a released build yet. A v0.3.0 build has no hooks. The old single `[hooks]` table is refused: write one `[[hooks]]` table per hook.
+> **Version note.** Hooks are new in v0.4.0. A v0.3.0 build has no hooks. The old single `[hooks]` table is refused: write one `[[hooks]]` table per hook.
 
 ## What a hook is
 

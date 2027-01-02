@@ -143,7 +143,7 @@ The file was renamed on `main` (#30), so this works from v0.3.0. Name the
 version:
 
 ```bash
-go install github.com/djm56/kirsch/cmd/kirsch@v0.3.0
+go install github.com/djm56/kirsch/cmd/kirsch@v0.4.0
 ```
 
 For v0.2.1 or earlier, install from a [release archive](#install-from-a-release-archive),

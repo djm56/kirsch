@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] — 2027-01-02
+
 ### Added
 
 - **`--worktree <name>` runs Kirsch in its own git worktree.** `kirsch --worktree t1`, `kirsch resume --worktree t1` and `kirsch run --worktree t1 "task"` work in `.kirsch/worktrees/t1`, on a new branch `kirsch/t1` started from the commit `HEAD` has in the main checkout; the flag takes a name or `auto` (a generated name, always a new worktree), never a bare flag. A start creates the worktree or reuses a complete one; `resume` only reuses, so a typo makes nothing. The worktree becomes the workspace root: its project config, trust, instance lock and sessions are its own, and the session file and the `session_started` event of `--json` record it in a `worktree` field that is absent without the flag. Uncommitted changes in the main checkout are not carried, and a notice says so. Creating is refused, with the reason and exit 1, until git ignores `/.kirsch/worktrees/` (Kirsch writes neither `.gitignore` nor `info/exclude`), when git is set to run a smudge or process filter (git-lfs sets one globally) or a `hook.<name>.command`, in a partial clone, and when the branch exists; every git call of the create runs with hooks switched off. The flag is refused with `--shadow` and with `doctor`, `models`, `usage` and `trust`. A new worktree starts untrusted, and a worktree of a sparse main checkout is sparse too. With `kirsch run --json`, a create stopped by a signal writes no stream and exits with the signal's code; the interface installs no handler before the start, so a signal to the kirsch process alone ends kirsch and leaves git to finish its call. In the `--json` stream the worktree's `base` is the first 12 hex digits of the base commit, where the session file holds the full id. Kirsch needs git 2.36 or later for this, and removes nothing it made: clean up with `git worktree remove` and `git branch -D kirsch/<name>`. See [`doc/usage.md`](doc/usage.md#working-in-a-worktree) and [`doc/configuration.md`](doc/configuration.md#worktrees). Milestone 8, m8-d5.
@@ -553,7 +555,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `internal/patch`) and two through `cmd/kirsch-probe`. `go.mod` now reads
   `go 1.25.13`; CI follows it through `go-version-file`.
 
-[Unreleased]: https://github.com/djm56/kirsch/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/djm56/kirsch/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/djm56/kirsch/releases/tag/v0.4.0
 [0.3.0]: https://github.com/djm56/kirsch/releases/tag/v0.3.0
 [0.2.1]: https://github.com/djm56/kirsch/releases/tag/v0.2.1
 [0.2.0]: https://github.com/djm56/kirsch/releases/tag/v0.2.0

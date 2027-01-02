@@ -2,7 +2,7 @@
 
 Kirsch is an open-source, **terminal-native coding agent written in Go**. It works inside a Git repository, investigates your code, proposes small reviewable patches, and runs commands under a policy you control. By default every patch waits for your approval and nothing is written without it; you can choose a patch approval level to change that, and the default stays `ask`.
 
-**Current release:** v0.3.0 (24 December 2026) — adds a second wire format (`openai-chat` endpoints, such as LM Studio; Ollama is supported from its documentation and not yet checked against a live server), local endpoints with `auth = "none"` and model discovery, offline mode, cache hygiene with a cache-waste line in `/status`, and a quota gauge with `kirsch usage`. v0.2.1 (22 December 2026) was a patch release on v0.2.0: the path check reads a relative word against the folder the command runs in, `kirsch trust` warns about a project `policy.deny` that is not a list of strings, plus documentation. v0.2.0 (17 December 2026) added more than one model (a model catalog, roles for each job, and `/model`), retries with a fallback endpoint, patch approval levels, command deny rules and wildcards, and project trust. See the [changelog](https://github.com/djm56/kirsch/blob/main/CHANGELOG.md), the [v0.3.0 release page](https://github.com/djm56/kirsch/releases/tag/v0.3.0), the [v0.2.1 release page](https://github.com/djm56/kirsch/releases/tag/v0.2.1) and the [v0.2.0 release page](https://github.com/djm56/kirsch/releases/tag/v0.2.0).
+**Current release:** v0.4.0 (2 January 2027) — adds `kirsch run` for headless runs (with `--worktree`), hooks, the `git_commit` tool, a note that asks the model to verify before it says it is done, and session list and export. v0.3.0 (24 December 2026) was the previous release: it added a second wire format (`openai-chat` endpoints, such as LM Studio; Ollama is supported from its documentation and not yet checked against a live server), local endpoints with `auth = "none"` and model discovery, offline mode, cache hygiene with a cache-waste line in `/status`, and a quota gauge with `kirsch usage`. v0.2.1 (22 December 2026) was a patch release on v0.2.0: the path check reads a relative word against the folder the command runs in, `kirsch trust` warns about a project `policy.deny` that is not a list of strings, plus documentation. v0.2.0 (17 December 2026) added more than one model (a model catalog, roles for each job, and `/model`), retries with a fallback endpoint, patch approval levels, command deny rules and wildcards, and project trust. See the [changelog](https://github.com/djm56/kirsch/blob/main/CHANGELOG.md), the [v0.4.0 release page](https://github.com/djm56/kirsch/releases/tag/v0.4.0), the [v0.3.0 release page](https://github.com/djm56/kirsch/releases/tag/v0.3.0), the [v0.2.1 release page](https://github.com/djm56/kirsch/releases/tag/v0.2.1) and the [v0.2.0 release page](https://github.com/djm56/kirsch/releases/tag/v0.2.0).
 
 ## Links
 
@@ -15,11 +15,11 @@ Kirsch is an open-source, **terminal-native coding agent written in Go**. It wor
 Download a release archive from the [releases page](https://github.com/djm56/kirsch/releases). On Linux (Intel or AMD):
 
 ```bash
-curl -fL https://github.com/djm56/kirsch/releases/download/v0.3.0/kirsch_0.3.0_linux_amd64.tar.gz | tar -xz kirsch
+curl -fL https://github.com/djm56/kirsch/releases/download/v0.4.0/kirsch_0.4.0_linux_amd64.tar.gz | tar -xz kirsch
 ./kirsch doctor
 ```
 
-The [install page](https://maidens.co.za/kirsch/docs/install/) has the other platforms and the checksum check. `go install` doesn't work for v0.2.1 or earlier; it works from v0.3.0, so name the version (`@v0.3.0`).
+The [install page](https://maidens.co.za/kirsch/docs/install/) has the other platforms and the checksum check. `go install` doesn't work for v0.2.1 or earlier; it works from v0.3.0, so name the version (`@v0.4.0`).
 
 ## What it does
 
@@ -31,6 +31,9 @@ The [install page](https://maidens.co.za/kirsch/docs/install/) has the other pla
 - Shows session token counts and cost in the status bar
 - Checks the install with `kirsch doctor`
 - Shows what each endpoint has used against its quota with `kirsch usage`: added in v0.3.0 (see [Checking your quota](https://maidens.co.za/kirsch/docs/usage/#checking-your-quota))
+- Runs one task with no screen using `kirsch run`, with an approval file for what it may do: added in v0.4.0 (see [Running a task](https://maidens.co.za/kirsch/docs/headless/#running-a-task))
+- Runs your hooks at the start and end of a session and after a patch or a command: added in v0.4.0 (see [the hooks page](https://maidens.co.za/kirsch/docs/hooks/))
+- Lists sessions with `kirsch session list` and exports one as a Markdown document with `kirsch session export --md`: added in v0.4.0 (see [Exporting a session](https://maidens.co.za/kirsch/docs/usage/#exporting-a-session))
 
 ## This wiki
 

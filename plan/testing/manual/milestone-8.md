@@ -1170,7 +1170,11 @@ Expected: the lines for `M8 boxes (4)` and `M8.5 hooks boxes (17)` both read `op
 
 **The tag.**
 
-**ONE-WAY.** A `v*` tag pushed to the remote publishes a public release through the release workflow. Agents cannot push tags or publish the wiki; both are the operator's. Do not push the tag until step 24 is ticked. `plan/PROGRESS.md` lists the release items still open at the time of writing (the git 2.55 CI job of m8-d9 Q28, the `## [Unreleased]` CHANGELOG heading, the wiki pages to re-publish, `README.md` line 66 and `milestone-8.md` line 48); read it first and settle them.
+**ONE-WAY.** A `v*` tag pushed to the remote publishes a public release through the release workflow. Agents cannot push tags or publish the wiki; both are the operator's. Do not push the tag until step 24 is ticked. `plan/PROGRESS.md` lists the release items at the time of writing. Settled: the `## [Unreleased]` CHANGELOG heading (renamed to `## [0.4.0] — 2027-01-02` by the release prep of 2027-01-02, with a new empty `## [Unreleased]` above it), `README.md` line 66 and `milestone-8.md` line 48 (both in the m8-d12 prep, commit f402b66). Still open before the tag: the git 2.55 CI job of m8-d9 Q28, and the re-publish of the wiki pages. Read `plan/PROGRESS.md` first and settle them.
+
+**The release date.** The release text says the release is dated 2027-01-02. If the tag is pushed on another day, correct every copy first, in one commit, before step 25. The copies are: `CHANGELOG.md:10` (`## [0.4.0] — 2027-01-02`), `README.md:16` (`2 January 2027`), `README.md:119` (`released 2027-01-02`), `README.md:126` (`v0.4.0 (2027-01-02)`) and `doc/wiki/Home.md:5` (`2 January 2027`); check them again with `grep -rnF '2027-01-02' README.md CHANGELOG.md doc` and `grep -rnF '2 January 2027' README.md CHANGELOG.md doc`.
+
+- [ ] Release date: the tag day is 2027-01-02, or all five copies above were corrected to the tag day before step 25.
 
 **m85-d11 step 25 — The tag commit is on `main` and CI is green.** Run in a **new Terminal window**,
 not the test window: the test window has `XDG_CONFIG_HOME` pointing at the throwaway folder, so
