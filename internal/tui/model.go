@@ -243,8 +243,13 @@ type Model struct {
 	// Callbacks into internal/app. Function fields rather than an interface
 	// so the TUI depends on behaviour it names itself and cannot be handed a
 	// package it is forbidden to import.
-	Submit          func(text string)
-	Cancel          func()
+	Submit func(text string)
+	Cancel func()
+	// CommitSettling reports whether a git_commit call is running, so a cancel will
+	// wait for it to settle before the turn ends. Esc reads it right after Cancel; when
+	// it is true the TUI stays busy with a notice until the turn's ending message
+	// (turnEnding). It reads App state without blocking. Nil means never.
+	CommitSettling  func() bool
 	ResolveApproval func(id int64, outcome ApprovalOutcome)
 	GetGrants       func() []string
 	GetGrantCount   func() int
@@ -311,6 +316,37 @@ type Model struct {
 	// calls it from the key handler. Nil means no route is wired, and /reload
 	// shows noReloadNotice.
 	Reload func() ([]command.Command, []string)
+	// UndoPlan reports what /undo would restore, or why it will not. It reads the
+	// session file and runs git, so the TUI calls it only from a tea.Cmd. Nil
+	// means no route is wired, and /undo shows "undo not available".
+	UndoPlan func() UndoPlanMsg
+	// Undo restores the files of checkpoint seq in the session the plan named. It
+	// re-checks everything and refuses when the live session is another one, or
+	// the last patch is not seq any more. It writes files, so the TUI calls it
+	// only from a tea.Cmd, and only after the user has pressed y.
+	Undo func(seq int, session string) UndoResultMsg
+	// Hooks reports what /hooks shows: the configured hooks and the context they
+	// supplied. It reads the App's state and starts nothing, so /hooks calls it from
+	// the key handler. Nil means no hook is configured, and then /hooks is not a
+	// command at all: it is not listed in /help, Tab does not complete it and typing
+	// it is the unknown-command hint, so a session with no hooks reads as it did
+	// before hooks existed (H18). cmd/kirsch sets it only when a hook is configured.
+	Hooks func() HooksInfo
+	// ReadOnlyState reports the app's read-only latch (milestone 8.5, D7): the hook,
+	// the event and the reason of the failure that put the process in read-only
+	// state, and whether it is set. It is a read of App state and starts nothing, so
+	// the status bar calls it on every render and /hooks when it opens: the segment
+	// is computed from it, not stored from an event, so a cleared transcript or a
+	// dropped message cannot hide it. Nil means no hook is configured and the state
+	// is never read-only.
+	ReadOnlyState func() (hook, event, reason string, ok bool)
+	// TakeNewSessionMsgs returns the hook messages the last /new produced and clears
+	// them (milestone 8.5, D3, What the user sees after /new). The /new command's
+	// tea.Cmd calls it right after NewSession returns, on the same goroutine, and
+	// returns what it got in NewSessionDoneMsg.Msgs, so the messages are shown after
+	// the reset and not wiped by it. Nil means no hook is configured: Msgs is then
+	// always nil and /new reads as it did before hooks existed.
+	TakeNewSessionMsgs func() []tea.Msg
 
 	projectTypes []string
 	toolCards    map[int64]ItemID // app-side tool id → transcript card
@@ -348,6 +384,15 @@ type Model struct {
 	now          func() time.Time
 	lastCtrlC    time.Time
 
+	// quitReason is why the TUI asked to quit (QuitReason); "" until it does.
+	// hookAct is the running hook the status bar names, nil when none is (m85-d4).
+	quitReason string
+	hookAct    *hookActivity
+	// refusedNotices are the notice lines a refused /new handed over (build B, review
+	// 5 W-1), kept for the exit tail: the program quits at once, so the transcript
+	// they were applied to is never seen. Set only on that path; see RefusedNotices.
+	refusedNotices []string
+
 	pendingDiffSeq int // sequence number for /diff requests; ignored if stale. Only ever increases.
 	// pendingModelSeq is the sequence number of the latest /model discovery; a
 	// ModelDiscoveredMsg with another number is stale and ignored. Only ever
@@ -370,10 +415,34 @@ type Model struct {
 	compacting        bool
 	newSessionPending bool
 
+	// undoPending is set from /undo until its UndoResultMsg arrives, or the user
+	// declines the confirm. It spans the plan, the open confirm and the restore,
+	// and is set together with busy. While it is set /new is refused and Esc does
+	// not clear busy (an undo cannot be interrupted), so the session cannot change
+	// under a plan the user is looking at.
+	undoPending bool
+
+	// turnEnding is set by every Esc that cancels a turn: the turn's ending message
+	// is queued behind the app's outbox backlog, so busy is held until it arrives.
+	// With a git_commit call running it is set together with busy ("finishing git
+	// commit") and a notice, and the turn will not end until the call settles (up to
+	// about 35 seconds); otherwise the label is "cancelling". It is cleared by the
+	// turn's ending message (TurnCancelledMsg,
+	// TurnCompleteMsg or TurnErrorMsg) or resetForNewSession. While it is set Update
+	// holds busy against every other message, as it does for /new and /undo, so no
+	// prompt is sent before the ending message has been handled and the late ending
+	// cannot be taken for a later turn's (m8-d9 step 4d-fp, review 5d-f W1).
+	turnEnding bool
+
 	// unknownModelNoticeShown is set when the unknown-model transcript notice
 	// has been appended in this session (ui-spec §7.5). resetForNewSession
 	// clears it along with the transcript that held the notice.
 	unknownModelNoticeShown bool
+
+	// readOnlyNoticeShown is set when the read-only notice has been appended to this
+	// transcript, so an event.ReadOnly that arrives again adds none: one notice per
+	// transcript (D7). resetForNewSession clears it with the transcript.
+	readOnlyNoticeShown bool
 }
 
 // itemRow records where an item landed in the flattened transcript, which is
@@ -800,12 +869,15 @@ func (m Model) transcriptRows(lay Layout) []string {
 }
 
 // nothingSaidYet reports whether the transcript holds nothing but notices,
-// which includes holding nothing at all. The first item of any other kind
-// (user, assistant, tool, approval, error, thinking) ends it. It is half of
-// the rule in introRows, its only caller outside the tests.
+// which includes holding nothing at all. The context-added card counts as a
+// notice here: a session_start hook sends it before the first turn, beside its
+// warning notices, and it is no more the user's conversation than they are, so it
+// does not end the onboarding. The first item of any other kind (user, assistant,
+// tool, approval, error, thinking) ends it. It is half of the rule in introRows,
+// its only caller outside the tests.
 func (m Model) nothingSaidYet() bool {
 	for _, it := range m.tr.Items() {
-		if it.Kind != KindNotice {
+		if it.Kind != KindNotice && it.Kind != KindContext {
 			return false
 		}
 	}

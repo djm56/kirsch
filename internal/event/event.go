@@ -95,13 +95,21 @@ type Notice struct {
 // repeated tool call may run again. It is never offered a session grant.
 const ApprovalKindLoop = "loop"
 
+// ApprovalKindCommit is the Kind of an ApprovalRequested that asks whether the
+// git_commit tool may make one commit. It is never offered a session grant: every
+// commit asks.
+const ApprovalKindCommit = "commit"
+
 // ApprovalRequested says the app needs an answer before it goes on: a tool
-// wants to run a command or apply a patch, or the agent is repeating a call.
-// ID identifies the request and is what the answer refers to. ToolID is the
-// run it belongs to when it belongs to one, and zero otherwise. Kind is
-// "command", "patch" or ApprovalKindLoop. Description is a short description
-// of what is asked (a command's may span more than one line), and Subject a
-// short form of what is asked (for example "2 files changed", or the start of
+// wants to run a command, apply a patch or make a commit, or the agent is
+// repeating a call. ID identifies the request and is what the answer refers to.
+// ToolID is the run it belongs to when it belongs to one, and zero otherwise.
+// Kind is "command", "patch", ApprovalKindCommit or ApprovalKindLoop. For a
+// commit, Description is the title ("Commit N files to <branch>"), Subject is
+// "N files to <branch>" and Detail holds the message, the files, the files left
+// out and the fixed notes, as the card shows them. In general Description is a
+// short description of what is asked (a command's may span more than one line),
+// and Subject a short form of what is asked (for example "2 files changed", or the start of
 // a command line).
 //
 // Detail is further lines the app worked out for a person to read when they
@@ -268,11 +276,25 @@ type AssistantText struct {
 }
 
 // ApprovalDenied records that a headless frontend refused an
-// ApprovalRequested without asking anyone. ID is the request's ID and Reason
-// says why. It is written after the request it answers, so a consumer reads a
-// request and then its denial.
+// ApprovalRequested without asking anyone. ID is the request's ID, Source says
+// who refused it (the value of an ApprovalSource: "policy-file" or "decider")
+// and Reason says why. It is written after the request it answers, so a
+// consumer reads a request and then its answer.
 type ApprovalDenied struct {
 	ID     int64  `json:"id"`
+	Source string `json:"source"`
+	Reason string `json:"reason"`
+}
+
+// ApprovalGranted records that a headless frontend approved an
+// ApprovalRequested once, without asking anyone: the counterpart of
+// ApprovalDenied, so a consumer reads every request followed by exactly one
+// answer line. ID is the request's ID, Source says who approved it (the value
+// of an ApprovalSource) and Reason says why. A frontend writes it only after the
+// line is queued, and an approval whose line cannot be queued is denied instead.
+type ApprovalGranted struct {
+	ID     int64  `json:"id"`
+	Source string `json:"source"`
 	Reason string `json:"reason"`
 }
 
@@ -284,12 +306,87 @@ type SessionStarted struct {
 	Endpoint  string `json:"endpoint"`
 	Model     string `json:"model"`
 	Version   string `json:"version"`
+	// Shadow is true for a shadow run, in which patches are recorded as
+	// PatchProposed events and never applied. It is always written, false
+	// included.
+	Shadow bool `json:"shadow"`
+	// Worktree names the linked worktree the run uses (m8-d5). It is nil, and the
+	// key is omitted, for a run with no worktree, so the line of such a run is
+	// what it was before the field existed.
+	Worktree *WorktreeInfo `json:"worktree,omitempty"`
+}
+
+// WorktreeInfo is the linked worktree a run uses, as SessionStarted carries it.
+// Path is relative to the main checkout's root and slash-separated: the absolute
+// path is never part of the stream (it goes to standard error only). Base is the
+// first 12 hex digits of the base commit id, and Created is true when this run
+// made the worktree.
+type WorktreeInfo struct {
+	Name    string `json:"name"`
+	Path    string `json:"path"`
+	Branch  string `json:"branch"`
+	Base    string `json:"base"`
+	Created bool   `json:"created"`
 }
 
 // SessionEnded closes a headless run's stream. Status says how the run ended
-// and Turns how many turns it ran. The driver, not the app, sends it, after
+// and Turns how many turns it ran. Proposed is the number of PatchProposed
+// events the run wrote, 0 outside a shadow run; a consumer that lost a line can
+// compare it with the count it saw. The driver, not the app, sends it, after
 // the last turn has finished.
 type SessionEnded struct {
-	Status string `json:"status"`
-	Turns  int    `json:"turns"`
+	Status   string `json:"status"`
+	Turns    int    `json:"turns"`
+	Proposed int    `json:"proposed"`
+}
+
+// PatchProposed records a patch a shadow run validated, had approved and did
+// not apply. N is the proposal's number in the run, from 1. Call is the
+// provider's id for the apply_patch call, empty when unknown. Description is the
+// model's description of the patch. Paths, Ops, OldPaths and AfterSHA256 hold
+// one entry per change, in patch order: the workspace-relative path, the
+// operation ("create", "modify", "delete" or "rename"), the rename source or "",
+// and the SHA-256 of the content the change would leave or "" for a delete.
+// Added and Removed count the diff's added and removed lines. Moves has one
+// text per hunk applied away from its declared position. Overlaps holds the
+// numbers of the earlier proposals that touch a file this one touches, each as a
+// decimal string, because an event holds no list of ints. Diff is the diff the
+// model sent, as the frontend writes it: scrubbed of terminal escapes, with CRLF
+// turned into LF and other control characters replaced, so it equals the exact
+// diff only when the diff held none. DiffBytes and DiffSHA256 are the size and
+// SHA-256 of the exact diff, so a consumer that finds the hash of Diff differs
+// reads the exact diff from the session file. Every field is always written. The
+// app sends it after the session file holds the line.
+type PatchProposed struct {
+	N           int      `json:"n"`
+	Call        string   `json:"call"`
+	Description string   `json:"description"`
+	Paths       []string `json:"paths"`
+	Ops         []string `json:"ops"`
+	OldPaths    []string `json:"old_paths"`
+	AfterSHA256 []string `json:"after_sha256"`
+	Added       int      `json:"added"`
+	Removed     int      `json:"removed"`
+	Moves       []string `json:"moves"`
+	Overlaps    []string `json:"overlaps"`
+	Diff        string   `json:"diff"`
+	DiffBytes   int      `json:"diff_bytes"`
+	DiffSHA256  string   `json:"diff_sha256"`
+}
+
+// Nudge says a turn ended with text only while applied patches had no command
+// run after them (m8-d8). Reason names the case and is always
+// "unverified_patches" today. Patches is how many patches were applied since the
+// last command that ran to an exit, 1 or more. Command is the argv of the
+// operator's configured test command (the global [verify] test_command), or an
+// empty list when none is set. Every field is always written. It is a note for
+// the person or the consumer of a run: nothing runs, no model turn starts and no
+// exit code changes because of it, and the model is not told it was sent. It
+// arrives after the reply's final text and usage and before TurnComplete. The
+// text a frontend shows for it is the frontend's own; the event carries facts
+// only.
+type Nudge struct {
+	Reason  string   `json:"reason"`
+	Patches int      `json:"patches"`
+	Command []string `json:"command"`
 }

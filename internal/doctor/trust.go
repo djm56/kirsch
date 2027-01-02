@@ -13,6 +13,22 @@ import (
 // checkTrust names the trust line. Report lines match "[a-z]+" for the name.
 const checkTrust = "trust"
 
+// trustState is what the trust check decided, kept apart from the line's wording
+// so nothing reads the text to find out.
+type trustState int
+
+const (
+	// trustNotChecked: no decision was made: the config did not load, there is no
+	// workspace, there are no covered files, or the record's location was not
+	// checked. A project hook is listed as not taken in this state.
+	trustNotChecked trustState = iota
+	// trustTrusted: the trust record holds exactly the current covered files.
+	trustTrusted
+	// trustUntrusted: the files are not trusted, for whatever reason (no record, a
+	// changed or old-format record, or a record that cannot be used).
+	trustUntrusted
+)
+
 // trustResult reports whether the project's covered files (its config, project
 // commands and project agent profiles, amendment 116) are trusted, reading what
 // kirsch reads at start: it enumerates the files, then compares their manifest
@@ -21,7 +37,9 @@ const checkTrust = "trust"
 //
 // Every state kirsch can start in is a line, and none is a fail, because an
 // untrusted project never stops kirsch starting; it makes kirsch ignore the
-// project's allow entries, commands and profiles:
+// project's allow entries, commands, profiles and hooks. The second return value
+// is the decision itself (trustState), which the hook lines read to say whether a
+// project hook is taken (hooks.go):
 //   - config not loaded or no workspace: a warn, nothing checked, as the lines
 //     around it;
 //   - no covered files: ok, nothing to trust;
@@ -41,26 +59,26 @@ const checkTrust = "trust"
 // "skipped: ..." to whatever it would have said, and an ok becomes a warn, so it
 // never reads "nothing to trust" or "trusted" while a file was passed over. The
 // skip text names paths only, never file content.
-func trustResult(out Outcome, o Options) Result {
+func trustResult(out Outcome, o Options) (Result, trustState) {
 	switch {
 	case !out.ConfigLoaded:
-		return Result{StatusWarn, checkTrust, skippedNoConfig}
+		return Result{StatusWarn, checkTrust, skippedNoConfig}, trustNotChecked
 	case out.Workspace == nil:
-		return Result{StatusWarn, checkTrust, skippedNoWorkspace}
+		return Result{StatusWarn, checkTrust, skippedNoWorkspace}, trustNotChecked
 	}
 	set, warns := projectfiles.Enumerate(out.Workspace.Root, out.Config.ProjectConfigData)
 	if len(warns) == 0 {
 		return trustForSet(out, o, set)
 	}
 	if len(set) == 0 {
-		return Result{StatusWarn, checkTrust, "nothing to trust, but project files were skipped: " + skippedText(warns)}
+		return Result{StatusWarn, checkTrust, "nothing to trust, but project files were skipped: " + skippedText(warns)}, trustNotChecked
 	}
-	res := trustForSet(out, o, set)
+	res, state := trustForSet(out, o, set)
 	res.Detail += "; project files were skipped: " + skippedText(warns)
 	if res.Status == StatusOK {
 		res.Status = StatusWarn
 	}
-	return res
+	return res, state
 }
 
 // maxSkippedShown is how many skip warnings the trust line spells out; the rest
@@ -87,40 +105,40 @@ func skippedText(warns []string) string {
 
 // trustForSet is the trust line for a workspace whose enumeration found set; see
 // trustResult for the states. An empty set needs no trust.
-func trustForSet(out Outcome, o Options, set projectfiles.Set) Result {
+func trustForSet(out Outcome, o Options, set projectfiles.Set) (Result, trustState) {
 	if len(set) == 0 {
-		return Result{StatusOK, checkTrust, "nothing to trust: no project config, commands or agent profiles"}
+		return Result{StatusOK, checkTrust, "nothing to trust: no project config, commands or agent profiles"}, trustNotChecked
 	}
 	covered := describeSet(set)
 	root, err := stateRootFor(out.Config.Session.StorageDir, o.HomeDir)
 	if err != nil {
-		return Result{StatusWarn, checkTrust, "trust record unavailable, nothing is trusted: " + errText(err, "") + "; " + covered}
+		return Result{StatusWarn, checkTrust, "trust record unavailable, nothing is trusted: " + errText(err, "") + "; " + covered}, trustUntrusted
 	}
 	if o.DataRootInsideWorkspace == nil {
-		return Result{StatusWarn, checkTrust, "not checked: the trust record's location was not checked against the workspace; " + covered}
+		return Result{StatusWarn, checkTrust, "not checked: the trust record's location was not checked against the workspace; " + covered}, trustNotChecked
 	}
 	inside, err := o.DataRootInsideWorkspace(root, out.Workspace.CanonicalRoot)
 	if err != nil {
-		return Result{StatusWarn, checkTrust, "trust record unavailable, nothing is trusted: " + errText(err, "") + "; " + covered}
+		return Result{StatusWarn, checkTrust, "trust record unavailable, nothing is trusted: " + errText(err, "") + "; " + covered}, trustUntrusted
 	}
 	if inside {
-		return Result{StatusWarn, checkTrust, "trust record would be inside the workspace, nothing is trusted; set [session] storage_dir in the global config to a folder outside the workspace; " + covered}
+		return Result{StatusWarn, checkTrust, "trust record would be inside the workspace, nothing is trusted; set [session] storage_dir in the global config to a folder outside the workspace; " + covered}, trustUntrusted
 	}
 	rec, err := session.LookupTrust(root, out.Workspace.CanonicalRoot)
 	if err != nil {
-		return Result{StatusWarn, checkTrust, "trust record unreadable, nothing is trusted: " + errText(err, "") + "; run kirsch trust to replace it; " + covered}
+		return Result{StatusWarn, checkTrust, "trust record unreadable, nothing is trusted: " + errText(err, "") + "; run kirsch trust to replace it; " + covered}, trustUntrusted
 	}
 	manifest := set.Manifest()
 	switch {
 	case rec.Present && rec.Manifest.Equal(manifest):
-		return Result{StatusOK, checkTrust, "trusted: " + covered}
+		return Result{StatusOK, checkTrust, "trusted: " + covered}, trustTrusted
 	case rec.Present:
 		diff := projectfiles.Compare(rec.Manifest, manifest)
-		return Result{StatusWarn, checkTrust, oneLine("not trusted: changed since it was trusted: " + diff.Render(quotePath) + "; run kirsch trust")}
+		return Result{StatusWarn, checkTrust, oneLine("not trusted: changed since it was trusted: " + diff.Render(quotePath) + "; run kirsch trust")}, trustUntrusted
 	case rec.Legacy:
-		return Result{StatusWarn, checkTrust, "not trusted: the earlier trust record is in an old format and trusts nothing; run kirsch trust; " + covered}
+		return Result{StatusWarn, checkTrust, "not trusted: the earlier trust record is in an old format and trusts nothing; run kirsch trust; " + covered}, trustUntrusted
 	}
-	return Result{StatusWarn, checkTrust, "not trusted: run kirsch trust; " + covered}
+	return Result{StatusWarn, checkTrust, "not trusted: run kirsch trust; " + covered}, trustUntrusted
 }
 
 // describeSet counts the covered files by kind for one line: "1 config, 2

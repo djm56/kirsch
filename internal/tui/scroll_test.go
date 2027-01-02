@@ -595,7 +595,9 @@ func TestComposerCtrlGRePins(t *testing.T) {
 		// viewport rather than entering text, and a turn streaming into the
 		// transcript is when getting back to the bottom is worth the most. Move
 		// the case below the guard and this is the subtest that says so.
-		m := drive(composingUnpinned(t),
+		live := composingUnpinned(t)
+		live.busy = Busy{Active: true, Verb: "thinking"} // sendUser's busy: a tool start only relabels it
+		m := drive(live,
 			ToolStartedMsg{ID: 42, Name: "run_command", Target: "go test ./..."})
 		if !m.busy.Active {
 			t.Fatal("precondition: the turn is not live, so the busy guard is not under test")

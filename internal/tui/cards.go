@@ -64,6 +64,8 @@ func renderItem(it Item, ctx renderCtx) []string {
 		body = renderNotice(it.Notice, ctx)
 	case KindThinking:
 		body = renderThinking(it.Thinking, ctx)
+	case KindContext:
+		body = renderContext(it.Context, ctx)
 	default:
 		body = []string{ctx.Sty.Dim("· unknown item")}
 	}
@@ -353,6 +355,7 @@ func (a *ApprovalCard) actionRow(ctx renderCtx) string {
 		parts = append(parts, "[a] approve for session")
 	}
 	parts = append(parts, "[n] reject")
+	// A commit card has no diff to view: its [d] opens the detail, as a command's does.
 	if a.Kind == ApprovalPatch {
 		parts = append(parts, "[d] view diff")
 	} else {
@@ -365,6 +368,8 @@ func toolNameFor(a *ApprovalCard) string {
 	switch a.Kind {
 	case ApprovalPatch:
 		return "apply_patch"
+	case ApprovalCommit:
+		return "git_commit"
 	case ApprovalLoop:
 		// The resolved line of a loop card reads "repeated tool call <tool>",
 		// the tool's name being the card's Subject.

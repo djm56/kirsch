@@ -145,14 +145,15 @@ func profileSet() map[string]string {
 // TestToolsOfferedFollowProfile (T1): entry point App.Submit. For the built-in
 // review profile, a read-only custom profile, a read-only custom profile whose
 // tools list names apply_patch and run_command (the preset removes both, so only
-// read_file is offered), a custom profile with a tools list and no profile, the
-// tool definitions in the provider's request equal
-// Profile.AllowedTools over the registry's names exactly, and equal the literal
-// list written out for that case. The no-profile row is the control: it offers
-// all seven registry tools, so a list that has been cut is not the registry's
-// natural size.
+// read_file is offered; git_commit is withheld from the two read-only profiles by
+// the allowlist), a custom profile with a tools list and no profile, the
+// tool definitions in the provider's request equal Profile.AllowedTools over the
+// registry's names exactly, and equal the literal list written out for that case.
+// The no-profile row is the control: it offers all eight registry tools,
+// git_commit included, so a list that has been cut is not the registry's natural
+// size.
 func TestToolsOfferedFollowProfile(t *testing.T) {
-	all := []string{"apply_patch", "git_diff", "git_status", "list_files", "read_file", "run_command", "search_code"}
+	all := []string{"apply_patch", "git_commit", "git_diff", "git_status", "list_files", "read_file", "run_command", "search_code"}
 	for _, tc := range []struct {
 		name string
 		want []string

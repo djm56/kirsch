@@ -3106,6 +3106,7 @@ func TestStatusInfoActiveGrants(t *testing.T) {
 // two untracked files report 2; a git failure reports -1 (rendered "dirty ?");
 // a non-git workspace reports 0 although the directory holds files.
 func TestStatusInfoDirtyCount(t *testing.T) {
+	isolateGitConfig(t)
 	repo := t.TempDir()
 	cmd := exec.Command("git", "init")
 	cmd.Dir = repo
@@ -3151,11 +3152,38 @@ func gitIn(t *testing.T, dir string, args ...string) {
 	}
 }
 
-// newGitRepo makes a repo whose first commit holds the given files.
+// isolateGitConfig points GIT_CONFIG_GLOBAL and GIT_CONFIG_SYSTEM at the null device
+// and sets GIT_CONFIG_NOSYSTEM for the rest of the test, so neither the test's own git
+// calls nor the App's (workspace.GitCallEnv keeps exactly these three variables) read
+// the machine's git configuration. HOME is left alone, since some callers set it
+// themselves. It must not be called from a parallel test (t.Setenv).
+func isolateGitConfig(t *testing.T) {
+	t.Helper()
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+}
+
+// newGitRepo makes a repo whose first commit holds the given files. Like newTempRepo,
+// it first isolates the test from the machine's git configuration (isolateGitConfig):
+// a runner's system-wide git-lfs filters made git_commit refuse every commit (CI run
+// 52982669689).
+//
+// The repository then gets its own fixed identity (user.name "t", user.email
+// "t@example.com", the values gitIn passes per call) and commit.gpgsign=false in its
+// local config. With the machine's files out of the way, the App's git calls would
+// otherwise depend on git guessing an identity from the user and host name, which
+// git_commit's identity check (git var GIT_AUTHOR_IDENT, design 3.4 step 6) accepts
+// on a macOS machine and refuses on a Linux runner (CI run 52988776759). It must not
+// be called from a parallel test (t.Setenv).
 func newGitRepo(t *testing.T, files map[string]string) string {
 	t.Helper()
+	isolateGitConfig(t)
 	repo := t.TempDir()
 	gitIn(t, repo, "init")
+	gitIn(t, repo, "config", "user.name", "t")
+	gitIn(t, repo, "config", "user.email", "t@example.com")
+	gitIn(t, repo, "config", "commit.gpgsign", "false")
 	for name, content := range files {
 		if err := os.WriteFile(filepath.Join(repo, name), []byte(content), 0o644); err != nil {
 			t.Fatal(err)
@@ -3401,8 +3429,15 @@ func TestToolExecutorRecordsTouchedFilesOnlyForSuccessfulPatches(t *testing.T) {
 		t.Fatalf("workspace.Detect: %v", err)
 	}
 	a := New(ws, config.Config{
-		Policy: config.PolicyConfig{RequireApprovalForPatches: true},
+		Policy:  config.PolicyConfig{RequireApprovalForPatches: true},
+		Session: config.SessionConfig{StorageDir: filepath.Join(t.TempDir(), "sessions")},
 	}, telemetry.Disabled())
+	t.Cleanup(a.Close)
+	// A patch is checkpointed before it is applied (m8-d6), which needs an open
+	// session file, as a real run has by the time a tool runs.
+	if err := a.StartNewSession(); err != nil {
+		t.Fatalf("StartNewSession: %v", err)
+	}
 	// This config sets no patch_approval, so the level is ask and every patch asks
 	// (amendment 119; before it apply_patch always asked). The test answers "once"
 	// on the way the TUI would, so a patch that reaches approval is committed.

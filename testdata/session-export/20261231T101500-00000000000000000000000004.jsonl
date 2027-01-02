@@ -1,0 +1,4 @@
+{"v":1,"type":"turn.started","turn":1}
+{"v":1,"type":"user.message","content":"Say hello."}
+{"v":1,"type":"assistant.message","content":"Hello."}
+{"v":1,"type":"turn.completed","status":"success"}

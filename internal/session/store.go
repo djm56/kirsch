@@ -81,6 +81,9 @@ type Store struct {
 
 	// wg waits for the writer goroutine.
 	wg sync.WaitGroup
+
+	// proposals is what RecordPatchProposed keeps across calls (proposal.go).
+	proposals proposalState
 }
 
 // New opens or creates a session store at path.
@@ -101,12 +104,16 @@ func New(path string, opts ...Option) (*Store, error) {
 		opt(s)
 	}
 
-	f, recovered, err := openAndRepair(path, s.report)
+	f, recovered, size, err := openAndRepair(path, s.report)
 	if err != nil {
 		return nil, err
 	}
 	s.file = f
 	s.recovered = recovered
+	// A file that already holds lines is a resumed or reopened session. The
+	// proposal counts are per Store, so RecordPatchProposed refuses on it
+	// (proposal.go, proposalState).
+	s.proposals.usedFile = size > 0
 	s.buf = bufio.NewWriter(f)
 
 	s.wg.Add(1)
@@ -129,13 +136,16 @@ func (s *Store) Recovered() bool {
 // Repair errors are reported through the supplied hook but do not prevent the
 // store from opening, satisfying the requirement that loading never fails
 // startup on one bad file.
-func openAndRepair(path string, report func(error)) (*os.File, bool, error) {
+//
+// It returns the file, whether it was repaired, and the file's size in bytes
+// after the repair (0 for a new or empty file).
+func openAndRepair(path string, report func(error)) (*os.File, bool, int64, error) {
 	// #nosec G304 -- path is caller-supplied; containment is the caller's
 	// responsibility, matching internal/workspace/detect.go,
 	// internal/tool/readfile.go and internal/agent/prompt/loader.go.
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
 	if err != nil {
-		return nil, false, err
+		return nil, false, 0, err
 	}
 
 	recovered, repairErr := repairSession(f)
@@ -144,11 +154,12 @@ func openAndRepair(path string, report func(error)) (*os.File, bool, error) {
 		// Continue anyway; a bad session file must not block startup.
 	}
 
-	if _, err := f.Seek(0, io.SeekEnd); err != nil {
+	size, err := f.Seek(0, io.SeekEnd)
+	if err != nil {
 		_ = f.Close()
-		return nil, false, err
+		return nil, false, 0, err
 	}
-	return f, recovered, nil
+	return f, recovered, size, nil
 }
 
 // Record implements agent.Recorder.
@@ -310,6 +321,102 @@ func (s *Store) RecordModelChanged(endpoint, model string, discovered bool) {
 // records each choice, and LoadAgentChoice returns the last one in the file.
 func (s *Store) RecordAgentChanged(name, source string) {
 	line, err := marshalAgentChanged(name, source)
+	if err != nil {
+		s.report(err)
+		return
+	}
+	s.postLine(line)
+}
+
+// RecordHookRan writes a hook_ran event.
+//
+// name and event are the hook's name and the event it ran for, source is where
+// its entry came from ("global" or "project"), exitCode is how the process
+// ended, durationMS is how long it ran in milliseconds, and errText is the
+// failure reason, empty on success. errText is made one line and cut to 200
+// bytes. The hook's payload and its stdin, stdout and stderr are never
+// parameters, so none is written. Resume and repair ignore the line, and it
+// makes the file a no-turns file (HoldsNoTurns) that is kept, not removed.
+//
+// Only errText is cleaned and bounded here. The caller must bound and validate
+// name, event and source before it calls: name is written as given, with no
+// length cap and no cleaning, so a long or multi-line name makes a long or odd
+// line; event must be one of the four hook events and source "global" or
+// "project", and nothing here checks either. A caller that passes a hook's
+// configured values (already validated by the config layer) still owes the
+// check, because this line is the audit record and a bad value in it is not
+// correctable afterwards. The app's hook host does this (internal/app, hooks.go,
+// recordFields).
+func (s *Store) RecordHookRan(name, event, source string, exitCode int, durationMS int64, errText string) {
+	line, err := marshalHookRan(name, event, source, exitCode, durationMS, errText)
+	if err != nil {
+		s.report(err)
+		return
+	}
+	s.postLine(line)
+}
+
+// RecordReadOnly writes a read_only event.
+//
+// hook and event name the hook that failed and the event it ran for, and reason
+// is why the session went read-only; reason is made one line and cut to 200
+// bytes. Resume and repair ignore the line, and it makes the file a no-turns file
+// (HoldsNoTurns) that is kept, not removed.
+//
+// Only reason is cleaned and bounded here. As for RecordHookRan, the caller must
+// bound and validate hook and event before it calls: they are written as given.
+func (s *Store) RecordReadOnly(hook, event, reason string) {
+	line, err := marshalReadOnly(hook, event, reason)
+	if err != nil {
+		s.report(err)
+		return
+	}
+	s.postLine(line)
+}
+
+// RecordNudge writes a nudge event (m8-d8): the verify-before-done reminder that
+// a turn ended with text only while applied patches had no command run after
+// them.
+//
+// turn is the turn number, patches the count of applied patches since the last
+// command that ran, and command the operator's configured test command, empty
+// when none is set. Each element of command is made one line and cut to 256
+// bytes, and at most 32 are kept; the line has no model text, path, diff or time.
+//
+// Like RecordHookRan the line is queued for the writer goroutine, not flushed,
+// and nothing is returned: a marshal or queue failure goes to the report
+// channel. It is written in call order with the other queued lines, so a caller
+// that records it before the turn's turn.completed line gets it before that line
+// in the file. A crash between the two can lose the line and nothing else.
+// Resume and repair ignore the line.
+func (s *Store) RecordNudge(turn, patches int, command []string) {
+	line, err := marshalNudge(turn, patches, command)
+	if err != nil {
+		s.report(err)
+		return
+	}
+	s.postLine(line)
+}
+
+// RecordCommit writes a commit event (m8-d9): one commit the git_commit tool made.
+//
+// turn is the turn number, id the full object id of the commit as the tool reports
+// it (written as given), subject the first line of the commit message and files the
+// committed paths. The subject is cut at its first newline, cleaned and cut to 200
+// runes; at most 200 names are kept, each cleaned and cut to 512 bytes; both go
+// through cleanText, the helper the nudge line's command elements use. The line has
+// no body, trailer, author or diff.
+//
+// Like RecordNudge the line is queued for the writer goroutine, not flushed, and
+// nothing is returned: a marshal or queue failure goes to the report channel. The
+// line lands where it is called, in call order. The App calls it after the call's
+// tool result is recorded, so the line follows that call's tool.completed line: right
+// after the round's results in the normal case, and at the end of the turn, before
+// turn.completed, when the turn was cancelled while the call ran and the commit
+// still counted as made (internal/app/commit_record.go). Resume and repair ignore
+// the line.
+func (s *Store) RecordCommit(turn int, id string, subject string, files []string) {
+	line, err := marshalCommit(turn, id, subject, files)
 	if err != nil {
 		s.report(err)
 		return

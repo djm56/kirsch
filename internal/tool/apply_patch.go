@@ -3,7 +3,9 @@ package tool
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	"github.com/djm56/kirsch/internal/patch"
@@ -15,11 +17,57 @@ import (
 // The order of operations is critical: parse → resolve → dry-run → approval → commit.
 // No approval prompt is shown for patches that would fail or escape the workspace.
 // A context done by the time approval returns stops the patch before commit,
-// with nothing written.
+// with nothing written. So does a target file that changed while the patch
+// waited for approval: Commit refuses the whole patch and the user's edit stays.
+//
+// Checkpoints, when set, is asked to save the state of every touched file after
+// approval and immediately before Commit (m8-d6). A patch whose checkpoint
+// cannot be saved is not applied.
 type ApplyPatch struct {
 	WS       *workspace.Workspace
 	Approver Approver
+	// Checkpoints saves a checkpoint before each commit. Nil means none is
+	// taken: the tool's own tests build the tool without one. The app always
+	// sets it.
+	Checkpoints Checkpointer
+	// Touches, when set, records the files this tool writes, for git_commit (m8-d9).
+	// Begin runs after the approval and the context check and before the
+	// checkpoint; Applied runs right after Commit succeeded. Nil means nothing is
+	// recorded, as with Checkpoints; the app always sets it, to the set it gives
+	// git_commit.
+	Touches *TouchSet
 }
+
+// Checkpointer saves the state of the files a patch will change, so the patch
+// can be undone later. It is a narrow interface for the same reason Approver
+// is: the implementation lives in internal/app, which imports this package.
+type Checkpointer interface {
+	// Begin saves the state of every file the patch will touch and returns the
+	// open checkpoint. changes holds the resolved (absolute, symlink-free) paths
+	// that patch.Stage was given. A non-nil error means no checkpoint was saved
+	// and the patch must not be applied; nothing is left open then.
+	//
+	// A returned PatchCheckpoint is open: the caller must call exactly one of its
+	// Applied or Failed, because Begin may hold a lock that only they release.
+	Begin(ctx context.Context, changes []patch.FileChange) (PatchCheckpoint, error)
+}
+
+// PatchCheckpoint is a checkpoint that Begin saved and that the patch's commit
+// has not yet sealed or abandoned.
+type PatchCheckpoint interface {
+	// Applied seals the checkpoint after a successful Commit. It returns a note
+	// for the tool result: "" when sealed, else why it was not.
+	Applied(ctx context.Context) string
+	// Failed abandons the checkpoint after Commit returned cause, or after the
+	// patch stopped some other way (a panic). It returns a note for the tool
+	// result, "" when there is nothing to add; the note names where the saved
+	// state is when the tree may be half changed.
+	Failed(ctx context.Context, cause error) string
+}
+
+// errPatchAbandoned is the cause given to PatchCheckpoint.Failed when Invoke
+// leaves after Begin without reaching a Commit result, which only a panic does.
+var errPatchAbandoned = errors.New("the patch stopped before it finished")
 
 // Approver is the narrow interface for requesting patch approval.
 // It is not the full app.Approver to avoid a compile cycle (app imports tool).
@@ -31,6 +79,57 @@ type Approver interface {
 	// Resolve is called from the TUI's Update and must never block.
 	// It records the decision and unblocks a pending Request.
 	Resolve(id int64, decision policy.Decision)
+
+	// Refused tells the approver that a tool refused something by policy before
+	// it asked for an approval: a command a deny entry matches, a working folder
+	// or a patch path the workspace refuses (its denylist or its containment). No
+	// request exists for it, so nothing else records it. kind is "command", "patch"
+	// or "tool" (a shadow run's refusing tool, m8-d4) and reason is the tool's own
+	// text. It must never block and has no result. An approver that counts refusals
+	// (the App, when an approval policy file is loaded, or always in a shadow run)
+	// counts this one; any other ignores it.
+	Refused(kind, reason string)
+}
+
+// refused tells a, when it is not nil, about a policy refusal made before
+// approval was asked (Approver.Refused). A nil approver is allowed, since a
+// refusal path must not panic on a tool built without one.
+func refused(a Approver, kind, reason string) {
+	if a != nil {
+		a.Refused(kind, reason)
+	}
+}
+
+// refusedByWorkspace tells a about the failure res that resolve returned for
+// path: it reports it when the workspace refused the path by policy (the
+// denylist, containment, a link out: KindWorkspaceViolation), and when the path
+// is absolute (amended 2026-12-29, m8-d3 review 7b W2).
+//
+// An absolute path is a path outside the workspace by the caller's own words: the
+// workspace refuses it as malformed input (Resolve returns InvalidPath, which
+// resolve maps to KindToolInputInvalid), but the effect is the same as for
+// "../etc/hosts", which is a violation and counts. With an approval file loaded
+// the restrictive reading is that both count, so the run does not exit 0 after
+// the agent reached for /etc/hosts.
+//
+// The line falls here. Reported: a violation of any kind, and an absolute path.
+// Not reported: an empty path (the only other input Resolve calls invalid), a path
+// holding a NUL byte (text no filesystem takes, so no path outside the workspace
+// is named; the failed lookup that results is not a policy refusal), and
+// everything that is not a path problem, which never reaches this function (an
+// unparseable patch, a file that is not there). A result that is not a failure
+// reports nothing either. path is the string the tool passed to resolve, as the
+// caller wrote it.
+func refusedByWorkspace(a Approver, kind, path string, res Result) {
+	if res.Error == nil || strings.ContainsRune(path, 0) {
+		return
+	}
+	switch {
+	case res.Error.Kind == KindWorkspaceViolation:
+		refused(a, kind, res.Error.Message)
+	case res.Error.Kind == KindToolInputInvalid && filepath.IsAbs(path):
+		refused(a, kind, res.Error.Message)
+	}
 }
 
 // ApprovalRequest carries the information the approver needs to present to the user.
@@ -40,6 +139,14 @@ type ApprovalRequest struct {
 	Description string
 	Changes     []patch.FileChange
 	Argv        []string // Command argv for session grant; nil for patches
+	// Cwd is the working folder of a command, cleaned and relative to the
+	// workspace root ("." for the root), the folder run_command passes to the
+	// policy. It is empty for a patch.
+	Cwd string
+	// Commit is the commit a git_commit call asks the user to approve: the message,
+	// the branch, the files and the files left out. It is set only when Operation is
+	// OperationCommit and is nil for a command and a patch.
+	Commit *CommitProposal
 }
 
 type applyPatchInput struct {
@@ -98,6 +205,7 @@ func (t *ApplyPatch) Invoke(ctx context.Context, raw json.RawMessage) Result {
 		// Resolve the target path
 		abs, res, bad := resolve(t.WS, change.Path)
 		if bad {
+			refusedByWorkspace(t.Approver, "patch", change.Path, res)
 			return res
 		}
 		resolvedChanges[i].Path = abs
@@ -106,6 +214,7 @@ func (t *ApplyPatch) Invoke(ctx context.Context, raw json.RawMessage) Result {
 		if change.OldPath != "" {
 			absOld, res, bad := resolve(t.WS, change.OldPath)
 			if bad {
+				refusedByWorkspace(t.Approver, "patch", change.OldPath, res)
 				return res
 			}
 			resolvedChanges[i].OldPath = absOld
@@ -157,12 +266,78 @@ func (t *ApplyPatch) Invoke(ctx context.Context, raw json.RawMessage) Result {
 		return Fail(KindCancelled, "patch not applied: the turn was cancelled before it was written")
 	}
 
-	commitErr := handle.Commit()
-	if commitErr != nil {
-		return t.mapApplyError(commitErr)
+	// Step 5b: read what the touched files hold, for git_commit's touched set
+	// (m8-d9 design 2.2). After the approval and the context check, so an edit made
+	// while the card was open is seen; before the checkpoint, so its git calls (under
+	// their own 20 second budget) are not spent holding the checkpoint's lock. Begin
+	// refuses nothing; a context done by the time it returns stops the patch with
+	// nothing written, since Begin may have spent seconds on git.
+	var pending *PendingTouch
+	if t.Touches != nil {
+		pending = t.Touches.Begin(ctx, t.WS, changes)
+		if ctx.Err() != nil {
+			_ = handle.Discard()
+			return Fail(KindCancelled, "patch not applied: the turn was cancelled before it was written")
+		}
 	}
 
-	return OKResult(appliedMessage(changes, handle.Moves()), "applied", false)
+	// Step 6: save the checkpoint. It comes after approval, because approval can
+	// wait minutes and the checkpoint must hold what Commit is about to replace,
+	// and after the ctx check, so a cancelled patch never takes one.
+	var cp PatchCheckpoint
+	closed := false // set once Applied or Failed has been called
+	if t.Checkpoints != nil {
+		var cpErr error
+		cp, cpErr = t.Checkpoints.Begin(ctx, resolvedChanges)
+		if cpErr != nil {
+			_ = handle.Discard()
+			return checkpointRefusal(ctx, cpErr)
+		}
+		// Begin may hold a lock that only Applied or Failed release, so exactly
+		// one of them runs on every path from here, a panic included. A normal
+		// path calls one itself and sets closed; only a panic reaches this.
+		defer func() {
+			if !closed {
+				cp.Failed(ctx, errPatchAbandoned)
+			}
+		}()
+	}
+
+	commitErr := handle.Commit()
+	if commitErr != nil {
+		res := t.mapApplyError(commitErr)
+		if cp != nil {
+			closed = true
+			if note := cp.Failed(ctx, commitErr); note != "" && res.Error != nil {
+				res.Error.Message += note
+				res.DisplaySummary += note
+			}
+		}
+		return res
+	}
+
+	// Record the paths right after the write, before the checkpoint seals and long
+	// before any tool-side hook can run, so each fingerprint is as close to the
+	// write as it can be. A failed Commit returned above and never gets here.
+	pending.Applied(ctx)
+
+	note := ""
+	if cp != nil {
+		closed = true
+		note = cp.Applied(ctx)
+	}
+	return OKResult(appliedMessage(changes, handle.Moves())+note, "applied", false)
+}
+
+// checkpointRefusal is the result of a patch whose checkpoint could not be
+// saved. The fixed prefix lets a program that reads `kirsch run` output tell it
+// from a patch conflict or a denial. A context that is done means the turn was
+// cancelled, which is reported as such.
+func checkpointRefusal(ctx context.Context, err error) Result {
+	if ctx.Err() != nil {
+		return Fail(KindCancelled, "patch not applied: the turn was cancelled while its checkpoint was being saved")
+	}
+	return Fail(KindInternal, "patch not applied: could not save a checkpoint: %v", err)
 }
 
 // appliedMessage is the success text the model reads. It is "patch applied"
@@ -222,6 +397,10 @@ func (t *ApplyPatch) mapApplyError(err error) Result {
 		return Fail(KindToolInputInvalid, "binary files cannot be patched: %s", applyErr.Message)
 	case patch.ErrDuplicatePath:
 		return Fail(KindToolInputInvalid, "patch refused: %s", applyErr.Message)
+	case patch.ErrTargetChanged:
+		// A file was edited while the patch waited for approval. The model should
+		// read the file again and send a new patch.
+		return Fail(KindPatchConflict, "patch not applied: %s", applyErr.Message)
 	case patch.ErrInvalidState:
 		return Fail(KindInternal, "internal error: %s", applyErr.Message)
 	default:
@@ -238,7 +417,7 @@ func (t *ApplyPatch) mapApplyErrorKind(kind patch.ApplyErrorKind, message string
 	// Map the error kind to a tool.Kind. Every kind from patch is listed explicitly.
 	switch kind {
 	// Already handled above
-	case patch.ErrPatchConflict, patch.ErrLineEnding, patch.ErrBinaryNotSupported, patch.ErrDuplicatePath, patch.ErrInvalidState:
+	case patch.ErrPatchConflict, patch.ErrLineEnding, patch.ErrBinaryNotSupported, patch.ErrDuplicatePath, patch.ErrTargetChanged, patch.ErrInvalidState:
 		return Fail(KindInternal, "error kind already handled: %s", kind)
 
 	// IO and file errors

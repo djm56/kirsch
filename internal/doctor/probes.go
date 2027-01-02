@@ -119,13 +119,16 @@ type Outcome struct {
 // repository and the config file, then the offline line (offlineResult; a fail
 // when offline mode would refuse the start), then the key, search_code backend,
 // model and project-context lines (resolvedResults), then the state-folder and
-// lock lines (stateResults), then the project trust line (trustResult). It never
-// stops at the first failure; every check that can run does run. It only reads: it creates no file or folder and uses no network. Its
-// lock activity is a momentary, non-blocking shared lock attempt on an
-// existing .lock file (session.ProbeLock), which it drops at once. It never
-// disturbs a kirsch that already holds the lock, but a kirsch starting in that
-// moment is refused the lock and starts in concurrent-instance mode (no resume,
-// no session grants). Two doctors at once share the lock harmlessly.
+// lock lines (stateResults), then the hook lines (hookResults: a summary and one
+// line per configured hook, nothing when none is configured), then the project
+// trust line (trustResult), which stays last. It never stops at the first
+// failure; every check that can run does run. It only reads: it creates no file
+// or folder and uses no network. Its lock activity is a momentary, non-blocking
+// shared lock attempt on an existing .lock file (session.ProbeLock), which it
+// drops at once. It never disturbs a kirsch that already holds the lock, but a
+// kirsch starting in that moment is refused the lock and starts in
+// concurrent-instance mode (no resume, no session grants). Two doctors at once
+// share the lock harmlessly.
 //
 // The pass/fail rule is O5: a check fails when the problem would stop kirsch
 // starting, and warns when kirsch still starts but works less well. "Would stop
@@ -189,7 +192,11 @@ func Run(o Options) Outcome {
 	out.Results = append(out.Results, offlineResult(out, o))
 	out.Results = append(out.Results, resolvedResults(out, o)...)
 	out.Results = append(out.Results, stateResults(out, o.HomeDir)...)
-	out.Results = append(out.Results, trustResult(out, o))
+	trust, state := trustResult(out, o)
+	// The trust decision is made first because the hook lines read it; the trust
+	// line itself still goes last, as it always has.
+	out.Results = append(out.Results, hookResults(out, lookPath, state)...)
+	out.Results = append(out.Results, trust)
 	return out
 }
 

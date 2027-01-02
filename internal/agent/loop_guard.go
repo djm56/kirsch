@@ -22,7 +22,7 @@ const toolErrLoopRejected = "loop_rejected"
 
 // loopRejectedContent is the content of the loop_rejected result. It is fixed
 // text so the session log and the model both see the same words.
-const loopRejectedContent = "not run: the user stopped this turn after the same call was repeated with the same input"
+const loopRejectedContent = NotRunPrefix + NotRunRepeatedReason + " with the same input"
 
 // ErrLoopRejected is returned by Turn when the user refused to let a repeated
 // tool call run, or when Tools cannot ask (it does not implement LoopApprover).

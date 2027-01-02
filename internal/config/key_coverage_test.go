@@ -40,7 +40,10 @@ func moduleRoot(t *testing.T) string {
 // Two sources, because the code keeps keys in two shapes:
 //   - reflect over Config: each field's `toml` tag is a section, and each
 //     tagged field of that section's struct is a key. This covers every section
-//     except provider, whose struct carries no tags.
+//     except provider, whose struct carries no tags. A section that is a slice
+//     (the array of tables [[hooks]]) is read through its element type and is
+//     listed as "[hooks]", so the page needs a "### `[[hooks]]`" heading; its
+//     keys are named "hooks.<key>".
 //   - go/ast over config.go: ProviderConfig is decoded by hand, so its keys
 //     exist only as string literals in ProviderConfig.UnmarshalTOML. The
 //     `case "…":` labels are the endpoint fields; the `key == "…"` comparison
@@ -54,8 +57,16 @@ func documentedKeys(t *testing.T) (sections, keys []string) {
 		if section == "" || section == "-" { // "-" marks a runtime-only field, not a key
 			continue
 		}
-		sections = append(sections, section)
 		st := ct.Field(i).Type
+		if st.Kind() == reflect.Slice {
+			// An array of tables, such as [[hooks]]: the keys are those of one element,
+			// and the page heading has double brackets. missingFromPage writes a
+			// heading as "### `[" + section + "]`", so "[hooks]" asks for "[[hooks]]".
+			st = st.Elem()
+			sections = append(sections, "["+section+"]")
+		} else {
+			sections = append(sections, section)
+		}
 		for j := 0; j < st.NumField(); j++ {
 			if k := st.Field(j).Tag.Get("toml"); k != "" && k != "-" {
 				keys = append(keys, section+"."+k)
@@ -159,16 +170,26 @@ func TestKeyCoverage_DerivedListsAreSane(t *testing.T) {
 		}
 		return false
 	}
-	for _, want := range []string{"policy", "telemetry"} {
+	for _, want := range []string{"policy", "telemetry", "[hooks]"} {
 		if !contains(sections, want) {
 			t.Errorf("sections %v lack %q", sections, want)
 		}
 	}
 	// One key from each extraction route: struct tag, UnmarshalTOML case label,
-	// UnmarshalTOML key comparison.
-	for _, want := range []string{"policy.env_passthrough", "provider.<name>.base_url", "provider.default"} {
+	// UnmarshalTOML key comparison, and the element of a slice section. The five
+	// [[hooks]] keys must all be found; the two loader-set fields (tag "-") must not.
+	for _, want := range []string{
+		"policy.env_passthrough", "provider.<name>.base_url", "provider.default",
+		"hooks.name", "hooks.event", "hooks.run", "hooks.timeout", "hooks.on_error",
+	} {
 		if !contains(keys, want) {
 			t.Errorf("keys %v lack %q", keys, want)
+		}
+	}
+
+	for _, bad := range []string{"hooks.source", "hooks.file", "hooks.Source", "hooks.File", "hooks.-"} {
+		if contains(keys, bad) {
+			t.Errorf("keys %v hold %q, a field no file can set", keys, bad)
 		}
 	}
 

@@ -1,0 +1,16 @@
+{"v":1,"type":"model_changed","endpoint":"main","model":"model-a"}
+{"v":1,"type":"turn.started","turn":1}
+{"v":1,"type":"user.message","content":"Commit the greeting change."}
+{"v":1,"type":"assistant.message","content":"","tool_calls":[{"id":"g1","tool":"git_commit","input":{"message":"add Greet to a.go\n\nThe body is not recorded."}}]}
+{"v":1,"type":"tool.completed","id":"g1","ok":true,"content":"committed 0123456 on main: add Greet to a.go\n","truncated":false}
+{"v":1,"type":"commit","turn":1,"id":"0123456789abcdef0123456789abcdef01234567","subject":"add Greet to a.go","files":["a.go","docs\\notes.txt"]}
+{"v":1,"type":"usage","input_tokens":1000,"output_tokens":100,"cache_read":0,"cache_write":0}
+{"v":1,"type":"assistant.message","content":"Committed a.go."}
+{"v":1,"type":"turn.completed","status":"success"}
+{"v":1,"type":"turn.started","turn":2}
+{"v":1,"type":"user.message","content":"Make an empty commit."}
+{"v":1,"type":"assistant.message","content":"","tool_calls":[{"id":"g2","tool":"git_commit","input":{"message":"mark the release"}}]}
+{"v":1,"type":"tool.completed","id":"g2","ok":true,"content":"committed 89abcde on main: mark the release\n","truncated":false}
+{"v":1,"type":"commit","turn":2,"id":"89abcdef89abcdef89abcdef89abcdef89abcdef89abcdef89abcdef89abcdef","subject":"mark the release","files":[]}
+{"v":1,"type":"assistant.message","content":"Done."}
+{"v":1,"type":"turn.completed","status":"success"}

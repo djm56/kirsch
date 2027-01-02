@@ -23,6 +23,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/BurntSushi/toml"
 
@@ -45,6 +46,18 @@ type Config struct {
 	Agent      AgentConfig      `toml:"agent"`
 	Compaction CompactionConfig `toml:"compaction"`
 	Tools      ToolsConfig      `toml:"tools"`
+	Verify     VerifyConfig     `toml:"verify"`
+
+	// Hooks is the effective [[hooks]] list (hooks.go): the global file's hooks,
+	// and the project file's only after ResolveHooks(true). Load leaves it at the
+	// global list, so a project hook is applied by nothing until the caller passes
+	// the trust state. It is nil when no file sets a hook.
+	Hooks HookList `toml:"hooks"`
+
+	// hooks are the layers behind Hooks, kept so that ResolveHooks and HookEntries
+	// can answer for any trust state. It is the zero value when no file sets a
+	// hook. No file sets it.
+	hooks hookLayers
 
 	// limits are the layers behind the fifteen tunable limits (limits.go). They
 	// let ResolveLimits rebuild the effective values once the caller knows the
@@ -484,6 +497,23 @@ const (
 	// sends neither, so the key has no effect. Key names the key, as
 	// "provider.<endpoint>.<key>", and Msg says so.
 	WarnEndpointKeyIgnored
+	// WarnHookIgnored: a project file's [[hooks]] list did not validate, so every
+	// hook in the file is ignored and the start goes on (hooks.go, H1). Msg names
+	// the problem. Key is "hooks". This kind means the refusal and nothing else.
+	WarnHookIgnored
+	// WarnHookNotTrusted: a valid project [[hooks]] list is not applied because the
+	// project's covered files are not trusted. ResolveHooks(false) returns it; Load
+	// and buildApp do not show it (the not-trusted start notice names the hooks), so
+	// no production code reads this kind: it is returned for callers that want the
+	// warning (tests and a future caller) and is dropped by buildApp.
+	// Key is "hooks". Added after WarnHookIgnored so no earlier value moves.
+	WarnHookNotTrusted
+	// WarnVerifyIgnored: the global file's [verify] test_command did not validate,
+	// so no test command is configured and the start goes on (the rules are in
+	// checkVerifyCommand). Key is "verify.test_command" and Msg says what was
+	// wrong, never repeating the value. Added after WarnHookNotTrusted so no
+	// earlier value moves.
+	WarnVerifyIgnored
 )
 
 // Warning is a non-fatal configuration problem. Unknown keys produce these;
@@ -503,7 +533,7 @@ func (w Warning) String() string {
 			return fmt.Sprintf("%s: %s", w.File, w.Msg)
 		}
 		return fmt.Sprintf("%s: key %q ignored (a project config may set only [context].project_files, policy.allow and tightening [policy] values, and the tunable limits other than [ui])", w.File, w.Key)
-	case WarnModelsMainOverridesDefault, WarnAllowRefused, WarnProjectFileIgnored, WarnLimitIgnored, WarnPatchIgnored:
+	case WarnModelsMainOverridesDefault, WarnAllowRefused, WarnProjectFileIgnored, WarnLimitIgnored, WarnPatchIgnored, WarnHookIgnored, WarnHookNotTrusted, WarnVerifyIgnored:
 		return fmt.Sprintf("%s: %s", w.File, w.Msg)
 	case WarnEndpointKeyIgnored:
 		// The check runs on the merged config, so there may be no single file to
@@ -711,6 +741,11 @@ func Load(o Options) (Config, []Warning, error) {
 	// real trust state; the warnings of this untrusted pass are dropped, because
 	// they would be wrong for a trusted project and that call returns them.
 	_ = cfg.ResolveLimits(false)
+	// The same for hooks: a project hook is applied by nothing until the caller
+	// passes the real trust state to ResolveHooks. The warning of this pass
+	// (WarnHookNotTrusted) is dropped for the reason given above: it would be wrong
+	// for a trusted project.
+	_ = cfg.ResolveHooks(false)
 	if cfg.Provider.defaultSet && cfg.Models.Main != "" && cfg.Models.Main != cfg.Provider.Default {
 		warns = append(warns, Warning{
 			File: o.GlobalPath, Key: "models.main", Kind: WarnModelsMainOverridesDefault,
@@ -794,6 +829,12 @@ func mergeFile(cfg *Config, path string) ([]Warning, error) {
 
 	var warns []Warning
 	for _, key := range md.Undecoded() {
+		// HookList.UnmarshalTOML checked every key of every hook, and an unknown one
+		// is an error there. The decoder marks keys decoded only for [[hooks]] tables,
+		// not for the inline form `hooks = [{...}]`, so skip both here.
+		if k := key.String(); k == "hooks" || strings.HasPrefix(k, "hooks.") {
+			continue
+		}
 		warns = append(warns, Warning{File: path, Key: key.String(), Kind: WarnUnknownKey})
 	}
 
@@ -802,6 +843,12 @@ func mergeFile(cfg *Config, path string) ([]Warning, error) {
 
 	// Check the patch approval keys this file set; see patch.go.
 	warns = append(warns, cfg.notePatchGlobal(md, path)...)
+
+	// Record the [[hooks]] list the decode above validated; see hooks.go.
+	cfg.noteGlobalHooks(path)
+
+	// Warn if the [verify] test command was ignored; see VerifyCommand.
+	warns = append(warns, noteGlobalVerify(md, path, throwaway)...)
 
 	// Keep only the allow entries policy.ParseAllow accepts; warn for the rest.
 	var allowWarns []Warning
@@ -822,6 +869,127 @@ func mergeFile(cfg *Config, path string) ([]Warning, error) {
 	}
 
 	return warns, nil
+}
+
+// Limits on the [verify] test command, checked by checkVerifyCommand.
+const (
+	// maxVerifyArgs is the most elements a test command may hold.
+	maxVerifyArgs = 32
+	// maxVerifyArgBytes is the most bytes one element may hold.
+	maxVerifyArgBytes = 256
+)
+
+// VerifyConfig is the [verify] table. It is read from the global file only:
+// mergeProjectFile does not handle it, so a project file's [verify] is dropped
+// with a WarnProjectIgnored warning for the table and one for each key, and its
+// value is never read (a repository is untrusted input and a test command is a
+// command line).
+type VerifyConfig struct {
+	// TestCommand is verify.test_command: the argv Kirsch offers to the user
+	// after patches were applied and no command has run (m8-d8). Empty means none
+	// is configured. It is only text to show: Kirsch never runs it.
+	//
+	// The App reads it: it is copied into the nudge event and the nudge session
+	// line, and the TUI shows it on a notice card (step 4d of m8-d8) and
+	// `kirsch run` carries it in the nudge event.
+	TestCommand VerifyCommand `toml:"test_command"`
+}
+
+// VerifyCommand is the test command as an argv list: nil or empty when none is
+// configured, otherwise 1 to 32 non-empty strings of at most 256 bytes with no
+// control, format or line-separator character. See checkVerifyCommand.
+type VerifyCommand []string
+
+// UnmarshalTOML decodes the value of verify.test_command. It is called by
+// BurntSushi/toml. It never returns an error: a value that does not validate
+// leaves the command empty and the problem is reported as a warning by
+// noteGlobalVerify, so a bad value can never stop Kirsch from starting (a plain
+// []string field would fail the whole load on a wrong type). Because the decoder
+// marks the key decoded before it calls this, the key is not reported as unknown.
+func (v *VerifyCommand) UnmarshalTOML(data any) error {
+	argv, problem := checkVerifyCommand(data)
+	if problem != "" {
+		*v = nil
+		return nil
+	}
+	*v = argv
+	return nil
+}
+
+// checkVerifyCommand is the one rule for verify.test_command, used by the
+// unmarshaler and by noteGlobalVerify so the value and the warning cannot
+// disagree. data is the decoded TOML value. It returns the argv and an empty
+// problem when the value is an array of 0 to 32 strings, each 1 to 256 bytes
+// with no control, format or line-separator character (an empty array means
+// none configured). Otherwise argv is nil and problem is a short fixed sentence
+// that names the first fault by position and kind, never the value itself,
+// because the text of a rejected value must not reach a warning. A position is
+// counted from 1 ("element 2" is the second string), as a person counts.
+func checkVerifyCommand(data any) (argv []string, problem string) {
+	var list []any
+	switch v := data.(type) {
+	case []any:
+		list = v
+	case []string:
+		for _, s := range v {
+			list = append(list, s)
+		}
+	default:
+		return nil, "verify.test_command must be a list of strings, such as [\"go\", \"test\", \"./...\"]"
+	}
+	if len(list) > maxVerifyArgs {
+		return nil, fmt.Sprintf("verify.test_command holds %d elements; at most %d are allowed", len(list), maxVerifyArgs)
+	}
+	out := make([]string, 0, len(list))
+	for i, e := range list {
+		pos := i + 1 // positions in messages count from 1
+		s, ok := e.(string)
+		if !ok {
+			return nil, fmt.Sprintf("verify.test_command element %d is not a string", pos)
+		}
+		if s == "" {
+			return nil, fmt.Sprintf("verify.test_command element %d is empty", pos)
+		}
+		if len(s) > maxVerifyArgBytes {
+			return nil, fmt.Sprintf("verify.test_command element %d is longer than %d bytes", pos, maxVerifyArgBytes)
+		}
+		for _, r := range s {
+			// Control and format characters (escape sequences, bidi marks, newlines)
+			// have no place in a command the card will display. U+2028 and U+2029
+			// (categories Zl and Zp) are neither, but some renderers break the line at
+			// them, so they go too.
+			if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) {
+				return nil, fmt.Sprintf("verify.test_command element %d holds a control, format or line-separator character", pos)
+			}
+		}
+		out = append(out, s)
+	}
+	if len(out) == 0 {
+		return nil, ""
+	}
+	return out, ""
+}
+
+// noteGlobalVerify returns a WarnVerifyIgnored warning when the global file set
+// verify.test_command to a value checkVerifyCommand refuses. throwaway is the
+// file's generic decode that mergeFile already holds; the value is read from it
+// and checked again so the warning comes from the same rule that emptied the
+// command. It returns nil when the key is not set or is valid.
+func noteGlobalVerify(md toml.MetaData, path string, throwaway map[string]any) []Warning {
+	if !md.IsDefined("verify", "test_command") {
+		return nil
+	}
+	table, ok := throwaway["verify"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	if _, problem := checkVerifyCommand(table["test_command"]); problem != "" {
+		return []Warning{{
+			File: path, Key: "verify.test_command", Kind: WarnVerifyIgnored,
+			Msg: problem + "; ignored, no test command is configured",
+		}}
+	}
+	return nil
 }
 
 // ProjectIgnoredFolderLink is the Msg of a WarnProjectFileIgnored warning whose
@@ -910,6 +1078,11 @@ func readProjectConfig(path string) (data []byte, refused string, err error) {
 // A value of those three that would loosen the global policy gets a warning, as
 // do the other [policy] keys (env_passthrough, default_command_timeout_seconds).
 //
+// [[hooks]] is validated whole by the rules of the global file and recorded in
+// cfg.hooks, applied by nothing here: Config.ResolveHooks(true) applies it, and only
+// the caller knows the trust state. A list that does not validate is ignored whole
+// with a WarnHookIgnored warning and the load goes on (H1).
+//
 // The thirteen tunable limits a project file may set (every key of limitSpecs
 // except ui.*) are range-checked and recorded in cfg.limits.project, not applied:
 // whether one applies depends on its direction rule and on trust, which the
@@ -968,6 +1141,7 @@ func mergeProjectFile(cfg *Config, path string) ([]Warning, error) {
 		"agent":      true,
 		"compaction": true,
 		"tools":      true,
+		"hooks":      true, // handled as one unit below; an old [hooks] table is refused there
 	}
 
 	// Walk every leaf key of the project file. context.project_files is merged
@@ -975,8 +1149,19 @@ func mergeProjectFile(cfg *Config, path string) ([]Warning, error) {
 	// mergeProjectPolicyKey, which merges the ones the doc comment above names
 	// and warns about the rest. Every other key is warned about and ignored,
 	// except Hash-type keys, which are table headers.
+	hooksDone := false
 	for _, keyPath := range md.Keys() {
 		keyStr := keyPath.String()
+
+		// hooks and every hooks.* key are one unit: the array is validated whole
+		// and recorded, once, however many keys it has (hooks.go).
+		if keyStr == "hooks" || strings.HasPrefix(keyStr, "hooks.") {
+			if !hooksDone {
+				hooksDone = true
+				warns = append(warns, mergeProjectHooks(cfg, decoded["hooks"], path)...)
+			}
+			continue
+		}
 
 		// Skip if it's the allowed key
 		if keyStr == "context.project_files" {

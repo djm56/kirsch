@@ -126,7 +126,27 @@ func (r *Registry) List() []Tool {
 // tool has to, converts a panic into a result so a bug in one tool cannot kill
 // the program, and turns an unknown name into tool_input_invalid so a model
 // that hallucinates a tool can read the error and correct itself.
-func (r *Registry) Invoke(ctx context.Context, name string, raw json.RawMessage) (res Result) {
+func (r *Registry) Invoke(ctx context.Context, name string, raw json.RawMessage) Result {
+	return r.invoke(ctx, name, raw, nil)
+}
+
+// InvokeIf is Invoke with a gate on the tool that is about to run. It looks name
+// up once, hands that tool to allow, and runs that same value only when allow says
+// yes. When allow says no, the Result it returned is the call's result and the
+// tool is not run. A caller that checked a tool with Get and then called Invoke
+// would look the name up twice, and a Register in between could swap the tool
+// that was checked for another; InvokeIf has no such gap, because the value
+// checked is the value run. It keeps everything Invoke does: the unknown-name
+// failure, the cancelled-context check (made after allow, so a refusal is
+// answered whatever the context), the panic recovery and DurationMS. A panic in
+// allow is recovered like one in the tool. allow must not be nil.
+func (r *Registry) InvokeIf(ctx context.Context, name string, raw json.RawMessage, allow func(Tool) (Result, bool)) Result {
+	return r.invoke(ctx, name, raw, allow)
+}
+
+// invoke is the one wrapper Invoke and InvokeIf share, so the timing, the panic
+// recovery and the unknown-name answer are written once. allow is nil for Invoke.
+func (r *Registry) invoke(ctx context.Context, name string, raw json.RawMessage, allow func(Tool) (Result, bool)) (res Result) {
 	start := time.Now()
 	defer func() {
 		if rec := recover(); rec != nil {
@@ -139,6 +159,11 @@ func (r *Registry) Invoke(ctx context.Context, name string, raw json.RawMessage)
 	if !ok {
 		return Fail(KindToolInputInvalid,
 			"unknown tool %q; available tools are: %s", name, strings.Join(r.Names(), ", "))
+	}
+	if allow != nil {
+		if refusal, ok := allow(t); !ok {
+			return refusal
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return Fail(KindCancelled, "cancelled before %s started", name)
@@ -191,6 +216,95 @@ func progressSinkFrom(ctx context.Context) func(chunk string) {
 		return nil
 	}
 	return sink
+}
+
+// The values of CommandOutcome.Approval. The first three are set by RunCommand
+// itself from the policy decision and the approver's answer. The last two are
+// origins a non-interactive approver reports with ReportApprovalOrigin (milestone
+// 8.5, D4 and D12); any other reported origin is ignored.
+const (
+	// ApprovalPolicy means the policy allowed the command without asking: an allow
+	// entry, a session grant, or command approval switched off.
+	ApprovalPolicy = "policy"
+	// ApprovalManual means the user approved this one command.
+	ApprovalManual = "manual"
+	// ApprovalSession means the user approved it and chose a session grant.
+	ApprovalSession = "session"
+	// ApprovalPolicyFile means a headless run approved it by its policy file.
+	ApprovalPolicyFile = "policy-file"
+	// ApprovalDecider means a headless run approved it by another non-interactive
+	// decider.
+	ApprovalDecider = "decider"
+)
+
+// CommandOutcome is what RunCommand reports about one command it ran, for a
+// caller that wants more than the Result carries. The caller puts a pointer to
+// one in the context with WithCommandOutcome, and reads it after Invoke returns.
+//
+// RunCommand fills it once, after the process has been waited for. A command
+// that never started (refused by input checks, policy or the approver, or one
+// that failed to start) leaves it untouched, so an empty Argv means "no command
+// ran". The struct is written on the goroutine that runs Invoke and is not safe
+// to read while Invoke is still running.
+type CommandOutcome struct {
+	// Argv is the command as run.
+	Argv []string
+	// ExitCode is the exit status, or -1 when the process ended by a signal, a
+	// timeout or a cancel. It is the process's own status, not the Result's
+	// grade: it can read 0 while the Result is a failure, when the process
+	// exited 0 and a descendant still held its output pipes past the 500 ms
+	// WaitDelay (os/exec's ErrWaitDelay, which RunCommand reports as a failed
+	// run).
+	ExitCode int
+	// Duration is the wall time of the process, from just before it started to
+	// after it was waited for. It does not count the wait for approval.
+	Duration time.Duration
+	// Approval says how the command was approved: one of ApprovalPolicy,
+	// ApprovalManual, ApprovalSession, ApprovalPolicyFile or ApprovalDecider.
+	Approval string
+	// origin is the approval origin an approver reported (see
+	// ReportApprovalOrigin), empty when none did.
+	origin string
+}
+
+// commandOutcomeKey is the context key for a CommandOutcome holder.
+type commandOutcomeKey struct{}
+
+// WithCommandOutcome attaches out to ctx. RunCommand.Invoke fills it after the
+// command has run; with no holder in the context it behaves as it always did.
+// It is the same pattern as WithProgressSink: the tool stays free of any caller
+// concern, and the caller reads what it needs from its own pointer.
+func WithCommandOutcome(ctx context.Context, out *CommandOutcome) context.Context {
+	return context.WithValue(ctx, commandOutcomeKey{}, out)
+}
+
+// commandOutcomeFrom returns the holder in ctx, or nil.
+func commandOutcomeFrom(ctx context.Context) *CommandOutcome {
+	out, _ := ctx.Value(commandOutcomeKey{}).(*CommandOutcome)
+	return out
+}
+
+// ReportApprovalOrigin lets an approver say where its answer came from, for a
+// non-interactive approver that is not a person at a prompt. RunCommand reads it
+// when the approver approved a command, and then reports origin, instead of
+// ApprovalManual or ApprovalSession, as the command's Approval. Only
+// ApprovalPolicyFile and ApprovalDecider are taken; anything else, and a ctx with
+// no CommandOutcome holder, is ignored. Call it from Request, with the context
+// Request was given, before returning.
+//
+// This function serves run_command only: the holder it writes to is the
+// CommandOutcome. apply_patch has no holder in this package, so the app keeps a
+// patch's origin itself, next to the patch level that approved it, and the app's
+// headless approval path reports to both (internal/app, reportApprovalOrigin).
+// The values are the same two, and the approver calls once, with the context it
+// was given.
+func ReportApprovalOrigin(ctx context.Context, origin string) {
+	if origin != ApprovalPolicyFile && origin != ApprovalDecider {
+		return
+	}
+	if out := commandOutcomeFrom(ctx); out != nil {
+		out.origin = origin
+	}
 }
 
 // DecodeInput unmarshals tool input strictly.

@@ -9,6 +9,9 @@ package session
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/djm56/kirsch/internal/agent"
 )
@@ -52,6 +55,72 @@ const (
 	// session is using, or "none". LoadAgentChoice in agent_choice.go reads it;
 	// Resume ignores it.
 	eventTypeAgentChanged = "agent_changed"
+	// eventTypeWorktree is the JSONL type recording the linked worktree a session
+	// runs in (m8-d5). It is written once per new session file, and only when the
+	// session runs in a worktree. LoadWorktree in worktree.go reads it; Resume and
+	// repair ignore it, and HoldsNoTurns and HoldsOnlyChoices count it as a line
+	// that is not a turn, as for model_changed.
+	eventTypeWorktree = "worktree"
+	// eventTypeHookRan is the JSONL type recording one run of a lifecycle hook.
+	// It carries no payload and no output of the hook. Resume and repair
+	// ignore it; HoldsNoTurns counts it as a line that is not a turn.
+	eventTypeHookRan = "hook_ran"
+	// eventTypeReadOnly is the JSONL type recording that a failed hook put the
+	// session in the read-only state. Resume and repair ignore it; HoldsNoTurns
+	// counts it as a line that is not a turn.
+	eventTypeReadOnly = "read_only"
+	// eventTypeCheckpoint is the JSONL type recording the state of the files a
+	// patch touches, before the patch is committed and again once it has been.
+	// The functions in checkpoint.go read and write it; Resume and repair ignore
+	// it, and HoldsNoTurns and HoldsOnlyChoices count it as a turn.
+	eventTypeCheckpoint = "checkpoint"
+	// eventTypeUndo is the JSONL type recording an /undo of a checkpoint. The
+	// functions in checkpoint.go read and write it; Resume and repair ignore it,
+	// and HoldsNoTurns and HoldsOnlyChoices count it as a turn, as for a
+	// checkpoint.
+	eventTypeUndo = "undo"
+	// eventTypePatchProposed is the JSONL type recording a patch a shadow run
+	// validated and had approved, and did not apply. The functions in proposal.go
+	// read and write it; Resume and repair ignore it, and HoldsNoTurns and
+	// HoldsOnlyChoices count it as a turn, as for a checkpoint.
+	eventTypePatchProposed = "patch_proposed"
+	// eventTypeNudge is the JSONL type recording that a turn ended with text only
+	// while applied patches had no command run after them (m8-d8). It is written
+	// once per nudge, after the turn's last assistant line and before its
+	// turn.completed line. Resume and repair ignore it. It can follow only a turn,
+	// so the default branch of HoldsNoTurns and HoldsOnlyChoices counts it as a
+	// turn, as for any type they do not list.
+	eventTypeNudge = "nudge"
+	// eventTypeCommit is the JSONL type recording one commit the git_commit tool made
+	// (m8-d9). It is written once per commit, in the turn of the call, after the
+	// call's tool.completed line and before the turn's turn.completed line, a
+	// cancelled turn included. It carries the full object id, the subject and the
+	// committed paths, and no body, trailer or author. Resume and repair ignore it.
+	// It can follow only a turn, so the default branch of HoldsNoTurns and
+	// HoldsOnlyChoices counts it as a turn, as for any type they do not list.
+	eventTypeCommit = "commit"
+)
+
+// maxHookTextBytes is the longest error or reason text a hook line carries,
+// in bytes (plan D9).
+const maxHookTextBytes = 200
+
+// maxNudgeElements and maxNudgeElementBytes bound the configured test command a
+// nudge line carries: at most 32 elements, each cut to 256 bytes. They are the
+// config layer's own limits for a test command, so a valid configured command is
+// written whole.
+const (
+	maxNudgeElements     = 32
+	maxNudgeElementBytes = 256
+)
+
+// maxCommitSubjectRunes, maxCommitFiles and maxCommitFileBytes bound a commit line
+// (m8-d9 design 5.6): the subject is cut to 200 runes, at most 200 file names are
+// kept, and each name is cut to 512 bytes.
+const (
+	maxCommitSubjectRunes = 200
+	maxCommitFiles        = 200
+	maxCommitFileBytes    = 512
 )
 
 // baseEvent carries fields present on every JSONL line.
@@ -143,6 +212,53 @@ type agentChangedEvent struct {
 	baseEvent
 	Name   string `json:"name"`
 	Source string `json:"source"`
+}
+
+// hookRanEvent records one run of a hook: which hook, for which event, where
+// its entry came from, how it ended and for how long. It has no field for the
+// hook's payload, stdin, stdout or stderr, so none can be written. Error is
+// omitted when empty.
+type hookRanEvent struct {
+	baseEvent
+	Name       string `json:"name"`
+	Event      string `json:"event"`
+	Source     string `json:"source"`
+	ExitCode   int    `json:"exit_code"`
+	DurationMS int64  `json:"duration_ms"`
+	Error      string `json:"error,omitempty"`
+}
+
+// readOnlyEvent records that a failed hook put the session in the read-only
+// state: the hook, the event it ran for and the reason. Like hookRanEvent it
+// has no field for a payload or for hook output.
+type readOnlyEvent struct {
+	baseEvent
+	Hook   string `json:"hook"`
+	Event  string `json:"event"`
+	Reason string `json:"reason"`
+}
+
+// nudgeEvent records one verify-before-done nudge: the turn it ended, how many
+// applied patches had no command run after them, and the operator's configured
+// test command. It has no field for model text, a path, a diff or a time, so none
+// can be written. Command is omitted when none is configured.
+type nudgeEvent struct {
+	baseEvent
+	Turn    int      `json:"turn"`
+	Patches int      `json:"patches"`
+	Command []string `json:"command,omitempty"`
+}
+
+// commitEvent records one commit made by git_commit: the turn, the full object id,
+// the subject and the committed paths. It has no field for the message body, the
+// trailers, the author or a diff, so none can be written. Files is always a list,
+// empty rather than null.
+type commitEvent struct {
+	baseEvent
+	Turn    int      `json:"turn"`
+	ID      string   `json:"id"`
+	Subject string   `json:"subject"`
+	Files   []string `json:"files"`
 }
 
 // toolCompletedEvent records the result of a tool call.
@@ -452,6 +568,115 @@ func marshalAgentChanged(name, source string) ([]byte, error) {
 		Name:      name,
 		Source:    source,
 	})
+}
+
+// marshalHookRan returns a JSONL line for a hook_ran event. errText is passed
+// through cleanHookText, so it is one line of at most maxHookTextBytes bytes.
+func marshalHookRan(name, event, source string, exitCode int, durationMS int64, errText string) ([]byte, error) {
+	return marshalLine(hookRanEvent{
+		baseEvent:  baseEvent{Version: eventVersion, Type: eventTypeHookRan},
+		Name:       name,
+		Event:      event,
+		Source:     source,
+		ExitCode:   exitCode,
+		DurationMS: durationMS,
+		Error:      cleanHookText(errText),
+	})
+}
+
+// marshalReadOnly returns a JSONL line for a read_only event. reason is passed
+// through cleanHookText.
+func marshalReadOnly(hook, event, reason string) ([]byte, error) {
+	return marshalLine(readOnlyEvent{
+		baseEvent: baseEvent{Version: eventVersion, Type: eventTypeReadOnly},
+		Hook:      hook,
+		Event:     event,
+		Reason:    cleanHookText(reason),
+	})
+}
+
+// marshalNudge returns a JSONL line for a nudge event. Each element of command
+// is made one line and cut to maxNudgeElementBytes bytes, and only the first
+// maxNudgeElements elements are kept; an empty command is left out of the line.
+func marshalNudge(turn, patches int, command []string) ([]byte, error) {
+	var cleaned []string
+	for i, el := range command {
+		if i >= maxNudgeElements {
+			break
+		}
+		cleaned = append(cleaned, cleanText(el, maxNudgeElementBytes))
+	}
+	return marshalLine(nudgeEvent{
+		baseEvent: baseEvent{Version: eventVersion, Type: eventTypeNudge},
+		Turn:      turn,
+		Patches:   patches,
+		Command:   cleaned,
+	})
+}
+
+// marshalCommit returns a JSONL line for a commit event. The subject is cut at its
+// first newline, cleaned with cleanText (so a control, format or line-separator
+// character becomes a space) and cut to maxCommitSubjectRunes runes. Only the first
+// maxCommitFiles names are kept, each cleaned with cleanText and cut to
+// maxCommitFileBytes bytes on a character boundary. id is written as given.
+func marshalCommit(turn int, id, subject string, files []string) ([]byte, error) {
+	first, _, _ := strings.Cut(subject, "\n")
+	// No byte cut here: the rune cut below is the subject's limit. cleanText turns
+	// each invalid byte into U+FFFD, three bytes, so the cap is set past anything
+	// the mapping can produce rather than at len(first).
+	first = cleanText(first, utf8.UTFMax*len(first))
+	if r := []rune(first); len(r) > maxCommitSubjectRunes {
+		first = string(r[:maxCommitSubjectRunes])
+	}
+	cleaned := make([]string, 0, min(len(files), maxCommitFiles))
+	for i, f := range files {
+		if i >= maxCommitFiles {
+			break
+		}
+		cleaned = append(cleaned, cleanText(f, maxCommitFileBytes))
+	}
+	return marshalLine(commitEvent{
+		baseEvent: baseEvent{Version: eventVersion, Type: eventTypeCommit},
+		Turn:      turn,
+		ID:        id,
+		Subject:   first,
+		Files:     cleaned,
+	})
+}
+
+// cleanHookText makes text safe to keep in a hook line: every control character
+// (a newline, a tab, an escape), every format character (unicode.Cf, such as a
+// zero-width joiner or a bidirectional override) and the two Unicode line
+// separators (U+2028, category Zl, and U+2029, category Zp) becomes a space, and
+// the result is cut to maxHookTextBytes bytes without splitting a UTF-8
+// character. The separators are not control characters, and json.Marshal writes
+// them as escapes, but a viewer that shows the decoded text breaks the line at
+// them, so they go too. The caller owns what the text says; this only bounds its
+// shape, so a hook's output cannot put a long or multi-line string into the
+// session file.
+func cleanHookText(text string) string {
+	return cleanText(text, maxHookTextBytes)
+}
+
+// cleanText is cleanHookText with the cut length as a parameter: it replaces
+// every control, format and line-separator character with a space and cuts the
+// result to max bytes without splitting a UTF-8 character. A nudge line's command
+// elements use it with their own, longer cap.
+func cleanText(text string, max int) string {
+	out := strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) {
+			return ' '
+		}
+		return r
+	}, text)
+	if len(out) <= max {
+		return out
+	}
+	cut := max
+	for cut > 0 && !utf8.RuneStart(out[cut]) {
+		cut--
+	}
+	return out[:cut]
 }
 
 // blockKinds returns the kinds of blocks for error messages.

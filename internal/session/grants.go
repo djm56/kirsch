@@ -1,9 +1,10 @@
 package session
 
 import (
-	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 )
 
@@ -35,9 +36,15 @@ func LoadGrants(path string) ([]GrantRecord, error) {
 	defer func() { _ = f.Close() }()
 
 	var grants []GrantRecord
-	scanner := bufio.NewScanner(f)
-	for scanner.Scan() {
-		line := scanner.Bytes()
+	lines := newLineReader(f)
+	for {
+		line, readErr := lines.Next()
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
+		if readErr != nil {
+			return nil, fmt.Errorf("read session log: %w", readErr)
+		}
 		if len(line) == 0 {
 			continue
 		}
@@ -65,9 +72,6 @@ func LoadGrants(path string) ([]GrantRecord, error) {
 			Action:  ev.Action,
 			Pattern: ev.Pattern,
 		})
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("read session log: %w", err)
 	}
 	return grants, nil
 }

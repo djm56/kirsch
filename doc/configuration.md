@@ -80,6 +80,9 @@ A project file may set these keys and no others:
   [Patch approval levels](#patch-approval-levels).
 - The [tunable limits](#tunable-limits) of `[agent]`, `[compaction]`, `[tools]`
   and `[provider]`, under the rules in that section. `[ui]` is global only.
+- `[[hooks]]`, which run only after `kirsch trust` has recorded the project's
+  covered files (config, commands and agent profiles) exactly as they are:
+  until then a project hook does not run. See [`[[hooks]]`](#hooks).
 
 `policy.deny`, the two `require_approval` keys and `allow_session_scoped_grants` can only tighten the policy, so they need no trust. A
 project file may not set `policy.env_passthrough` or
@@ -96,6 +99,9 @@ names each ignored key in a warning. That warning is written to the
 `[models]` is one of those ignored tables. It is global only: a project file
 may not choose which endpoint a turn goes to. `[session]` is global only too,
 so a project file cannot move the session store or the trust record.
+`[verify]` is global only as well: a repository must not choose a command that
+Kirsch names as the way to test it. A project file's `[verify]` is ignored with
+a warning for the table and one for `verify.test_command`.
 
 The rules for `context.project_files` itself are in the
 [context table](#context). In short, each entry must be a relative path
@@ -669,12 +675,15 @@ When you do, it also prints a line that says what changed since you trusted it:
 with only the parts that apply. Trust for one workspace does not carry to
 another.
 
-**What trust gates.** The trust decision covers three things together. The
+**What trust gates.** The trust decision covers four things together. The
 project's `policy.allow` entries apply only when the set is trusted. The
-project's slash commands (`.kirsch/commands`) and agent profiles
-(`.kirsch/agents`) load only when the set is trusted. Until then none of them
-loads, and the global commands, the global profiles and the built-in `review`
-profile still do. A project file named like a global command or a built-in
+project config's `[[hooks]]` run only when the set is trusted; `kirsch trust`
+lists each hook's event, `on_error`, timeout and argv before it asks, and trust
+does not cover the files a hook runs. The project's slash commands
+(`.kirsch/commands`) and agent profiles (`.kirsch/agents`) load only when the
+set is trusted. Until then none of them loads or runs, and the global commands,
+the global profiles, the global hooks and the built-in `review` profile still
+do. A project file named like a global command or a built-in
 keeps the global or built-in meaning, because the project file is not read at
 all. Tightening values in the project config need no trust.
 
@@ -693,10 +702,11 @@ the debug log) that names the counts, leaving out any that are zero:
 project files not trusted: run kirsch trust to use 2 allow entries, 3 commands and 1 agent profile from .kirsch
 ```
 
-A project whose only file is a config with no allow entries leaves nothing out,
-so it gets no notice. If the folder of the trust record cannot be worked out,
-the record cannot be read, or the folder lies inside the workspace, a notice
-about the record comes first. Naming a
+A project whose only file is a config with no allow entries and no valid hooks
+leaves nothing out, so it gets no notice; a config with valid hooks does, and the
+notice counts them (`1 hook`, `2 hooks`). If the folder of the trust record
+cannot be worked out, the record cannot be read, or the folder lies inside the
+workspace, a notice about the record comes first. Naming a
 project-only profile with `--agent` while it is not trusted stops the start with
 `--agent: "<name>" is a project profile that is not trusted; run kirsch trust to
 use it`.
@@ -710,7 +720,10 @@ you trusted them (with their paths), a record in an old format, a record that
 cannot be read, a record folder that cannot be worked out, or a record folder
 inside the workspace. It never prints file
 contents, and it is a warning, not a failure, because an untrusted project does
-not stop Kirsch starting.
+not stop Kirsch starting. When any hook is configured, doctor also prints a
+`hooks` line with the counts and one `hook` line for each hook, just before the
+`trust` line. A project hook that is not trusted is listed too, as a warning that
+says `ignored until kirsch trust`. See [`[[hooks]]`](#hooks).
 
 **What trust covers.** Trust covers the bytes of those files and nothing else.
 It does not cover what a trusted entry runs. A trusted `make *`, for
@@ -899,6 +912,101 @@ works as the `[compaction]` rule above does.
 |---|---|---|---|---|
 | `telemetry.debug_log` | `false` | `true` or `false` | Global | Writes the debug log on every run. Off by default. The `KIRSCH_DEBUG` variable and the `--debug` option turn it on for one run. See [Debug log](#debug-log). |
 
+### `[verify]`
+
+| Key | Default | Valid values | Scope | What it does |
+|---|---|---|---|---|
+| `verify.test_command` | none | A list of 1 to 32 strings, each 1 to 256 bytes with no control, format or line-separator character, such as `["go", "test", "./..."]`. An empty list means none. | Global only; a project file's value is ignored with a warning | The test command Kirsch will name when it reminds you to verify patches that were applied with no command run since. Kirsch only shows it and never runs it. A value that is not a list of valid strings is ignored with a start-up notice that names `verify.test_command`, no test command is set, and Kirsch still starts. |
+
+In `kirsch run --json` this command is the `command` of the `nudge` event; see
+[`headless.md`](headless.md#the-verify-note-in-a-run).
+
+An older Kirsch that reads a global file holding `[verify]` does not know the
+table. It starts, and warns about two unknown keys: `verify` and
+`verify.test_command`.
+
+### `[[hooks]]`
+
+A hook is an external command that Kirsch runs at one of four points of a
+session. Each `[[hooks]]` table is one hook. The table is written with double
+brackets, once per hook, and the hooks of one file keep the order of the file.
+This section covers how hooks are configured and checked. What a hook receives,
+what it may answer, what happens when it fails and how to use it safely are in
+[`hooks.md`](hooks.md).
+
+| Key | Default | Valid values | Scope | What it does |
+|---|---|---|---|---|
+| `hooks.name` | `hook-<n>`, where `<n>` is the hook's place in the list, counting from 1 | Text of at most 64 bytes with no control characters. Two hooks may share a name. | Global and project; a project file's hooks run only once you trust its files | A label for the hook in logs and messages. An empty name counts as not set. |
+| `hooks.event` | none; required | `session_start`, `patch_applied`, `command_finished` or `session_end` | Global and project; a project file's hooks run only once you trust its files | The point of a session at which the hook runs. |
+| `hooks.run` | none; required | A list of strings, one to 64 of them, each at most 4096 bytes and free of the NUL character; the first must not be empty | Global and project; a project file's hooks run only once you trust its files | The command as an argument list: the program, then its arguments. It is started directly. No shell reads it, so `;`, `$(...)` and quotes in it have no special meaning. |
+| `hooks.timeout` | `"5s"` | A duration written with a unit, such as `"5s"` or `"1m"`, above zero and at most `"60s"`. A bare number is refused. | Global and project; a project file's hooks run only once you trust its files | How long the hook may run. |
+| `hooks.on_error` | `"warn"` | `"warn"` or `"block"` | Global and project; a project file's hooks run only once you trust its files | What a failed hook does. `warn` shows one line and goes on. `block` keeps the session from starting, or puts it in a read-only state, depending on the event. A failed `block` hook on `session_end` at exit changes only the exit code; on the `session_end` that `/new` runs it makes the session read-only. At exit, in the terminal UI, it gives 1, unless something else has already set the exit code: a refused `/new`, a signal that arrived while the `session_end` hooks ran (its own code, 130, 143 or 129), or an error from the program itself (also 1). In `kirsch run`, at a normal end with no output failure, it turns an exit of 0 or 1 into 4 and every other code, a signal's included, is kept; an output failure (a write error on the event stream) gives 1 whatever the hook did. The exit codes are listed in [`hooks.md`](hooks.md#exit-codes-in-the-terminal-ui) for the terminal UI and in [`hooks.md`](hooks.md#exit-codes) for `kirsch run`. |
+
+Kirsch checks the whole list when it loads the global file, and a hook is never
+dropped silently. An unknown event, an empty or missing `run`, an unknown key,
+a bad `timeout` or a bad `on_error` stops Kirsch at start with an error that
+names the file, the hook's place in the file (counting from 0) and the key. A
+file may hold at most 32 hooks. The old single table, `[hooks]`, is refused
+with the same kind of error: write one `[[hooks]]` table per hook.
+
+```toml
+# ~/.config/kirsch/config.toml
+[[hooks]]
+name     = "record"
+event    = "patch_applied"
+run      = ["some-binary", "arg"]
+timeout  = "5s"
+on_error = "warn"
+```
+
+Hooks are read once, at start, and `/reload` does not read them again.
+
+A project file's `[[hooks]]` run only once `kirsch trust` has recorded the
+project's covered set exactly as it is: the config, the commands and the agent
+profiles. `kirsch trust` lists each hook's event, `on_error`, timeout and argv
+before it asks. Any change to the covered set untrusts the hooks again: editing
+the config by one byte, and adding, removing or editing a command or an agent
+profile. Trust covers that whole set, not the files a hook runs: a script a hook
+calls can change without untrusting anything. If the list is not valid, the whole
+list is ignored with a warning that names the problem, and Kirsch starts as
+usual. The effective order is the global file's hooks, then the project file's,
+each in file order.
+
+`kirsch doctor` lists the hooks without running any of them. When at least one
+hook is configured, it prints a `hooks` line with the counts and one `hook` line
+for each, in the effective order, just before the `trust` line. With no hooks,
+the report has no such lines. A `hook` line gives the hook's name, its event, the
+file it came from, for a project hook whether it is trusted, how many arguments
+follow the first word of `run` (never the arguments themselves), and whether that
+first word is found: a bare name is looked up on `PATH`, and a word with a `/` is
+checked as a file the current user can execute, a relative one against the
+workspace root, where Kirsch starts the hook. A `..` in the word is read the way
+the system reads it when it starts the hook, after any link before it, not as
+text with the `..` cut out. A project hook that is not trusted is listed too.
+The status is:
+
+- `ok`: the program is found and the hook is taken.
+- `fail`: the program is not found, or Kirsch could not start it, and the hook is
+  taken with `on_error = "block"` on `session_start`, because the session would
+  not start. Kirsch could not start it when a folder on the way to it is a file,
+  cannot be searched or loops through links, or when a bare name is found on
+  `PATH` only as a relative entry.
+- `warn`: the program is not found, or could not be started, in any other case;
+  or a project hook is not taken because the project is not trusted (`ignored
+  until kirsch trust`); or a project hook is not taken because doctor could not
+  check trust (`not taken: trust was not checked`); or a project hook runs a file
+  inside the workspace,
+  whether the path says so or a link leads there (`trust does not cover that
+  file`); or a project's `[[hooks]]` list was refused whole, which is one line
+  naming the file and the problem, and the `hooks` line adds `a project hooks list
+  was refused whole`.
+- `warn`: doctor could not tell whether the program is there, for example a
+  relative path with no workspace to read it against, or a lookup or a check of
+  the file that failed for a reason doctor cannot decide (a file name that is too
+  long, say). The line says `run[0] could not be checked`. It is never a `fail`,
+  and it never says the start would stop, because doctor cannot say the program is
+  missing.
+
 ## The model catalog
 
 Kirsch carries a built-in table of models: each model's context window, output
@@ -1077,6 +1185,55 @@ before these checks.
 
 An unknown key is a warning, not an error, unless its name looks like a
 credential. A config file written for a newer Kirsch still starts an older one.
+
+## Worktrees
+
+`--worktree <name>` has no key in either config file; it is a flag of `kirsch`,
+`kirsch resume` and `kirsch run`. [Working in a worktree](usage.md#working-in-a-worktree)
+says what it does, and [Worktree runs](headless.md#worktree-runs) says what it
+means for `kirsch run`. The settings around it that you control are these.
+
+**The ignore line.** Creating a worktree is refused until git ignores
+`.kirsch/worktrees`. Add this line to the repository's `.gitignore`, or to its
+`info/exclude`:
+
+```text
+/.kirsch/worktrees/
+```
+
+Kirsch writes neither file. Do not ignore `.kirsch` as a whole: the project's
+`config.toml`, `commands` and `agents` live there and are committed.
+
+**Project trust.** A worktree is a new workspace root, and trust is recorded for
+one root. A worktree does not inherit the main checkout's trust, even when its
+files are the same. Its project `policy.allow` entries, hooks, commands and agent
+profiles are left out, and the not-trusted notice appears at start, until you
+trust that root:
+
+```bash
+kirsch trust --workspace .kirsch/worktrees/t1
+```
+
+Trust is by the bytes of the files, so a worktree made again under the same name
+with the same files is trusted again, and one whose files differ is not. A
+project file that only tightens the policy needs no trust, here as elsewhere (see
+[Allow entries and project trust](#allow-entries-and-project-trust)).
+
+**Git settings that refuse a create.** Kirsch makes the worktree with git and
+refuses to do it when git is set up to run a program during the checkout:
+
+- a `filter.<name>.smudge` or `filter.<name>.process` entry, in any git config
+  that applies. `git lfs install` writes both to your global git config, so with
+  git-lfs installed the create is refused, whether or not the repository uses LFS;
+- a `hook.<name>.command` entry;
+- a partial clone (`extensions.partialclone`, or a `remote.<name>.promisor`
+  entry), since filling the tree would fetch from the remote.
+
+The refusal names the key. To use `--worktree` anyway, make the worktree by hand
+with `git worktree add -b kirsch/<name> .kirsch/worktrees/<name>`, and then start
+with `--worktree <name>`: reusing a worktree runs no checkout, so it does not
+make these checks. Kirsch also runs every git call of the create with hooks
+switched off, so a hook in the repository does not run.
 
 ## Common setups
 

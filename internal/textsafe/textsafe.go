@@ -7,7 +7,9 @@
 // SanitizeSingleLine (ui-spec §7.1), with the helpers they share, IsControl,
 // ReplaceControls and ExpandTabs. And the headless path's: Scrub, which cleans
 // control characters but keeps the text whole, and CarryLen, which says how much
-// of the end of a streamed chunk must wait for the next one.
+// of the end of a streamed chunk must wait for the next one. And the quoting
+// helpers of quote.go, Visible and QuoteUnprintable, which write text read from
+// a repository or a hook so that no control character can rewrite a terminal line.
 //
 // clipboard.Clean is a different operation with a different character set and is
 // deliberately not built on this package.

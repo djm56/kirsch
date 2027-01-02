@@ -1,9 +1,10 @@
 package session
 
 import (
-	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 )
 
@@ -34,9 +35,15 @@ func LoadModelChoice(path string) (choice ModelChoice, ok bool, err error) {
 	}
 	defer func() { _ = f.Close() }()
 
-	scanner := bufio.NewScanner(f)
-	for scanner.Scan() {
-		line := scanner.Bytes()
+	lines := newLineReader(f)
+	for {
+		line, readErr := lines.Next()
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
+		if readErr != nil {
+			return ModelChoice{}, false, fmt.Errorf("read session log: %w", readErr)
+		}
 		if len(line) == 0 {
 			continue
 		}
@@ -55,17 +62,61 @@ func LoadModelChoice(path string) (choice ModelChoice, ok bool, err error) {
 		}
 		choice, ok = ModelChoice{Endpoint: ev.Endpoint, Model: ev.Model, Discovered: ev.Discovered}, true
 	}
-	if err := scanner.Err(); err != nil {
-		return ModelChoice{}, false, fmt.Errorf("read session log: %w", err)
-	}
 	return choice, ok, nil
 }
 
+// HoldsNoTurns reports whether the JSONL session log at path holds no turn:
+// true for a file with no lines or with only model_changed, agent_changed,
+// worktree, hook_ran and read_only lines, false as soon as a line has any other
+// type. A line that is not valid JSON counts as another type, so a torn or
+// damaged file is reported as holding turns and is never skipped. It is wider
+// than HoldsOnlyChoices, which a file with a hook_ran or read_only line fails:
+// the caller removes a choices-only file, but keeps a file that holds hook lines
+// and points resume away from it (plan D9).
+func HoldsNoTurns(path string) (bool, error) {
+	// #nosec G304 -- path is caller-supplied; containment is the caller's
+	// responsibility, matching HoldsOnlyChoices.
+	f, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = f.Close() }()
+
+	// Lines have no length limit. A long line (a turn record such as a large
+	// tool.completed, never a choice or hook line, which are short) is read whole,
+	// fails the type check below and so reports that the file holds turns.
+	lines := newLineReader(f)
+	for {
+		line, readErr := lines.Next()
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
+		if readErr != nil {
+			return false, fmt.Errorf("read session log: %w", readErr)
+		}
+		if len(line) == 0 {
+			continue
+		}
+		var base struct {
+			Type string `json:"type"`
+		}
+		if err := json.Unmarshal(line, &base); err != nil {
+			return false, nil
+		}
+		switch base.Type {
+		case eventTypeModelChanged, eventTypeAgentChanged, eventTypeWorktree, eventTypeHookRan, eventTypeReadOnly:
+		default:
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 // HoldsOnlyChoices reports whether the JSONL session log at path holds no
-// event other than model_changed and agent_changed, the two lines a session
-// writes to say which endpoint and which agent profile it opened under: true for
-// a file with no lines or with only those lines, false as soon as a line has any
-// other type. A line that is not valid JSON counts as another event, so a torn or
+// event other than model_changed, agent_changed and worktree, the lines a session
+// writes to say which endpoint, which agent profile and which worktree it opened
+// under: true for a file with no lines or with only those lines, false as soon as
+// a line has any other type. A line that is not valid JSON counts as another event, so a torn or
 // damaged file is reported as holding content and is kept by the caller. It reads
 // each line's type the way LoadModelChoice does.
 func HoldsOnlyChoices(path string) (bool, error) {
@@ -77,9 +128,15 @@ func HoldsOnlyChoices(path string) (bool, error) {
 	}
 	defer func() { _ = f.Close() }()
 
-	scanner := bufio.NewScanner(f)
-	for scanner.Scan() {
-		line := scanner.Bytes()
+	lines := newLineReader(f)
+	for {
+		line, readErr := lines.Next()
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
+		if readErr != nil {
+			return false, fmt.Errorf("read session log: %w", readErr)
+		}
 		if len(line) == 0 {
 			continue
 		}
@@ -89,12 +146,11 @@ func HoldsOnlyChoices(path string) (bool, error) {
 		if err := json.Unmarshal(line, &base); err != nil {
 			return false, nil
 		}
-		if base.Type != eventTypeModelChanged && base.Type != eventTypeAgentChanged {
+		switch base.Type {
+		case eventTypeModelChanged, eventTypeAgentChanged, eventTypeWorktree:
+		default:
 			return false, nil
 		}
-	}
-	if err := scanner.Err(); err != nil {
-		return false, fmt.Errorf("read session log: %w", err)
 	}
 	return true, nil
 }

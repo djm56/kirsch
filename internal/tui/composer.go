@@ -461,15 +461,21 @@ func parseSlash(v string) (cmd, args string, ok bool) {
 // session-ending command is the one command a reader should not have to guess
 // the spelling of.
 var SlashCommands = []string{
-	"help", "status", "diff", "files", "approvals", "new", "model", "agent", "compact", "quit", "exit", "copy", "reload", "patches",
+	"help", "status", "diff", "files", "approvals", "new", "model", "agent", "compact", "quit", "exit", "copy", "reload", "patches", "undo",
 }
 
 // completeSlash completes a unique prefix over the built-ins and the custom
 // commands, returning the completion and whether exactly one candidate matched.
 func completeSlash(prefix string, custom ...command.Command) (string, bool) {
+	return completeSlashIn(SlashCommands, prefix, custom...)
+}
+
+// completeSlashIn is completeSlash over the given built-in names instead of
+// SlashCommands, so a model that registers /hooks completes it too.
+func completeSlashIn(names []string, prefix string, custom ...command.Command) (string, bool) {
 	var match string
 	n := 0
-	for _, c := range SlashCommands {
+	for _, c := range names {
 		if strings.HasPrefix(c, prefix) {
 			match = c
 			n++

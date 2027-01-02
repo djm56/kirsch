@@ -38,6 +38,7 @@ import (
 	"github.com/djm56/kirsch/internal/provider"
 	"github.com/djm56/kirsch/internal/session"
 	"github.com/djm56/kirsch/internal/telemetry"
+	"github.com/djm56/kirsch/internal/textsafe"
 	"github.com/djm56/kirsch/internal/tool"
 	"github.com/djm56/kirsch/internal/tui"
 	"github.com/djm56/kirsch/internal/workspace"
@@ -77,25 +78,85 @@ type compactionParams struct {
 // exists only to be derived is not stored, so the invalid combination has
 // nowhere to live.
 type ApprovalRequest struct {
-	ID          int64              // Approval ID; non-zero when mapped from a tool invocation, zero to let App allocate
-	Description string             // Human-readable text for the approval card
-	Operation   policy.Operation   // The operation type; drives both policy enforcement and the TUI's rendering kind
-	Argv        []string           // Command argv for session grant; nil if not applicable
-	Changes     []patch.FileChange // File changes for patch operations; nil for commands
+	ID          int64                // Approval ID; non-zero when mapped from a tool invocation, zero to let App allocate
+	Description string               // Human-readable text for the approval card
+	Operation   policy.Operation     // The operation type; drives both policy enforcement and the TUI's rendering kind
+	Argv        []string             // Command argv for session grant; nil if not applicable
+	Changes     []patch.FileChange   // File changes for patch operations; nil for commands
+	Cwd         string               // Cleaned working folder of a command, relative to the workspace root; empty for a patch
+	Commit      *tool.CommitProposal // The commit git_commit asks to make; nil for a command and a patch
 }
 
-// kindString derives the "command"/"patch" string that
+// kindString derives the "command"/"patch"/"commit" string that
 // tui.ApprovalRequestedMsg.Kind expects, from the policy Operation that
 // governs the same request. It exists so that string is computed, never
-// supplied — see the ApprovalRequest doc comment. Anything other than
-// OperationCommand renders as "patch", the more restrictive kind, matching
-// Policy.CanApproveForSession, which also refuses everything but
-// OperationCommand.
+// supplied — see the ApprovalRequest doc comment. OperationCommit renders as
+// "commit"; anything other than OperationCommand and OperationCommit renders as
+// "patch", the more restrictive kind, matching Policy.CanApproveForSession, which
+// also refuses everything but OperationCommand.
+//
+// The string is for display and is not a key: it is "patch" for
+// policy.OperationUnspecified too, so a request that is neither a command nor a
+// patch reads as one. The approval policy file therefore decides on the typed
+// operation (fileAnswer), never on this string.
 func kindString(op policy.Operation) string {
-	if op == policy.OperationCommand {
+	switch op {
+	case policy.OperationCommand:
 		return "command"
+	case policy.OperationCommit:
+		return event.ApprovalKindCommit
+	case policy.OperationPatch, policy.OperationUnspecified:
+		return "patch"
 	}
 	return "patch"
+}
+
+// formatCommitDisplay computes the card title, the Subject and the Detail lines
+// of a commit approval (design m8-d9, 5.2). The title is "Commit N files to
+// <branch>" and the Subject the same without the verb, which the resolved line
+// shows after the tool name. The detail is, in order: the message with its
+// trailers, each line indented; the files with their statuses; the files left out
+// with the reason, when there are any; and the proposal's fixed notes ("git hooks:
+// not run", "signing: not configured"). Every piece of text goes through
+// textsafe.SanitizeSingleLine, so an escape sequence or a newline in the model's
+// message, a path or a branch name cannot reach a frontend. A nil proposal gives
+// a card that says so.
+func formatCommitDisplay(c *tool.CommitProposal) (title, subject string, detail []string) {
+	if c == nil {
+		return "Commit 0 files", "0 files", nil
+	}
+	noun := "files"
+	if len(c.Files) == 1 {
+		noun = "file"
+	}
+	subject = fmt.Sprintf("%d %s to %s", len(c.Files), noun, textsafe.SanitizeSingleLine(c.Branch))
+	title = "Commit " + subject
+
+	detail = append(detail, "message:")
+	// The message ends with a newline (the trailers' last line), which is not a line of its own.
+	// Each line carries the prefix "  | ", which a file row ("  M path") never has, so a
+	// message line such as "M secrets.env" cannot pass for a row of the files list.
+	for _, line := range strings.Split(strings.TrimSuffix(c.Message, "\n"), "\n") {
+		if clean := textsafe.SanitizeSingleLine(line); clean != "" {
+			detail = append(detail, "  | "+clean)
+		} else {
+			detail = append(detail, "")
+		}
+	}
+	detail = append(detail, "files:")
+	for _, f := range c.Files {
+		detail = append(detail, "  "+textsafe.SanitizeSingleLine(f.Status)+" "+textsafe.SanitizeSingleLine(f.Path))
+	}
+	if len(c.LeftOut) > 0 {
+		detail = append(detail, "not committed:")
+		for _, l := range c.LeftOut {
+			detail = append(detail, "  "+textsafe.SanitizeSingleLine(l.Path)+": "+textsafe.SanitizeSingleLine(l.Reason))
+		}
+	}
+	for _, n := range c.Notes {
+		detail = append(detail, textsafe.SanitizeSingleLine(n))
+	}
+	return title, subject, detail
 }
 
 // formatPatchDisplay computes the Subject and Detail lines for a patch approval.
@@ -292,6 +353,10 @@ type approvalWait struct {
 	// call's patch without asking, or nothing when the patch asked. Invoke reads it
 	// after the tool returns to say so on the result.
 	autoLevel atomic.Value
+	// origin holds the origin (a string) a headless approver reported for this
+	// call's approval, `policy-file` or `decider`, or nothing (reportApprovalOrigin).
+	// Invoke reads it after the tool returns, for the patch_applied payload.
+	origin atomic.Value
 }
 
 // Request implements tool.Approver. When ctx carries an approvalWait, the time
@@ -311,6 +376,13 @@ func (aa *approvalAdapter) Request(ctx context.Context, req tool.ApprovalRequest
 // Resolve implements tool.Approver.
 func (aa *approvalAdapter) Resolve(id int64, decision policy.Decision) {
 	aa.app.ResolveToolApproval(id, decision)
+}
+
+// Refused implements tool.Approver. A tool says it refused something by policy
+// before asking for an approval; the App counts it when an approval file is set
+// (RefusedApproval) and otherwise ignores it.
+func (aa *approvalAdapter) Refused(kind, reason string) {
+	aa.app.RefusedApproval(kind, reason)
 }
 
 // toolExecutor adapts App's tool registry to the agent.Tools interface. It is
@@ -384,6 +456,7 @@ func (te *toolExecutor) ApproveLoop(ctx context.Context, c agent.ToolCall, repea
 		id:        a.approveID.Add(1),
 		decision:  make(chan ApprovalOutcome, 1), // buffered: capacity 1
 		operation: policy.OperationUnspecified,
+		loop:      true, // the approval policy file never approves a loop (fileAnswer)
 	}
 	outcome, _ := a.askApproval(ctx, app, tui.ApprovalRequestedMsg{
 		Description: loopCardTitle,
@@ -411,6 +484,48 @@ func (te *toolExecutor) ApproveLoop(ctx context.Context, c agent.ToolCall, repea
 // for the call, reusing the app-side tool ID allocated by adaptTurnEvent when
 // EventToolCallStart was seen, or allocating a new one when it was not.
 func (te *toolExecutor) Invoke(ctx context.Context, c agent.ToolCall) agent.ToolResult {
+	// Once the app has refused a new session every call is refused, read tools
+	// included, before anything is registered, run or sent (D7). The text names the
+	// hook, so the model is told too.
+	if r := te.app.Refused(); r != nil {
+		return agent.ToolResult{
+			OK:        false,
+			Content:   r.Error(),
+			ErrorKind: string(tool.KindPolicyDenied),
+		}
+	}
+	// Register with the hook session this call's turn started in (D3a), before
+	// anything else, so a call that begins after its session started ending is
+	// refused instead of running. The agent has already answered a cancelled call as
+	// cancelled, so nothing is lost. With no hook configured this does nothing.
+	hs, hookRun, hookOK := te.app.hookBegin(ctx, c.Name)
+	if !hookOK {
+		return agent.ToolResult{
+			OK:        false,
+			Content:   "cancelled: the session is ending",
+			ErrorKind: string(tool.KindCancelled),
+		}
+	}
+	if hs != nil {
+		defer hs.finish(hookRun)
+	}
+	// A git_commit call registers with its turn before anything runs, so the turn's
+	// end waits for its outcome and writes its session line in the turn even when the
+	// turn was cancelled while it ran (commit_record.go, design 5.6). A call reached
+	// after its turn ended is refused here and runs nothing: the agent has already
+	// answered it as cancelled. Nothing between this and commits.end below returns.
+	var commits *turnCommits
+	if c.Name == "git_commit" {
+		commits = turnCommitsFrom(ctx)
+		if !commits.begin() {
+			return agent.ToolResult{
+				OK:        false,
+				Content:   "cancelled: the turn has ended",
+				ErrorKind: string(tool.KindCancelled),
+			}
+		}
+	}
+
 	target := describeToolCallInput(c.Input)
 
 	var id int64
@@ -426,6 +541,10 @@ func (te *toolExecutor) Invoke(ctx context.Context, c agent.ToolCall) agent.Tool
 	// carries it and the tui links the approval to the card
 	// (ui-spec §3.4 and §3.8: an approved approval folds into its tool card).
 	ctx = tool.WithToolID(ctx, id)
+	// A shadow run records the provider's call id with each proposal (App.Propose).
+	if te.app.shadow.on.Load() {
+		ctx = context.WithValue(ctx, callIDKey{}, c.ID)
+	}
 	// Wire a progress sink so a streaming tool (run_command) sends its output
 	// chunks to this card through the same turn-generation path as the other
 	// messages here. A tool that streams nothing never calls it.
@@ -437,20 +556,89 @@ func (te *toolExecutor) Invoke(ctx context.Context, c agent.ToolCall) agent.Tool
 	// call's total below. The result is never negative.
 	wait := &approvalWait{}
 	ctx = context.WithValue(ctx, approvalWaitKey{}, wait)
+	// run_command reports its exit code, duration and approval here: command_finished
+	// (D3) reads it when hooks are configured, and the verify nudge reads it always,
+	// to tell a command that ran to an exit from one that never started or was
+	// cancelled or timed out (m8-d8 section 1.3). The holder is a small struct per
+	// command; the hook code below still runs only when hs is set.
+	var outcome *tool.CommandOutcome
+	if c.Name == "run_command" {
+		outcome = &tool.CommandOutcome{}
+		ctx = tool.WithCommandOutcome(ctx, outcome)
+	}
+	// git_commit reports the commit it made here (m8-d9 design 5.6); the session line
+	// is built from it below, once the call has returned OK.
+	var commitOut *tool.CommitOutcome
+	if c.Name == "git_commit" {
+		commitOut = &tool.CommitOutcome{}
+		ctx = tool.WithCommitOutcome(ctx, commitOut)
+	}
 	start := time.Now()
 	var res tool.Result
 	if text, refused := te.app.refusal(c.Name); refused {
 		// A registered tool the active profile withholds: nothing runs, and the
 		// model is told why in the profile's own words.
 		res = tool.Fail(tool.KindPolicyDenied, "%s", text)
+	} else if te.app.shadow.on.Load() {
+		// A shadow run runs only the six shadow forms, over this App's own workspace.
+		// SetShadow already replaced every tool registered by then; this catches one
+		// registered afterwards, so the closed set holds whenever a tool is added
+		// (m8-d4, review 5c W2). The registry looks the name up once and hands that
+		// tool to the gate, then runs that same value, so a tool registered between
+		// the check and the call cannot be run unchecked (review 5c-p W-a). A refused
+		// tool does not run, and the refusal is counted like any other shadow refusal.
+		res = te.app.reg.InvokeIf(ctx, c.Name, c.Input, te.app.shadowAllow(c.Name))
+	} else if text, refused := te.app.hooks.readOnlyRefusal(c.Name); refused {
+		// The read-only latch is set (D7): only the read tools run. Nothing runs and
+		// no hook fires, since a refused call neither succeeded nor started. The
+		// text names the hook and the reason.
+		res = tool.Fail(tool.KindPolicyDenied, "%s", text)
 	} else {
 		res = te.app.reg.Invoke(ctx, c.Name, c.Input)
 	}
 	elapsed := max(time.Since(start)-time.Duration(wait.ns.Load()), 0)
 
-	// Track touched files when apply_patch succeeds.
-	if res.OK && c.Name == "apply_patch" {
+	// Track touched files when apply_patch succeeds. A shadow run's apply_patch only
+	// records a proposal and changes nothing, so it touches no file (m8-d4).
+	if res.OK && c.Name == "apply_patch" && !te.app.shadow.on.Load() {
 		te.app.recordTouchedFilesFromDiff(c.Input)
+		// The same condition counts the patch for the verify nudge: an applied patch
+		// is apply_patch OK outside a shadow run, by whichever route it was approved
+		// (m8-d8 section 1.2). A hook neither counts nor clears it.
+		te.app.verify.PatchApplied()
+	}
+	// A command counts only when its process ran to an exit: the outcome is filled
+	// after the process was waited for, and its exit code is -1 for a timeout, a
+	// cancel or a signal. A command that was refused or never started leaves the
+	// outcome empty. The outcome alone decides, not the result's error kind
+	// (m8-d8 section 1.3).
+	if outcome != nil && len(outcome.Argv) > 0 && outcome.ExitCode >= 0 {
+		te.app.verify.CommandRan()
+	}
+	// The call is settled with its turn. A commit that returned OK queues its session
+	// line, also when the turn was cancelled meanwhile and the commit still counts as
+	// made (design 3.6). A failed or rejected call leaves the outcome empty (and is not
+	// OK), so it queues none, and a shadow run never reaches the real tool. The line
+	// is written on the turn's goroutine after this call's tool.completed line, not
+	// here: the agent records the round's results only after every call has returned,
+	// or at once when the turn is cancelled (commit_record.go).
+	if c.Name == "git_commit" {
+		var made *tool.CommitOutcome
+		if res.OK && commitOut.ID != "" && !te.app.shadow.on.Load() {
+			made = commitOut
+		}
+		commits.end(made)
+	}
+	// The tool-side hooks run here, on this goroutine, under the hook session the
+	// turn started in and never under the turn's own context, so the result goes
+	// back after them and a turn cancel cannot reach them (D3a, D6). The card's
+	// elapsed time above does not include them.
+	if hs != nil {
+		failures := te.app.hooks.fireToolEnd(hs, hookRun, toolCallView{name: c.Name, input: c.Input}, res.OK, outcome, wait)
+		// A `block` hook of this call failed: the session is now read-only, and the
+		// model reads why in this call's own result, so it is not surprised by the
+		// refusal of its next patch (D7).
+		res.Content += te.app.hooks.readOnlyNote(failures)
 	}
 	// A patch a level approved without a card says so on its card and in the
 	// session log (the tool.completed content), so an auto-approved change is
@@ -526,6 +714,15 @@ func modelToolContent(res tool.Result) string {
 	return res.Error.Error() + "\n\n" + res.Content
 }
 
+// ModelToolContent returns modelToolContent: the text the model receives for a
+// tool result. It exists for one caller, the session export's text test in
+// cmd/kirsch (TestExportToolTextsMatchTheTools), so that test reads the model-facing
+// shape from this one function instead of a copy that could drift. It changes
+// nothing and holds no state; production code calls modelToolContent.
+func ModelToolContent(res tool.Result) string {
+	return modelToolContent(res)
+}
+
 // approval tracks a pending approval request.
 type approval struct {
 	id         int64
@@ -533,6 +730,14 @@ type approval struct {
 	argv       []string             // Command argv for session grant; nil if not applicable
 	operation  policy.Operation     // The operation type for this approval
 	grantError error                // Set by Resolve if Grant fails; nil if grant not attempted or succeeded
+
+	// What the approval policy file decides from (fileAnswer). Request fills
+	// them; ApproveLoop sets loop and leaves the rest empty, so a request that
+	// carries no data is denied, not approved.
+	cwd     string               // working folder of a command, cleaned, relative to the root
+	changes []patch.FileChange   // every file change of a patch
+	loop    bool                 // a repeated-call request (ApproveLoop)
+	commit  *tool.CommitProposal // the commit git_commit asks to make
 }
 
 // App owns the root context and the wiring between the TUI and the tools.
@@ -549,6 +754,11 @@ type App struct {
 	pol      *policy.Policy
 	polFlags agent.PolicyFlags
 	polMu    sync.RWMutex
+	// hookDeny holds the deny entries session_start hooks returned, parsed by
+	// policy.ParseDeny. buildPolicy adds them to every policy it builds, so an agent
+	// switch or a headless rebuild keeps them; addHookDeny appends to it. Append-only:
+	// nothing removes an entry. Protected by polMu, like pol.
+	hookDeny []policy.DenyEntry
 	// patchLevel is the session's patch level: the configured
 	// level at start, and what /patches last set. It is held here and not only in
 	// pol because a switch of agent profile replaces pol; buildPolicy gives the new
@@ -567,6 +777,16 @@ type App struct {
 	// (configPolicyFlags), blocks patch auto-approval (patchAutoBlocked), refuses
 	// NewSession and makes App.Close check that CloseFrontend ran first.
 	headless atomic.Bool
+	// approvalFile is the approval policy file that answers every request of a
+	// headless run, set once by SetApprovalFile and never read from disk again.
+	// Nil is a run with no file: every request is denied by the frontend's own
+	// default. refusedApprovals counts the refusals tools made before they asked
+	// (RefusedApproval); it stays zero while approvalFile is nil.
+	approvalFile     atomic.Pointer[policy.File]
+	refusedApprovals atomic.Int64
+	// shadow is the state of shadow mode (m8-d4): set once by SetShadow on a
+	// headless App, and never set on the TUI path. See shadow.go.
+	shadow shadowState
 	// cfStarted is set when CloseFrontend begins. cfOnce and cfErr make the whole
 	// of CloseFrontend run once and give every caller its result.
 	cfStarted atomic.Bool
@@ -578,6 +798,10 @@ type App struct {
 	// drain. Tests set them to force an interleaving; production leaves them nil.
 	waitTurnsHook    func()
 	afterClosingHook func()
+	// describePatchHook, when set, is called by filePatch immediately before it
+	// describes a patch, the step that reads the disk. A test counts the calls to
+	// prove a capped patch never reaches it; production leaves it nil.
+	describePatchHook func()
 	// sendFn overrides delivery. Tests set it; production leaves it nil and
 	// goes through fe.Send.
 	sendFn func(any)
@@ -630,6 +854,11 @@ type App struct {
 	rootCtx    context.Context
 	rootCancel context.CancelFunc
 
+	// hooks is the hook host (hooks.go), built by New only when at least one hook
+	// is configured. Nil means no hooks: every path that reaches it is a no-op on a
+	// nil host, and nothing is marshalled or run.
+	hooks *hookHost
+
 	mu       sync.Mutex
 	turnCtx  context.Context
 	turnStop context.CancelFunc
@@ -645,6 +874,15 @@ type App struct {
 	// turn's Add or runs entirely before the Submit starts, so an Add can
 	// never race a Wait at zero. It is never held by a turn goroutine.
 	opMu sync.Mutex
+	// undoMu guards undoDone and undoClosing. undoDone is the channel an /undo
+	// restore (App.Undo) holds open while it runs, nil otherwise. Close waits on it
+	// before cancelling the root context, so a quit never cuts a restore partway
+	// (UndoRunning, waitUndo). undoClosing is set once the quit begins (BeginEnd or
+	// Close, sealUndo); after it, beginUndo refuses, so no restore starts that the
+	// wait did not see. It is a leaf lock: nothing is taken while it is held.
+	undoMu      sync.Mutex
+	undoDone    chan struct{}
+	undoClosing bool
 	// sessionGen counts the sessions NewSession has installed (installSession
 	// bumps it). The fenced senders, send and sendAsyncSequenceFenced, deliver a
 	// message only if the generation they were given is still current; both go
@@ -670,6 +908,15 @@ type App struct {
 	// compacting is set, so conv has one writer at a time.
 	turnsLive  int
 	compacting bool
+	// turnOpen is set by RunTurn when it starts a turn and cleared by the turn's
+	// goroutine once it has recorded turn.completed (or, on an early return of the
+	// compaction block, decided its end) and before it queues its ending messages.
+	// RunTurn and Submit refuse a new turn while it is set, so a turn can neither
+	// start while the previous one still settles a git_commit call nor interleave
+	// its session lines with that turn's (m8-d9 step 4d-fp, review 5d-f W1). It is
+	// cleared before the ending messages are queued, so a frontend that submits on
+	// receiving one is never refused by it. Under mu.
+	turnOpen bool
 	// mainOverride names the main endpoint this run uses in place of
 	// cfg.MainEndpoint(), or is empty for none. SetStartupMainEndpoint (--model),
 	// SetMainEndpoint and ResumeLastSession (from a model_changed event) set it;
@@ -800,6 +1047,9 @@ type App struct {
 	// abandonEmpty), so a session file is never created while Close is between
 	// those steps and the lock release.
 	storeMu sync.Mutex
+	// worktree is the linked worktree SetWorktree stored, or nil for a run with
+	// none. Protected by storeMu.
+	worktree *worktreeState
 
 	// lock guards against concurrent instances in the same workspace. Acquired
 	// at startup before session initialization. If ErrLockHeld is returned, the
@@ -844,6 +1094,11 @@ type App struct {
 	// currentSessionID tracks the ID of the current session for /status display.
 	// Protected by storeMu.
 	currentSessionID string
+	// resumed is true once ResumeLastSession has opened the last session, the value of
+	// the session_start payload's `resumed` field and of Resumed. It is set once, at
+	// start, and never cleared (a /new session is not resumed, and Resumed is read
+	// only for the start session). Protected by storeMu.
+	resumed bool
 	// origin records how the live session was created (by ensureStore or
 	// NewSession), so a session that holds no content (zero bytes, or only
 	// model_changed and agent_changed lines) can be abandoned cleanly (see
@@ -896,6 +1151,11 @@ type App struct {
 	// has stopped and before installSession. Tests use it to hold NewSession
 	// at that point so Close provably runs first; production leaves it nil.
 	beforeInstallHook func()
+	// beforeSubmitLockHook, when set, is called by Submit after its first refused
+	// check and before it takes opMu. Tests use it to set the refused latch in that
+	// window, which is how a /new that finishes between the two refuses a prompt
+	// that already passed the first check; production leaves it nil.
+	beforeSubmitLockHook func()
 	// pending is the session NewSession has created but not yet installed
 	// because it is still waiting for the old turn to stop. It lives on the
 	// App, not in NewSession's locals, so Close can find and abandon it.
@@ -922,6 +1182,38 @@ type App struct {
 	// diffTimeout bounds one /diff git run; zero means defaultDiffTimeout. Set
 	// only before the App is used.
 	diffTimeout time.Duration
+
+	// checkpoints saves the state of the files of each patch before it is applied
+	// and backs /undo (m8-d6). It is set once, by New, and the registered
+	// apply_patch tool holds the same value.
+	checkpoints *checkpointer
+
+	// verify holds the state behind the verify-before-done nudge (m8-d8): how many
+	// patches were applied with no command run after them, and whether the nudge
+	// for that stretch was already given. It lives here, not on the Agent, because
+	// an Agent is built for each prompt and this must outlive one. It is set once,
+	// by New. Submit gives it to each Agent, toolExecutor.Invoke writes it, and
+	// installSession, ResumeLastSession and a successful Undo reset it. It has its
+	// own lock.
+	verify *agent.VerifyTracker
+
+	// touches records the files approved patches wrote in this session, for
+	// git_commit (m8-d9). It is set once, by New; the registered apply_patch and
+	// git_commit tools hold the same value. installSession (/new) and
+	// ResumeLastSession empty it, and a successful Undo forgets the undone paths. It
+	// has its own lock.
+	touches *tool.TouchSet
+
+	// commitsLive counts the git_commit calls, over every turn, whose session line
+	// may still have to be written: a turn's calls are counted from the moment each
+	// starts until its turn's end has queued their lines (turnCommits, m8-d9 step
+	// 4d-f). Close reads it to wait longer for a turn that is still settling a
+	// commit.
+	commitsLive atomic.Int64
+	// commitsRunning counts the git_commit calls that have begun and not yet ended
+	// (turnCommits.begin and end). CommitSettling reads it: a cancel pressed while it
+	// is above zero makes the turn's end wait for the call.
+	commitsRunning atomic.Int64
 }
 
 // providerBuilder constructs a provider.Provider from an endpoint configuration.
@@ -947,6 +1239,8 @@ func New(ws *workspace.Workspace, cfg config.Config, log *telemetry.Logger) *App
 		loadProjectCtxFn: prompt.LoadProjectContext,
 		conv:             &agent.Conversation{},
 		touchedFilesSeen: make(map[string]bool),
+		verify:           &agent.VerifyTracker{},
+		touches:          tool.NewTouchSet(),
 	}
 	a.providerBuilder = a.defaultProviderBuilder
 	a.patchLevel.Store(a.configuredPatchLevel())
@@ -958,14 +1252,40 @@ func New(ws *workspace.Workspace, cfg config.Config, log *telemetry.Logger) *App
 	a.reg.Register(&tool.SearchCode{WS: ws, Config: &a.cfg})
 	a.reg.Register(&tool.GitStatus{WS: ws})
 	a.reg.Register(&tool.GitDiff{WS: ws})
-	a.reg.Register(&tool.ApplyPatch{WS: ws, Approver: &approvalAdapter{app: a}})
+	a.checkpoints = newCheckpointer(a)
+	a.reg.Register(&tool.ApplyPatch{WS: ws, Approver: &approvalAdapter{app: a}, Checkpoints: a.checkpoints, Touches: a.touches})
 	a.reg.Register(&tool.RunCommand{WS: ws, Config: &a.cfg, Policy: appCommandPolicy{app: a}, Approver: &approvalAdapter{app: a}, ProgressSink: nil})
+	// git_commit is registered whether or not the workspace is a repository, like
+	// git_status: a non-repository gets the tool's own refusal. It never appears in a
+	// read-only profile (agent.readOnlyAllows) and a shadow run refuses it.
+	a.reg.Register(&tool.GitCommit{WS: ws, Approver: &approvalAdapter{app: a}, Set: a.touches, Identity: a.commitIdentity})
+	// The hook host exists only when a hook is configured; the list is the one the
+	// loader resolved (config.ResolveHooks), fixed for the run.
+	if len(cfg.Hooks) > 0 {
+		a.hooks = newHookHost(a, cfg.Hooks)
+	}
 	return a
+}
+
+// commitIdentity is GitCommit.Identity: the current session's id and the main
+// model as "endpoint/model", for the two trailers of a commit. ok is false when
+// either is empty, so the tool refuses and a trailer is never blank. The session id
+// and the endpoint are read under separate holds of their locks, never nested.
+func (a *App) commitIdentity() (sessionID, model string, ok bool) {
+	a.storeMu.Lock()
+	sessionID = a.currentSessionID
+	a.storeMu.Unlock()
+	epName, ep, found := a.mainEndpointConfig()
+	if !found || sessionID == "" || epName == "" || ep.Model == "" {
+		return "", "", false
+	}
+	return sessionID, epName + "/" + ep.Model, true
 }
 
 // limits returns the fifteen effective limits from the App's config, with any
 // unset value (a Config not built by config.Load or config.Defaults) read as its
-// built-in default. It reads a.cfg, which is never written after New.
+// built-in default. It reads a.cfg, which is never written after New, except that
+// SetShadow clears cfg.Hooks before the first turn.
 func (a *App) limits() config.Limits { return a.cfg.Limits().WithDefaults() }
 
 // compactionLimits returns the two compaction turn counts the session package
@@ -1232,10 +1552,20 @@ func (a *App) StartSession(getenv func(string) string) {
 // the system bytes stable; it does not by itself keep the whole cache prefix
 // stable, because the tool definitions (the profile's tool list and
 // tools.max_command_timeout_seconds) come before the system text in the prefix.
+//
+// The hook-provided context block (milestone 8.5, D5) is added the same way, on
+// every read, from the host's state and not stored in systemDynamic, so a /new
+// that re-runs loadAndStoreSessionPrompt neither drops nor duplicates it. It goes
+// after the project context (which is part of systemDynamic) and before the agent
+// profile's section, in the dynamic block only: the static block's bytes are the
+// same with and without hooks. With no hook context nothing is added.
 func (a *App) promptBlocks() (static, dynamic string) {
 	a.promptMu.Lock()
 	static, dynamic = a.systemStatic, a.systemDynamic
 	a.promptMu.Unlock()
+	if block := a.hooks.contextBlock(); block != "" {
+		dynamic = strings.TrimRight(dynamic, "\n") + "\n\n" + block
+	}
 	if p, ok := a.activeProfile(); ok {
 		dynamic = strings.TrimRight(dynamic, "\n") + "\n\n" + p.PromptSection()
 	}
@@ -1356,11 +1686,21 @@ func (a *App) AcquireLock() error {
 // replaced, Close's abandonEmpty waits on abandonMu until that file is gone,
 // so the lock release comes after that removal too.
 //
-// The wait is bounded on purpose. A tool goroutine finishing after the Bubble
-// Tea program has stopped blocks in program.Send — the program's loop is no
-// longer draining its message channel — so an unbounded Wait here deadlocks
-// the whole process on quit. Shutdown paths must not be able to hang: a
-// straggler goroutine is a smaller problem than a program that will not exit.
+// The wait is bounded on purpose. The agent answers a cancelled tool call and
+// returns without waiting for the call's goroutine, so a tool that is slow to
+// stop (a command in its group-kill grace, a hook in its own) must not be able
+// to hold the quit. Shutdown paths must not be able to hang: a straggler
+// goroutine is a smaller problem than a program that will not exit. It would
+// not block in program.Send: once p.Run has returned, Program.Send returns at
+// once (it selects on the program's context). The one exception is a git_commit
+// call still settling when the 2 second grace runs out: Close then waits up to
+// commitCloseGrace more for the turns, so the session line of a commit that was
+// made is written before the store closes (m8-d9 step 4d-f). That wait is bounded
+// by the tool's own limits.
+//
+// After the wait Close calls WaitHookRuns(hookKillGrace), so a hook a straggler
+// goroutine started, which inFlight does not count, is dead and its record queued
+// before the store closes below.
 //
 // Before anything else Close clears lockHeld, so from that moment no patch is
 // auto-approved by the patch level (lockForcesAsk), even by a straggler still
@@ -1372,7 +1712,25 @@ func (a *App) AcquireLock() error {
 // Close logs a warning and sets the outbox's closing flag itself, so nothing
 // enqueued after the cancel is left blocked or added to the drain's WaitGroup. It
 // does not close the frontend: the flush would be of discarded lines.
+//
+// Close is CloseHurry with a context that is never done: the commit wait always
+// runs its course. The TUI's quit uses it.
 func (a *App) Close() {
+	a.CloseHurry(context.Background())
+}
+
+// CloseHurry is Close, with one difference: the extra wait for a settling git_commit
+// call (commitCloseGrace) ends as soon as hurry is done, and is skipped when hurry is
+// done already. The 2 second grace, the hook wait and every later step run as in
+// Close. `kirsch run` passes its second-signal context, so a second signal still cuts
+// the shutdown short (review 5d-f W2). What that costs: a commit made by the call
+// that was cut off is in the history, but its session line is not written. hurry
+// must not be nil.
+func (a *App) CloseHurry(hurry context.Context) {
+	// A restore under way finishes first: a restore cut partway leaves the tree
+	// half undone, which is worse than a wait bounded by undoTimeout. Done before
+	// anything below changes, so the restore still holds the workspace lock.
+	a.waitUndo()
 	a.lockHeld.Store(false)
 	if a.headless.Load() && !a.cfStarted.Load() {
 		a.log.Warn("App.Close before CloseFrontend: queued events are discarded")
@@ -1390,7 +1748,23 @@ func (a *App) Close() {
 	select {
 	case <-done:
 	case <-time.After(closeGrace):
+		// A git_commit call that may have made a commit is still settling, and its
+		// session line is written by its turn's end (commit_record.go). Closing the
+		// store now would lose the record of a commit that is in the history, so wait
+		// for the turn a while longer; with no such call the grace stays 2 seconds.
+		// A hurry (a second signal in `kirsch run`) ends or skips that wait.
+		if a.commitsLive.Load() > 0 && hurry.Err() == nil {
+			select {
+			case <-done:
+			case <-time.After(commitCloseGrace):
+			case <-hurry.Done():
+			}
+		}
 	}
+	// The root is cancelled, so every hook is being killed. Wait for the runs and
+	// their records to be handed to the store before it is closed (a no-op with no
+	// hook configured).
+	a.hooks.waitRuns(hookKillGrace)
 
 	a.storeMu.Lock()
 	a.closed = true
@@ -1429,8 +1803,35 @@ func (a *App) Close() {
 	_ = a.log.Close()
 }
 
+// CancelRoot cancels the root context and does nothing else: it does not close
+// the session store, release the workspace lock, set the outbox's closing flag or
+// touch the frontend. It is the cancel-only seam that milestone-8.5-hooks.md D12
+// request A4 asks for, so the headless driver can cut off a turn that ignored
+// CancelTurn and still send the session_end hook's record and session_ended
+// before CloseFrontend and Close. Work derived from the root context stops; lines
+// still queued in a headless outbox are discarded and counted, as Close's cancel
+// does. It is idempotent and safe from any goroutine. Close must still be called.
+func (a *App) CancelRoot() {
+	a.rootCancel()
+}
+
+// RootContext returns the app's root context. It is never nil, it outlives every
+// turn, and Close (or CancelRoot) cancels it. The start and exit code in
+// cmd/kirsch derives from it the context its signal handling wraps around a hook
+// call (milestone 8.5, D6).
+func (a *App) RootContext() context.Context {
+	return a.rootCtx
+}
+
 // closeGrace bounds how long Close waits for in-flight tools.
 const closeGrace = 2 * time.Second
+
+// commitCloseGrace is how much longer Close waits, after closeGrace, while a
+// git_commit call is still settling (m8-d9 step 4d-f). It covers a cancelled git
+// commit's kill delay (5 seconds), the post-check's shared budget (10 seconds) and
+// one more kill delay for a post-check read cut off at that budget. A call that
+// takes longer, which needs a git that hangs, loses its session line.
+const commitCloseGrace = 20 * time.Second
 
 // stateRoot returns the session layout root derived from cfg.Session.StorageDir
 // by session.StateRoot. The default StorageDir is ~/.local/share/kirsch/sessions
@@ -1466,6 +1867,7 @@ func (a *App) ensureStore() (*session.Store, *session.Layout, error) {
 	a.currentSessionID = sessionID
 	a.recordMainChoice(store)
 	a.recordAgentChoice(store)
+	a.recordWorktree(store)
 	// Reset token totals for the new session
 	a.sessionTokensIn = 0
 	a.sessionTokensOut = 0
@@ -1493,9 +1895,9 @@ type sessionOrigin struct {
 	prevID  string
 	prevAt  time.Time
 	hadPrev bool
-	// supersedes is the origin of the session this one replaced via /new when
-	// that one held no content, or nil. It lets abandonEmpty walk past a
-	// superseded session whose file has been removed to the entry before it.
+	// supersedes is the origin of the session this one replaced via /new, or
+	// nil. It lets restorePoint walk past a superseded session whose file has
+	// been removed, or is kept but holds no turn, to the entry before it.
 	supersedes *sessionOrigin
 }
 
@@ -1527,11 +1929,14 @@ func randomSessionID() string {
 // index.json still points at it, puts the workspace's index entry back to what
 // it was before the session was created (see restorePoint). When the workspace
 // had no entry before, the entry is deleted. A file holds no content when it is
-// zero bytes or when every line in it is a model_changed or an agent_changed
-// event (session.HoldsOnlyChoices): a session opened under a main-endpoint
-// override or an agent profile writes those lines first, and with nothing after
-// them there is nothing to resume. The store must already be closed so its
-// buffer is flushed. A nil origin (a resumed session), a missing file, an
+// zero bytes or when every line in it is a model_changed, an agent_changed or a
+// worktree event (session.HoldsOnlyChoices): a session opened under a
+// main-endpoint override, an agent profile or a worktree writes those lines
+// first, and with nothing after them there is nothing to resume. A file that
+// holds hook_ran or read_only lines and no turn (session.HoldsNoTurns) is kept, as the audit record of what
+// a hook did, but index.json is still put back as for a removed file, so resume
+// opens the last session that holds turns. The store must already be closed so
+// its buffer is flushed. A nil origin (a resumed session), a missing file, an
 // unreadable file or a file with any other event is left alone. Errors are
 // ignored: this is best-effort tidying on a path (quit, /new) that must not
 // fail or hang.
@@ -1553,7 +1958,18 @@ func (a *App) abandonEmptyLocked(layout *session.Layout, origin *sessionOrigin) 
 	}
 	if info.Size() != 0 {
 		onlyChoices, err := session.HoldsOnlyChoices(origin.path)
-		if err != nil || !onlyChoices {
+		if err != nil {
+			return
+		}
+		if !onlyChoices {
+			// A file with hook lines and no turns is the audit record of what a
+			// hook did, so it stays on disk; index.json still goes back to the
+			// last session that holds turns (plan D9, H21). Any other file holds
+			// a turn and both are left alone.
+			noTurns, err := session.HoldsNoTurns(origin.path)
+			if err == nil && noTurns {
+				restoreIndexLocked(layout, origin)
+			}
 			return
 		}
 	}
@@ -1592,17 +2008,23 @@ func restoreIndexLocked(layout *session.Layout, origin *sessionOrigin) {
 // restorePoint returns the index entry to put back when origin's session is
 // abandoned: origin's own previous entry, unless that entry names a session
 // that held no content, which /new replaced and abandonEmpty has since
-// removed, in which case the entry before that one, and so on. If the entry
-// that results names a session file that no longer exists (another instance
-// abandoned it), there is nothing valid to restore and had is false, so the
-// caller deletes the entry rather than leave index.json pointing at a missing
-// file. The caller holds abandonMu, so a removal is not half done while this
-// looks at the files.
+// removed, in which case the entry before that one, and so on. A superseded
+// session whose file is kept but holds no turn (session.HoldsNoTurns, a file
+// with only hook lines) is stepped over the same way, so resume never opens it.
+// If the entry that results names a session file that no longer exists (another
+// instance abandoned it), there is nothing valid to restore and had is false, so
+// the caller deletes the entry rather than leave index.json pointing at a
+// missing file. The caller holds abandonMu, so a removal is not half done while
+// this looks at the files.
 func restorePoint(layout *session.Layout, origin *sessionOrigin) (id string, at time.Time, had bool) {
 	id, at, had = origin.prevID, origin.prevAt, origin.hadPrev
 	for s := origin.supersedes; s != nil && had && id == s.id; s = s.supersedes {
 		if _, err := os.Stat(s.path); !errors.Is(err, fs.ErrNotExist) {
-			break // still on disk, so the entry is a valid restore point
+			// On disk. It is a valid restore point unless it holds no turn (a
+			// kept hook-only file); an unreadable file is treated as valid.
+			if noTurns, err := session.HoldsNoTurns(s.path); err != nil || !noTurns {
+				break
+			}
 		}
 		id, at, had = s.prevID, s.prevAt, s.hadPrev
 	}
@@ -1720,6 +2142,23 @@ func (a *App) discardFailedCreate(layout *session.Layout, origin *sessionOrigin)
 // anything. If Close runs while NewSession waits for the old turn, it abandons
 // the parked session and NewSession returns errAppClosing, installing nothing.
 //
+// With hooks configured it also, in this order (milestone 8.5, D3): refuses with
+// errAppClosing, before creating anything, once a quit has begun, and with the
+// *RefusedError once the refused-session latch is set (no hook runs and no file is
+// made either way); opens the message window, so what hooks say while it runs
+// reaches the TUI with TakeNewSessionMessages, after the TUI's reset; after the old
+// turn has stopped, ends the old session's tool-side hooks (bounded) and fires its
+// session_end with reason `new`; returns errAppClosing, installing nothing, if a
+// quit arrived meanwhile; gives the new session its own hook record once it is
+// installed, with a `read_only` line and the read-only notice when the read-only
+// latch is set; and fires its session_start hooks (resumed false), whose context
+// replaces the old session's and whose deny entries add to the process's. If a
+// `block` session_start hook fails and no quit has begun, the app refuses the new
+// session by itself: NewSession returns the *RefusedError (errors.Is
+// ErrSessionRefused) and from then on Submit, RunTurn, ManualCompact and every tool
+// call are refused (D7). The new session is installed by then, so the returned
+// error is not "nothing changed": the caller is to end the process.
+//
 // The advisory lock is not released; this process keeps holding it.
 // NewSession holds opMu throughout, so Submit and ManualCompact cannot start
 // work between the Wait and the swap. It holds storeMu from the closed check
@@ -1737,6 +2176,14 @@ func (a *App) NewSession(getenv func(string) string) error {
 	}
 	a.opMu.Lock()
 	defer a.opMu.Unlock()
+
+	// Hooks, step 1 (D3, /new): once a quit has begun, refuse before anything is
+	// created or run; otherwise open the window that buffers the hook messages this
+	// call produces, which endNew closes on every path out (nil host: no-ops).
+	if err := a.hooks.beginNew(); err != nil {
+		return err
+	}
+	defer a.hooks.endNew()
 
 	// The closed check and the file creation (both in createSessionStore) and
 	// the parking below run under one storeMu hold. Close sets closed, abandons
@@ -1767,12 +2214,31 @@ func (a *App) NewSession(getenv func(string) string) error {
 	// turn goroutines hold the old store; after Wait none of them can write.
 	a.CancelTurn()
 	a.inFlight.Wait()
+
+	// Hooks, steps 3 to 5 (D3, /new): end the old session's tool-side hooks, give up
+	// if a quit arrived meanwhile (the parked file is Close's to abandon), and fire
+	// the old session's session_end with reason `new`, reading its turn count and
+	// cost now, before installSession resets them. The old session's lines are all
+	// written, and it is sealed, before its store is closed below.
+	if err := a.hooks.endOldSession(a.currentHookSession()); err != nil {
+		return err
+	}
 	if h := a.beforeInstallHook; h != nil {
 		h()
 	}
 
 	levelBefore := a.patchLevel.Load()
 	if err := a.installSession(store, layout, sessionID, origin); err != nil {
+		return err
+	}
+	// Step 6: the new session gets its own hook record and its session_start hooks
+	// run, under newCtx and with resumed false, before anything else runs in it. The
+	// context and deny entries they return replace the old session's context and add
+	// to its deny entries. When the read-only latch is set a `read_only` line goes
+	// into the new file first; a `block` hook that fails refuses the session
+	// (*RefusedError), a `warn` one is one warning line. A quit that cancelled the
+	// hooks gives errAppClosing and the quit goes on as a quit (D3, H36).
+	if err := a.hooks.adoptNewSession(sessionID, store); err != nil {
 		return err
 	}
 	// installSession put the patch level back to the configured one. Tell the
@@ -1812,7 +2278,8 @@ func (a *App) NewSession(getenv func(string) string) error {
 // It returns errAppClosing, installing nothing, if Close has already run;
 // Close has then dealt with the pending store itself. The old session is
 // abandoned (see abandonEmpty) if it was created by this process and holds no
-// content (zero bytes, or only model_changed and agent_changed lines); a resumed
+// content (zero bytes, or only model_changed, agent_changed and worktree lines), or kept
+// with index.json put back if it holds hook lines and no turn; a resumed
 // session has no origin and is left alone.
 func (a *App) installSession(store *session.Store, layout *session.Layout, sessionID string, origin *sessionOrigin) error {
 	a.storeMu.Lock()
@@ -1831,7 +2298,15 @@ func (a *App) installSession(store *session.Store, layout *session.Layout, sessi
 	a.currentSessionID = sessionID
 	a.recordMainChoice(store)
 	a.recordAgentChoice(store)
+	a.recordWorktree(store)
 	a.conv = &agent.Conversation{}
+	// A new session has no patch pending for the verify nudge (m8-d8).
+	a.verify.Reset()
+	// A new session has no patched files to commit (m8-d9); the old session's set
+	// belonged to it.
+	if a.touches != nil {
+		a.touches.Reset()
+	}
 	a.sessionTokensIn = 0
 	a.sessionTokensOut = 0
 	a.sessionTokensRead = 0
@@ -1883,6 +2358,9 @@ func (a *App) installSession(store *session.Store, layout *session.Layout, sessi
 // sends a SessionUsageMsg after the transcript. On a load error the totals stay
 // zero and the zero-total message is still sent. When the main endpoint has a
 // quota, a QuotaGaugeMsg follows, read from the quota ledger.
+//
+// It resets the state a resumed log cannot rebuild: the verify nudge's tracker
+// (m8-d8) and the commit set of git_commit (m8-d9) both start empty.
 //
 // If the workspace has no recorded session, it returns session.ErrNoSession so
 // the caller can fall back to a fresh session. After Close it returns
@@ -1954,9 +2432,26 @@ func (a *App) ResumeLastSession() error {
 	restored, choiceNotice := a.restoreMainChoice(path, store)
 
 	a.conv = conv
+	// A resumed session starts with no patch pending for the verify nudge: the log
+	// cannot say whether a command ran after the last patch, so the state is reset,
+	// not rebuilt (m8-d8 section 1.6).
+	a.verify.Reset()
+	// The resumed session starts with no patched files to commit (m8-d9): the log does
+	// not say which files its patches wrote and which are still as they left them.
+	// Reset here, not left to the App being new, so the empty set does not depend on
+	// the order of calls.
+	if a.touches != nil {
+		a.touches.Reset()
+	}
 	a.store = store
 	a.layout = layout
 	a.currentSessionID = id
+	a.resumed = true // the session_start payload says so (hooks.go, RunSessionStart)
+	// The resumed file already holds its own worktree line, so no file of this
+	// start is its first new one: a /new later writes created false.
+	if a.worktree != nil {
+		a.worktree.createdSpent = true
+	}
 	// Seed the totals from this session's own log. usage.json holds the totals of
 	// every session that uses the same data root, so it is not read here. A load
 	// error leaves the totals at zero.
@@ -2929,6 +3424,16 @@ func (a *App) onboardingRefreshMsg(epName string) tea.Msg {
 // agent.Model, assembles the system prompt, and hands everything to RunTurn.
 // The conversation is preserved across calls so later turns retain context.
 func (a *App) Submit(userText string, getenv func(string) string) {
+	// Once the app has refused a new session it takes no prompt (D7): refuse before
+	// any lock, model call or store is touched. The TUI has marked itself busy, and
+	// a TurnErrorMsg is what makes it idle again.
+	if r := a.Refused(); r != nil {
+		a.sendRefusedTurn(r)
+		return
+	}
+	if h := a.beforeSubmitLockHook; h != nil {
+		h()
+	}
 	// opMu is held until RunTurn has registered its goroutine with inFlight,
 	// so NewSession cannot Wait between the two. TryLock keeps a caller on the
 	// Bubble Tea goroutine from freezing behind a NewSession that is waiting
@@ -2949,6 +3454,13 @@ func (a *App) Submit(userText string, getenv func(string) string) {
 		return
 	}
 	defer a.opMu.Unlock()
+	// The check above ran before the lock, and a /new that held opMu until just now
+	// may have set the refused latch in between: check again, under the lock, so a
+	// prompt that raced a refusal cannot reach the refused session (D7).
+	if r := a.Refused(); r != nil {
+		a.sendRefusedTurn(r)
+		return
+	}
 	// Every message Submit sends from here on is fenced to this generation.
 	// NewSession holds opMu across its bump, so it cannot change under us.
 	gen := a.currentGen()
@@ -2960,6 +3472,14 @@ func (a *App) Submit(userText string, getenv func(string) string) {
 			Kind:    "busy",
 			Message: "Compaction is running. Wait for it to finish, or press Esc to cancel it.",
 		}})
+		return
+	}
+	// The previous turn has not ended yet (a cancelled turn waiting for its git_commit
+	// call, say). Refused here, before the store, the provider and the budget message,
+	// so a refused prompt changes nothing; RunTurn checks again under its own lock and
+	// that check is the guarantee.
+	if a.turnIsOpen() {
+		a.sendTurnOpenRefusal(gen)
 		return
 	}
 
@@ -3019,8 +3539,9 @@ func (a *App) Submit(userText string, getenv func(string) string) {
 		MaxTokens:     info.MaxOutput,
 		System:        sysStatic,
 		SystemDynamic: sysDynamic,
-		Recorder:      store,
+		Recorder:      store, // RunTurn wraps it in the turn's commitRecorder
 		Limits:        a.turnLimits(),
+		Verify:        a.verify,
 	}
 
 	// The tool specs are part of the request size, so attach the executor before
@@ -3067,6 +3588,17 @@ func (a *App) Submit(userText string, getenv func(string) string) {
 		getenv:          getenv,
 	}
 	a.RunTurn(ag, a.conv, userText, compParams)
+}
+
+// sendRefusedTurn tells the frontend a prompt was refused because the app has
+// refused a new session (D7), with the RefusedError's text, which names the hook.
+// It is a turn error, so the TUI becomes idle again. It is fenced to the current
+// generation and takes no lock, so it is safe from Submit before opMu is taken.
+func (a *App) sendRefusedTurn(r *RefusedError) {
+	a.sendAsyncSequenceFenced(a.currentGen(), []tea.Msg{tui.TurnErrorMsg{
+		Kind:    "refused",
+		Message: r.Error(),
+	}})
 }
 
 // estimateRequest estimates the tokens of the request that would be built from
@@ -3485,6 +4017,21 @@ func (a *App) SendNotice(text string) {
 	a.sendAsyncSequence([]tea.Msg{tui.NoticeMsg{Text: text}})
 }
 
+// SendActivity queues a running-status event (a hook started or stopped) to the
+// frontend, unfenced: it is status, not transcript content, and it must show
+// while /new waits for a hook (milestone 8.5, D6, D12). It is safe to call from
+// any goroutine and does not block.
+func (a *App) SendActivity(act event.Activity) {
+	a.sendAsyncSequence([]tea.Msg{act})
+}
+
+// sendFencedMsg queues one message fenced to gen, as sendAsyncSequenceFenced does
+// for a sequence. It takes any message, so the hook host can send an event type
+// without importing Bubble Tea (milestone 8.5, D12).
+func (a *App) sendFencedMsg(gen uint64, msg any) {
+	a.sendAsyncSequenceFenced(gen, []tea.Msg{msg})
+}
+
 // SendStatusWarning queues a persistent warning to the status bar. It is safe
 // to call from outside the Bubble Tea event loop.
 func (a *App) SendStatusWarning(text string) {
@@ -3524,6 +4071,55 @@ func (a *App) CancelTurn() {
 	}
 }
 
+// CommitSettling reports whether a git_commit call is running now. A turn cancelled
+// while it is true does not end until the call has settled (turnCommits.finish), up
+// to about 35 seconds, so the TUI reads it when Esc cancels a turn and, if it is
+// true, stays busy and says why until the turn's ending message arrives. It reads an
+// atomic, takes no lock and is safe on the Bubble Tea goroutine.
+func (a *App) CommitSettling() bool {
+	return a.commitsRunning.Load() > 0
+}
+
+// openTurn marks a turn open and reports true, or reports false, changing nothing,
+// when one is open already. RunTurn calls it before BeginTurn; the turn's goroutine
+// clears the mark with closeTurn. See turnOpen.
+func (a *App) openTurn() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.turnOpen {
+		return false
+	}
+	a.turnOpen = true
+	return true
+}
+
+// closeTurn clears the mark openTurn set, so the next turn may start.
+func (a *App) closeTurn() {
+	a.mu.Lock()
+	a.turnOpen = false
+	a.mu.Unlock()
+}
+
+// turnIsOpen reports whether a turn is open (see turnOpen). Submit reads it to refuse
+// early; RunTurn's openTurn is the check that holds.
+func (a *App) turnIsOpen() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.turnOpen
+}
+
+// sendTurnOpenRefusal tells the frontend a prompt was refused because the previous
+// turn has not ended, fenced to gen. It is a turn error of kind "busy", which makes
+// the TUI idle again, and it says when the wait is for a git_commit call, so the user
+// knows why. It takes no lock, so it is safe with or without opMu or mu held.
+func (a *App) sendTurnOpenRefusal(gen uint64) {
+	text := "The previous turn is still ending. Try again in a moment."
+	if a.CommitSettling() {
+		text = "The previous turn is still ending: it is waiting for its git_commit call to finish, which can take up to about 35 seconds. Try again then."
+	}
+	a.sendAsyncSequenceFenced(gen, []tea.Msg{tui.TurnErrorMsg{Kind: "busy", Message: text}})
+}
+
 // RunTurn starts a real agent turn and streams the events it emits into TUI
 // messages. It returns immediately; the turn runs on a background goroutine.
 //
@@ -3536,11 +4132,41 @@ func (a *App) CancelTurn() {
 // id, and the key lookup. The summary request goes where resolveCompaction
 // sends it, which need not be the main model. Compaction runs on the turn's
 // goroutine, after BeginTurn, so CancelTurn/Esc cancels it.
+//
+// After the Agent's turn returns, the goroutine waits for every git_commit call of
+// the turn to settle and writes their session lines before turn.completed
+// (turnCommits.finish, m8-d9 step 4d-f). A turn cancelled while a commit runs
+// therefore sends its ending messages, and lets NewSession and WaitTurns go on,
+// only once the commit's outcome is known; the wait is bounded by the tool.
+//
+// While that turn, or any turn, has not yet recorded turn.completed, RunTurn starts
+// nothing: it sends a "busy" TurnErrorMsg (sendTurnOpenRefusal) and returns, without
+// cancelling the open turn (step 4d-fp, review 5d-f W1). Before this rule a second
+// RunTurn cancelled the running turn's context and started at once.
 func (a *App) RunTurn(ag *agent.Agent, conv *agent.Conversation, userText string, compParams compactionParams) {
+	// A refused app starts no turn, whoever calls this: before a turn context, a
+	// goroutine or a model call exists (D7).
+	if r := a.Refused(); r != nil {
+		a.sendRefusedTurn(r)
+		return
+	}
+	// One turn at a time, whoever calls this: a turn still ending (a cancelled turn
+	// waiting in turnCommits.finish for its git_commit call) is neither overlapped nor
+	// cancelled by a new one, and BeginTurn below is not reached. The check and the
+	// set are one step under mu.
+	if !a.openTurn() {
+		a.sendTurnOpenRefusal(a.currentGen())
+		return
+	}
 	ctx := a.BeginTurn()
 	// Submit holds opMu here and NewSession holds it across its generation
 	// bump, so this is the generation the turn really starts under.
 	gen := a.currentGen()
+	// The hook session is captured here too, beside the generation, while the
+	// caller holds opMu and before the go statement: it is the session that was
+	// live when the turn started, which the turn's tool-side hooks carry (D3a). Nil
+	// when no hook is configured.
+	hookSess := a.currentHookSession()
 
 	a.mu.Lock()
 	a.turnsLive++
@@ -3553,11 +4179,25 @@ func (a *App) RunTurn(ag *agent.Agent, conv *agent.Conversation, userText string
 			a.turnsLive--
 			a.mu.Unlock()
 		}()
+		// endTurn clears turnOpen once. Every exit calls it after the turn's last
+		// session line and before the ending messages are queued; the deferred call
+		// covers a path that forgot to.
+		turnEnded := false
+		endTurn := func() {
+			if !turnEnded {
+				turnEnded = true
+				a.closeTurn()
+			}
+		}
+		defer endTurn()
 
 		var textBlock, thinkingBlock int64
 		callIDs := make(map[string]int64)
 		ctx = context.WithValue(ctx, toolCallsKey{}, callIDs)
 		ctx = context.WithValue(ctx, turnGenKey{}, gen)
+		if hookSess != nil {
+			ctx = withHookSession(ctx, hookSess)
+		}
 
 		// The agent must use the app-side tool executor so that tool calls
 		// driven by the model send ToolStartedMsg / ToolCompletedMsg and are
@@ -3610,6 +4250,7 @@ func (a *App) RunTurn(ag *agent.Agent, conv *agent.Conversation, userText string
 			case errors.Is(err, context.Canceled):
 				// Cancelled: runCompaction returned before touching conv or
 				// the store. The turn is not started.
+				endTurn()
 				a.sendAsyncSequenceFenced(gen, []tea.Msg{tui.TurnCancelledMsg{}})
 				a.flushStore(gen, store)
 				return
@@ -3618,6 +4259,7 @@ func (a *App) RunTurn(ag *agent.Agent, conv *agent.Conversation, userText string
 					// Above the threshold but within budget: proceed.
 					break
 				}
+				endTurn()
 				a.sendAsyncSequenceFenced(gen, []tea.Msg{tui.TurnErrorMsg{
 					Kind:    "context_overflow",
 					Message: "The request exceeds the model's context window.",
@@ -3628,6 +4270,7 @@ func (a *App) RunTurn(ag *agent.Agent, conv *agent.Conversation, userText string
 				a.flushStore(gen, store)
 				return
 			case err != nil:
+				endTurn()
 				a.sendAsyncSequenceFenced(gen, []tea.Msg{tui.TurnErrorMsg{
 					Kind:    "context_overflow",
 					Message: "Compaction failed. The request exceeds the model's context window.",
@@ -3643,6 +4286,7 @@ func (a *App) RunTurn(ag *agent.Agent, conv *agent.Conversation, userText string
 				a.sendAsyncSequenceFenced(gen, []tea.Msg{tui.SessionCompactedMsg{}})
 				newEstimated := a.estimateRequest(userText, conv, ag.Tools)
 				if newEstimated > budget {
+					endTurn()
 					a.sendAsyncSequenceFenced(gen, []tea.Msg{tui.TurnErrorMsg{
 						Kind:    "context_overflow",
 						Message: "The compacted request still exceeds the model's context window.",
@@ -3669,10 +4313,27 @@ func (a *App) RunTurn(ag *agent.Agent, conv *agent.Conversation, userText string
 		if store != nil {
 			store.RecordTurnStarted(turn)
 		}
+		// The turn's git_commit calls and their session lines (commit_record.go):
+		// Invoke finds the turnCommits in ctx, the wrapped Recorder writes the lines
+		// of each round after its tool results, and finish below writes the rest
+		// once every call has settled. The turn number and the store are this turn's,
+		// fixed here, so a line can carry no other.
+		commits := newTurnCommits(store, turn, &a.commitsLive, &a.commitsRunning)
+		ctx = withTurnCommits(ctx, commits)
+		if ag.Recorder != nil {
+			ag.Recorder = &commitRecorder{next: ag.Recorder, commits: commits}
+		}
 
 		var cutOff cutOffTracker
 		mainName := a.mainEndpoint()
 		emit := func(ev agent.Event) {
+			// The nudge's session line is queued first, then its message, so the
+			// line comes before the turn.completed line that RecordTurnCompleted
+			// queues after Turn returns. It is queued, not flushed, and returns no
+			// error (m8-d8 section 4).
+			if ev.Type == agent.EventNudge && store != nil {
+				store.RecordNudge(turn, ev.Patches, a.verifyCommand())
+			}
 			// One call per event: the event's messages enter the outbox
 			// together and in order, behind everything sent before them.
 			a.sendAsyncSequenceFenced(gen, a.turnEventMsgs(ev, &textBlock, &thinkingBlock, callIDs, answeredModel(ag.Model, compParams.modelID), &cutOff, ag.MaxTokens))
@@ -3689,6 +4350,13 @@ func (a *App) RunTurn(ag *agent.Agent, conv *agent.Conversation, userText string
 		}
 
 		err := ag.Turn(ctx, conv, userText, emit)
+		// On every return of Turn, a cancel, a loop stop or any error included: wait
+		// for the turn's git_commit calls to settle and write the lines still queued,
+		// before turn.completed. A cancelled turn's commit can still be made (design
+		// 3.6), and the agent does not wait for the tool's goroutine, so this wait is
+		// what puts its line in this turn. It delays the turn's ending messages only
+		// while a git_commit call is still running.
+		commits.finish()
 
 		var status string
 		var final []tea.Msg
@@ -3716,6 +4384,9 @@ func (a *App) RunTurn(ag *agent.Agent, conv *agent.Conversation, userText string
 		if store != nil {
 			store.RecordTurnCompleted(status)
 		}
+		// After turn.completed, so the next turn's turn.started follows it, and before
+		// the ending message, so a frontend that submits on it is not refused.
+		endTurn()
 
 		a.sendAsyncSequenceFenced(gen, final)
 		a.flushStore(gen, store)
@@ -4036,9 +4707,33 @@ func (a *App) adaptTurnEvent(ev agent.Event, textBlock, thinkingBlock *int64, ca
 		// Turn returns the same error after the stream ends, so we surface it as
 		// TurnErrorMsg from the final return path rather than duplicating it here.
 		return nil
+
+	case agent.EventNudge:
+		// The verify-before-done nudge (m8-d8). The message is event.Nudge itself,
+		// which both frontends receive: the headless frontend writes it as a nudge
+		// line, and the TUI draws it as a notice card (NudgeMsg, nudgeText). The
+		// command is a copy of the operator's global
+		// [verify] test_command, never nil, so the stream line holds [] when none is
+		// set. Nothing the model wrote reaches the message.
+		return []tea.Msg{event.Nudge{
+			Reason:  nudgeReasonUnverifiedPatches,
+			Patches: ev.Patches,
+			Command: a.verifyCommand(),
+		}}
 	}
 
 	return nil
+}
+
+// nudgeReasonUnverifiedPatches is the Reason of an event.Nudge: patches were
+// applied and no command ran to an exit after them. It is the only reason today.
+const nudgeReasonUnverifiedPatches = "unverified_patches"
+
+// verifyCommand returns a copy of the configured verify test command (the global
+// [verify] test_command), as a non-nil slice: empty when none is configured. The
+// copy keeps a message or a session line from sharing the config's backing array.
+func (a *App) verifyCommand() []string {
+	return append([]string{}, a.cfg.Verify.TestCommand...)
 }
 
 // turnEventMsgs returns the TUI messages for one agent event of a turn, in the
@@ -4094,7 +4789,8 @@ func (c *cutOffTracker) observe(ev agent.Event, callIDs map[string]int64, maxTok
 			return []tea.Msg{tui.NoticeMsg{Text: cutOffNoticeText(maxTokens), BeforeTool: first}}
 		}
 	case agent.EventTextDelta, agent.EventThinkingDelta, agent.EventThinkingDone,
-		agent.EventToolCallDelta, agent.EventToolCallEnd, agent.EventUsage, agent.EventError:
+		agent.EventToolCallDelta, agent.EventToolCallEnd, agent.EventUsage, agent.EventError,
+		agent.EventNudge:
 		// Nothing to track: only the start of a tool call and the end of the
 		// message matter to the notice.
 	}
@@ -4165,6 +4861,9 @@ func (a *App) Request(ctx context.Context, req ApprovalRequest) (ApprovalOutcome
 		decision:  make(chan ApprovalOutcome, 1), // buffered: capacity 1
 		argv:      req.Argv,
 		operation: req.Operation,
+		cwd:       req.Cwd,
+		changes:   req.Changes,
+		commit:    req.Commit,
 	}
 
 	// Calculate whether session approval is possible by consulting policy.
@@ -4175,6 +4874,7 @@ func (a *App) Request(ctx context.Context, req ApprovalRequest) (ApprovalOutcome
 
 	// Compute display strings for the card
 	var subject, grantScope string
+	description := req.Description
 	var detail []string
 	var diffFilename string
 	var diffLines []string
@@ -4187,13 +4887,17 @@ func (a *App) Request(ctx context.Context, req ApprovalRequest) (ApprovalOutcome
 	case policy.OperationCommand:
 		subject, grantScope = formatCommandDisplay(req.Argv)
 		detail = formatCommandDetail(req.Description, req.Argv)
+	case policy.OperationCommit:
+		// The card's title is the commit's own ("Commit N files to <branch>"); no grant
+		// scope and no diff, and canApproveForSession is false (policy refuses it).
+		description, subject, detail = formatCommitDisplay(req.Commit)
 	case policy.OperationUnspecified:
 		// Unspecified operation should not occur in practice.
 	}
 
 	return a.askApproval(ctx, app, tui.ApprovalRequestedMsg{
 		ToolID:               tool.ToolIDFrom(ctx),
-		Description:          req.Description,
+		Description:          description,
 		Kind:                 kindString(req.Operation),
 		CanApproveForSession: canApproveForSession,
 		Subject:              subject,
@@ -4230,9 +4934,34 @@ func (a *App) askApproval(ctx context.Context, app *approval, msg tui.ApprovalRe
 	// so the request has been delivered (or dropped), and Decide, which never
 	// blocks on output, answers through Resolve. Resolve is non-blocking and
 	// idempotent, and app.decision is registered above, so the select below
-	// returns at once. The TUI path leaves hfe nil and is unchanged.
+	// returns at once. The TUI path leaves hfe nil and is unchanged: fileAnswer is
+	// reached here and nowhere else, so the TUI never consults the approval file.
+	//
+	// The App computes the answer (the file's, or the zero denial when no file is
+	// set) and hands it to Decide with the request. The frontend records it and may
+	// only keep it or tighten it; approvalOutcomeFor holds every frontend to that,
+	// whatever it returns.
 	if h := a.hfe; h != nil {
-		a.Resolve(id, approvalOutcomeFor(h.Decide(msg)))
+		answer := a.fileAnswer(ctx, app)
+		d := h.Decide(msg, answer)
+		outcome := approvalOutcomeFor(answer, d)
+		if answer.Verdict != event.ApprovalOnce && d.Verdict != event.ApprovalDeny {
+			// A frontend that returns more than the answer allowed breaks the seam's
+			// contract. The request is denied whatever it returned; say so in the log.
+			a.log.Warn("approval: the frontend loosened a denial; it is denied", "id", id)
+		}
+		if outcome == ApprovalOutcomeOnce {
+			// Say where an approval came from before it is acted on, so the
+			// command's or the patch's hook payload reads policy-file or decider,
+			// never manual or session (D4, D12 A2). An empty Source reads as decider.
+			// Only an approval is reported, and only one that stands. The origin is
+			// the App's own answer's, not the frontend's returned decision: the
+			// answer is what approved the request (approvalOutcomeFor needs it to
+			// allow), so what the hook payload says cannot depend on what a frontend
+			// chose to write in its Source (review 7b, S4).
+			reportApprovalOrigin(ctx, answer)
+		}
+		a.Resolve(id, outcome)
 	}
 
 	select {
@@ -4365,6 +5094,8 @@ func (a *App) RequestToolApproval(ctx context.Context, req tool.ApprovalRequest)
 		Operation:   req.Operation,
 		Argv:        req.Argv,
 		Changes:     req.Changes,
+		Cwd:         req.Cwd,
+		Commit:      req.Commit,
 	}
 
 	// Get the approval outcome and any grant error (blocks until user responds or
@@ -5073,6 +5804,10 @@ func (a *App) beginManualCompact() (ctx context.Context, conv *agent.Conversatio
 // This is the same race internal/tui/update.go records for flushStore's
 // ErrorMsg.
 func (a *App) ManualCompact(getenv func(string) string) tui.ManualCompactMsg {
+	// A refused app compacts nothing: no summary call, no turn context (D7).
+	if r := a.Refused(); r != nil {
+		return tui.ManualCompactMsg{Outcome: tui.ManualCompactFailed, Detail: r.Error()}
+	}
 	ctx, conv, done, ok := a.beginManualCompact()
 	if !ok {
 		return tui.ManualCompactMsg{Outcome: tui.ManualCompactBusy}

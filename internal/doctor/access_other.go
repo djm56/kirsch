@@ -2,6 +2,8 @@
 
 package doctor
 
+import "io/fs"
+
 // writableDir cannot query permissions without a write probe on this platform,
 // and doctor never writes, so it reports checked as false. The caller turns that
 // into a warn saying the folder was not checked.
@@ -19,4 +21,11 @@ func writableFile(_ string) (writable, checked bool) {
 // writableFile, so it reports checked as false.
 func readableFile(_ string) (readable, checked bool) {
 	return false, false
+}
+
+// executableFile reports true for every file: this platform has no execute bit
+// to test (Windows decides by file name extension), so a file that exists counts
+// as startable, as the hook listing has always treated it.
+func executableFile(_ string, _ fs.FileInfo) bool {
+	return true
 }

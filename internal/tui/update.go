@@ -255,10 +255,10 @@ func (m *Model) clearApprovalRelease() {
 // While /new is pending, busy belongs to /new until update clears the pending
 // flag, which it does in its NewSessionDoneMsg case. The cancelled turn can
 // still send messages in that window, and many of their cases in update write
-// m.busy. For example, TurnCompleteMsg, TurnErrorMsg and a flush ErrorMsg
-// clear it, ToolCompletedMsg clears it in applyToolResult, and ToolStartedMsg,
-// CompactingMsg and an AssistantTextDeltaMsg that opens a new text block set a
-// different verb. This wrapper holds busy against all of them: if /new was
+// m.busy. For example, TurnCompleteMsg and TurnErrorMsg clear it, and
+// ToolCompletedMsg, ToolStartedMsg, CompactingMsg and an AssistantTextDeltaMsg
+// that opens a new text block set a different verb. This wrapper holds busy
+// against all of them: if /new was
 // pending when the message arrived and is still pending after update has
 // handled it, busy is put back to what it was on entry, whatever update wrote.
 // A message after which /new is no longer pending is not held, so
@@ -267,7 +267,12 @@ func (m *Model) clearApprovalRelease() {
 // busy, Enter reached Submit, and the app's "busy" refusal showed as a stray
 // error card.
 //
-// TurnCancelledMsg does not depend on the hold: update hands it to cancelTurn,
+// /undo gets the same hold. While undoPending is set, busy belongs to the undo
+// until its result, a refusal, a declined confirm or a bad-payload cancel ends it, and a late message
+// from the cancelled turn cannot clear it. The two holds are independent: each is
+// applied only to a message after which its own flag is still set.
+//
+// TurnCancelledMsg does not depend on the hold: update hands it to turnCancelled,
 // which returns before its busy write while /new is pending.
 //
 // ManualCompactMsg also writes busy (it ends a compaction) and is held like
@@ -276,29 +281,36 @@ func (m *Model) clearApprovalRelease() {
 // is active, and /compact sets busy when it starts, so a /new during a
 // compaction needs busy cleared first. Esc does not clear it (cancelTurn
 // returns early while compacting is set), but a message whose case in update
-// clears busy can, if it is still in flight when /compact starts. One example
-// is ManualCompact's own flushStore: it reports a failed flush as an ErrorMsg
-// delivered by the app's outbox goroutine, independently of the Cmd that
-// returns the ManualCompactMsg, so it can reach update before the
-// ManualCompactMsg, and the ErrorMsg case clears busy. Another is a turn
-// cancelled with Esc just before /compact, whose late TurnCompleteMsg,
-// TurnErrorMsg, ToolCompletedMsg or flush ErrorMsg arrives after it. A /new
-// started in such a gap leaves the ManualCompactMsg arriving while it is
+// clears busy can, if it is still in flight when /compact starts. Since busy
+// belongs to the turn, the only such messages are the ending messages
+// TurnCompleteMsg and TurnErrorMsg of a turn that was cancelled with Esc just
+// before /compact, but Esc now keeps busy until that ending has arrived, so /compact
+// cannot be typed before it. The flush ErrorMsg of ManualCompact's own
+// flushStore (an ErrorMsg delivered by the app's outbox goroutine, independently
+// of the Cmd that returns the ManualCompactMsg) no longer writes busy at all. A
+// /new started in a gap leaves the ManualCompactMsg arriving while it is
 // pending. Holding busy is then what /new needs; the message's other effects
 // (compacting cleared, its notice) are kept.
+//
+// A cancelled turn (turnEnding, set by every Esc on a turn) gets the same hold,
+// until the turn's ending message clears the flag: a late message of the
+// cancelled turn must not clear busy and let a prompt be sent before the turn has
+// ended (esc-stale-ending design).
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	next, cmd := m.update(msg)
-	if !m.newSessionPending {
+	if !m.newSessionPending && !m.undoPending && !m.turnEnding {
 		return next, cmd
 	}
-	if nm, ok := next.(Model); ok && nm.newSessionPending {
-		nm.busy = m.busy
-		return nm, cmd
+	if nm, ok := next.(Model); ok {
+		if (m.newSessionPending && nm.newSessionPending) || (m.undoPending && nm.undoPending) || (m.turnEnding && nm.turnEnding) {
+			nm.busy = m.busy
+			return nm, cmd
+		}
 	}
 	return next, cmd
 }
 
-// update handles one message. Update wraps it; see there for the /new rule.
+// update handles one message. Update wraps it; see there for the /new and /undo rule.
 func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
@@ -334,6 +346,14 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			Name: name, Target: SanitizeSingleLine(msg.Target), State: StateRunning,
 		}})
 		m.toolCards[msg.ID] = id
+		// Busy belongs to the turn, which sendUser made busy: a tool start only
+		// relabels it. Invoke's fallback sends its own ToolStartedMsg from a goroutine
+		// the agent does not wait for, so after a cancel it can arrive after the turn's
+		// ending; setting busy then would leave it on with nothing left to clear it.
+		if !m.busy.Active {
+			m.relayout(m.layout())
+			return m, nil
+		}
 		m.busy = Busy{Active: true, Verb: name}
 		m.relayout(m.layout())
 		return m, m.tickSpinnerOnce()
@@ -381,17 +401,13 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case NewSessionDoneMsg:
-		m.newSessionPending = false
-		m.busy = Busy{}
-		if msg.Err != nil {
-			// No new session exists, so the transcript and counters still
-			// describe the live one and are left alone.
-			m.notice("new session failed: " + SanitizeSingleLine(msg.Err.Error()))
-		} else {
-			m.resetForNewSession()
-		}
-		m.relayout(m.layout())
-		return m, nil
+		return m.applyNewSessionDone(msg)
+
+	case UndoPlanMsg:
+		return m.applyUndoPlan(msg)
+
+	case UndoResultMsg:
+		return m.applyUndoResult(msg)
 
 	case ErrorMsg:
 		m.appendBlock(Item{Kind: KindError, Err: &ErrorCard{
@@ -405,7 +421,10 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			Hint:    "Enter to expand",
 			Detail:  SanitizeLines(msg.Detail),
 		}})
-		m.busy = Busy{}
+		// busy is left alone. The message is a flush failure reported by the app's
+		// outbox after a turn's ending is queued, so it can reach a later turn, and
+		// nothing relies on it to end busy: a manual compaction ends with its own
+		// ManualCompactMsg and a turn with its ending message.
 		m.relayout(m.layout())
 		return m, nil
 
@@ -419,6 +438,13 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if !inserted {
 			m.notice(msg.Text)
 		}
+		m.relayout(m.layout())
+		return m, nil
+
+	case NudgeMsg:
+		// A note on the reply just shown: text only, through the same helper as every
+		// other notice. No state is kept, no key is bound, nothing is run.
+		m.notice(nudgeText(msg))
 		m.relayout(m.layout())
 		return m, nil
 
@@ -481,6 +507,20 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.status.Warnings = append(m.status.Warnings, msg.Text)
 		m.relayout(m.layout())
 		return m, nil
+
+	case ActivityMsg:
+		// A hook is running or has stopped (m85-d4).
+		return m.applyActivity(msg)
+
+	case ReadOnlyMsg:
+		// A `block` hook put the process in read-only state (m85-d6, D7): one notice
+		// per transcript. The status segment does not depend on this message.
+		return m.applyReadOnly(msg)
+
+	case ContextAddedMsg:
+		// A session_start hook's context reached the model (m85-d5): a collapsed
+		// card; the text is shown by /hooks, never by this event.
+		return m.applyContextAdded(msg)
 
 	case AssistantTextDeltaMsg:
 		if id, ok := m.textBlocks[msg.BlockID]; ok {
@@ -577,6 +617,7 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.textBlocks = map[int64]ItemID{}
 		m.thinkingBlocks = map[int64]ItemID{}
 		m.busy = Busy{}
+		m.turnEnding = false
 		m.status.EstimatedTokens = 0
 		m.relayout(m.layout())
 		return m, nil
@@ -600,12 +641,16 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.textBlocks = map[int64]ItemID{}
 		m.thinkingBlocks = map[int64]ItemID{}
 		m.busy = Busy{}
+		m.turnEnding = false
 		m.status.EstimatedTokens = 0
 		m.relayout(m.layout())
 		return m, nil
 
 	case TurnCancelledMsg:
-		m = m.cancelTurn()
+		// The report that a turn ended cancelled. It never cancels anything itself:
+		// it may arrive after another turn started, and calling Cancel then would
+		// cancel that turn (review 5d-f W1).
+		m = m.turnCancelled()
 		m.textBlocks = map[int64]ItemID{}
 		m.thinkingBlocks = map[int64]ItemID{}
 		m.status.EstimatedTokens = 0
@@ -744,6 +789,12 @@ func (m Model) applyToolResult(msg ToolCompletedMsg) (tea.Model, tea.Cmd) {
 		}})
 	}
 	delete(m.toolCards, msg.ID)
+	// A result for a card the turn still had running relabels busy below; a late
+	// result for one that Esc or an ending already settled does not.
+	wasRunning := false
+	if it, _, ok := m.tr.Find(cardID); ok && it.Tool != nil {
+		wasRunning = it.Tool.State == StateRunning
+	}
 
 	m.tr.MutateTool(cardID, func(c *ToolCard) {
 		c.Elapsed = msg.Elapsed
@@ -778,7 +829,14 @@ func (m Model) applyToolResult(msg ToolCompletedMsg) (tea.Model, tea.Cmd) {
 	// A workspace violation is a tool error the model could handle, so it stays
 	// a tool card with ✗ rather than being promoted to a red error card.
 	// architecture.md §8; ui-spec §3.6.
-	m.busy = Busy{}
+	//
+	// Busy belongs to the turn, from sendUser to its ending message, so a tool
+	// result never clears it: the model is working again, hence "thinking". An
+	// idle model stays idle and a held one (turnEnding) keeps its label, so a late
+	// result from a cancelled turn cannot touch the next turn's busy state.
+	if wasRunning && m.busy.Active && !m.turnEnding {
+		m.busy = Busy{Active: true, Verb: "thinking"}
+	}
 	m.sel = cardID
 	m.relayout(m.layout())
 	return m, nil
@@ -804,6 +862,8 @@ func (m Model) receiveApprovalRequest(msg ApprovalRequestedMsg) (tea.Model, tea.
 		kind = ApprovalCommand
 	case ApprovalKindLoop:
 		kind = ApprovalLoop
+	case ApprovalKindCommit:
+		kind = ApprovalCommit // no grant scope: grantScope below is set for commands only
 	}
 
 	// GrantScope holds the argv prefix for display; it's non-empty iff [a] is offered.
@@ -900,7 +960,7 @@ func (m Model) handleKey(k tea.KeyMsg, lay Layout) (tea.Model, tea.Cmd) {
 	if k.Type == tea.KeyCtrlC {
 		now := m.now()
 		if !m.lastCtrlC.IsZero() && now.Sub(m.lastCtrlC) < DoubleInterrupt {
-			return m, tea.Quit
+			return m.quitWith(QuitCancel)
 		}
 		m.lastCtrlC = now
 	}
@@ -953,7 +1013,7 @@ func (m Model) keyComposing(k tea.KeyMsg, lay Layout) (tea.Model, tea.Cmd) {
 		if strings.HasPrefix(value, "/") && !strings.ContainsAny(value, " \t\n") {
 			// Try to complete a unique prefix.
 			cmd := strings.TrimPrefix(value, "/")
-			if full, unique := completeSlash(cmd, m.custom...); unique {
+			if full, unique := completeSlashIn(m.builtinNames(), cmd, m.custom...); unique {
 				m.comp.SetValue("/" + full)
 				return m, nil
 			}
@@ -1173,7 +1233,7 @@ func (m Model) keyBrowsing(k tea.KeyMsg, lay Layout) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case "?":
-		m.openModal(ModalState{Kind: ModalHelp, Title: "help", Lines: helpLines(m.custom...)})
+		m.openModal(ModalState{Kind: ModalHelp, Title: "help", Lines: helpLinesFor(m.builtinNames(), m.custom...)})
 		return m, nil
 	}
 	return m, nil
@@ -1207,7 +1267,7 @@ func (m Model) keyApproval(k tea.KeyMsg, lay Layout) (tea.Model, tea.Cmd) {
 
 	// Help: show help modal, armed or released.
 	if string(k.Runes) == "?" {
-		m.openModal(ModalState{Kind: ModalHelp, Title: "help", Lines: helpLines(m.custom...)})
+		m.openModal(ModalState{Kind: ModalHelp, Title: "help", Lines: helpLinesFor(m.builtinNames(), m.custom...)})
 		return m, nil
 	}
 
@@ -1258,8 +1318,7 @@ func isNavigationKey(k tea.KeyMsg) bool {
 
 func (m Model) keyConfirm(k tea.KeyMsg, lay Layout) (tea.Model, tea.Cmd) {
 	if k.Type == tea.KeyEsc {
-		m.confirm = nil
-		return m, nil
+		return m.declineConfirm(), nil
 	}
 	switch string(k.Runes) {
 	case "y":
@@ -1268,9 +1327,115 @@ func (m Model) keyConfirm(k tea.KeyMsg, lay Layout) (tea.Model, tea.Cmd) {
 		m, cmd := m.applyConfirm(c, lay)
 		return m, cmd
 	case "n":
-		m.confirm = nil
+		return m.declineConfirm(), nil
+	}
+	return m, nil
+}
+
+// declineConfirm closes the confirm prompt without carrying it out. A declined
+// /undo also ends the undo: busy is cleared and the user is told nothing changed.
+func (m Model) declineConfirm() Model {
+	c := m.confirm
+	m.confirm = nil
+	if c != nil && c.Action == ConfirmUndo {
+		m.endUndo()
+		m.notice("undo cancelled")
+		m.relayout(m.layout())
+	}
+	return m
+}
+
+// endUndo clears the state /undo holds from the command to its result. It clears
+// busy only while busy is still the "undoing" state /undo set, so it never wipes
+// the busy state of something else.
+func (m *Model) endUndo() {
+	m.undoPending = false
+	if m.busy.Active && m.busy.Verb == "undoing" {
+		m.busy = Busy{}
+	}
+}
+
+// undoFileListMax is how many paths the /undo confirm notice lists before "and N
+// more" (design note 4.1).
+const undoFileListMax = 8
+
+// applyUndoPlan handles the answer of the UndoPlan callback. A refusal becomes a
+// notice and ends the undo. A plan becomes a notice listing the files and a
+// confirm prompt; busy and undoPending stay set while the prompt is open, so the
+// composer is disabled and /new cannot run. A plan with no /undo in flight is
+// stale and is dropped: nothing was changed, so nothing needs telling.
+func (m Model) applyUndoPlan(msg UndoPlanMsg) (tea.Model, tea.Cmd) {
+	if !m.undoPending {
 		return m, nil
 	}
+	if msg.Refusal != "" {
+		m.endUndo()
+		m.notice(msg.Refusal)
+		m.relayout(m.layout())
+		return m, nil
+	}
+	n := len(msg.Files)
+	files := make([]string, 0, undoFileListMax)
+	for i, f := range msg.Files {
+		if i == undoFileListMax {
+			break
+		}
+		files = append(files, SanitizeSingleLine(f))
+	}
+	list := strings.Join(files, ", ")
+	if n > undoFileListMax {
+		list += " and " + itoa(n-undoFileListMax) + " more"
+	}
+	m.notice("the last patch changed " + countFiles(n) + ": " + list)
+	m.askConfirm(ConfirmState{
+		Prompt:  "Undo the last patch (" + countFiles(n) + ")?",
+		Action:  ConfirmUndo,
+		Payload: itoa(msg.Seq),
+		Session: msg.Session,
+	})
+	m.scroll.repin() // re-pin: the list is the thing the prompt is about
+	m.relayout(m.layout())
+	return m, nil
+}
+
+// countFiles words a file count: "1 file", "3 files".
+func countFiles(n int) string {
+	if n == 1 {
+		return "1 file"
+	}
+	return itoa(n) + " files"
+}
+
+// applyUndoResult handles the answer of the Undo callback and ends the undo. It
+// always shows the outcome, also when no /undo is thought to be in flight: the
+// callback may have restored files, and the user must be told.
+func (m Model) applyUndoResult(msg UndoResultMsg) (tea.Model, tea.Cmd) {
+	m.endUndo()
+	if msg.Refusal != "" {
+		m.notice(msg.Refusal)
+	} else {
+		files := make([]string, 0, undoFileListMax)
+		for i, f := range msg.Files {
+			if i == undoFileListMax {
+				break
+			}
+			files = append(files, SanitizeSingleLine(f))
+		}
+		text := "undid the last patch: restored " + countFiles(msg.Restored)
+		if len(files) > 0 {
+			text += ": " + strings.Join(files, ", ")
+			if len(msg.Files) > undoFileListMax {
+				text += " and " + itoa(len(msg.Files)-undoFileListMax) + " more"
+			}
+		}
+		text += "; the model has not been told"
+		if msg.Note != "" {
+			text += ". " + msg.Note
+		}
+		m.notice(text)
+	}
+	m.scroll.repin()
+	m.relayout(m.layout())
 	return m, nil
 }
 
@@ -1399,20 +1564,43 @@ func (m Model) applyConfirm(c *ConfirmState, lay Layout) (Model, tea.Cmd) {
 		// no-op, so no Submit can race the swap.
 		m.busy = Busy{Active: true, Verb: "new session"}
 		m.newSessionPending = true
-		newSession := m.NewSession
+		newSession, take := m.NewSession, m.TakeNewSessionMsgs
 		run := func() tea.Msg {
 			// Wrap os.LookupEnv to convert (string, bool) to just string
 			getenv := func(key string) string {
 				v, _ := os.LookupEnv(key)
 				return v
 			}
-			return NewSessionDoneMsg{Err: newSession(getenv)}
+			done := NewSessionDoneMsg{Err: newSession(getenv)}
+			// The hook messages /new produced are taken here, on this goroutine and
+			// right after NewSession returned, and travel with the done message: the
+			// outbox cannot deliver them after the reset (milestone 8.5, D3, H45).
+			if take != nil {
+				done.Msgs = take()
+			}
+			return done
 		}
 		return m, tea.Batch(run, m.tickSpinnerOnce())
 	case ConfirmClearGrants:
 		if m.ClearGrants != nil {
 			m.ClearGrants()
 		}
+	case ConfirmUndo:
+		seq, err := strconv.Atoi(c.Payload)
+		if err != nil || seq <= 0 || m.Undo == nil {
+			// A payload that does not parse is never run: the undo is cancelled.
+			m.endUndo()
+			m.notice("undo cancelled")
+			m.relayout(lay)
+			return m, nil
+		}
+		// Undo writes files and runs git, so it runs in a Cmd. busy and undoPending
+		// stay set until its UndoResultMsg arrives: Enter is swallowed, Esc is a
+		// no-op and /new is refused, so nothing can race the restore.
+		m.busy = Busy{Active: true, Verb: "undoing"}
+		undo, session := m.Undo, c.Session
+		run := func() tea.Msg { return undo(seq, session) }
+		return m, tea.Batch(run, m.tickSpinnerOnce())
 	}
 	return m, nil
 }
@@ -1428,6 +1616,8 @@ func (m *Model) resetForNewSession() {
 	m.collapsed = map[ItemID]bool{}
 	m.busy = Busy{}
 	m.compacting = false
+	m.undoPending = false
+	m.turnEnding = false
 	m.scroll.repin() // re-pin: a new session starts at the bottom
 	m.pendingDiffSeq++
 	m.pendingModelSeq++
@@ -1440,6 +1630,9 @@ func (m *Model) resetForNewSession() {
 	m.status.SessionCostUSD = 0
 	m.status.SessionCostState = ""
 	m.unknownModelNoticeShown = false
+	// The notice went with the transcript that held it; the status segment is
+	// computed from App state (ReadOnlyState) and is not touched.
+	m.readOnlyNoticeShown = false
 	if m.md != nil {
 		m.md.reset()
 	}
@@ -1481,8 +1674,10 @@ func (m Model) openDetail(lay Layout) Model {
 				Kind: ModalDiff, Title: it.Approval.DiffFilename, Source: it.ID,
 				Lines: it.Approval.Diff, Added: it.Approval.Added, Removed: it.Approval.Removed,
 			})
-		case ApprovalCommand:
-			// Command approvals show a content modal with detail lines
+		case ApprovalCommand, ApprovalCommit:
+			// Command and commit approvals show a content modal with detail lines (a
+			// commit's are the message, the files and what is left out, which is where
+			// a long message or file list scrolls)
 			m.openModal(ModalState{
 				Kind: ModalContent, Title: "approval detail",
 				Source: it.ID, Lines: it.Approval.Detail,
@@ -1614,10 +1809,33 @@ func (m Model) updateApprovalOutcome(msg ApprovalResolvedMsg) Model {
 	return m
 }
 
+// commitSettlingNotice is the transcript notice shown when Esc cancels a turn while
+// its git_commit call is still running (review 5d-f W1).
+const commitSettlingNotice = "cancelling: waiting for git_commit to finish before the turn ends (up to about 35 seconds)"
+
+// cancelTurn is Esc (or Ctrl+C) while busy: it asks the app to cancel the turn and
+// updates the transcript for it.
+//
+// Busy belongs to the turn until its ending message, so every Esc sets turnEnding
+// and keeps busy: the turn's late ending message, queued behind the outbox backlog,
+// must not be able to land on a turn the user started after Esc (esc-stale-ending
+// design, sections 1 and 4). Update holds busy while turnEnding is set, so Enter
+// sends nothing until TurnCancelledMsg, TurnCompleteMsg or TurnErrorMsg clears it.
+//
+// When CommitSettling reports a git_commit call running, the turn cannot end until
+// the call settles, so the label is "finishing git commit", a notice says why once,
+// and running tool cards are left running, since they are; the turn's ending message
+// (turnCancelled) settles them. Otherwise the label is "cancelling" and the running
+// cards and the streaming reply are marked cancelled at once.
 func (m Model) cancelTurn() Model {
 	// A new session is already cancelling the turn itself, and its done
 	// message clears busy.
 	if m.newSessionPending {
+		return m
+	}
+	// An undo has no turn to cancel and cannot be interrupted; its result message
+	// clears busy.
+	if m.undoPending {
 		return m
 	}
 	if m.Cancel != nil {
@@ -1629,7 +1847,58 @@ func (m Model) cancelTurn() Model {
 	if m.compacting {
 		return m
 	}
+	if m.turnEnding {
+		// A second Esc: Cancel was called again above (harmless); nothing new to show.
+		return m
+	}
+	m.turnEnding = true
+	if m.CommitSettling != nil && m.CommitSettling() {
+		m.notice(commitSettlingNotice)
+		m.busy = Busy{Active: true, Verb: "finishing git commit"}
+		m.stopStreaming()
+		m.relayout(m.layout())
+		return m
+	}
+	m.busy = Busy{Active: true, Verb: "cancelling"}
+	return m.markCardsCancelled()
+}
 
+// turnCancelled handles TurnCancelledMsg, the app's report that a turn ended
+// cancelled. Unlike cancelTurn it never calls Cancel: the turn it reports is over,
+// and the message can arrive after a later turn began, which Cancel would cut off.
+// It clears turnEnding and, unless /new, /undo or /compact owns busy, clears busy and
+// marks what was still running as cancelled.
+func (m Model) turnCancelled() Model {
+	m.turnEnding = false
+	if m.newSessionPending || m.undoPending || m.compacting {
+		return m
+	}
+	return m.markTurnCancelled()
+}
+
+// stopStreaming ends every reply that is still streaming, as a cancelled one.
+func (m *Model) stopStreaming() {
+	for _, it := range m.tr.Items() {
+		if it.Kind == KindAssistant && it.Text.Streaming {
+			it.Text.Streaming = false
+			it.Text.Source = it.Text.Raw // as in TurnCompleteMsg
+			it.Text.Raw = ""
+			it.Text.Cancelled = true
+		}
+	}
+}
+
+// markTurnCancelled clears busy and settles the turn's cards: see markCardsCancelled.
+// It is the tail of the turn's TurnCancelledMsg.
+func (m Model) markTurnCancelled() Model {
+	m.busy = Busy{}
+	return m.markCardsCancelled()
+}
+
+// markCardsCancelled marks running tool cards cancelled and ends the streaming
+// reply, then rebuilds the transcript. It leaves busy alone: cancelTurn keeps it
+// until the ending message, and markTurnCancelled clears it.
+func (m Model) markCardsCancelled() Model {
 	// When a turn is cancelled via Esc from the composer while the composer is
 	// busy, any pending approval must be resolved. However, that approval is
 	// already in ModeApprovalPending, so the keystroke that triggered the
@@ -1638,18 +1907,12 @@ func (m Model) cancelTurn() Model {
 	// runs. The turn context cancellation in app.Request will unblock the
 	// approval goroutine automatically (architecture.md §5).
 
-	m.busy = Busy{}
 	for _, it := range m.tr.Items() {
 		if it.Kind == KindTool && it.Tool.State == StateRunning {
 			it.Tool.State = StateCancelled
 		}
-		if it.Kind == KindAssistant && it.Text.Streaming {
-			it.Text.Streaming = false
-			it.Text.Source = it.Text.Raw // as in TurnCompleteMsg
-			it.Text.Raw = ""
-			it.Text.Cancelled = true
-		}
 	}
+	m.stopStreaming()
 	// A reply that was streaming is now a finished one, which draws differently
 	// (rendered markdown, the cancelled marker), so the flattened transcript is
 	// rebuilt here rather than at the next message.
@@ -1734,7 +1997,7 @@ func (m Model) sendUser(text string, lay Layout) (tea.Model, tea.Cmd) {
 // CopyResultMsg case relayouts itself, because a copy's result arrives as a
 // message, outside dispatchKey.
 //
-// /help and /diff need nothing extra: they open a modal over a transcript that
+// /help, /hooks and /diff need nothing extra: they open a modal over a transcript that
 // is now pinned underneath, so closing it lands at the bottom. /diff opens its
 // modal when its DiffResultMsg arrives, and that case re-pins as well. /new needs
 // nothing extra either — resetForNewSession re-pins for its own reason (a new
@@ -1742,13 +2005,26 @@ func (m Model) sendUser(text string, lay Layout) (tea.Model, tea.Cmd) {
 // has not reset yet: the confirm prompt, and the NewSession Cmd still running.
 func (m Model) runSlash(cmd, args string, lay Layout) (tea.Model, tea.Cmd) {
 	var later tea.Cmd // set by an arm whose answer arrives later as a message
-	switch cmd {
+	// /hooks is a command only while a hook is configured (Model.Hooks is set). With
+	// none, the arm below must not match, so the name is looked up as any other
+	// unknown name: a custom command of that name runs, else it is the unknown-command
+	// hint. The default arm reads cmd, not name, for that reason.
+	name := cmd
+	if cmd == HooksCommand && m.Hooks == nil {
+		name = ""
+	}
+	switch name {
 	case "help":
-		m.openModal(ModalState{Kind: ModalHelp, Title: "help", Lines: helpLines(m.custom...)})
+		m.openModal(ModalState{Kind: ModalHelp, Title: "help", Lines: helpLinesFor(m.builtinNames(), m.custom...)})
 	case "quit", "exit":
-		return m, tea.Quit
+		return m.quitWith(QuitExit)
 	case "new":
-		if m.busy.Active {
+		if m.undoPending {
+			// A /new during an undo would change the session under the plan the user
+			// is confirming. The confirm and busy already keep the composer closed;
+			// this is the guard behind them.
+			m.notice("cannot start a new session while /undo is running")
+		} else if m.busy.Active {
 			m.askConfirm(ConfirmState{
 				Prompt: "Discard the running turn and start a new session?",
 				Action: ConfirmNewSession,
@@ -1929,6 +2205,37 @@ func (m Model) runSlash(cmd, args string, lay Layout) (tea.Model, tea.Cmd) {
 
 	case "reload":
 		m.reloadCommands()
+
+	case "undo":
+		switch {
+		case args != "":
+			// Hint-only, like an unknown command: nothing is added to the transcript.
+			m.setHint("/undo takes no arguments", false)
+			return m, nil
+		case m.undoPending:
+			m.notice("an undo is already in progress")
+		case m.busy.Active:
+			m.notice("cannot undo while a turn is running")
+		case m.UndoPlan == nil:
+			m.notice("undo not available")
+		default:
+			// UndoPlan reads the session file and runs git, so it runs in a Cmd and
+			// its UndoPlanMsg is the answer. busy stays active until the undo ends.
+			m.busy = Busy{Active: true, Verb: "undoing"}
+			m.undoPending = true
+			plan := m.UndoPlan
+			later = tea.Batch(func() tea.Msg { return plan() }, m.tickSpinnerOnce())
+		}
+
+	case HooksCommand:
+		// Registered only when a hook is configured (see name above). The modal is
+		// the whole answer, over a transcript that is pinned underneath by the tail.
+		if args != "" {
+			// Hint-only, like /undo with arguments: nothing is added to the transcript.
+			m.setHint("/hooks takes no arguments", false)
+			return m, nil
+		}
+		m.openHooksView()
 
 	default:
 		// A custom Markdown command is looked up only here, after every
@@ -2372,4 +2679,47 @@ const unknownModelNotice = "cost display unavailable, conservative budget in use
 // no escapes or control characters (view.go), so the text is cleaned here.
 func (m *Model) notice(text string) {
 	m.appendBlock(Item{Kind: KindNotice, Notice: &NoticeCard{Text: SanitizeSingleLine(text)}})
+}
+
+// lineSeparators turns the Unicode line and paragraph separators into a bullet, as
+// IsControl does for the other characters that can break a terminal line.
+// SanitizeSingleLine leaves U+2028 and U+2029 alone, and the nudge card shows text
+// from the operator's config, so it cleans them itself.
+var lineSeparators = strings.NewReplacer("\u2028", "·", "\u2029", "·")
+
+// nudgeArg writes one argv element for the card: as it is, or in double quotes
+// (strconv.Quote) when it is empty or holds a space, tab, double quote or
+// backslash, so an empty argument is not lost. The result is for reading, not for
+// pasting into a shell.
+func nudgeArg(arg string) string {
+	if arg == "" || strings.ContainsAny(arg, " \t\"\\") {
+		return strconv.Quote(arg)
+	}
+	return arg
+}
+
+// nudgeText builds the words of the verify nudge card from the message's facts: how
+// many patches were applied with no command run since, and the configured test
+// command, if any. It states facts and names the command; it gives no instruction
+// and does not speak as the model. The result is cleaned as a single line (escape
+// sequences, newlines, other control characters, and U+2028 and U+2029 removed or
+// replaced), so a hostile command string cannot reach the screen raw. m.notice
+// cleans the text again; this first pass is kept so the text is already clean
+// when nudgeText is tested directly.
+func nudgeText(n NudgeMsg) string {
+	patches := strconv.Itoa(n.Patches) + " patches applied"
+	if n.Patches == 1 {
+		patches = "1 patch applied"
+	}
+	text := patches + "; no command has run since the last patch. "
+	if len(n.Command) == 0 {
+		text += "No test command is set ([verify] test_command)."
+	} else {
+		parts := make([]string, len(n.Command))
+		for i, a := range n.Command {
+			parts[i] = nudgeArg(a)
+		}
+		text += "Test command: " + strings.Join(parts, " ")
+	}
+	return SanitizeSingleLine(lineSeparators.Replace(text))
 }

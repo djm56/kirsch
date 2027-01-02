@@ -30,8 +30,9 @@ const (
 	// and the whole command allowlist off, the entries policy.New always adds as
 	// well as those the config adds, so every command asks.
 	PolicyCareful = "careful"
-	// PolicyReadOnly does what PolicyCareful does and also removes the tools that
-	// change files or run commands.
+	// PolicyReadOnly does what PolicyCareful does and also offers the profile only
+	// the tools of readOnlyAllowed: any other tool, one added later included, is
+	// withheld.
 	PolicyReadOnly = "read-only"
 )
 
@@ -50,13 +51,12 @@ const NoneName = "none"
 // ReviewName is the name of the built-in read-only profile.
 const ReviewName = "review"
 
-// toolApplyPatch and toolRunCommand are the tool names the read-only policy
-// removes. They are written out because this package may not import the tool
-// package; the caller passes the registry's real names in.
-const (
-	toolApplyPatch = "apply_patch"
-	toolRunCommand = "run_command"
-)
+// readOnlyAllowed lists the only tools the read-only policy leaves a profile: the
+// five tools of the built-in review profile. The names are written out because
+// this package may not import the tool package; the caller passes the registry's
+// real names in. Any tool not named here, one added later included, is withheld
+// from a read-only profile until someone adds it (m8-d9, Q27).
+var readOnlyAllowed = []string{"read_file", "list_files", "search_code", "git_status", "git_diff"}
 
 // asciiAdvice ends every refusal of a non-ASCII rune in project profile text. It
 // is the agent counterpart of the commands advice, which would send the operator
@@ -123,17 +123,24 @@ func (p Profile) Tighten(in PolicyFlags) PolicyFlags {
 	return in
 }
 
-// readOnlyRemoves reports whether the read-only policy takes tool away.
-func readOnlyRemoves(tool string) bool {
-	return tool == toolApplyPatch || tool == toolRunCommand
+// readOnlyAllows reports whether the read-only policy leaves tool to a profile.
+// It is an allowlist: true only for the five read tools of readOnlyAllowed.
+func readOnlyAllows(tool string) bool {
+	for _, t := range readOnlyAllowed {
+		if t == tool {
+			return true
+		}
+	}
+	return false
 }
 
 // Allows reports whether the profile offers the tool called name: it is in
-// Tools (or Tools is nil) and the policy is not read-only with a tool that
-// policy removes. It does not consult any registry, so a name the registry does
-// not hold is judged on the profile alone.
+// Tools (or Tools is nil) and, under the read-only policy, it is one of the five
+// read tools readOnlyAllows names, so a tool the policy does not name is
+// withheld. It does not consult any registry, so a name the registry does not
+// hold is judged on the profile alone.
 func (p Profile) Allows(name string) bool {
-	if p.Policy == PolicyReadOnly && readOnlyRemoves(name) {
+	if p.Policy == PolicyReadOnly && !readOnlyAllows(name) {
 		return false
 	}
 	if p.Tools == nil {
@@ -172,7 +179,7 @@ func (p Profile) AllowedTools(registry []string) []string {
 // takes the agent loop's unknown-tool path instead, which quotes it with %q.
 func (p Profile) RefusalText(tool string) string {
 	reason := "not in its tools list"
-	if p.Policy == PolicyReadOnly && readOnlyRemoves(tool) {
+	if p.Policy == PolicyReadOnly && !readOnlyAllows(tool) {
 		reason = "read-only"
 	}
 	return fmt.Sprintf("%s is not available in agent %s (%s)", tool, p.Name, reason)

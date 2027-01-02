@@ -87,7 +87,7 @@ func TestOneCardLinking(t *testing.T) {
 			toolCard = &item
 		case KindApproval:
 			approvalCard = &item
-		case KindUser, KindAssistant, KindError, KindNotice, KindThinking:
+		case KindUser, KindAssistant, KindError, KindNotice, KindThinking, KindContext:
 			// Other item kinds are not relevant to this test.
 		}
 	}

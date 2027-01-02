@@ -60,9 +60,16 @@ const (
 	// approvals a run can have waiting at once.
 	ctrlCap = 1024
 
-	// denyReason is the reason written in every approval_denied line until the
-	// approval policy file exists (m8-d3).
+	// denyReason is the reason written in an approval_denied line when the App
+	// computed no answer, which is every request of a run without an approval
+	// policy file.
 	denyReason = "no approval policy (headless default)"
+	// fileDenyReason is the reason written when an answer from the approval
+	// policy file denies and carries no reason of its own.
+	fileDenyReason = "not approved by the approval file"
+	// notRecordedPrefix starts the reason of an approval that was refused because
+	// its approval_granted line could not be queued; the cause follows it.
+	notRecordedPrefix = "approval not recorded: "
 )
 
 // TypeEntry names one event the frontend writes as a line: the value of the
@@ -90,6 +97,7 @@ var Types = []TypeEntry{
 	{Type: "tool_completed", Event: event.ToolCompleted{}},
 	{Type: "approval_requested", Event: event.ApprovalRequested{}},
 	{Type: "approval_denied", Event: event.ApprovalDenied{}},
+	{Type: "approval_granted", Event: event.ApprovalGranted{}},
 	{Type: "notice", Event: event.Notice{}},
 	{Type: "warning", Event: event.StatusWarning{}},
 	{Type: "error", Event: event.Error{}},
@@ -106,6 +114,11 @@ var Types = []TypeEntry{
 	// summary and the size, and the lines stay in the TUI's view action.
 	{Type: "context_added", Event: event.ContextAdded{}, Omit: []string{"Lines"}},
 	{Type: "read_only", Event: event.ReadOnly{}},
+	{Type: "patch_proposed", Event: event.PatchProposed{}},
+	// A turn ended with text after patches with no command since (m8-d8). It takes
+	// the default branch of planLocked: buffered text is flushed first, then the
+	// line is written, so it follows the final text and the usage lines.
+	{Type: "nudge", Event: event.Nudge{}},
 }
 
 // NotEmitted lists zero values of the internal/event types the frontend
@@ -171,9 +184,24 @@ func init() {
 
 // scrubValue returns v with every string cleaned by textsafe.Scrub: a string
 // field, and each element of a []string. A nil []string comes back as an empty,
-// non-nil one, so it encodes as [] and never null. Any other kind is returned as
-// it is; the event types hold nothing else (a test fails on a new kind).
+// non-nil one, so it encodes as [] and never null. A non-nil pointer to a struct
+// (event.SessionStarted.Worktree) comes back as a pointer to a copy whose fields
+// are scrubbed the same way; a nil one is returned as it is, so an omitempty key
+// stays omitted. Any other kind is returned as it is; the event types hold
+// nothing else (a test fails on a new kind).
 func scrubValue(v reflect.Value) reflect.Value {
+	if v.Kind() == reflect.Pointer && v.Type().Elem().Kind() == reflect.Struct {
+		if v.IsNil() {
+			return v
+		}
+		out := reflect.New(v.Type().Elem())
+		out.Elem().Set(v.Elem())
+		for i := 0; i < out.Elem().NumField(); i++ {
+			f := out.Elem().Field(i)
+			f.Set(scrubValue(f))
+		}
+		return out
+	}
 	if v.Kind() == reflect.String {
 		return reflect.ValueOf(textsafe.Scrub(v.String())).Convert(v.Type())
 	}
@@ -676,58 +704,120 @@ func (f *Frontend) Send(msg any) {
 	}
 }
 
-// Decide answers an approval request: always a denial, until the approval policy
-// file exists (m8-d3). It writes an approval_denied line, after any buffered
-// text, on the control lane, so it never waits for the writer or for a Send
-// waiting for room. The line follows the approval_requested line, which was
-// queued before Decide runs.
+// answerOrigin reads the source and the reason a line carries from the App's
+// answer. A source other than "policy-file" is "decider", so a caller cannot
+// invent an origin. A denial that carries no reason gets the text that fits its
+// source: the headless default for the decider, a plain "not approved" for the
+// file. An approval with no reason keeps none.
+func answerOrigin(answer event.ApprovalDecision) (event.ApprovalSource, string) {
+	src := event.ApprovalSourceDecider
+	if answer.Source == event.ApprovalSourcePolicyFile {
+		src = event.ApprovalSourcePolicyFile
+	}
+	reason := answer.Reason
+	if reason == "" && answer.Verdict != event.ApprovalOnce {
+		reason = denyReason
+		if src == event.ApprovalSourcePolicyFile {
+			reason = fileDenyReason
+		}
+	}
+	return src, reason
+}
+
+// Decide answers an approval request from answer, the App's own answer (the
+// approval policy file's, when one is loaded). It keeps the answer or tightens
+// it, never loosens it: ApprovalOnce comes back only when answer.Verdict is
+// ApprovalOnce, and every other value, ApprovalSession and any value this
+// package does not know included, is a denial. The zero answer is a denial with
+// the source "decider" and the reason "no approval policy (headless default)",
+// which is what a run without a file writes for every request.
+//
+// It writes an approval_granted line for an approval and an approval_denied line
+// for a denial, each with the source ("policy-file" or "decider") and the
+// reason, after any buffered text, on the control lane, so it never waits for the
+// writer or for a Send waiting for room. The line follows the approval_requested
+// line, which was queued before Decide runs. The reason goes through the same
+// cleaning as every other string of a line.
+//
+// An approval is returned only after its line is queued. Where it cannot be, the
+// answer is a denial with the source "decider" and the reason "approval not
+// recorded: <cause>", and no approval_granted line is written, so no approval is
+// ever unrecorded. The causes are "orphan" (Send did not write the request, or
+// the ID was already decided), "closed" (after Close), "writer stopped" (a latch,
+// or session_ended already queued), "encode failed" and "lane full" (no room on
+// the control lane). The last three latch the frontend or count the line as lost.
 //
 // A request whose ID Send did not write (an orphan: the request was dropped
-// during shutdown) is denied and writes nothing, so a consumer never reads a
-// denial for a request it never saw. The ID is forgotten whichever branch runs,
+// during shutdown) is denied and writes nothing, so a consumer never reads an
+// answer for a request it never saw. The ID is forgotten whichever branch runs,
 // so a second Decide for it is an orphan too. After Close it returns the denial
 // and touches nothing: a request still undecided when Close ran was already
-// counted as lost by Close, which wrote no denial for it. If the denial cannot be written (a latch, session_ended
-// already queued, or no room on the control lane, which latches) the answer is
-// still the denial, and the line is counted as lost.
-func (f *Frontend) Decide(req event.ApprovalRequested) event.ApprovalDecision {
-	deny := event.ApprovalDecision{Verdict: event.ApprovalDeny, Source: event.ApprovalSourceDecider}
+// counted as lost by Close, which wrote no line for it. If a denial's line
+// cannot be written (a latch, session_ended already queued, or no room on the
+// control lane, which latches) the answer is still that denial, and the line is
+// counted as lost.
+func (f *Frontend) Decide(req event.ApprovalRequested, answer event.ApprovalDecision) event.ApprovalDecision {
+	approve := answer.Verdict == event.ApprovalOnce
+	src, reason := answerOrigin(answer)
+	// refused is the answer when the line cannot be written. An approval becomes
+	// a denial the consumer can read about; a denial stays the denial it was.
+	refused := func(cause string) event.ApprovalDecision {
+		if approve {
+			return event.ApprovalDecision{
+				Verdict: event.ApprovalDeny,
+				Source:  event.ApprovalSourceDecider,
+				Reason:  notRecordedPrefix + cause,
+			}
+		}
+		return event.ApprovalDecision{Verdict: event.ApprovalDeny, Source: src, Reason: reason}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	_, seen := f.seen[req.ID]
 	delete(f.seen, req.ID)
-	if f.closed || !seen {
-		return deny
+	if f.closed {
+		return refused("closed")
+	}
+	if !seen {
+		return refused("orphan")
 	}
 	if f.latched != nil || f.ended {
 		f.dropped++
-		return deny
+		return refused("writer stopped")
 	}
 	var group []pending
 	text, hasText, err := f.textLineLocked()
 	if err == nil && hasText {
 		group = append(group, text)
 	}
-	var denied pending
+	var answerLine pending
 	if err == nil {
-		denied, err = encodeEvent(event.ApprovalDenied{ID: req.ID, Reason: denyReason})
+		if approve {
+			answerLine, err = encodeEvent(event.ApprovalGranted{ID: req.ID, Source: string(src), Reason: reason})
+		} else {
+			answerLine, err = encodeEvent(event.ApprovalDenied{ID: req.ID, Source: string(src), Reason: reason})
+		}
 	}
 	if err != nil {
 		f.latchLocked(err)
 		f.dropped++
-		return deny
+		return refused("encode failed")
 	}
-	group = append(group, denied)
+	group = append(group, answerLine)
 	if len(f.ctrl)+len(group) > ctrlCap {
 		f.latchLocked(fmt.Errorf("%w: the control lane is full", ErrWriterStalled))
 		f.dropped++
-		return deny
+		return refused("lane full")
 	}
 	f.putLocked(&f.ctrl, group)
 	if hasText {
 		f.clearTextLocked()
 	}
-	return deny
+	verdict := event.ApprovalDeny
+	if approve {
+		verdict = event.ApprovalOnce
+	}
+	return event.ApprovalDecision{Verdict: verdict, Source: src, Reason: reason}
 }
 
 // Close flushes what is held and waits for the writer, then reports. It is safe

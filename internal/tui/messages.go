@@ -1,6 +1,8 @@
 package tui
 
 import (
+	tea "github.com/charmbracelet/bubbletea"
+
 	"github.com/djm56/kirsch/internal/clipboard"
 	"github.com/djm56/kirsch/internal/event"
 )
@@ -64,9 +66,19 @@ type ErrorMsg = event.Error
 // before that card; otherwise it is appended.
 type NoticeMsg = event.Notice
 
+// NudgeMsg says a turn ended with text only while applied patches had no command
+// run after them (m8-d8). The TUI draws it as a one-line notice card whose words it
+// owns (nudgeText); the message carries facts only. The card runs nothing, puts
+// nothing in the composer and has no key.
+type NudgeMsg = event.Nudge
+
 // ApprovalKindLoop is the Kind of an ApprovalRequestedMsg that asks whether a
 // repeated tool call may run again. It is never offered a session grant.
 const ApprovalKindLoop = event.ApprovalKindLoop
+
+// ApprovalKindCommit is the Kind of an ApprovalRequestedMsg that asks whether the
+// git_commit tool may make one commit. It is never offered a session grant.
+const ApprovalKindCommit = event.ApprovalKindCommit
 
 // ApprovalRequestedMsg asks the user for approval on an action, as an approval
 // card. The ID correlates it with the Resolve call that answers it. The modal shows
@@ -285,8 +297,48 @@ type ManualCompactMsg struct {
 }
 
 // NewSessionDoneMsg reports the end of the NewSession callback that /new runs
-// in a tea.Cmd. Err is non-nil when no new session was started; the old one
-// is then still in place.
+// in a tea.Cmd. Err is non-nil when no new session was started, in which case the
+// old one is still in place, or when the app refused the new session it did
+// start because a `block` hook failed (an Err with SessionRefused() true; the
+// process then ends, milestone 8.5, D7).
+//
+// Msgs are the hook messages /new produced while it ran (a warning line, the
+// read-only notice, the context-added card), in the order produced. The app holds
+// them back and the /new command hands them over here, so they are shown after the
+// reset that clears the transcript, not wiped by it (D3, What the user sees after
+// /new). Nil with no hook configured.
 type NewSessionDoneMsg struct {
-	Err error
+	Err  error
+	Msgs []tea.Msg
+}
+
+// UndoPlanMsg is the answer to the UndoPlan callback that /undo runs in a
+// tea.Cmd: the checkpoint it would undo and the files it would restore, or why
+// it will not. Files are file names from the session file, so the TUI shows
+// them only through SanitizeSingleLine.
+type UndoPlanMsg struct {
+	// Seq is the checkpoint number; zero when Refusal is set.
+	Seq int
+	// Session names the session the plan was made for. The TUI hands it back
+	// unread to the Undo callback, which refuses if the live session differs.
+	Session string
+	// Files are the workspace-relative paths the undo would change.
+	Files []string
+	// Refusal is the full text of why there is nothing to undo or the undo is
+	// refused. Empty when a plan is offered.
+	Refusal string
+}
+
+// UndoResultMsg is the answer to the Undo callback: what was restored, or why
+// nothing was (or why the restore failed part way).
+type UndoResultMsg struct {
+	// Restored is how many files were put back (a file removed counts).
+	Restored int
+	// Files are the paths restored, as the plan listed them.
+	Files []string
+	// Refusal is the full text of why nothing was restored, or of a restore that
+	// failed part way. Empty on success.
+	Refusal string
+	// Note is extra text for a restore that succeeded.
+	Note string
 }

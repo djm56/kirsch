@@ -1843,6 +1843,9 @@ func (s *stubApprover) Resolve(id int64, decision policy.Decision) {
 	// No-op for testing
 }
 
+// Refused implements Approver.Refused for testing.
+func (s *stubApprover) Refused(string, string) {}
+
 // TestRunCommandApprovalIncludesArgv verifies that RunCommand.Invoke populates
 // the Argv field of the ApprovalRequest when requesting approval.
 func TestRunCommandApprovalIncludesArgv(t *testing.T) {

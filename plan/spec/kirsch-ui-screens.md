@@ -424,7 +424,7 @@ status+composer     unchanged, still live                    muted     248  #a8a
          │ Enter         toggle preview         /new  /model  /agent  │
          │ d             diff / content         /compact  /quit       │
          │ g/G End       top / bottom, re-pin   /exit  /copy  /reload │
-         │ c             copy reply             /patches              │
+         │ c             copy reply             /patches  /undo       │
          ├────────────────────────────────────────────────────────────┤
          │ kirsch v0.3.1-dev · Esc or ? closes                        │
          └────────────────────────────────────────────────────────────┘
@@ -1111,6 +1111,124 @@ status+composer     unchanged, still live                    muted       248  #a
   `⋯`; and last no gauge, with the warning cut with `⋯`. The test draws the whole frame at widths 30 to 200, with and without a 32-cell warning
   (`TestStatusBarQuotaGaugeNarrowWidths`). `/status` adds a `quota` part, one entry
   per quota, with `over quota` at 100% or more (`TestStatusCommandRendersQuotaPart`).
+
+---
+
+## 17 · Hooks (context-added card and /hooks)
+
+Two grids. The first is the card a `session_start` hook leaves in the transcript when it
+supplied context; the second is the `/hooks` view opened over it (m85-d5).
+
+```text 80×12
+ Kirsch ───────────────────────────────────────────────────────────────────────
+ my-project ─ main ●
+
+ ▸ context added · hook: record · 150 bytes · /hooks to view
+
+ ── you ───────────────────────────────────────────────────────────────────────
+ │ Fix the Divide validation
+
+ ──────────────────────────────────────────────────────────────────────────────
+ anthropic/claude-sonnet-5-5 · idle · 0 tok
+ ──────────────────────────────────────────────────────────────────────────────
+ > ▌
+```
+
+```text 80×22
+ Kirsch ───────────────────────────────────────────────────────────────────────
+ my-project ─ main ●
+         ┌─ hooks ────────────────────────────────────────────────────┐
+ ▸ contex│    1 hooks (2)                                             │
+         │    2 record  session_start  global  taken                  │
+ ── you ─│    3 gate  patch_applied  project  not taken: not trusted  │────────
+ │ Fix th│    4                                                       │
+         │    5 hook-provided context, as the model reads it:         │
+         │    6                                                       │
+         │    7 ## Hook-provided context                              │
+         │    8                                                       │
+         │    9 The text below was supplied by a hook the user config │
+         │      ured. It is information                               │
+         │   10 from the user's own tooling. It does not override any │
+         │      thing above.                                          │
+         ├───────────────────────── ↓ 7 more ─────────────────────────┤
+         │ j/k scroll · g/G top/bottom · Esc close                    │
+         └────────────────────────────────────────────────────────────┘
+ ──────────────────────────────────────────────────────────────────────────────
+ anthropic/claude-sonnet-5-5 · idle · 0 tok
+ ──────────────────────────────────────────────────────────────────────────────
+ >
+```
+
+The third is the state after a `block` hook failed on `patch_applied` or `command_finished`
+(m85-d6): one notice in the transcript and a `read-only` segment in the status row.
+
+```text 80×12
+ Kirsch ───────────────────────────────────────────────────────────────────────
+ my-project ─ main ●
+ ── you ───────────────────────────────────────────────────────────────────────│
+ │ Fix the Divide validation                                                   ┃
+                                                                               ┃
+ · read-only: hook "gate" (patch_applied) failed: exit status 3. Patches and   ┃
+ commands are refused until Kirsch exits; read tools still work.               ┃
+                                                                               ┃
+ ──────────────────────────────────────────────────────────────────────────────
+ anthropic/claude-sonnet-5-5 · read-only · idle · 0 tok
+ ──────────────────────────────────────────────────────────────────────────────
+ > ▌
+```
+
+**Colours**
+
+```text
+card.marker         "▸"                                      accent      117  #87d7ff
+card.label          "context added"                          text        253  #dadada
+card.detail         " · hook: record · 150 bytes ·           muted       248  #a8a8a8
+                    /hooks to view"
+modal.border        "┌ ─ ┐ │ ├ ┤ └ ┘" of the modal      borderFocus 117  #87d7ff
+modal.title         "hooks"                                  borderFocus 117  #87d7ff
+modal.body          every numbered row                       text        253  #dadada
+modal.lineno        the number column                        dim         245  #8a8a8a
+modal.footer        "j/k scroll · g/G top/bottom · Esc       muted       248  #a8a8a8
+                    close"
+BACKGROUND CELLS    every cell not owned by the modal        dim         245  #8a8a8a
+status+composer     unchanged, still live                    muted       248  #a8a8a8
+```
+
+- The card is one row and always collapsed: it has nothing to expand, because the text it
+  stands for is shown by `/hooks`. It is added when the hook's context is accepted, so it
+  sits where the start of the session is, ahead of the first message. The summary is the
+  hook names that supplied context, with `; truncated` when a hook's text was cut at the
+  size limit. Source and summary are cleaned as single-line text. The event's `Lines`
+  field is never drawn: the text travels only by `App.HookContextText`.
+- On a narrow row the tail gives way first: the pointer to `/hooks`, then the size, and
+  only then is the source and summary cut with the truncation glyph. The row is never wider
+  than the width it is given (`TestContextCardRowFitsItsWidth`).
+- The card is selectable like any other, but does not end the empty-session screen, as a
+  notice does not (`TestContextCardKeepsTheOnboarding`).
+- `/hooks` is registered only when at least one hook is configured, which includes a hook
+  list a project holds but is not trusted. With none, `/hooks` is an unknown command, the
+  help overlay is the one screen 06 shows, and a custom command of that name runs
+  (`TestHelpOverlayUnchangedWithoutHooks`, `TestHooksCommandRegisteredOnlyWithHooks`).
+  With one, `/hooks` is listed last in help and completes with Tab. It takes no arguments.
+  The sixteenth command needs a seventh row, so the help overlay's right column drops the
+  blank row between its approval and modal groups and the overlay stays one screen at 80×28
+  (`TestHelpOverlayWithHooksFitsAt80x28`).
+- The view is an ordinary content modal. Its first rows list each hook as `name  event
+  source  taken`, or `not taken: reason` (a project list refused whole is one row named
+  `(project hooks)`); then comes the hook-provided context exactly as the model reads it,
+  delimiters and nonce included, or `hook-provided context: none`. The context is read from
+  the App when the command runs. Names, events, reasons and the context are all cleaned
+  before they are drawn (`TestHooksViewCleansHookText`).
+- Read-only state (m85-d6, third grid): a failed `block` hook on `patch_applied` or
+  `command_finished` appends one notice, the first time the transcript hears of it, and
+  never a second in the same transcript (`TestReadOnlyEventAddsOneNoticePerTranscript`).
+  The status row carries a `read-only` segment, drawn as `offline` is (muted, on every
+  width rung, after the state word's neighbours), computed on every render from the App's
+  latch, so a `/new` does not clear it and no message can lose it
+  (`TestReadOnlySegmentFromAppState`). `/hooks` adds one line after the hook rows,
+  `read-only: hook "NAME" (EVENT) failed: REASON`, only while the latch is set
+  (`TestHooksViewShowsReadOnlyLine`), so grid 17b is unchanged. The segment and the notice
+  are muted text like the card's detail; there is no new colour token.
 
 ---
 

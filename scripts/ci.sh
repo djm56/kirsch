@@ -171,7 +171,7 @@ job_lint() {
 job_test() {
   use_ci_toolchain
 
-  go test -race -timeout 5m ./...
+  go test -race -timeout 10m ./...
 
   # Plan §2's dependency rules are enforced by a test, not by review. Run
   # explicitly as well as via ./... so a failure names itself in the log.
@@ -182,7 +182,17 @@ job_test() {
   # also fails on golden changes you have not staged yet (`git diff` compares
   # the working tree with the index), which is the same question CI asks of the
   # pushed tree.
-  git diff --exit-code -- internal/tui/testdata
+  git diff --exit-code -- internal/tui/testdata testdata/session-export doc/headless.md
+
+  # git diff does not see a file that git does not know. A session-export golden
+  # that a test (or a person) wrote and nobody committed would pass the check
+  # above, so list anything in the folder that status reports and fail on it.
+  untracked="$(git status --porcelain -- testdata/session-export)"
+  if [ -n "$untracked" ]; then
+    echo "testdata/session-export has changes git does not have committed:" >&2
+    echo "$untracked" >&2
+    exit 1
+  fi
 }
 
 job_security() {

@@ -102,13 +102,18 @@ const (
 	ConfirmNewSession ConfirmAction = iota + 1
 	ConfirmClearGrants
 	ConfirmLargePaste
+	// ConfirmUndo asks before /undo overwrites files. Payload holds the
+	// checkpoint number (strconv.Itoa) and Session the session the plan was made
+	// for, so a `y` undoes exactly what the list showed.
+	ConfirmUndo
 )
 
 // ConfirmState is the one-line destructive-action prompt. ui-spec §4.3.
 type ConfirmState struct {
 	Prompt  string
 	Action  ConfirmAction
-	Payload string // pending paste content, for ConfirmLargePaste
+	Payload string // pending paste content, for ConfirmLargePaste; the checkpoint number, for ConfirmUndo
+	Session string // the session identity the plan was made for, for ConfirmUndo
 }
 
 // overlayFloorTop is the frame row an overlay takes when the region has no rows
@@ -888,18 +893,44 @@ func (m Model) confirmRow(prompt string, w int) string {
 // The custom commands, if any are passed, follow the two columns as their own
 // section; see customHelpLines.
 func helpLines(custom ...command.Command) []string {
+	return helpLinesFor(SlashCommands, custom...)
+}
+
+// helpLinesFor is helpLines with the built-in commands given: SlashCommands, or
+// BuiltinCommands(true) when /hooks is registered, so the help line for /hooks
+// exists only while a hook is configured (H18). With SlashCommands it returns
+// exactly what helpLines always did.
+//
+// /hooks is the 16th command and no order-preserving packing of 16 commands fits
+// the six rows the 15 take, so at 80x28 it would add a row and push the overlay into
+// its scroll footer, with /hooks itself the hidden line. When it does add a row, the
+// right column gives up the blank row between its "approval" and "modal" groups to
+// pay for it, so the overlay stays one screen at the reference size. The commands
+// keep their order and /hooks stays last. With no hook configured the rows are
+// exactly the ones screen 06 shows.
+func helpLinesFor(builtins []string, custom ...command.Command) []string {
 	left := helpColumn(13, "composing", "browsing")
-	right := helpColumn(9, "approval", "modal")
+	var cmds, plain []string
+	for _, c := range builtins {
+		cmds = append(cmds, "/"+c)
+		if c != HooksCommand {
+			plain = append(plain, "/"+c)
+		}
+	}
+	cmdRows := packHelpCommands(cmds, helpCmdsWidth)
+	right := helpColumn(9, "approval")
+	if len(cmdRows) > len(packHelpCommands(plain, helpCmdsWidth)) {
+		right = append(right, helpColumn(9, "modal")...)
+	} else {
+		right = append(right, "")
+		right = append(right, helpColumn(9, "modal")...)
+	}
 	// No blank row above "commands": the list grew by /patches (amendment 119) and
 	// the help overlay at 80x28, which both columns fill to the last row, would
 	// otherwise clip by one row. The left column's "browsing" heading sits on the
 	// same row.
 	right = append(right, "commands")
-	var cmds []string
-	for _, c := range SlashCommands {
-		cmds = append(cmds, "/"+c)
-	}
-	right = append(right, packHelpCommands(cmds, helpCmdsWidth)...)
+	right = append(right, cmdRows...)
 
 	n := maxInt(len(left), len(right))
 	out := make([]string, 0, n)

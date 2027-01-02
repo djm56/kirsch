@@ -31,6 +31,9 @@ kirsch --budget-usd 5        # cap this run's session cost at $5; 0 means no cap
 kirsch --model anthropic     # use one endpoint as main, recorded in the session (or anthropic/<its model>)
 kirsch --agent review        # use one agent profile for this run; "none" means no profile
 kirsch --offline             # call only endpoints on this machine (loopback); refuse the rest
+kirsch --worktree t1         # work in the git worktree .kirsch/worktrees/t1, made if it is not there
+kirsch --worktree auto       # the same, in a new worktree with a generated name
+kirsch resume --worktree t1  # resume the last session of worktree t1; it never makes one
 kirsch doctor --offline      # check the install as `--offline` would run it
 kirsch trust                 # list this project's config, commands and agent profiles, ask, and record trust
 kirsch trust --yes           # the same, without asking
@@ -85,6 +88,119 @@ The debug log goes to `$XDG_STATE_HOME/kirsch/debug.log`, or
 `~/.local/state/kirsch/debug.log` when that variable is unset. It never writes
 to stdout or stderr, so it cannot corrupt the display. `KIRSCH_DEBUG=1` turns it
 on without the flag.
+
+---
+
+## Working in a worktree
+
+`--worktree <name>` runs Kirsch in a separate git worktree of your repository, on
+its own branch, so the work does not touch your main checkout. It works with
+`kirsch`, `kirsch resume` and `kirsch run`, and it always takes a value: a name,
+or `auto`.
+
+```bash
+kirsch --worktree t1
+kirsch run --worktree t1 "add a test for X"
+```
+
+**What it makes.** The worktree is the folder `.kirsch/worktrees/<name>` in the
+main checkout, on a new branch `kirsch/<name>`, started from the commit `HEAD`
+has at that moment. From then on the worktree is the workspace: the project
+config, the tools, `/diff`, the hooks and the session all use it. Uncommitted
+changes, staged changes and untracked files in the main checkout are not carried;
+when the main checkout has any, a notice says so. A name has 1 to 40 characters
+from `a-z`, `0-9`, `-` and `_`, and starts with a letter or a digit. These names
+are reserved: `auto`, `head`, `main`, `master`, `develop`, `development`,
+`staging`, `true` and `false`. `auto` makes the name `wt-<date>-<time>-<4 hex>`
+(UTC) and always creates; it never reuses a worktree.
+
+**Create or reuse.** A start (`kirsch` or `kirsch run`) creates the worktree when
+nothing is at the path, and reuses it when one is. A reused worktree is not reset
+or cleaned, so it still holds the earlier session's changes. Kirsch reuses only a
+worktree it can check: git lists it, it is on the branch `kirsch/<name>`, it is
+not locked, detached or prunable, it belongs to this repository, and its files
+were filled in. Otherwise it stops and says which check failed. `kirsch resume
+--worktree <name>` only reuses: a name with no worktree is refused, so a typo
+makes no branch and no folder. `kirsch resume --worktree auto` is refused, since a
+generated name never has a session to resume. A one-word task after `--worktree`
+is read as the name, so `kirsch run --worktree fix` makes a worktree called `fix`
+and reads the task from standard input.
+
+**Where it is refused.** The flag is refused, with exit 1, together with `--shadow`
+(a shadow run promises to write nothing, and a create writes the repository;
+`--shadow=false` is allowed), and with `kirsch doctor`, `models`, `usage` and
+`trust`. For `kirsch trust` use `--workspace`, as below. A create is refused too
+when:
+
+- you are not at the top of the main checkout (`--workspace repo/sub`, or a folder
+  inside a linked worktree);
+- the repository has no commit;
+- `.kirsch/worktrees` is not ignored by git yet; the message gives the line to add,
+  `/.kirsch/worktrees/`, for `.gitignore` or `info/exclude`. Kirsch writes neither
+  file;
+- the branch `kirsch/<name>` already exists;
+- git is set to run a program during a checkout, or the repository is a partial
+  clone. [Worktrees](configuration.md#worktrees) lists them. The message names the
+  setting, and you can make the worktree by hand and start with its name.
+
+**Git version.** Kirsch needs git 2.36 or later, which is the first with
+`git worktree list -z`. Kirsch does not read the version. On an older git the
+call fails and the start stops with git's own error as the reason, in the form
+`kirsch run: worktree: git worktree failed: <git's first line>`; for the missing
+`-z` that line is git's "unknown switch" error. The message is documented from
+git's option parser and was not run against an old git here.
+
+**Trust.** A worktree is a new root with its own trust, so it does not inherit the
+main checkout's. Until you run `kirsch trust --workspace .kirsch/worktrees/<name>`,
+its project allow entries, hooks, commands and agent profiles are left out and the start
+notice says how many. See
+[Allow entries and project trust](configuration.md#allow-entries-and-project-trust).
+
+**Lock, sessions and the record.** Each worktree has its own instance lock and its
+own sessions, so two runs in different worktrees do not contend, and `kirsch resume`
+in one never finds a session of the other. The session file holds one `worktree`
+line (name, relative path, branch, base commit, and whether this start created it).
+With `kirsch run --json`, `session_started` carries a `worktree` object with the
+same keys and no absolute path; its `base` is the first 12 hex digits of the base
+commit, where the session line holds the full commit id (the object's fields are
+listed in [The event schema](headless.md#the-event-schema)). Without the flag the line
+has no `worktree` key.
+The absolute path goes to standard error only. A removed worktree made again under
+the same name has the same session key, so `kirsch resume --worktree <name>` finds
+the earlier session; use a new name, or `kirsch --new`, to start clean.
+
+**Exit codes and `--json`.** A refusal exits 1 before any model call, with
+`kirsch run: worktree: <reason>` on standard error (`kirsch: worktree: <reason>`
+for the interface), and no new exit code is added. With `kirsch run`, a signal
+during the create ends git's call and exits with the signal's code (130 for Ctrl+C,
+143 for SIGTERM, 129 for SIGHUP). The interface installs no handler before the
+start: a signal sent to the kirsch process alone ends kirsch and leaves git to
+finish its own call, while Ctrl+C in the terminal reaches git too. With `--json`, a stopped or failed create writes **no stream** to
+standard output: no session has started, so there is no `session_ended` event, and
+the exit code is the whole result. A consumer that waits for `session_ended` must
+treat an exit with nothing on standard output as a start failure, as it already does
+for every other failure before the session starts.
+
+**A sparse checkout stays sparse.** When the main checkout uses `core.sparseCheckout`,
+git gives the worktree the same patterns, so the worktree holds only the paths they
+keep. The model sees only those paths, and a task that needs a file outside them
+cannot find it. Kirsch does not turn sparse checkout off.
+
+**Cleaning up.** Kirsch never removes a worktree, a branch or a registration, and
+never prunes or unlocks one. When you are done:
+
+```bash
+git worktree remove .kirsch/worktrees/t1   # the folder and its registration
+git branch -D kirsch/t1                    # the branch, merged or not
+```
+
+`git branch -D` deletes the branch even when its commits are merged nowhere, so
+check first with `git log kirsch/t1` that nothing there is wanted. A create that
+fails part way leaves what it made: a worktree that git registered but did not
+fill is refused on the next start as incomplete, and a failed `git worktree add`
+can leave empty `.kirsch` and `.kirsch/worktrees` folders. Remove an empty one with
+`rmdir`; there is nothing in it. After an interrupted create, `git worktree list`
+and `git branch --list 'kirsch/*'` show what is left.
 
 ---
 
@@ -260,7 +376,9 @@ height. Past that maximum the composer scrolls up and down to keep the line you
 are typing on in view. A line wider than the terminal is cut at the edge with a
 `⋯` marker; the composer does not scroll sideways. While a turn is running it
 dims, refuses ordinary typing, and shows `(input disabled, Esc cancels)` at the
-right. Some keys still act during a turn, for example `Esc`, `Ctrl+J`, `Alt+Enter`,
+right. It stays disabled for the whole turn, including the pause between a tool
+result and the model's next message, and after `Esc` until the turn has ended, so a
+prompt cannot start a new turn before the cancelled one has finished. Some keys still act during a turn, for example `Esc`, `Ctrl+J`, `Alt+Enter`,
 `Tab`, `Ctrl+G` and `PgUp`/`PgDn`; the Composing table marks the ones it lists.
 
 **The frame keeps one blank column at each side**, and none at the top or
@@ -301,7 +419,7 @@ changes only by an explicit key.
 | `PgUp` / `PgDn` | Scroll the transcript one page. Your typed text, the mode and the selection stay as they are. Works while a turn is running |
 | `↑` / `↓` on the first / last row | Previous / next entry from this session's history (up to 100); past the newest, back to your unsent draft. Ignored while a turn is running |
 | `Shift+↑` | Move focus to the cards (→ Browsing). Works while a turn is running |
-| `Esc` / `Ctrl+C` | Cancel the running turn; if nothing is running, clear the composer |
+| `Esc` / `Ctrl+C` | Cancel the running turn, which keeps the composer disabled until the turn has ended (label `cancelling`); if nothing is running, clear the composer |
 | `Ctrl+C` twice within 1s | Force quit |
 
 `q` is an ordinary character here — there is no bare-key quit. `?` is an
@@ -357,7 +475,7 @@ that on the way in, so the pairs work; `g`/`G` are the belt to that braces.
 | `n` | Reject |
 | `d` | Open the detail or diff |
 | `?` | Help overlay |
-| `Esc` / `Ctrl+C` | Cancel the turn — recorded as cancelled, not rejected |
+| `Esc` / `Ctrl+C` | Deny the call — the card shows it as cancelled, not rejected, and the turn goes on. On the repeated-tool-call card, `Esc` ends the turn instead (see "A repeated tool call asks too") |
 | `Tab` / `Shift+↑` | Re-arm a card that a stray key released |
 
 Every other key is swallowed, and none reaches the composer. A key that is not one of the
@@ -503,6 +621,55 @@ text. Kirsch then sends the next request. The model is told why, and it can ask
 again with smaller input or in smaller steps. That round counts toward the turn's
 tool-round limit, so a reply that keeps being cut off is stopped by that limit. The
 session file keeps each failed result, so `kirsch resume` shows the card again.
+
+---
+
+## Verify before done
+
+When a reply ends with text only, and patches were applied earlier with no command
+run since, Kirsch adds a dim note under the reply:
+
+| The note says | What it means |
+|---|---|
+| `N patches applied; no command has run since the last patch. Test command: go test ./...` | You set `[verify] test_command`; the note names it. `1 patch applied` when the count is one |
+| `N patches applied; no command has run since the last patch. No test command is set ([verify] test_command).` | No test command is set |
+
+The note only tells you what happened and names the command. It runs nothing, puts
+nothing in the composer and has no key. To run the command, ask for it; the model's
+`run_command` call then goes through the usual approval. The model is not told the
+note was shown, so what Kirsch sends it is the same with or without the note.
+
+**What triggers it.**
+
+- A patch counts when it was applied. A patch you rejected, one that failed, and a
+  patch proposed by a `--shadow` run do not count.
+- A command counts when its process ran to an exit, zero or not. A command that you
+  or the turn cancelled, that timed out, that a signal ended, or that was refused
+  or never started does not count, so the note stays due.
+- The note is shown once for each stretch of patches. A second reply with no new
+  patch in between does not show it again; the next applied patch starts a new
+  stretch.
+- No note follows a reply that was cut off at the output limit, a reply made only
+  of thinking, or a turn that ended in an error or a cancel.
+- `/undo` (when it succeeds), `/new` and resuming a session clear the count. No
+  note shows until a patch is applied in the running Kirsch.
+- A hook is neither a patch nor a command and changes nothing here.
+
+**The test command.** Set it in your global config file:
+
+```toml
+[verify]
+test_command = ["go", "test", "./..."]
+```
+
+A project file cannot set it. See [`[verify]`](configuration.md#verify) for the
+rules and for what a value that does not validate does. An element with a space,
+a tab, a double quote or a backslash, or an empty element, is shown in double quotes, so
+`["go", "test", "-run", "A B"]` reads `go test -run "A B"`. The note is a
+description and not a line to paste into a shell.
+
+In `kirsch run --json` the note is a `nudge` event; see
+[`headless.md`](headless.md#the-verify-note-in-a-run).
 
 ---
 
@@ -826,6 +993,126 @@ A quota is only shown. Kirsch never refuses a request because one is reached.
 
 ---
 
+## Exporting a session
+
+```bash
+kirsch session list [--workspace <path>] [--all]
+kirsch session export --md [--workspace <path>] [--out <file>] [--no-output] <id>
+```
+
+Every session is a file in the data folder, one folder for each workspace. The
+two `session` commands read those files and change none of them. They start no
+session, call no model and make no network request; the only process they start
+is the `git rev-parse` that finds the workspace, as every other command does.
+Flags come before the id.
+
+**Listing.** `kirsch session list` prints this workspace's sessions, newest
+first: the id, the time it started (UTC, from the id), the number of turns, the
+status of the last turn (`success`, `cancelled`, `error`, `incomplete` when the
+last turn has no end, `torn` when the file ends in a cut line, `unreadable` when
+the export would refuse it or the file could not be read, `unrecognised` when the
+last turn ended with a status other than the first three, `-` when no turn
+started), the last model the session switched to, and the
+first line of the first prompt, cleaned and checked for secrets like the export.
+It shows the newest 20; `--all` shows up to 200. It opens at most twice that many
+files and reads at most 16 MiB of each; a larger file is listed as `not scanned`.
+A session with no turn in it is hidden, and lines at the end count what was
+hidden, skipped or not opened. The list takes no lock, so any session in it may
+still be open; the export is where that is checked.
+
+**Choosing a session.** `kirsch session export --md` needs an id: the whole id
+from the list, or a part from its start of at least 8 characters that fits one
+session only; letters match in either case. It never picks a session for you, not even the newest. The id is
+matched against the names in this workspace's session folder and is never used
+as a path, so the export cannot be pointed at another file. `--md` is required;
+Markdown is the only format. A session that ran in a worktree (`--worktree`) is
+recorded under the worktree's own folder: give that folder with `--workspace`,
+for example `--workspace .kirsch/worktrees/t1`.
+
+**What the document holds.** A fixed note at the top, then, in this order: a
+summary (the id, when it started, the Kirsch version that exported it, the turns
+and their statuses, the number of prompts, the log state, the liveness check, the
+worktree and the agent profile), the task (the first prompt, up to 8 KiB), the
+models the log names, the files read (paths only), the searches (the query, never
+the results), the patches (applied, rejected, failed, proposed, and those whose
+outcome the log does not hold), the commands with their exit and trimmed output,
+the commits `git_commit` made (only when the session made one), session events
+such as hooks, undo and compaction, token counts and an estimated cost, the final
+report (the last reply that called no tool, up to 32 KiB), and export notes that
+count what was redacted, cut or left out.
+
+**What it does not show.** File contents, search results, the model's thinking,
+compaction summaries, and anything else the model said before its final report.
+Later prompts are counted, not shown. A diff is shown only for a proposed patch
+from a `kirsch run --shadow` run; an applied, rejected or failed patch is shown as
+its description, paths and line counts. Cost is in dollars only when the log
+names the model of every call (it names one only after `--model` or `/model`, an
+override), the model catalog loaded, no fallback endpoint answered a call, and
+every model named has a per-token price; it is then an estimate at today's
+catalog rates. Otherwise only tokens are shown and the line says why.
+
+**Limits.** A command's output is cut to its first 20 and last 20 lines, each
+line to 240 characters and the whole to 8 KiB. The output of a command whose
+program, the first argument, is `env`, `printenv`, `set`, `export`, `declare` or
+`compgen` (compared by its base name), or that names a credential file (`.env`,
+`.netrc`, `.npmrc`, `.git-credentials`, an SSH key, a `.pem` or `.key` file and
+the like) is left out whole, and `--no-output` leaves out every command's output.
+The rule reads the command line only: a shell or another program that prints the
+environment, such as `sh -c env` or `cat /proc/self/environ`, is not caught, and
+its output is shown, redacted like any other. A proposed patch's
+diff is cut at 4000 lines or 256 KiB, and the diffs of one export share 6 MiB.
+At most 100 commits are listed, with at most 200 file names each and 500 in all.
+Every list has a cap and says when it is reached. A session file over 512 MiB is
+refused, and so is a document that would pass 16 MiB.
+
+**Read it before you share it.** Command output, patch text and every other
+string from the log are checked for common secret patterns (private key blocks,
+authorization headers, assignments to names such as `TOKEN` or `PASSWORD`, known
+token shapes, passwords in URLs) and for your home folder and the workspace path,
+which become `~` and `<workspace>`. That is not a guarantee: a secret in another
+shape passes, and the document **may still contain names, email addresses,
+repository and module names and paths** from the machine it came from, such as a
+`git log` author line or a mounted volume's path. Where redaction changed a diff,
+its digest is not printed. Everything from the log is shown inside a code span or
+a code block, so a viewer does not render it as Markdown or fetch an image from
+it.
+
+**When an export is refused.** The session log has no end record, so Kirsch can
+never prove a session is over. The export refuses:
+
+- while any Kirsch holds this workspace's lock. The lock is per workspace and
+  does not say which file is being written, so **while a Kirsch is open in a
+  workspace, none of that workspace's sessions can be exported**, however old.
+  End it and export again;
+- when the lock cannot be read;
+- for 2 minutes after the session file was last written;
+- when the file changed while it was read.
+
+These checks cannot show that a session has ended. A Kirsch that is idle and
+holds no lock (a second instance whose first one has exited) is not detected. So
+every export says `no end record` in its log state, and none says the session is
+complete. The export also refuses a file that is not a regular file, a file with
+a damaged line in the middle, a line of an unknown schema version, a record that
+breaks the log's rules, and a file with no turn. A file that ends in a cut line
+is exported up to the last whole line, and the summary says how many bytes were
+ignored.
+
+**Where it goes.** The document goes to standard output, and nothing is printed
+there until it is built whole, so a refusal leaves standard output empty.
+`--out <file>` writes it to a new file with mode 0600 instead. An existing file,
+or a link at that name, is never replaced: the export refuses and writes
+nothing. The folder must exist. The command behaves the same in a pipe as in a
+terminal: it never prompts and never colours.
+
+**Exit codes.** 0 for success, including a list with nothing in it and `-h`; 1
+for everything else, with `kirsch: <reason>` on standard error. In those lines
+the paths the command knows are replaced by labels: `<session folder>`, `<data
+root>`, `<workspace>` and `~`, so an error you paste into a report does not name
+them. A path the command was not told, such as an `--out` name outside your
+home, is shown as given.
+
+---
+
 ## Switching model mid-session
 
 How endpoints and roles fit together is in [Providers and models](providers.md#switching-model-during-a-session).
@@ -958,6 +1245,8 @@ not complete either, because `/agent` and `/approvals` share it.
 | `/reload` | Read the global custom command folder and the global agent profile folder again, and report what it found. The project's folders are not read again; a project edit needs `kirsch trust` and a restart. See [Custom slash commands](#custom-slash-commands) and [Agent profiles](#agent-profiles) |
 | `/patches` | Show the session's patch approval level and the configured one |
 | `/patches LEVEL` | Set the patch approval level for this session only: `ask`, `edits`, `files` or `all`. See [Patches](#patches) |
+| `/undo` | Restore the files the last applied patch changed. It first checks that they are unchanged since the patch, then asks for a `y`. Refused while a turn is running, or while a tool call or its hook (`patch_applied`, `command_finished`) is still running (the text says `a tool call or its hook is still running`, also when the hook has not started yet). `/undo` fires no hook. A quit during the restore waits for it and says so on stderr; the wait can take a few minutes with hooks configured, a Ctrl+C does not shorten it, and a further Ctrl+C stops Kirsch at once, which may leave the undo half done. See [`sessions.md`](sessions.md#undoing-a-patch) |
+| `/hooks` | Show the configured hooks in the order they run, each as `name  event  source  taken` or `not taken: <reason>` (a project hook that is not trusted reads `not taken: not trusted`), the read-only line when a failed `block` hook has put the session in the read-only state, and the context that `session_start` hooks added to the system prompt, exactly as the model reads it. The command exists only when at least one hook is configured; with none, `/hooks` is an unknown command, and a custom command may use the name. It runs no hook. See [`hooks.md`](hooks.md#what-you-see) |
 
 An unknown command produces a dim hint under the composer, never an error card,
 and is **never sent to the model**. A name that matches a custom command is run as
@@ -1406,8 +1695,11 @@ grant covers it. A command joined to another with `&&`, `||`, `;`, `|` or a
 newline needs each part to qualify; see [Command splitting](#command-splitting).
 Every other command appears as a card and waits, unless
 `policy.require_approval_for_commands` is `false` in your configuration; shells
-and runners wait even then (see [`configuration.md`](configuration.md)). Check
-that setting when you expect a card and none appears:
+and runners wait even then (see [`configuration.md`](configuration.md)). A
+commit the model makes with `git_commit` always appears as a card and waits, at
+every patch level and whatever your allow entries and grants say; see
+[Committing](#committing). Check that setting when you expect a card and none
+appears:
 
 ```
 ┌─ approval required ─────────────────────────────┐
@@ -1443,8 +1735,9 @@ it, and no session grant is recorded for it.
 
 **`a` grants for the session, and only commands offer it.** A session grant
 means "stop asking me about this command for the rest of this session"; it is
-offered on `run_command` cards and never on `apply_patch` ones, because a patch
-is a different change every time and a blanket yes to it would mean nothing. The
+offered on `run_command` cards and never on `apply_patch` or `git_commit` ones,
+because a patch or a commit is a different change every time and a blanket yes to
+it would mean nothing. The
 status bar shows a count of active grants, `/approvals` lists them, and it
 offers to clear them.
 
@@ -1516,6 +1809,127 @@ read each applied patch on its tool card and in `/diff` afterwards.
 An old `require_approval_for_patches` key still works as an alias of
 `patch_approval = "ask"`; `false` gets a warning that names `policy.patch_approval`,
 because that key has never turned patch approval off.
+
+### Committing
+
+The model can commit with one tool, `git_commit`. It commits the files that patches
+you approved in this session changed, with a message the model writes, and nothing
+else: the model cannot name, add or narrow a path, and the tool cannot stage other
+files, amend, make an empty commit, create a branch or push.
+
+**When the model calls it.** Only when you asked it to commit; the system prompt
+tells it so. If you reject a commit, the model is told to ask what to change rather
+than send the same message again.
+
+**Every `git_commit` asks.** No patch level, allow entry or session grant approves
+a commit, and the card has no `a` key. The card reads `Commit N files to <branch>`
+and shows, in order:
+
+```
+message:
+  | Add input validation to divide
+
+  | Kirsch-Session: <session id>
+  | Kirsch-Model: <endpoint>/<model>
+files:
+  M calc/divide.go
+  A calc/divide_test.go
+not committed:
+  calc/notes.md: had uncommitted changes before the first patch
+git hooks: not run
+signing: not configured
+```
+
+The message is shown in full, each line after `  | ` and each blank line as an
+empty row, with the two trailers Kirsch adds; it is the exact text git records.
+`M`, `A` and `D` mark a modified, added or deleted file; a rename shows as a `D`
+and an `A`. The card shows no diff, because you approved each diff when its patch
+was applied. The keys are
+`[y] approve   [n] reject   [d] detail`; `d` opens the message and the lists in a
+modal you can scroll. You cannot edit the message on the card: reject it and tell
+the model what to change.
+
+**The trailers.** Kirsch adds `Kirsch-Session:` and `Kirsch-Model:` as the last
+paragraph of the message. `Kirsch-Session` carries the id of the session file the
+commit was made in (the session file's name without its extension). It is not
+the `session_id` of the `--json` stream's `session_started` event, which is a
+separate id. `Kirsch-Model`
+names the session's main endpoint and model, not a fallback that may have answered
+a turn. The model may not write either line itself: a message that holds one is
+refused. A subject line is at most 100 characters, and a message at most 4096 bytes
+and 100 lines.
+
+**What is left out, and why.** A file is committed whole, so a file that holds
+changes Kirsch did not make is left out, with its reason under `not committed:` and
+in the result the model reads. A file is left out when it:
+
+- had uncommitted changes before Kirsch's first patch to it, or Kirsch could not
+  tell;
+- was changed by someone else between two of Kirsch's patches, after the last one
+  (an editor save or a `patch_applied` hook of yours, say), or while a rename was
+  applied;
+- is the new name of a rename whose old file had changes Kirsch did not make;
+- has staged and unstaged changes that differ, or an intent-to-add entry of yours;
+- shares its name, apart from upper and lower case, with another changed file, or
+  git lists it under another spelling;
+- lies under a symbolic link or inside a submodule;
+- has no change left to commit (`no change to commit (unchanged or ignored)`), such
+  as a file `.gitignore` covers.
+
+A left-out file stays left out for the rest of the session, even after you undo
+your edit or commit it yourself; `/new` starts afresh. A successful `/undo` takes the
+files it restored out of the commit. A resumed session starts with nothing to commit,
+since Kirsch does not rebuild the list. Files you staged yourself and Kirsch never
+touched stay staged and are not part of the commit. A commit that leaves everything
+out is refused as `nothing to commit`.
+
+**Hooks, filters and signing.** No git hook runs for the commit: Kirsch switches the
+hooks folder off, switches off each hook event, and passes `--no-verify`. A
+`pre-commit` linter or `commit-msg` rule of your project therefore does not check a
+commit made this way; reject the card and commit by hand when you need them. The
+tool refuses, before showing a card, when git is set to run a program it cannot
+switch off: a configured hook command (`hook.<name>.command`), a clean, smudge or
+process filter (git-lfs sets these globally), any `include.path` or
+`includeIf.<condition>.path` in any of your git config files, or a partial clone.
+It refuses when commit signing is on (`commit.gpgsign`) or cannot be read, and does
+not turn signing off for you. It also refuses outside a git repository, below the
+top of one (`--workspace repo/sub`), on a detached or unborn `HEAD`, during a merge,
+rebase, cherry-pick, revert or bisect, when git has no `user.name` and `user.email`
+for the repository, and for more than 200 files. The author and committer are the
+ones in your git config: `GIT_AUTHOR_*` and `GIT_COMMITTER_*` in the environment are
+ignored. Each check runs again after you approve, and a change while the card was
+open (a new commit, another branch, an edited file) refuses the commit; nothing is
+committed.
+
+**It never pushes.** The tool runs only a fixed set of local git commands, and
+`push` is not one of them. The result the model reads ends with
+`not pushed: git_commit never pushes`.
+
+**Cancelling while a commit runs.** Any `Esc` on a turn keeps the screen busy until
+the turn has ended, with the label `cancelling`; this paragraph is the case where a
+`git_commit` call makes that wait long. When you press `Esc` while `git_commit` is
+running, the turn cannot end until the commit has settled, because git may already
+have made it and Kirsch checks which. The screen stays busy, showing
+`finishing git commit`, with the notice
+`cancelling: waiting for git_commit to finish before the turn ends (up to about 35 seconds)`.
+That is the worst case, for a git that hangs: normally it ends at once, and when the
+check after the commit succeeds it takes at most about 20 seconds. Pressing `Esc`
+again does not shorten it. The composer stays disabled until the turn has ended, so
+Enter sends nothing meanwhile and there is no message to see; you can type again
+once the label goes. (The app itself refuses any prompt that arrives while the
+previous turn is still open, with a message that names the `git_commit` wait. The
+terminal interface never sends one then, and `kirsch run` sends a single prompt, so
+neither meets that refusal.) The call shows as cancelled; when git did make the commit, the session file still records it with a
+`commit` line (below), so check `git log` after a cancel. Quitting while a commit
+settles waits up to 20 seconds more for it, so its record is written.
+
+**The session file.** Each commit writes one `commit` line, with the turn, the full
+commit id, the subject and the files; no body, no trailers and no author. A failed or
+rejected commit writes none. `git_commit` fires none of Kirsch's own hook events.
+
+**`kirsch run`.** A headless run has no card. It approves a commit only through its
+approval file, and only for a run that created its own worktree; see
+[`headless.md`](headless.md#commit-in-full).
 
 ### Command splitting
 

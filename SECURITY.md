@@ -62,6 +62,16 @@ limits, which the next section lists.
 - **Remote endpoints are checked.** A base URL that uses plain `http` must point
   at a loopback address. A base URL that carries a user name or password is
   refused. Kirsch does not follow redirects from the provider.
+- **Hooks run only commands you configured.** A hook in your global configuration
+  runs. A hook in a project file runs only after `kirsch trust` has recorded the
+  project's files exactly as they are. A hook can only tighten what Kirsch does,
+  with a deny entry, added text in a block that says it overrides nothing, or a
+  read-only state; it cannot allow a command or approve a patch. A hook is also a
+  program of its own: it runs with your privileges, it receives your diffs and
+  command lines, and it still receives environment secrets whose names the filter
+  does not match. Two Known limits bullets say so, "Hooks run with your privileges
+  and see your diffs and commands" and "The hook environment is filtered by name",
+  and `doc/hooks.md` has the rest.
 
 ## Known limits
 
@@ -110,6 +120,37 @@ limits, which the next section lists.
   one of the patterns above is passed through when it is on the passthrough list,
   even if its value is a secret. The patterns are matched case-sensitively, so a
   lowercase name such as `my_token` is not removed.
+- **Hooks run with your privileges and see your diffs and commands.** A hook is an
+  ordinary process of your account, started with no sandbox. `patch_applied` hooks
+  receive the whole diff, up to 1 MiB, and the file names. `command_finished` hooks
+  receive the command line. Every hook receives your user name, your host name and
+  the repository path. The diff, the file names and the command line were written
+  by the model, so a hook must treat them as untrusted input and never pass them to
+  a shell. A hook can write anywhere your account can and can send what it
+  receives anywhere.
+- **The hook environment is filtered by name.** A hook gets the whole environment
+  minus the key variable of each endpoint, the names ending `_TOKEN`, `_KEY`,
+  `_SECRET`, `_APIKEY`, `_PASSWORD` or `_CREDENTIALS`, the names containing
+  `_API_KEY`, the names starting `AWS_` and the names starting `KIRSCH_`, compared
+  without regard to case. A secret in a variable with any other name, such as a
+  database URL with a password in it, still reaches every hook. Read a hook's
+  credentials from a file, not from the environment. The filter for commands is a
+  separate one, case-sensitive and narrower, as the "Environment filtering works on
+  names" bullet says.
+- **Trust covers a project hook's text, not the file it runs.** A hook such as
+  `["./tools/notify"]` runs a file in the repository. An edit to that file after
+  `kirsch trust` is not an edit to the covered set, so trust does not see it.
+  `kirsch doctor` warns when a project hook runs a file inside the workspace
+  (`trust does not cover that file`). This is the same limit as for a trusted allow
+  entry: trust covers the bytes of the files, not what an entry runs.
+- **Kirsch's own writes to standard error can block.** In `kirsch run`, Kirsch
+  writes its error and progress lines to standard error with no time limit. If the
+  reader of standard error stops reading, such as a pipe that nobody drains, a
+  write blocks and the run does not end. In a plain run (no `--json`) this includes
+  the write of a start error that comes after the flush of the progress lines ran
+  out of time. The terminal UI does the same before its screen is drawn, when it
+  writes a status line for each `session_start` hook and, if the start fails, the
+  warning lines. Keep standard error drained.
 - **The debug log can hold your messages, paths, commands and, on a 400, the
   whole conversation.** The debug log is off unless you turn it on with
   `--debug`, with `KIRSCH_DEBUG=1`, or with `telemetry.debug_log` in your global
@@ -122,7 +163,8 @@ limits, which the next section lists.
   load, and the name of a context file whose read or stat fails. It writes
   the base name of a usage file it moves aside after corruption. It writes
   the error text of a session, session index, usage or lock file that cannot be
-  opened, read or written, and that text can name a file path. The log does not
+  opened, read or written, and that text can name a file path. It writes the
+  standard error of every hook run, failed or not, up to 16 KiB each. The log does not
   record each tool call or each slash command. Redaction replaces a value only
   when its attribute name contains one of `api_key`, `apikey`, `token`, `secret`,
   `password` or `env_value`, matched without regard to case, and it checks no

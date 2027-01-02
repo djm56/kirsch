@@ -20,6 +20,7 @@ var (
 	ErrBareWildcard         = errors.New("bare wildcard '*' cannot be granted")
 	ErrShellGrantForbidden  = errors.New("shells cannot be granted")
 	ErrPatchGrantForbidden  = errors.New("patches can never be approved for session")
+	ErrCommitGrantForbidden = errors.New("commits can never be approved for session")
 	ErrOperationUnspecified = errors.New("operation type cannot be unspecified")
 	ErrCompoundGrant        = errors.New("commands with several segments or unmatchable parts cannot be granted")
 )
@@ -31,6 +32,9 @@ const (
 	OperationUnspecified Operation = iota // zero value, used as default — must refuse
 	OperationCommand
 	OperationPatch
+	// OperationCommit is a git commit made by the git_commit tool. It is never
+	// auto-approved and never granted for a session.
+	OperationCommit
 )
 
 // Decision is a policy outcome: allow once, allow for this session, ask the user, or deny.
@@ -50,10 +54,14 @@ type allowlistEntry struct {
 }
 
 // Policy holds the command allowlist, session-scoped grants, and configuration.
-// Policy is safe for concurrent use. The sync.RWMutex protects the grants slice;
-// allowSessionScopedGrants is set during New() and never written after, so reads
-// require no lock. Writers (Grant, ClearGrants) and readers of grants (ForCommand, Grants)
-// are protected by the mutex. ForPatch and CanApproveForSession do not access the mutex.
+// Policy is safe for concurrent use. The sync.RWMutex protects two things: the
+// grants slice and the deny list. Grants are written by Grant and ClearGrants and
+// read by ForCommand and Grants; the deny list is appended to by AddDeny after the
+// policy is shared and read by the deny check inside ForCommand (WithDeny sets it
+// only while the policy is being built, before it is shared). Everything else is
+// set during New() and the With* builders and never written after, so reads
+// require no lock: allowSessionScopedGrants, the patch rules and the path check.
+// ForPatch and CanApproveForSession do not access the mutex.
 type Policy struct {
 	mu sync.RWMutex
 	// allowlist holds the command patterns that pre-approve a command: the built-in
@@ -81,7 +89,8 @@ type Policy struct {
 	// Protected by mu.
 	grants [][]string
 	// deny holds the `[policy] deny` entries. ForCommand checks them first.
-	// Set by WithDeny before the policy is shared; never written after.
+	// WithDeny sets it before the policy is shared; AddDeny only appends to it
+	// afterwards. Protected by mu: denied reads it under the read lock.
 	deny []DenyEntry
 	// pathCheck is the injected path check for words an allow wildcard covers
 	// (see PathCheck). Set by WithPathCheck before the policy is shared; never
@@ -96,6 +105,21 @@ type Policy struct {
 func (p *Policy) WithDeny(entries ...DenyEntry) *Policy {
 	p.deny = append([]DenyEntry(nil), entries...)
 	return p
+}
+
+// AddDeny appends entries to the deny list. It is the only way a deny entry
+// arrives after the policy is shared (a session_start hook's `deny`, m85-d5), and
+// it can only tighten: nothing removes an entry, and WithDeny, which replaces the
+// list, is for building a policy before it is shared. It takes the policy's lock,
+// so it is safe to call while other goroutines decide commands, and it copies
+// entries, so the caller may reuse its slice. With no entries it does nothing.
+func (p *Policy) AddDeny(entries ...DenyEntry) {
+	if len(entries) == 0 {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.deny = append(p.deny, entries...)
 }
 
 // WithPathCheck sets the path check for allow wildcards and returns p. Call it
@@ -252,9 +276,10 @@ func (p *Policy) matchesGrant(seg []string) bool {
 
 // CanApproveForSession returns whether an operation type may be approved for the
 // current session. Commands may be approved for session if session grants are enabled.
-// Patches and unspecified operations can never be approved for session, enforcing
-// the ground rule that apply_patch never offers session approval (principle #1),
-// and that unset Operation defaults to denial, not permission. Callers must check
+// Patches, commits and unspecified operations can never be approved for session,
+// enforcing the ground rule that apply_patch never offers session approval
+// (principle #1), that every git_commit asks, and that unset Operation defaults
+// to denial, not permission. Callers must check
 // this before offering a session approval option in the UI.
 func (p *Policy) CanApproveForSession(op Operation) bool {
 	switch op {
@@ -262,6 +287,8 @@ func (p *Policy) CanApproveForSession(op Operation) bool {
 		return p.allowSessionScopedGrants
 	case OperationPatch:
 		return false // patches can never be approved for session
+	case OperationCommit:
+		return false // every commit asks
 	case OperationUnspecified:
 		return false // zero value must refuse
 	default:
@@ -282,6 +309,11 @@ func (p *Policy) validateGrant(op Operation, argv []string) error {
 	// Refuse patches at the enforcement point (ground rule 3)
 	if op == OperationPatch {
 		return ErrPatchGrantForbidden
+	}
+
+	// Refuse commits by name, as patches are refused: never by falling through.
+	if op == OperationCommit {
+		return ErrCommitGrantForbidden
 	}
 
 	// Only commands may be granted

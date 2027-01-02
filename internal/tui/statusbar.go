@@ -55,6 +55,13 @@ const outputReserve = 4096
 // " · offline" after those, and is never dropped: it stays on every rung, the
 // family-only and bare-spinner ones included, because a bar that stopped saying
 // the run is offline would hide a mode the operator chose for a safety reason.
+// While Model.ReadOnlyState reports the read-only latch of a failed `block` hook
+// (m85-d6), " · read-only" follows " · offline" the same way and is never dropped,
+// for the same reason: a bar that stopped saying changes are refused would hide it.
+//
+// While a hook runs (m85-d4), `hook "NAME": Ns left` follows the state on every rung
+// that has a state, and is gone when the hook ends; with no hook running the row is
+// as described here. Only the bare-spinner rung drops it.
 //
 // Narrower than the wide layout no token figure is shown. The per-call figure
 // (Status.Tokens) is never a fallback once session totals exist.
@@ -131,6 +138,11 @@ func (m Model) statusRow(lay Layout) string {
 		tokensDetailCost           // tokensDetail plus the cost
 	)
 
+	// A running hook is named after the state, with the time it has left (m85-d4,
+	// D6). It is empty when no hook runs, which is always so with none configured,
+	// and then the row is exactly what it was.
+	hookText := m.hookStatus()
+
 	build := func(model string, form tokenForm, grants bool) variant {
 		p := model
 		s := m.sty.Muted(model)
@@ -140,6 +152,10 @@ func (m Model) statusRow(lay Layout) string {
 		} else {
 			p += dot + state
 			s += m.sty.Muted(dot + state)
+		}
+		if hookText != "" {
+			p += dot + hookText
+			s += m.sty.Muted(dot + hookText)
 		}
 		var t string
 		switch form {
@@ -202,6 +218,12 @@ func (m Model) statusRow(lay Layout) string {
 	offWord := ""
 	if m.status.Offline {
 		offWord = dot + "offline"
+	}
+	// The read-only state of a failed `block` hook follows "offline" the same way
+	// (m85-d6, D7): a persistent condition on every rung, computed from App state on
+	// every render, so nothing that happens to the transcript can hide it.
+	if ro := m.readOnlySegment(); ro != "" {
+		offWord += dot + ro
 	}
 	withOff := func(s string) string { return s + offWord }
 
